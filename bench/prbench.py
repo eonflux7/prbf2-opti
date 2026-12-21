@@ -159,10 +159,31 @@ def build_overlay_mod(pr_mod_dir: Path, staging_dir: Path, overlay_mod_dir: Path
     print(f"[prbench] Staged overlay mod ready ({len(staged_files)} overridden files) -> {overlay_mod_dir}")
 
 
+def _build_layer_factions_zip(src_zip: Path, dst_zip: Path, gamemode: str, layer: int) -> Path:
+    """Create a patched factions_server.zip pinning setLayerMode.tweak for demo playback."""
+    import zipfile
+
+    dst_zip.parent.mkdir(parents=True, exist_ok=True)
+    tweak_body = (
+        "var v_mode\r\n"
+        "var v_layer\r\n"
+        f'v_mode = "{gamemode}"\r\n'
+        f'v_layer = "{layer}"\r\n'
+    )
+    with zipfile.ZipFile(src_zip, "r") as zin, zipfile.ZipFile(dst_zip, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        for item in zin.infolist():
+            if "setlayermode.tweak" in item.filename.lower():
+                zout.writestr(item, tweak_body)
+            else:
+                zout.writestr(item, zin.read(item.filename))
+    return dst_zip
+
+
 def prepare_runtime(
     pr_root: Path,
     use_hook: bool,
     staging_dir: Path | None,
+    demo_layer: tuple[str, int] | None = None,
 ) -> tuple[Path, str]:
     """
     Build non-destructive bench/runtime/ mirroring pr_root without touching pr_root.
@@ -217,10 +238,42 @@ def prepare_runtime(
         _link_or_copy(pr_src, pr_link, copy=False)
 
     mod_path = "mods/pr"
-    if staging_dir is not None:
-        overlay_dir = mods_dst / "pr_opti"
-        build_overlay_mod(pr_src, staging_dir.resolve(), overlay_dir)
-        mod_path = "mods/pr_opti"
+    if staging_dir is not None or demo_layer is not None:
+        overlay_name = "pr_opti" if staging_dir is not None else "pr_demo"
+        overlay_dir = mods_dst / overlay_name
+        if staging_dir is not None:
+            build_overlay_mod(pr_src, staging_dir.resolve(), overlay_dir)
+        else:
+            # Lightweight overlay mirroring retail mods/pr without mutating retail
+            if overlay_dir.exists() or overlay_dir.is_symlink():
+                shutil.rmtree(overlay_dir) if overlay_dir.is_dir() and not overlay_dir.is_symlink() else overlay_dir.unlink()
+            overlay_dir.mkdir(parents=True, exist_ok=True)
+            for entry in pr_src.iterdir():
+                if entry.name.lower() == "content":
+                    c_dst = overlay_dir / entry.name
+                    c_dst.mkdir(exist_ok=True)
+                    for ce in entry.iterdir():
+                        os.symlink(ce, c_dst / ce.name)
+                else:
+                    os.symlink(entry, overlay_dir / entry.name)
+
+        if demo_layer is not None:
+            gm, layer = demo_layer
+            content_dir = overlay_dir / "content"
+            if content_dir.is_symlink():
+                real_content = content_dir.resolve()
+                content_dir.unlink()
+                content_dir.mkdir(exist_ok=True)
+                for ce in real_content.iterdir():
+                    os.symlink(ce, content_dir / ce.name)
+            fac_dst = content_dir / "factions_server.zip"
+            fac_src = fac_dst.resolve() if fac_dst.exists() else (pr_src / "content" / "factions_server.zip")
+            patched_zip = RUNTIME_DIR / "temp" / f"factions_server_{gm}_{layer}.zip"
+            _build_layer_factions_zip(fac_src, patched_zip, gm, layer)
+            _link_or_copy(patched_zip, fac_dst, copy=False)
+            print(f"[prbench] Demo layer overlay active: v_mode={gm!r}, v_layer={layer!r}")
+
+        mod_path = f"mods/{overlay_name}"
 
     return RUNTIME_DIR / "PRBF2.exe", mod_path
 
@@ -400,7 +453,8 @@ def launch_prbf2(
     compatdata.mkdir(parents=True, exist_ok=True)
 
     staging = Path(args.staging).expanduser() if args.staging else None
-    exe_path, mod_path = prepare_runtime(pr_root, use_hook=not args.no_hook, staging_dir=staging)
+    demo_layer = getattr(args, "_demo_layer", None)
+    exe_path, mod_path = prepare_runtime(pr_root, use_hook=not args.no_hook, staging_dir=staging, demo_layer=demo_layer)
 
     ensure_native_dx9_dlls(compatdata)
     seed_video_profile(compatdata, args.width, args.height, quality=args.quality)
@@ -582,8 +636,22 @@ def cmd_timedemo(args: argparse.Namespace) -> int:
     )
     con_path.write_text(con_text, encoding="ascii")
 
+    extra_args = ["+demo", f"demos/{con_path.name}"]
+    gm = getattr(args, "gamemode", None)
+    mp = getattr(args, "max_players", 0)
+    if not gm or not mp:
+        import re
+        m = re.search(r"_(gpm_[a-z0-9]+)_(\d+)(?:\.bf2demo)?$", demo_src.name, re.I)
+        if m:
+            if not gm:
+                gm = m.group(1).lower()
+            if not mp:
+                mp = int(m.group(2))
+    if gm and mp and mp > 0:
+        args._demo_layer = (gm, mp)
+
     args.auto_join = True
-    rc = launch_prbf2(args, ["+demo", f"demos/{con_path.name}"], default_overlay=False)
+    rc = launch_prbf2(args, extra_args, default_overlay=False)
 
     # Copy BF2's native timedemo outputs into bench/results/<label>/ if written
     out_dir = RESULTS_DIR / args.label
@@ -1110,6 +1178,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_td.add_argument("--fov", type=float, default=85.0, help="Demo FOV in degrees")
     p_td.add_argument("--video-out", default=None, help="Optional MP4 output path for frame-locked raw backbuffer capture")
     p_td.add_argument("--video-crf", type=int, default=14, help="x264 CRF quality for --video-out (default 14)")
+    p_td.add_argument("--gamemode", default=None, help="Optional game mode (auto-detected from _gpm_<mode>_<layer> filename)")
+    p_td.add_argument("--max-players", type=int, default=0, help="Optional layer size 16/32/64/128 (auto-detected from filename)")
     p_td.set_defaults(func=cmd_timedemo)
 
     p_cam = sub.add_parser("gen-cam", help="Generate deterministic .bf2cam track from JSON waypoints")
