@@ -1,9 +1,10 @@
-"""Milestone 2: Automated convex quad OCCLUDERPLANESv0.2 software occluder generator.
+"""Milestone 2 / Wave C.1: Automated multi-slab rotated-OBB OCCLUDERPLANESv0.2 occluder generator.
 
-Uses conservative 3D voxelization + exterior 6-connected flood-fill so windows, doorways,
-glass panes, courtyards, and hollow interiors are carved out automatically, then extracts
-a maximal solid interior axis-aligned box inset by >= 0.35m and emits OpenBF2-verified
-OCCLUDERPLANESv0.2 groups.
+Uses 2D rotating-calipers XZ yaw alignment + conservative 3D voxelization + exterior
+6-connected flood-fill so windows, doorways, glass panes, courtyards, and hollow interiors
+are carved out automatically, then extracts up to ``max_boxes`` (default 4) disjoint inset
+solid cores / wall slabs (>= 0.35m inset, >= 12 m^2 vertical face area) and emits
+OpenBF2-verified OCCLUDERPLANESv0.2 groups.
 """
 
 from __future__ import annotations
@@ -30,7 +31,9 @@ from passes import PassSpec
 
 DEFAULT_INSET_M = 0.35
 DEFAULT_VOXEL_M = 0.50
-MAX_GRID_DIM = 96
+DEFAULT_MAX_BOXES = 4
+DEFAULT_MIN_FACE_AREA = 12.0
+MAX_GRID_DIM = 64
 
 # Substrings that indicate non-occludable / open-frame / vegetation / thin objects
 EXCLUDED_NAME_SUBSTRINGS: tuple[str, ...] = (
@@ -90,6 +93,18 @@ def add_args(parser: argparse.ArgumentParser) -> None:
         help=f"Safety inset in meters inside solid cores (default: {DEFAULT_INSET_M}, min: {MIN_INSET_M}).",
     )
     parser.add_argument(
+        "--max-boxes",
+        type=int,
+        default=DEFAULT_MAX_BOXES,
+        help=f"Maximum disjoint occluder slabs/boxes per mesh (default: {DEFAULT_MAX_BOXES}).",
+    )
+    parser.add_argument(
+        "--min-face-area",
+        type=float,
+        default=DEFAULT_MIN_FACE_AREA,
+        help=f"Minimum vertical silhouette area (m^2) per slab after inset (default: {DEFAULT_MIN_FACE_AREA}).",
+    )
+    parser.add_argument(
         "--max-meshes",
         type=int,
         default=0,
@@ -128,34 +143,138 @@ def _max_rect_in_histogram(heights: list[int]) -> tuple[int, int, int, int]:
     return best
 
 
-def _max_rect_2d(grid_xz: list[bytearray], nx: int, nz: int) -> tuple[int, int, int, int, int]:
-    """Return ``(area, x0, x1_excl, z0, z1_excl)`` of largest all-1 rectangle in 2D grid."""
+def _max_rect_2d_masks(rows: list[int], nx: int, nz: int) -> tuple[int, int, int, int, int]:
+    """Return ``(area, x0, x1_excl, z0, z1_excl)`` of largest all-1 rectangle in bitmask rows."""
     heights = [0] * nx
     best = (0, 0, 0, 0, 0)
     for z in range(nz):
-        row = grid_xz[z]
+        mask = rows[z]
+        if mask == 0:
+            for x in range(nx):
+                heights[x] = 0
+            continue
         for x in range(nx):
-            heights[x] = heights[x] + 1 if row[x] else 0
+            heights[x] = heights[x] + 1 if ((mask >> x) & 1) else 0
         area, x0, x1, h = _max_rect_in_histogram(heights)
         if area > best[0]:
             best = (area, x0, x1, z + 1 - h, z + 1)
     return best
 
 
+def _convex_hull_2d(pts: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    """Andrew's monotone chain 2D convex hull on (x, z) points."""
+    uniq = sorted(set(pts))
+    if len(uniq) <= 2:
+        return uniq
+
+    def cross(o: tuple[float, float], a: tuple[float, float], b: tuple[float, float]) -> float:
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+
+    lower: list[tuple[float, float]] = []
+    for p in uniq:
+        while len(lower) >= 2 and cross(lower[-2], lower[-1], p) <= 0.0:
+            lower.pop()
+        lower.append(p)
+
+    upper: list[tuple[float, float]] = []
+    for p in reversed(uniq):
+        while len(upper) >= 2 and cross(upper[-2], upper[-1], p) <= 0.0:
+            upper.pop()
+        upper.append(p)
+
+    return lower[:-1] + upper[:-1]
+
+
+def _min_area_rect_yaw(pts_xz: list[tuple[float, float]]) -> tuple[float, float, float]:
+    """Return ``(yaw_rad, obb_area, aabb_area)`` for minimum-area 2D XZ bounding box.
+
+    Rotating vertices by ``-yaw_rad`` aligns the dominant XZ edges with the X/Z axes.
+    Snaps angles within 2 degrees of axis-aligned multiples of 90 degrees to ``0.0``.
+    """
+    if len(pts_xz) < 3:
+        return 0.0, 0.0, 0.0
+
+    # Quantize slightly to deduplicate dense vertex clouds before hull
+    qpts = [(round(x, 2), round(z, 2)) for x, z in pts_xz]
+    hull = _convex_hull_2d(qpts)
+    if len(hull) < 3:
+        return 0.0, 0.0, 0.0
+
+    xs = [p[0] for p in hull]
+    zs = [p[1] for p in hull]
+    aabb_area = (max(xs) - min(xs)) * (max(zs) - min(zs))
+    if aabb_area <= 1e-6:
+        return 0.0, 0.0, 0.0
+
+    best_area = aabb_area
+    best_yaw = 0.0
+    n = len(hull)
+    for i in range(n):
+        x0, z0 = hull[i]
+        x1, z1 = hull[(i + 1) % n]
+        dx = x1 - x0
+        dz = z1 - z0
+        if dx * dx + dz * dz < 1e-10:
+            continue
+        yaw = math.atan2(dz, dx)
+        c = math.cos(yaw)
+        s = math.sin(yaw)
+        min_u = float("inf")
+        max_u = float("-inf")
+        min_v = float("inf")
+        max_v = float("-inf")
+        for hx, hz in hull:
+            u = hx * c + hz * s
+            v = -hx * s + hz * c
+            if u < min_u:
+                min_u = u
+            if u > max_u:
+                max_u = u
+            if v < min_v:
+                min_v = v
+            if v > max_v:
+                max_v = v
+        area = (max_u - min_u) * (max_v - min_v)
+        if area < best_area:
+            best_area = area
+            best_yaw = yaw
+
+    # Snap near-axis-aligned angles (< 2 deg from a 90-deg multiple) to 0.0
+    rem = abs((best_yaw % (math.pi * 0.5)))
+    if rem < math.radians(2.0) or abs(rem - math.pi * 0.5) < math.radians(2.0):
+        return 0.0, aabb_area, aabb_area
+
+    return best_yaw, best_area, aabb_area
+
+
+def _rotate_occ_group_y(grp: OccGroup, yaw: float) -> OccGroup:
+    """Rotate an OccGroup around Y by ``+yaw`` (inverse of ``u = x*c + z*s, v = -x*s + z*c``)."""
+    if yaw == 0.0:
+        return grp
+    c = math.cos(yaw)
+    s = math.sin(yaw)
+    verts = [(u * c - v * s, y, u * s + v * c) for u, y, v in grp.vertices]
+    return OccGroup(quads=list(grp.quads), vertices=verts)
+
+
 def extract_interior_occ_boxes(
     mesh: StaticMesh,
     *,
-    max_boxes: int = 3,
+    max_boxes: int = DEFAULT_MAX_BOXES,
     inset: float = DEFAULT_INSET_M,
     voxel_size: float = DEFAULT_VOXEL_M,
     min_width: float = 4.0,
-    min_height: float = 2.5,
-    min_thickness: float = 0.5,
+    min_height: float = 2.4,
+    min_thickness: float = 0.20,
+    min_face_area: float = DEFAULT_MIN_FACE_AREA,
+    use_obb: bool = True,
 ) -> list[OccGroup]:
     """Extract up to ``max_boxes`` non-overlapping inset maximal interior convex boxes.
 
-    Uses a 6-connected exterior flood fill on a 3D voxel grid so open doorways, windows,
-    glass panes, and courtyards are carved out automatically.
+    Uses 2D rotating-calipers XZ yaw alignment (when OBB area beats AABB by >= 10%) plus
+    a 6-connected exterior flood fill on a 3D voxel grid so open doorways, windows, glass
+    panes, and courtyards are carved out automatically. Enforces a strict vertical
+    silhouette area floor (``min_face_area``) so tiny/low-value slabs are never emitted.
     """
     if max_boxes <= 0 or not mesh.geoms or not mesh.geoms[0]:
         return []
@@ -170,9 +289,8 @@ def extract_interior_occ_boxes(
     buf = mesh.vertex_data
     indices = mesh.indices
 
-    tris: list[tuple[tuple[float, float, float], tuple[float, float, float], tuple[float, float, float]]] = []
-    bmin = [float("inf"), float("inf"), float("inf")]
-    bmax = [float("-inf"), float("-inf"), float("-inf")]
+    raw_tris: list[tuple[tuple[float, float, float], tuple[float, float, float], tuple[float, float, float]]] = []
+    pts_xz: list[tuple[float, float]] = []
 
     for mat in lod0.materials:
         if not _is_opaque_solid_material(mat.alpha_mode, mat.technique, mat.maps):
@@ -187,17 +305,46 @@ def extract_interior_occ_boxes(
             p0 = struct.unpack_from("<3f", buf, base + i0 * stride)
             p1 = struct.unpack_from("<3f", buf, base + i1 * stride)
             p2 = struct.unpack_from("<3f", buf, base + i2 * stride)
-            tris.append((p0, p1, p2))
-            for p in (p0, p1, p2):
-                if p[0] < bmin[0]: bmin[0] = p[0]
-                if p[1] < bmin[1]: bmin[1] = p[1]
-                if p[2] < bmin[2]: bmin[2] = p[2]
-                if p[0] > bmax[0]: bmax[0] = p[0]
-                if p[1] > bmax[1]: bmax[1] = p[1]
-                if p[2] > bmax[2]: bmax[2] = p[2]
+            raw_tris.append((p0, p1, p2))
+            pts_xz.append((p0[0], p0[2]))
+            pts_xz.append((p1[0], p1[2]))
+            pts_xz.append((p2[0], p2[2]))
 
-    if len(tris) < 12:
+    if len(raw_tris) < 12:
         return []
+
+    # Optional 2D rotating-calipers XZ yaw alignment for rotated buildings / diagonal walls
+    yaw = 0.0
+    if use_obb:
+        cand_yaw, obb_area, aabb_area = _min_area_rect_yaw(pts_xz)
+        if cand_yaw != 0.0 and aabb_area > 0.0 and obb_area < 0.90 * aabb_area:
+            yaw = cand_yaw
+
+    tris: list[tuple[tuple[float, float, float], tuple[float, float, float], tuple[float, float, float]]]
+    if yaw != 0.0:
+        c = math.cos(yaw)
+        s = math.sin(yaw)
+        tris = [
+            (
+                (p0[0] * c + p0[2] * s, p0[1], -p0[0] * s + p0[2] * c),
+                (p1[0] * c + p1[2] * s, p1[1], -p1[0] * s + p1[2] * c),
+                (p2[0] * c + p2[2] * s, p2[1], -p2[0] * s + p2[2] * c),
+            )
+            for p0, p1, p2 in raw_tris
+        ]
+    else:
+        tris = raw_tris
+
+    bmin = [float("inf"), float("inf"), float("inf")]
+    bmax = [float("-inf"), float("-inf"), float("-inf")]
+    for p0, p1, p2 in tris:
+        for p in (p0, p1, p2):
+            if p[0] < bmin[0]: bmin[0] = p[0]
+            if p[1] < bmin[1]: bmin[1] = p[1]
+            if p[2] < bmin[2]: bmin[2] = p[2]
+            if p[0] > bmax[0]: bmax[0] = p[0]
+            if p[1] > bmax[1]: bmax[1] = p[1]
+            if p[2] > bmax[2]: bmax[2] = p[2]
 
     span_x = bmax[0] - bmin[0]
     span_y = bmax[1] - bmin[1]
@@ -285,13 +432,18 @@ def extract_interior_occ_boxes(
             queue.append(idx + plane_sz)
 
     # Extract up to max_boxes disjoint maximal 3D boxes of non-exterior voxels (value != 2)
-    slices: list[list[bytearray]] = []
+    # Represent each (iy, iz) row as a Python int bitmask for fast C-speed bitwise AND & pruning
+    slices: list[list[int]] = []
     for iy in range(ny):
         y_off = iy * plane_sz
-        sl = [
-            bytearray(1 if grid[y_off + iz * nx + ix] != 2 else 0 for ix in range(nx))
-            for iz in range(nz)
-        ]
+        sl: list[int] = []
+        for iz in range(nz):
+            row_off = y_off + iz * nx
+            mask = 0
+            for ix in range(nx):
+                if grid[row_off + ix] != 2:
+                    mask |= 1 << ix
+            sl.append(mask)
         slices.append(sl)
 
     eff_inset = max(MIN_INSET_M, inset)
@@ -303,25 +455,26 @@ def extract_interior_occ_boxes(
         best_box: tuple[int, int, int, int, int, int] | None = None
 
         for y0 in range(1, ny - 1):
-            acc = [bytearray(row) for row in slices[y0]]
+            max_possible_dy = (ny - 1) - y0
+            if max_possible_dy < min_y_voxels:
+                break
+            acc = list(slices[y0])
             for y1 in range(y0, ny - 1):
                 if y1 > y0:
                     sl = slices[y1]
-                    any_set = False
-                    for iz in range(nz):
-                        arow = acc[iz]
-                        srow = sl[iz]
-                        for ix in range(nx):
-                            if arow[ix] and not srow[ix]:
-                                arow[ix] = 0
-                            elif arow[ix]:
-                                any_set = True
-                    if not any_set:
-                        break
+                    acc = [a & b for a, b in zip(acc, sl)]
+                total_bits = sum(m.bit_count() for m in acc)
+                if total_bits == 0:
+                    break
+                # Upper-bound prune: remaining y1 cannot possibly beat best_vol
+                if total_bits * max_possible_dy <= best_vol:
+                    break
                 dy_vox = y1 - y0 + 1
                 if dy_vox < min_y_voxels:
                     continue
-                area, x0, x1, z0, z1 = _max_rect_2d(acc, nx, nz)
+                if total_bits * dy_vox <= best_vol:
+                    continue
+                area, x0, x1, z0, z1 = _max_rect_2d_masks(acc, nx, nz)
                 if area == 0:
                     break
                 vol = area * dy_vox
@@ -339,20 +492,29 @@ def extract_interior_occ_boxes(
         dx = (wbmax[0] - wbmin[0]) - 2.0 * eff_inset
         dy = (wbmax[1] - wbmin[1]) - 2.0 * eff_inset
         dz = (wbmax[2] - wbmin[2]) - 2.0 * eff_inset
-        if max(dx, dz) < min_width or dy < min_height or min(dx, dz) < min_thickness:
+        if (
+            max(dx, dz) < min_width
+            or dy < min_height
+            or min(dx, dz) < min_thickness
+            or max(dx * dy, dz * dy) < min_face_area
+        ):
             break
 
         grp = make_box_group(wbmin, wbmax, inset=eff_inset)
-        if grp is None or validate_occ_groups([grp], require_closed=True):
+        if grp is None:
+            break
+        if yaw != 0.0:
+            grp = _rotate_occ_group_y(grp, yaw)
+        if validate_occ_groups([grp], require_closed=True):
             break
         groups.append(grp)
 
         # Carve out accepted box so subsequent iterations discover distinct solid volumes
+        clear_mask = ~(((1 << (x1 - x0)) - 1) << x0)
         for iy in range(y0, y1):
+            sl = slices[iy]
             for iz in range(z0, z1):
-                row = slices[iy][iz]
-                for ix in range(x0, x1):
-                    row[ix] = 0
+                sl[iz] &= clear_mask
 
     return groups
 
@@ -365,6 +527,7 @@ def extract_interior_occ_box(
     min_width: float = 4.0,
     min_height: float = 2.5,
     min_thickness: float = 0.5,
+    min_face_area: float = 10.0,
 ) -> OccGroup | None:
     """Extract a conservative, inset maximal interior convex box from LOD0 opaque triangles."""
     boxes = extract_interior_occ_boxes(
@@ -375,6 +538,7 @@ def extract_interior_occ_box(
         min_width=min_width,
         min_height=min_height,
         min_thickness=min_thickness,
+        min_face_area=min_face_area,
     )
     return boxes[0] if boxes else None
 
@@ -398,6 +562,8 @@ def _occ_path_for_mesh(mesh_member: str) -> str:
 def run(cfg: RunConfig) -> PassReport:
     report = PassReport(pass_name="occ-gen", dry_run=cfg.dry_run)
     inset = max(MIN_INSET_M, float(cfg.extra.get("inset", DEFAULT_INSET_M)))
+    max_boxes = max(1, int(cfg.extra.get("max_boxes", DEFAULT_MAX_BOXES)))
+    min_face_area = max(0.0, float(cfg.extra.get("min_face_area", DEFAULT_MIN_FACE_AREA)))
     max_meshes = int(cfg.extra.get("max_meshes", 0))
     stager = ArchiveStager(cfg.pr_dir, cfg.out_dir, dry_run=cfg.dry_run)
 
@@ -412,6 +578,7 @@ def run(cfg: RunConfig) -> PassReport:
     existing_occs = 0
     candidates_scanned = 0
     generated = 0
+    total_groups = 0
     skipped_open_or_small = 0
 
     with zipfile.ZipFile(cli_path, "r") as zcli:
@@ -437,15 +604,21 @@ def run(cfg: RunConfig) -> PassReport:
             except Exception:
                 continue
 
-            grp = extract_interior_occ_box(mesh, inset=inset)
-            if grp is None:
+            grps = extract_interior_occ_boxes(
+                mesh,
+                max_boxes=max_boxes,
+                inset=inset,
+                min_face_area=min_face_area,
+            )
+            if not grps:
                 skipped_open_or_small += 1
                 continue
 
-            occ_bytes = serialize_occ([grp])
+            occ_bytes = serialize_occ(grps)
             replacements[occ_rel] = occ_bytes
             occ_set.add(normalize_vfs_path(occ_rel))
             generated += 1
+            total_groups += len(grps)
 
     if replacements:
         stager.write_patched_zip(cli_rel, replacements)
@@ -454,9 +627,12 @@ def run(cfg: RunConfig) -> PassReport:
     report.status = "dry_run" if cfg.dry_run else "ok"
     report.metrics = {
         "inset_m": inset,
+        "max_boxes": max_boxes,
+        "min_face_area_m2": min_face_area,
         "existing_occs": existing_occs,
         "candidates_scanned": candidates_scanned,
         "occs_generated": generated,
+        "total_groups_generated": total_groups,
         "skipped_open_or_small": skipped_open_or_small,
     }
     return report

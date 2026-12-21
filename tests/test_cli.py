@@ -29,6 +29,8 @@ class TestCLI(unittest.TestCase):
             "static-batch",
             "lm-repack",
             "hlod",
+            "terrain-prune",
+            "destr-convert",
             "destr-audit",
         }
         self.assertEqual(set(registry.keys()), expected)

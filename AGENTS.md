@@ -8,10 +8,10 @@ Offline analysis and mass optimization toolchain for **Project Reality: BF2** (R
 - **Runtime:** Python 3.11+ stdlib core (`unittest` for tests) with an optional C++20 `pybind11` native accelerator (`native/_prnative` via `bash native/build.sh`, embedding `zeux/meshoptimizer` + `richgel999/rgbcx`, plus `numpy`/`Pillow` for `hlod --bake-albedo`). Core passes keep a graceful pure-Python fallback when `_prnative` is unbuilt.
 
 ## Layout (Root Package)
-- `cli.py` — Unified CLI entrypoint (`list`, 12 passes, `verify`).
-- `core/` — `config.py` (`RunConfig`, `PassReport`), `archive.py` (deterministic zip staging), `con_parser.py` (lossless `.con`/`.tweak`/`.cfg` patcher), `meshopt_bridge.py` (native/Python bridge), binary I/O modules (`staticmesh_io.py`, `collisionmesh_io.py`, `roadmesh_io.py`, `occ_writer.py`, `dds_atlas.py`).
+- `cli.py` — Unified CLI entrypoint (`list`, 14 passes, `verify`, `build-all`).
+- `core/` — `config.py` (`RunConfig`, `PassReport`), `archive.py` (deterministic zip staging), `con_parser.py` (lossless `.con`/`.tweak`/`.cfg` patcher), `meshopt_bridge.py` (native/Python bridge), `orchestrator.py` (two-phase parallel `build-all`), binary I/O modules (`staticmesh_io.py`, `collisionmesh_io.py`, `roadmesh_io.py`, `occ_writer.py`, `dds_atlas.py`).
 - `native/` — C++20 `pybind11` accelerator (`build.sh`, `CMakeLists.txt`, `src/` for `meshopt_ops`, `dxt_ops`, `albedo_baker`, `bsp_builder`, plus vendored `third_party/meshoptimizer` & `rgbcx`).
-- `passes/` — Pass registry (`__init__.py`) + M1 (`shaders`, `config_sweep`, `tweak_sweep`, `bloat_clean`), M2 (`field_slice`, `road_decimate`, `occ_gen`, `mesh_lod`), M3 (`static_batch`, `lm_repack`, `hlod`, `destr_audit`).
+- `passes/` — Pass registry (`__init__.py`) + M1 (`shaders`, `config_sweep`, `tweak_sweep`, `bloat_clean`), M2 (`field_slice`, `road_decimate`, `occ_gen`, `mesh_lod`), M3/Wave C (`static_batch`, `lm_repack`, `hlod`, `terrain_prune`, `destr_convert`, `destr_audit`).
 - `verify/` — Binary-cap (`.staticmesh`, `.collisionmesh`, `.mesh`, `.occ`, `.dds`, `.tai`) and invariant verification (`validator.py`).
 - `bench/` — Retail `PRBF2.exe` Steam Proton benchmark & ImGui profiling harness (`prbench.py`, `hook/` 32-bit `d3d9.dll` proxy with D3D9 CTAB shader/subsystem attribution + `build.sh`, `demos/`, `waypoints/`, `results/`).
 - `tools/` — Standalone inspection/simulation scripts (`audit_all_maps.py`, `bf2_mesh_parser.py`, `simulate_static_batching.py`, etc.).

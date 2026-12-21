@@ -26,6 +26,7 @@ def get_pass_registry() -> dict[str, PassSpec]:
         bloat_clean,
         config_sweep,
         destr_audit,
+        destr_convert,
         field_slice,
         hlod,
         lm_repack,
@@ -34,6 +35,7 @@ def get_pass_registry() -> dict[str, PassSpec]:
         road_decimate,
         shaders,
         static_batch,
+        terrain_prune,
         tweak_sweep,
     )
 
@@ -49,6 +51,8 @@ def get_pass_registry() -> dict[str, PassSpec]:
         static_batch.SPEC,
         lm_repack.SPEC,
         hlod.SPEC,
+        terrain_prune.SPEC,
+        destr_convert.SPEC,
         destr_audit.SPEC,
     )
     return {spec.name: spec for spec in specs}

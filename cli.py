@@ -10,6 +10,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from core.config import DEFAULT_OUT_DIR, DEFAULT_PR_DIR, PassReport, RunConfig
+from core.orchestrator import run_build_all
 from passes import get_pass_registry
 from verify import verify_staging
 
@@ -78,6 +79,37 @@ def build_parser() -> argparse.ArgumentParser:
         parents=[common],
         help="Validate staged archives against OpenBF2 binary caps and frustum telemetry.",
     )
+
+    ba = subparsers.add_parser(
+        "build-all",
+        parents=[common],
+        help="Two-phase parallel orchestrator (Phase 1 content -> Phase 2 per-map pool -> Phase 3 verify).",
+    )
+    ba.add_argument("--jobs", type=int, default=4, help="Parallel per-map worker processes (default: 4).")
+    ba.add_argument("--skip-phase1", action="store_true", help="Skip Phase 1 shared content/*.zip passes.")
+    ba.add_argument("--skip-verify", action="store_true", help="Skip Phase 3 verify_staging pass.")
+    ba.add_argument(
+        "--destr-convert",
+        action="store_true",
+        help="Enable opt-in decorative DestroyableObject -> SimpleObject conversion before static-batch.",
+    )
+    ba.add_argument(
+        "--collision-mode",
+        choices=("shell", "merge"),
+        default="merge",
+        help="Collision mode passed to static-batch (default: merge).",
+    )
+    ba.add_argument(
+        "--no-bake-albedo",
+        action="store_true",
+        help="Disable UV4 albedo baking in hlod.",
+    )
+    ba.add_argument(
+        "--max-map-verts",
+        type=int,
+        default=12_000_000,
+        help="Per-map vertex budget passed to static-batch (default: 12000000).",
+    )
     return parser
 
 
@@ -128,6 +160,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     cfg = _namespace_to_config(ns)
     if ns.command == "verify":
         report = verify_staging(cfg)
+    elif ns.command == "build-all":
+        report = run_build_all(cfg)
     else:
         report = registry[ns.command].run(cfg)
 

@@ -68,6 +68,11 @@ def add_args(parser: argparse.ArgumentParser) -> None:
         default=DEFAULT_ROAD_MERGE_CELL_M,
         help=f"Spatial cell size (m) for merging same-template compiled roads (default: {DEFAULT_ROAD_MERGE_CELL_M}).",
     )
+    parser.add_argument(
+        "--no-transverse",
+        action="store_true",
+        help="Disable shoulder-locked transverse (cross-section) road decimation.",
+    )
 
 
 def _point_to_segment_dist_and_t(
@@ -108,8 +113,14 @@ def decimate_road_mesh(
     max_dev: float = MAX_HEIGHT_DEVIATION_M,
     max_uv_err: float = 0.015,
     max_passes: int = 3,
+    transverse: bool = True,
 ) -> CompiledRoadMesh:
-    """Return a height-bounded, UV-safe decimated copy of ``road``."""
+    """Return a height-bounded, UV-safe decimated copy of ``road``.
+
+    Runs longitudinal spline simplification followed by optional shoulder-locked
+    transverse cross-section simplification (outer boundary & alpha-feathered shoulder
+    vertices are strictly locked so ``RoadCompiled.fx`` terrain-blend edges never tear).
+    """
     vcount = len(road.vertices)
     icount = len(road.indices)
     if vcount < 6 or icount < 6:
@@ -208,6 +219,116 @@ def decimate_road_mesh(
 
         if collapsed_in_pass == 0:
             break
+
+    # Wave C.3: Shoulder-locked transverse (cross-section) simplification
+    if transverse:
+        for _tpass in range(2):
+            v_tris_t: dict[int, list[int]] = defaultdict(list)
+            edge_counts: dict[tuple[int, int], int] = defaultdict(int)
+            trans_neighbors: dict[int, set[int]] = defaultdict(set)
+            u_min = float("inf")
+            u_max = float("-inf")
+
+            for tidx, tri in enumerate(tris):
+                if tri is None:
+                    continue
+                i0, i1, i2 = tri
+                v_tris_t[i0].append(tidx)
+                v_tris_t[i1].append(tidx)
+                v_tris_t[i2].append(tidx)
+                for idx in (i0, i1, i2):
+                    u = verts[idx].uv0[0]
+                    if u < u_min:
+                        u_min = u
+                    if u > u_max:
+                        u_max = u
+                for a, b in ((i0, i1), (i1, i2), (i2, i0)):
+                    ek = (a, b) if a < b else (b, a)
+                    edge_counts[ek] += 1
+                    # Transverse neighbors share same V coordinate but distinct U lanes
+                    if (
+                        abs(verts[a].uv0[1] - verts[b].uv0[1]) < 1e-3
+                        and abs(verts[a].uv0[0] - verts[b].uv0[0]) > 1e-3
+                    ):
+                        trans_neighbors[a].add(b)
+                        trans_neighbors[b].add(a)
+
+            # Lock all open boundary edges, outer U-shoulders, and alpha-feathered vertices
+            shoulder_locked: set[int] = set()
+            for (ea, eb), cnt in edge_counts.items():
+                if cnt == 1:
+                    shoulder_locked.add(ea)
+                    shoulder_locked.add(eb)
+            for idx in v_tris_t:
+                vc = verts[idx]
+                if (
+                    vc.alpha < 0.98
+                    or vc.uv0[0] <= u_min + 1e-3
+                    or vc.uv0[0] >= u_max - 1e-3
+                ):
+                    shoulder_locked.add(idx)
+
+            t_collapsed = 0
+            locked_t: set[int] = set(shoulder_locked)
+            for v_idx, nbs in trans_neighbors.items():
+                if v_idx in locked_t or len(nbs) != 2:
+                    continue
+                a, b = tuple(nbs)
+                if a in locked_t and b in locked_t:
+                    # Both neighbors are shoulders: still safe to collapse v_idx -> a as long as
+                    # v_idx itself is an interior vertex and shoulders stay unmoved!
+                    pass
+                vc = verts[v_idx]
+                va = verts[a]
+                vb = verts[b]
+
+                if abs(vc.alpha - va.alpha) > 0.02 or abs(vc.alpha - vb.alpha) > 0.02:
+                    continue
+                dist, t = _point_to_segment_dist_and_t(vc.pos, va.pos, vb.pos)
+                if dist > max_dev or t <= 0.05 or t >= 0.95:
+                    continue
+                exp_u0 = va.uv0[0] + t * (vb.uv0[0] - va.uv0[0])
+                if abs(vc.uv0[0] - exp_u0) > max_uv_err:
+                    continue
+                exp_u1 = va.uv1[0] + t * (vb.uv1[0] - va.uv1[0])
+                exp_v1 = va.uv1[1] + t * (vb.uv1[1] - va.uv1[1])
+                if abs(vc.uv1[0] - exp_u1) > max_uv_err or abs(vc.uv1[1] - exp_v1) > max_uv_err:
+                    continue
+
+                target = a
+                ok = True
+                for tidx in v_tris_t[v_idx]:
+                    tri = tris[tidx]
+                    if tri is None or target in tri:
+                        continue
+                    old_ny = _tri_normal_y(verts[tri[0]].pos, verts[tri[1]].pos, verts[tri[2]].pos)
+                    ntri = [target if x == v_idx else x for x in tri]
+                    new_ny = _tri_normal_y(verts[ntri[0]].pos, verts[ntri[1]].pos, verts[ntri[2]].pos)
+                    if old_ny * new_ny <= 0.0 or abs(new_ny) < 1e-4:
+                        ok = False
+                        break
+                if not ok:
+                    continue
+
+                for tidx in v_tris_t[v_idx]:
+                    tri = tris[tidx]
+                    if tri is None:
+                        continue
+                    if target in tri:
+                        tris[tidx] = None
+                    else:
+                        for k in range(3):
+                            if tri[k] == v_idx:
+                                tri[k] = target
+                        v_tris_t[target].append(tidx)
+
+                locked_t.add(v_idx)
+                locked_t.add(a)
+                locked_t.add(b)
+                t_collapsed += 1
+
+            if t_collapsed == 0:
+                break
 
     # Compact surviving vertices and indices
     new_verts: list[RoadVertex] = []
@@ -473,7 +594,11 @@ def run(cfg: RunConfig) -> PassReport:
                     tris_before += road.tri_count
                     verts_before += len(road.vertices)
 
-                    dec = decimate_road_mesh(road, max_dev=max_dev)
+                    dec = decimate_road_mesh(
+                        road,
+                        max_dev=max_dev,
+                        transverse=not bool(cfg.extra.get("no_transverse", False)),
+                    )
                     if dec.tri_count < road.tri_count and not validate_roadmesh(dec):
                         cli_replacements[member] = write_roadmesh(dec)
                         road_objs[norm] = dec

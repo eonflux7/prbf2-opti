@@ -234,6 +234,32 @@ def patch_stm_dedup_crack_sample(text: str) -> tuple[str, bool]:
     return out, (out != text)
 
 
+def patch_terrain_hi_mountain_fetches(text: str) -> tuple[str, bool]:
+    """Move XPlaneDetailmap & ZPlaneDetailmap tex2D fetches inside ``if (UseMounten)``.
+
+    Avoids two wasted tri-planar detail texture samples on the ~90% of terrain layers
+    that do not use mountain tri-planar projection.
+    """
+    if "/* opti: gated mountain fetches */" in text:
+        return text, False
+    eol = _detect_eol(text)
+    x_line = f"\t\tfloat4 XPlaneDetailmap = tex2D(SampleTex6_Wrap, Input.XPlaneTex.xy);{eol}"
+    z_line = f"\t\tfloat4 ZPlaneDetailmap = tex2D(SampleTex6_Wrap, Input.ZPlaneTex.xy);{eol}"
+    branch_hdr = f"\t\tif (UseMounten){eol}\t\t{{{eol}\t\t\tDetailMap += (XPlaneDetailmap * BlendValue.x);{eol}"
+    if x_line not in text or z_line not in text or branch_hdr not in text:
+        return text, False
+    out = text.replace(x_line, "", 1).replace(z_line, "", 1)
+    repl_hdr = (
+        f"\t\tif (UseMounten) /* opti: gated mountain fetches */{eol}"
+        f"\t\t{{{eol}"
+        f"\t\t\tfloat4 XPlaneDetailmap = tex2D(SampleTex6_Wrap, Input.XPlaneTex.xy);{eol}"
+        f"\t\t\tfloat4 ZPlaneDetailmap = tex2D(SampleTex6_Wrap, Input.ZPlaneTex.xy);{eol}"
+        f"\t\t\tDetailMap += (XPlaneDetailmap * BlendValue.x);{eol}"
+    )
+    out = out.replace(branch_hdr, repl_hdr, 1)
+    return out, (out != text)
+
+
 def add_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--mode",
@@ -270,6 +296,7 @@ def run(cfg: RunConfig) -> PassReport:
     ps_blocks_patched = 0
     parallax_stripped = False
     crack_deduped = False
+    terrain_mountain_gated = False
     depth_header_patched = False
     graphics_header_patched = False
     terrain_ps_kept = 0
@@ -307,6 +334,9 @@ def run(cfg: RunConfig) -> PassReport:
                     warnings.append("Failed to match parallax block in rashaderstm.fx")
                 updated, did_crack = patch_stm_dedup_crack_sample(updated)
                 crack_deduped = crack_deduped or did_crack
+            elif norm == "terrainshader_hi.fxh":
+                updated, did_mtn = patch_terrain_hi_mountain_fetches(updated)
+                terrain_mountain_gated = terrain_mountain_gated or did_mtn
 
             if updated != text:
                 replacements[info.filename] = updated.encode("latin-1")
@@ -330,6 +360,7 @@ def run(cfg: RunConfig) -> PassReport:
             "terrain_ps_kept": terrain_ps_kept,
             "parallax_and_tbn_guarded": parallax_stripped,
             "crack_sample_deduped": crack_deduped,
+            "terrain_mountain_fetches_gated": terrain_mountain_gated,
         },
         warnings=warnings,
     )
