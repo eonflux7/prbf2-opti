@@ -1,0 +1,39 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Optimizer staging / output artifacts
+staging/
+staging_*/
+out/
+output/
+*.zip
+*.dds
+*.staticmesh
+*.collisionmesh
+*.occ
+
+# Benchmark build, shadow runtime, and output artifacts
+bench/build/
+bench/runtime/
+bench/results/
+bench/videos/
+native/build/
+*.dll
+
+# Logs & OS clutter
+*.log
+.DS_Store
+Thumbs.db

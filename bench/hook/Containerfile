@@ -1,0 +1,9 @@
+FROM f8e0bcc84259
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+        g++-mingw-w64-i686-win32 \
+        binutils-mingw-w64-i686 \
+        make && \
+    rm -rf /var/lib/apt/lists/*

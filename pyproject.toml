@@ -1,0 +1,20 @@
+[project]
+name = "prbf2-opti-concept"
+version = "0.1.0"
+description = "Mod-wide static analysis and offline asset optimization toolchain for Project Reality: BF2 (Refractor 2)"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+native = ["numpy>=2.0", "scipy>=1.14", "pillow>=10.0", "pybind11>=2.13"]
+
+[project.scripts]
+pr-opti = "cli:main"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
