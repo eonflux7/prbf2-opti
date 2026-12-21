@@ -1,0 +1,73 @@
+{
+  "base_name": "burning_sands_battle_gpm_cq_128",
+  "cam": {
+    "cam_path": "/home/eon/Projects/prbf2-opti-concept/bench/demos/battle/burning_sands_battle_gpm_cq_128.bf2cam",
+    "cam_start_tick": 34350,
+    "cam_end_tick": 37650,
+    "samples": 3301,
+    "duration_sec": 110.0,
+    "height_agl": 24.0,
+    "radius": 75.0,
+    "arc_deg": 80.0,
+    "smoothed_targets": [
+      [
+        -367.4,
+        26.7,
+        385.6
+      ],
+      [
+        -364.1,
+        31.1,
+        398.0
+      ],
+      [
+        -350.7,
+        31.1,
+        404.4
+      ],
+      [
+        -345.5,
+        31.1,
+        396.3
+      ],
+      [
+        -335.9,
+        26.7,
+        383.8
+      ],
+      [
+        -355.6,
+        26.9,
+        397.2
+      ],
+      [
+        -363.0,
+        26.9,
+        405.6
+      ]
+    ]
+  },
+  "demo": {
+    "demo_path": "/home/eon/Projects/prbf2-opti-concept/bench/demos/battle/burning_sands_battle_gpm_cq_128.bf2demo",
+    "kept_frames": 0,
+    "cutoff_tick": 37800,
+    "compressed_mb": 24.08
+  },
+  "demo_start_tick": 7200,
+  "skip_ticks_to_cam": 27150,
+  "zone_rank": 0,
+  "zone_score": 5736.4,
+  "zone_counts": {
+    "spawn": 53,
+    "missile": 38,
+    "destroy": 45,
+    "death": 10,
+    "kit": 53,
+    "veh": 12
+  },
+  "zone_centroid": [
+    -360.4,
+    26.9,
+    400.7
+  ]
+}

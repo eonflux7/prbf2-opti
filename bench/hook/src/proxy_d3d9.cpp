@@ -129,6 +129,17 @@ HRESULT ProxyDirect3DDevice9::runPresentHook(
     IDirect3DSwapChain9* realChain,
     const RECT* src, const RECT* dst, HWND wnd,
     const RGNDATA* dirty, DWORD flags) {
+    if (metrics_.isFastForwarding()) {
+        // Fast-forward mode: skip GPU submission & most Presents to advance demo ticks at CPU speed.
+        HRESULT hr = D3D_OK;
+        if ((metrics_.skipRenderRemaining() % 300) == 0) {
+            hr = realChain
+                ? realChain->Present(src, dst, wnd, dirty, flags)
+                : dev_->Present(src, dst, wnd, dirty);
+        }
+        metrics_.onPostPresent(dev_);
+        return SUCCEEDED(hr) ? D3D_OK : hr;
+    }
     if (!presentBusy_) {
         metrics_.onPrePresent(dev_, cachedBackBuf_);
         overlay_.render(dev_);
@@ -242,18 +253,21 @@ HRESULT STDMETHODCALLTYPE ProxyDirect3DDevice9::SetVertexDeclaration(IDirect3DVe
 
 HRESULT STDMETHODCALLTYPE ProxyDirect3DDevice9::DrawPrimitive(
     D3DPRIMITIVETYPE pt, UINT start, UINT count) {
+    if (metrics_.isFastForwarding()) return D3D_OK;
     metrics_.onDraw(false, pt, count, count * 3);
     return dev_->DrawPrimitive(pt, start, count);
 }
 
 HRESULT STDMETHODCALLTYPE ProxyDirect3DDevice9::DrawIndexedPrimitive(
     D3DPRIMITIVETYPE pt, INT baseV, UINT minV, UINT numV, UINT startI, UINT count) {
+    if (metrics_.isFastForwarding()) return D3D_OK;
     metrics_.onDraw(true, pt, count, numV);
     return dev_->DrawIndexedPrimitive(pt, baseV, minV, numV, startI, count);
 }
 
 HRESULT STDMETHODCALLTYPE ProxyDirect3DDevice9::DrawPrimitiveUP(
     D3DPRIMITIVETYPE pt, UINT count, const void* data, UINT stride) {
+    if (metrics_.isFastForwarding()) return D3D_OK;
     metrics_.onDraw(false, pt, count, count * 3);
     return dev_->DrawPrimitiveUP(pt, count, data, stride);
 }
@@ -261,6 +275,7 @@ HRESULT STDMETHODCALLTYPE ProxyDirect3DDevice9::DrawPrimitiveUP(
 HRESULT STDMETHODCALLTYPE ProxyDirect3DDevice9::DrawIndexedPrimitiveUP(
     D3DPRIMITIVETYPE pt, UINT minV, UINT numV, UINT count,
     const void* idx, D3DFORMAT fmt, const void* vdata, UINT stride) {
+    if (metrics_.isFastForwarding()) return D3D_OK;
     metrics_.onDraw(true, pt, count, numV);
     return dev_->DrawIndexedPrimitiveUP(pt, minV, numV, count, idx, fmt, vdata, stride);
 }

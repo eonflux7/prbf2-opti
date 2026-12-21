@@ -484,6 +484,7 @@ def launch_prbf2(
     env["PRBENCH_AUTO_JOIN"] = "1" if getattr(args, "auto_join", False) else "0"
     env["PRBENCH_AUTO_RECORD"] = "0" if args.no_auto_record else "1"
     env["PRBENCH_WARMUP_FRAMES"] = str(args.warmup_frames)
+    env["PRBENCH_SKIP_RENDER_FRAMES"] = str(getattr(args, "skip_render_frames", 0) or 0)
     env["PRBENCH_MAX_FRAMES"] = str(args.max_frames)
     env["PRBENCH_MIN_3D_DC"] = str(args.min_3d_dc)
     env["PRBENCH_OUT_DIR"] = to_wine_path(out_dir)
@@ -600,6 +601,30 @@ def cmd_run(args: argparse.Namespace) -> int:
 
 
 def cmd_timedemo(args: argparse.Namespace) -> int:
+    if getattr(args, "hotzone", None):
+        hz_path = Path(args.hotzone).expanduser().resolve()
+        hz = json.loads(hz_path.read_text(encoding="utf-8"))
+        if not args.demo:
+            args.demo = hz["demo"]["demo_path"]
+        if not args.cam:
+            args.cam = hz["cam"]["cam_path"]
+        args.sync_camera = True
+        if not args.skip_render_frames:
+            args.skip_render_frames = int(hz.get("skip_ticks_to_cam", 0))
+        if args.warmup_frames == 30:
+            # Default 5s (150 frames at 30fps) full-render pre-roll matching analyze_demo.py
+            args.warmup_frames = 150
+        if args.max_frames == 0:
+            cam_samples = int(hz["cam"]["samples"])
+            args.max_frames = max(300, cam_samples - args.warmup_frames - 15)
+        print(
+            f"[prbench] Hotzone loaded: {hz_path.name} "
+            f"(skip_render={args.skip_render_frames}, warmup={args.warmup_frames}, max_frames={args.max_frames})"
+        )
+
+    if not args.demo:
+        raise ValueError("Must pass --demo or --hotzone")
+
     demo_src = Path(args.demo).expanduser().resolve()
     if not demo_src.is_file():
         raise FileNotFoundError(f"Demo file not found: {demo_src}")
@@ -622,6 +647,7 @@ def cmd_timedemo(args: argparse.Namespace) -> int:
             f"demo.cameraFile demos/{cam_src.name}\r\n"
         )
 
+    sync_cam = 1 if getattr(args, "sync_camera", False) else 0
     con_path = RUNTIME_DIR / "demos" / f"prbench_{args.label}.con"
     con_text = (
         "demo.demoMode playback\r\n"
@@ -631,7 +657,7 @@ def cmd_timedemo(args: argparse.Namespace) -> int:
         f"demo.renderHeight {args.height}\r\n"
         f"demo.renderFps {args.fps}\r\n"
         f"demo.renderFieldOfView {args.fov}\r\n"
-        "demo.syncCameraAndDemo 0\r\n"
+        f"demo.syncCameraAndDemo {sync_cam}\r\n"
         "demo.timedemo 1\r\n"
     )
     con_path.write_text(con_text, encoding="ascii")
@@ -1172,8 +1198,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_td = sub.add_parser("timedemo", help="Run automated menu-less PRBF2 timedemo benchmark")
     add_common_launch_args(p_td)
-    p_td.add_argument("--demo", required=True, help="Path to .bf2demo file")
+    p_td.add_argument("--demo", default=None, help="Path to .bf2demo file")
     p_td.add_argument("--cam", default=None, help="Optional .bf2cam camera track")
+    p_td.add_argument("--hotzone", default=None, help="Optional *_hotzone.json from analyze_demo.py (auto-wires demo, cam, sync, fast-forward)")
+    p_td.add_argument("--sync-camera", action="store_true", help="Set demo.syncCameraAndDemo 1 (use exact world ticks from .bf2cam)")
+    p_td.add_argument("--skip-render-frames", type=int, default=0, help="Fast-forward N 3D frames skipping GPU draws/Present before warmup")
     p_td.add_argument("--fps", type=int, default=30, help="Demo target renderFps")
     p_td.add_argument("--fov", type=float, default=85.0, help="Demo FOV in degrees")
     p_td.add_argument("--video-out", default=None, help="Optional MP4 output path for frame-locked raw backbuffer capture")

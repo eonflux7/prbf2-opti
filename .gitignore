@@ -30,6 +30,7 @@ bench/build/
 bench/runtime/
 bench/results/
 bench/videos/
+bench/demos/battle/*.bf2demo
 native/build/
 *.dll
 

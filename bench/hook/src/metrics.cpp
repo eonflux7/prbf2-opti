@@ -110,6 +110,7 @@ void MetricsTracker::loadConfigFromEnv() {
     cfg_.overlayEnabled = getEnvBool("PRBENCH_OVERLAY", true);
     cfg_.autoRecord = getEnvBool("PRBENCH_AUTO_RECORD", true);
     cfg_.warmupFrames = getEnvInt("PRBENCH_WARMUP_FRAMES", 30);
+    cfg_.skipRenderFrames = getEnvInt("PRBENCH_SKIP_RENDER_FRAMES", 0);
     cfg_.maxFrames = getEnvInt("PRBENCH_MAX_FRAMES", 0);
     cfg_.min3dDrawCalls = getEnvInt("PRBENCH_MIN_3D_DC", 40);
     cfg_.outDir = getEnvStr("PRBENCH_OUT_DIR", "prbench_out");
@@ -139,9 +140,9 @@ void MetricsTracker::loadConfigFromEnv() {
     ensureOutDir();
     std::string logPath = cfg_.outDir + "\\prbench.log";
     if (std::FILE* fp = std::fopen(logPath.c_str(), "wb")) {
-        std::fprintf(fp, "[prbench] init label=%s overlay=%d warmup=%d maxFrames=%d min3dDc=%d\n",
+        std::fprintf(fp, "[prbench] init label=%s overlay=%d skipRender=%d warmup=%d maxFrames=%d min3dDc=%d\n",
             cfg_.runLabel.c_str(), cfg_.overlayEnabled ? 1 : 0,
-            cfg_.warmupFrames, cfg_.maxFrames, cfg_.min3dDrawCalls);
+            cfg_.skipRenderFrames, cfg_.warmupFrames, cfg_.maxFrames, cfg_.min3dDrawCalls);
         std::fclose(fp);
     }
 }
@@ -655,13 +656,14 @@ bool MetricsTracker::onPostPresent(IDirect3DDevice9* /*realDev*/) {
         }
     }
 
-    if (cur_.frameIndex == 0 || (cur_.frameIndex % 120) == 0) {
+    const bool ffActive = (scene3dActive_ && skipRenderRemaining_ > 0);
+    if (cur_.frameIndex == 0 || (!ffActive && (cur_.frameIndex % 120) == 0) || (ffActive && (cur_.frameIndex % 2400) == 0)) {
         std::string logPath = cfg_.outDir + "\\prbench.log";
         if (std::FILE* fp = std::fopen(logPath.c_str(), "ab")) {
-            std::fprintf(fp, "[prbench] frame=%d t=%.1fs fps=%.1f ms=%.2f gpu=%.2f dc=%u tris=%u utex=%u 3d=%d rec=%d\n",
+            std::fprintf(fp, "[prbench] frame=%d t=%.1fs fps=%.1f ms=%.2f gpu=%.2f dc=%u tris=%u utex=%u 3d=%d ff=%d rec=%d\n",
                 cur_.frameIndex, cur_.elapsedSec, cur_.fps, cur_.frameMs, cur_.gpuMs,
                 cur_.drawCalls, cur_.triangles, cur_.uniqueTextures,
-                scene3dActive_ ? 1 : 0, static_cast<int>(recorded_.size()));
+                scene3dActive_ ? 1 : 0, skipRenderRemaining_, static_cast<int>(recorded_.size()));
             std::fclose(fp);
         }
     }
@@ -676,7 +678,17 @@ bool MetricsTracker::onPostPresent(IDirect3DDevice9* /*realDev*/) {
 
     bool shouldExit = false;
     if (recording_ && scene3dActive_) {
-        if (warmupRemaining_ > 0) {
+        if (skipRenderRemaining_ > 0) {
+            skipRenderRemaining_--;
+            if (skipRenderRemaining_ == 0) {
+                std::string logPath = cfg_.outDir + "\\prbench.log";
+                if (std::FILE* fp = std::fopen(logPath.c_str(), "ab")) {
+                    std::fprintf(fp, "[prbench] fast-forward done at frame=%d t=%.1fs -> warmup=%d\n",
+                        cur_.frameIndex, cur_.elapsedSec, warmupRemaining_);
+                    std::fclose(fp);
+                }
+            }
+        } else if (warmupRemaining_ > 0) {
             warmupRemaining_--;
         } else {
             recorded_.push_back(cur_);
@@ -743,6 +755,7 @@ void MetricsTracker::startRecording() {
     recorded_.reserve(4096);
     recShaderTotals_.clear();
     recPassTotals_.clear();
+    skipRenderRemaining_ = cfg_.skipRenderFrames;
     warmupRemaining_ = cfg_.warmupFrames;
     recording_ = true;
     flushed_ = false;

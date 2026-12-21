@@ -13,6 +13,7 @@ struct Config {
     bool overlayEnabled = true;
     bool autoRecord = true;
     int warmupFrames = 30;
+    int skipRenderFrames = 0;  // Fast-forward 3D frames (skipping GPU draws/Present) before warmup
     int maxFrames = 0;         // 0 = unlimited
     int min3dDrawCalls = 40;   // Skip 2D loading screens before counting 3D frames
     std::string outDir = "prbench_out";
@@ -224,8 +225,10 @@ public:
     void stopAndFlush();
     bool isRecording() const { return recording_; }
     bool is3dActive() const { return scene3dActive_; }
+    bool isFastForwarding() const { return scene3dActive_ && skipRenderRemaining_ > 0; }
     int recordedCount() const { return static_cast<int>(recorded_.size()); }
     int warmupRemaining() const { return warmupRemaining_; }
+    int skipRenderRemaining() const { return skipRenderRemaining_; }
 
     // Accessors for ImGui HUD
     const FrameRecord& lastFrame() const { return lastFrame_; }
@@ -322,6 +325,7 @@ private:
     bool flushed_ = false;
     bool scene3dActive_ = false;
     int totalFrames_ = 0;
+    int skipRenderRemaining_ = 0;
     int warmupRemaining_ = 0;
     std::vector<FrameRecord> recorded_;
 };

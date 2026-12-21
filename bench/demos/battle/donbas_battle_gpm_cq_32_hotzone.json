@@ -1,0 +1,72 @@
+{
+  "base_name": "donbas_battle_gpm_cq_32",
+  "cam": {
+    "cam_path": "/home/eon/Projects/prbf2-opti-concept/bench/demos/battle/donbas_battle_gpm_cq_32.bf2cam",
+    "cam_start_tick": 30150,
+    "cam_end_tick": 33450,
+    "samples": 3301,
+    "duration_sec": 110.0,
+    "height_agl": 24.0,
+    "radius": 75.0,
+    "arc_deg": 80.0,
+    "smoothed_targets": [
+      [
+        -343.3,
+        28.7,
+        184.2
+      ],
+      [
+        -339.5,
+        29.5,
+        185.9
+      ],
+      [
+        -344.4,
+        28.8,
+        191.2
+      ],
+      [
+        -326.7,
+        28.6,
+        208.5
+      ],
+      [
+        -316.6,
+        27.5,
+        219.4
+      ],
+      [
+        -307.1,
+        28.6,
+        209.0
+      ],
+      [
+        -308.3,
+        29.0,
+        205.4
+      ]
+    ]
+  },
+  "demo": {
+    "demo_path": "/home/eon/Projects/prbf2-opti-concept/bench/demos/battle/donbas_battle_gpm_cq_32.bf2demo",
+    "kept_frames": 0,
+    "cutoff_tick": 33600,
+    "compressed_mb": 20.94
+  },
+  "demo_start_tick": 7200,
+  "skip_ticks_to_cam": 22950,
+  "zone_rank": 0,
+  "zone_score": 12692.4,
+  "zone_counts": {
+    "spawn": 117,
+    "missile": 117,
+    "destroy": 123,
+    "death": 20,
+    "kit": 37
+  },
+  "zone_centroid": [
+    -327.4,
+    28.1,
+    199.5
+  ]
+}
