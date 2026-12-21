@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+RUNTIME_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(cd "$RUNTIME_DIR/.." && pwd)"
+OUT_DIR="$RUNTIME_DIR/build"
+mkdir -p "$OUT_DIR"
+
+COMPILE_CMD='
+set -euo pipefail
+mkdir -p /out/obj
+CXXFLAGS="-O2 -std=c++17 -Wall -Wextra -Wno-unused-parameter -D_WIN32_WINNT=0x0601 -DWIN32_LEAN_AND_MEAN -DNOMINMAX -I/rt/common -I/rt/pr_opti/include -I/rt/pr_opti/src"
+SRCS=(
+  /rt/common/config.cpp
+  /rt/common/thread_pool.cpp
+  /rt/pr_opti/src/dllmain.cpp
+)
+OBJS=()
+newest_hdr=0
+for h in /rt/common/*.h /rt/pr_opti/include/*.h /rt/pr_opti/src/*.h; do
+  [ -f "$h" ] || continue
+  hm="$(stat -c %Y "$h")"
+  if [ "$hm" -gt "$newest_hdr" ]; then newest_hdr="$hm"; fi
+done
+for s in "${SRCS[@]}"; do
+  base="$(basename "$s" .cpp)"
+  obj="/out/obj/${base}.o"
+  OBJS+=("$obj")
+  need=0
+  if [ ! -f "$obj" ] || [ "$s" -nt "$obj" ]; then
+    need=1
+  else
+    om="$(stat -c %Y "$obj")"
+    if [ "$newest_hdr" -gt "$om" ]; then need=1; fi
+  fi
+  if [ "$need" -eq 1 ]; then
+    i686-w64-mingw32-g++ $CXXFLAGS -c "$s" -o "$obj" &
+  fi
+done
+wait
+i686-w64-mingw32-g++ -shared -m32 \
+  -static -static-libgcc -static-libstdc++ \
+  -Wl,--enable-stdcall-fixup -Wl,--kill-at \
+  "${OBJS[@]}" /rt/pr_opti/pr_opti.def \
+  -o /out/pr_opti.dll \
+  -lkernel32 -luser32
+i686-w64-mingw32-strip --strip-unneeded /out/pr_opti.dll
+i686-w64-mingw32-objdump -p /out/pr_opti.dll | grep -E "DLL Name:|PrOpti_"
+ls -lh /out/pr_opti.dll
+'
+
+if command -v i686-w64-mingw32-g++ >/dev/null 2>&1; then
+  CMD="${COMPILE_CMD//\/rt/$RUNTIME_DIR}"
+  CMD="${CMD//\/out/$OUT_DIR}"
+  bash -c "$CMD"
+else
+  if ! podman image exists localhost/prbench-mingw:latest; then
+    podman build -t localhost/prbench-mingw:latest -f "$REPO_ROOT/bench/hook/Containerfile" "$REPO_ROOT/bench/hook"
+  fi
+  podman run --rm \
+    -v "$RUNTIME_DIR:/rt:ro" \
+    -v "$OUT_DIR:/out:rw" \
+    localhost/prbench-mingw:latest \
+    bash -c "$COMPILE_CMD"
+fi

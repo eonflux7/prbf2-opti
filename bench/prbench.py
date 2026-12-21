@@ -184,6 +184,8 @@ def prepare_runtime(
     use_hook: bool,
     staging_dir: Path | None,
     demo_layer: tuple[str, int] | None = None,
+    opt_dll: Path | None = None,
+    memory_dll: Path | None = None,
 ) -> tuple[Path, str]:
     """
     Build non-destructive bench/runtime/ mirroring pr_root without touching pr_root.
@@ -228,6 +230,26 @@ def prepare_runtime(
         _link_or_copy(built, dll_dst, copy=True)
     elif dll_dst.exists() or dll_dst.is_symlink():
         dll_dst.unlink()
+
+    # Optional drop-in runtime Memory.dll override (restores retail symlink when omitted)
+    mem_dst = RUNTIME_DIR / "Memory.dll"
+    if memory_dll is not None:
+        if not memory_dll.is_file():
+            raise FileNotFoundError(f"Custom Memory.dll not found: {memory_dll}")
+        _link_or_copy(memory_dll.resolve(), mem_dst, copy=True)
+    else:
+        retail_mem = pr_root / "Memory.dll"
+        if retail_mem.exists() and (not mem_dst.is_symlink() or os.readlink(mem_dst) != str(retail_mem)):
+            _link_or_copy(retail_mem, mem_dst, copy=False)
+
+    # Optional companion runtime optimization DLL (loaded by d3d9.dll via PRBENCH_OPT_DLL)
+    opt_dst = RUNTIME_DIR / "pr_opti.dll"
+    if opt_dll is not None:
+        if not opt_dll.is_file():
+            raise FileNotFoundError(f"Runtime optimization DLL not found: {opt_dll}")
+        _link_or_copy(opt_dll.resolve(), opt_dst, copy=True)
+    elif opt_dst.exists() or opt_dst.is_symlink():
+        opt_dst.unlink()
 
     # Mods dir (always keep retail mods/pr read-only via symlink)
     mods_dst = RUNTIME_DIR / "mods"
@@ -453,8 +475,17 @@ def launch_prbf2(
     compatdata.mkdir(parents=True, exist_ok=True)
 
     staging = Path(args.staging).expanduser() if args.staging else None
+    opt_dll = Path(args.opt_dll).expanduser() if getattr(args, "opt_dll", None) else None
+    memory_dll = Path(args.memory_dll).expanduser() if getattr(args, "memory_dll", None) else None
     demo_layer = getattr(args, "_demo_layer", None)
-    exe_path, mod_path = prepare_runtime(pr_root, use_hook=not args.no_hook, staging_dir=staging, demo_layer=demo_layer)
+    exe_path, mod_path = prepare_runtime(
+        pr_root,
+        use_hook=not args.no_hook,
+        staging_dir=staging,
+        demo_layer=demo_layer,
+        opt_dll=opt_dll,
+        memory_dll=memory_dll,
+    )
 
     ensure_native_dx9_dlls(compatdata)
     seed_video_profile(compatdata, args.width, args.height, quality=args.quality)
@@ -482,6 +513,11 @@ def launch_prbf2(
 
     env["PRBENCH_OVERLAY"] = "1" if overlay_on else "0"
     env["PRBENCH_CPU_PROFILE"] = "1" if getattr(args, "cpu_profile", False) else "0"
+    if opt_dll is not None:
+        env["PRBENCH_OPT_DLL"] = to_wine_path(RUNTIME_DIR / "pr_opti.dll")
+    opt_flags = getattr(args, "opt_flags", None)
+    if opt_flags:
+        env["PR_OPTI_FLAGS"] = opt_flags
     env["PRBENCH_AUTO_JOIN"] = "1" if getattr(args, "auto_join", False) else "0"
     env["PRBENCH_AUTO_RECORD"] = "0" if args.no_auto_record else "1"
     env["PRBENCH_WARMUP_FRAMES"] = str(args.warmup_frames)
@@ -1214,6 +1250,9 @@ def add_common_launch_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--overlay", dest="overlay", action="store_true", default=None, help="Force ImGui overlay ON")
     p.add_argument("--no-overlay", dest="overlay", action="store_false", help="Force ImGui overlay OFF (zero overhead)")
     p.add_argument("--cpu-profile", action="store_true", help="Enable per-subsystem CPU hook profiler (PRBF2.exe + RendDX9.dll)")
+    p.add_argument("--opt-dll", default=None, help="Path to 32-bit runtime optimization DLL (e.g. runtime/build/pr_opti.dll)")
+    p.add_argument("--memory-dll", default=None, help="Path to drop-in replacement 32-bit Memory.dll")
+    p.add_argument("--opt-flags", default=None, help="PR_OPTI_FLAGS string passed to runtime optimization DLL")
     p.add_argument("--no-auto-record", action="store_true", help="Wait for F9 to start recording")
     p.add_argument("--warmup-frames", type=int, default=30, help="3D frames skipped before recording")
     p.add_argument("--max-frames", type=int, default=0, help="Auto-exit after recording N 3D frames (0 = manual exit)")

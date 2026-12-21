@@ -1,0 +1,119 @@
+#include <windows.h>
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+
+#include "config.h"
+#include "frame_arena.h"
+#include "pr_offsets.h"
+#include "thread_pool.h"
+
+namespace {
+
+HMODULE g_self = nullptr;
+propti::Config g_cfg{};
+propti::ThreadPool g_pool;
+bool g_initialized = false;
+std::string g_logPath;
+
+void logLine(const char* fmt, ...) {
+    if (!g_cfg.logEnabled || g_logPath.empty()) return;
+    std::FILE* fp = std::fopen(g_logPath.c_str(), "ab");
+    if (!fp) return;
+    std::fprintf(fp, "[pr_opti] ");
+    va_list ap;
+    va_start(ap, fmt);
+    std::vfprintf(fp, fmt, ap);
+    va_end(ap);
+    std::fprintf(fp, "\n");
+    std::fclose(fp);
+}
+
+std::string getModuleDir(HMODULE mod) {
+    char path[MAX_PATH] = {};
+    DWORD n = GetModuleFileNameA(mod, path, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return ".";
+    char* slash = std::strrchr(path, '\\');
+    if (slash) *slash = '\0';
+    return std::string(path);
+}
+
+void initOnce() {
+    if (g_initialized) return;
+    g_initialized = true;
+
+    std::string dir = getModuleDir(g_self);
+    std::string iniPath = dir + "\\pr_opti.ini";
+    g_cfg = propti::loadConfig(iniPath.c_str());
+
+    const char* benchOut = std::getenv("PRBENCH_OUT_DIR");
+    if (benchOut && benchOut[0]) {
+        g_logPath = std::string(benchOut) + "\\pr_opti.log";
+    } else {
+        g_logPath = dir + "\\pr_opti.log";
+    }
+
+    HMODULE exeMod = GetModuleHandleA(nullptr);
+    HMODULE rendMod = GetModuleHandleA("RendDX9.dll");
+    HMODULE memMod = GetModuleHandleA("Memory.dll");
+
+    logLine("loaded: enabled=%d cull=%d light_fast=%d mt_cull=%d mt_enq=%d mt_ovl=%d threads=%d",
+            g_cfg.enabled ? 1 : 0,
+            g_cfg.optCullPrep ? 1 : 0,
+            g_cfg.optLightFast ? 1 : 0,
+            g_cfg.mtCullPrep ? 1 : 0,
+            g_cfg.mtEnqueue ? 1 : 0,
+            g_cfg.mtOverlap ? 1 : 0,
+            g_cfg.workerThreads);
+    logLine("modules: exe=%p RendDX9=%p Memory=%p", exeMod, rendMod, memMod);
+
+    if (!g_cfg.enabled) {
+        logLine("disabled by config; standing down");
+        return;
+    }
+
+    if (g_cfg.mtCullPrep || g_cfg.mtEnqueue || g_cfg.mtOverlap || g_cfg.mtOverGrowth) {
+        int workers = g_cfg.workerThreads;
+        if (workers <= 0) {
+            SYSTEM_INFO si{};
+            GetSystemInfo(&si);
+            workers = static_cast<int>(si.dwNumberOfProcessors > 1 ? si.dwNumberOfProcessors - 1 : 1);
+            if (workers > 6) workers = 6;
+        }
+        g_pool.start(static_cast<uint32_t>(workers));
+        logLine("worker pool started: %u workers", g_pool.workerCount());
+    }
+
+    // Hook modules (Phase 1A/2A ObjectDrawer, Phase 1B LightManager, Phase 2B/2C) attach here.
+}
+
+} // namespace
+
+extern "C" {
+
+__declspec(dllexport) int WINAPI PrOpti_Init() {
+    initOnce();
+    return g_cfg.enabled ? 1 : 0;
+}
+
+__declspec(dllexport) void WINAPI PrOpti_Shutdown() {
+    g_pool.stop();
+}
+
+__declspec(dllexport) int WINAPI PrOpti_Version() {
+    return 1;
+}
+
+} // extern "C"
+
+BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID /*lpvReserved*/) {
+    if (fdwReason == DLL_PROCESS_ATTACH) {
+        g_self = hinstDLL;
+        DisableThreadLibraryCalls(hinstDLL);
+    } else if (fdwReason == DLL_PROCESS_DETACH) {
+        g_pool.stop();
+    }
+    return TRUE;
+}

@@ -1,48 +1,41 @@
-# PR:BF2 Optimization Concept (Mod-Wide 85-Map Research & Mass Optimization)
+# PR:BF2 Optimization Concept
 
-Static analysis findings across **all 85 PR:BF2 maps**, Refractor 2 (`OpenBF2`-verified) optimization blueprints, and Python inspection/simulation tools targeting Project Reality: BF2 (`/run/media/eon/ssd1/games/prbf2/`).
+Performance research, **runtime CPU/renderer optimization DLLs**, **offline asset optimization toolchain**, and **automated Steam Proton benchmarking harness** targeting **Project Reality: BF2** (Refractor 2 / `PRBF2.exe` + `RendDX9.dll`, verified against `/home/eon/Projects/OpenBF2`).
 
-## Documentation (`docs/`)
+## Repository Layout
 
-- [benchmark_results.md](docs/benchmark_results.md) — **Measured retail `PRBF2.exe` A/B benchmark results & offline telemetry across all 5 pilot maps** (`fields_of_kassel` +92.6% Avg / +114.0% 1% Low FPS, `fallujah_west` +34.5%–50.0%, `burning_sands` +35.4%, `the_falklands`, `operation_soul_rebel`), milestone progression, visual/Z-fighting verification log, and empirical safety guardrails.
-- [benchmark_harness.md](docs/benchmark_harness.md) — Steam Proton (`GE-Proton10-34`) automated timedemo & 32-bit `d3d9.dll` ImGui metrics harness guide.
-- [prbf2_all_maps_audit.md](docs/prbf2_all_maps_audit.md) — **Engine-faithful forensic audit across all 85 PR:BF2 maps**: ranked worst offenders, 10 systemic root causes (global `PR_LOG_DEPTH` Early-Z kill, kitbash fragmentation, broken Overgrowth adoption & `closeDistPercentage`, quadratic Undergrowth VD, `.occ` gap, 23 giant-field maps, 17.7M road tris, 7.3GB lightmap scatter, `DestroyableObject` permanent ghost pressure), and shared-asset culprits.
-- [mass_optimization_tools_plan.md](docs/mass_optimization_tools_plan.md) — **Architecture & 3-phase build plan for the `pr-opti` mass optimization toolchain** (`shaders`, `config-sweep`, `tweak-sweep`, `bloat-clean`, `mesh-lod`, `field-slice`, `road-decimate`, `occ-gen`, `static-batch`, `lm-repack`, `hlod`, `destr-audit`), 100% compatible with retail `PRBF2.exe` + `RendDX9.dll`.
-- [next_wave_optimization_plan.md](docs/next_wave_optimization_plan.md) — **Next-wave optimization roadmap & native C++ (`meshoptimizer` + `rgbcx`) accelerator architecture**: UV4-baked 1-DC chunk HLODs, `.collisionmesh` merging, per-shader `d3d9.dll` profiler, closing unbatched static leakage, vegetation/OSR fixes, multi-slab `.occ` occlusion, and 85-map scaling.
-- [fallujah_west_static_analysis.md](docs/fallujah_west_static_analysis.md) — Deep single-map case study of `fallujah_west` (archive/binary format reference, spatial density grid, and 13-map urban comparison).
-- [fallujah_west_optimization_blueprint.md](docs/fallujah_west_optimization_blueprint.md) — Deep Refractor 2 (`OpenBF2`-verified) optimization blueprint for `fallujah_west`.
+- **`runtime/`** — **Client-side 32-bit Windows runtime optimization DLLs** (100% compatible with retail PR multiplayer servers; zero map/netcode changes):
+  - `runtime/common/` — ABI-agnostic thread pool, per-thread bump arena, and feature-toggle config (reusable in both retail hooks and OpenBF2).
+  - `runtime/memory_dll/` — Drop-in thread-safe `Memory.dll` replacement (removes Refractor 2's main-thread-only `ChunkPools` abort blocker).
+  - `runtime/pr_opti/` — Retail-compatible `pr_opti.dll` implementing Tier 1 (`ObjectDrawer` `O(N)` compaction, key-cached sort, flat occluder arena, mesh enqueue fast paths) & Tier 2 (worker-thread culling/enqueue/pre-`BeginScene` overlap) against retail `PRBF2.exe` + `RendDX9.dll`, plus shared retail RVAs (`include/pr_offsets.h`).
+  - `runtime/openbf2/` — Notes & future patch track for porting the exact same Tier 1 + Tier 2 optimizations directly into OpenBF2's C++ source.
+- **`offline/`** — **Mod-wide offline asset optimization toolchain** (Python 3.11+ stdlib + optional C++20 `pybind11` `meshoptimizer`/`rgbcx` accelerator):
+  - `offline/cli.py` (also reachable via root `cli.py` shim or `python3 -m offline.cli`) — 14 optimization passes across M1–M3 & Wave C (`shaders`, `config-sweep`, `tweak-sweep`, `bloat-clean`, `field-slice`, `road-decimate`, `occ-gen`, `mesh-lod`, `static-batch`, `lm-repack`, `hlod`, `terrain-prune`, `destr-convert`, `destr-audit`), `verify`, and parallel `build-all`.
+  - `offline/core/`, `offline/passes/`, `offline/verify/`, `offline/native/`, `offline/tests/`.
+- **`bench/`** — **Automated Steam Proton (`GE-Proton10-34`) benchmark & profiling harness**:
+  - `bench/prbench.py` — Non-destructive shadow runtime, timedemo automation, A/B comparison, `--cpu-profile`, `--opt-dll`, and `--memory-dll` support.
+  - `bench/analyze_demo.py` — Real battle `.bf2demo` combat hotzone finder + camera track generator.
+  - `bench/hook/` — Measurement-only 32-bit `d3d9.dll` proxy (ImGui HUD, D3D9 CTAB shader/subsystem attribution, 42-scope x86 CPU hook profiler).
+- **`research/`** — Standalone exploratory 85-map audit, mesh parsing, static-batching simulation, and showcase scripts.
+- **`docs/`** — Organized by lifecycle (see [docs/README.md](docs/README.md)):
+  - [docs/plans/openbf2_cpu_optimization_plan.md](docs/plans/openbf2_cpu_optimization_plan.md) — Active runtime CPU optimization & targeted multithreading plan.
+  - [docs/benchmarks/benchmark_results.md](docs/benchmarks/benchmark_results.md) — Pilot & real 100p battle demo A/B results + CPU subsystem bottleneck findings.
+  - [docs/benchmarks/benchmark_harness.md](docs/benchmarks/benchmark_harness.md) — Proton benchmark & profiler harness guide.
+  - [docs/plans/mass_optimization_tools_plan.md](docs/plans/mass_optimization_tools_plan.md) & [docs/plans/next_wave_optimization_plan.md](docs/plans/next_wave_optimization_plan.md) — Offline toolchain architecture & Wave A–C roadmap.
+  - [docs/research/prbf2_all_maps_audit.md](docs/research/prbf2_all_maps_audit.md), [docs/research/fallujah_west_static_analysis.md](docs/research/fallujah_west_static_analysis.md), [docs/research/fallujah_west_optimization_blueprint.md](docs/research/fallujah_west_optimization_blueprint.md) — Static analysis & forensic audits.
 
-## Analysis & Simulation Tools (`tools/`)
-
-All scripts are standalone Python 3 (stdlib only) and read directly from `/run/media/eon/ssd1/games/prbf2/mods/pr/`:
-
-- `audit_all_maps.py` — **Engine-faithful 85-map + mod-wide shared-asset auditor** (models Refractor 2 `OverGrowth::addStaticObjects()` adoption, 85° FOV frustum sweep, 64m static batching simulation, `.occ` coverage, lightmap spatial scatter, roads, undergrowth, destructibles, and dead bloat; outputs `tools/all_maps_audit.json`).
-- `bf2_mesh_parser.py` — Binary parser for BF2 `.staticmesh` (v11), `.bundledmesh` (v10), and `.skinnedmesh` files.
-- `benchmark_maps.py` — Scans all 85 PR:BF2 maps for object counts, map size, density, view distance, lightmap atlases, road mesh bytes, and map-local archives.
-- `analyze_fallujah_objects.py` — Resolves all `.con`/`.tweak` templates and meshes in `fallujah_west` (object types, bundles, destructibles, draw calls, triangles, `cullRadiusScale`, single-LOD templates).
-- `analyze_fallujah_deep.py` — Full LOD distance parsing, shader/technique breakdown, 8×8 spatial density grid, and 85° FOV camera frustum / view-distance sensitivity simulation.
-- `analyze_terrain_roads_lm_veg.py` — Heightmap elevation/water analysis, `lightmapatlas.tai`/DDS formats, undergrowth/overgrowth coverage, and hotspot tile breakdowns.
-- `analyze_roads_shaders_effects.py` — Compiled road `.mesh` header inspection, secondary heightmaps, full `undergrowth.cfg`, `lightmapatlas.tai`, gameplay objects, and AI settings.
-- `analyze_details_and_compare.py` — Exact compiled road geometry totals, lightmap atlas spatial scatter per 128m tile, ambient particle emitters, overgrowth mesh LODs, and shader overview.
-- `compare_urban_maps.py` — Deep 13-map urban comparison (exact frustum draw calls/triangles, kitbash fragmentation `Tris/DC`, `cullRadiusScale`, flatness, lightmaps, static texture VRAM).
-- `simulate_static_batching.py` — Simulates offline spatial static batching (`64m`/`96m`/`128m` cells respecting `D3DFMT_INDEX16`) and unique material signature consolidation on `fallujah_west`.
-
-## Optimization Toolchain (Root Layout)
-
-The offline optimization CLI lives directly at the repository root (stdlib Python 3.11+):
-
-- `cli.py` — Unified CLI entrypoint (`python3 cli.py list`, `python3 cli.py <pass> --dry-run`, `python3 cli.py verify`).
-- `core/` — Shared config/reporting (`config.py`), non-destructive deterministic zip stager (`archive.py`), lossless `.con`/`.tweak`/`.cfg` patcher (`con_parser.py`), and binary I/O modules (`staticmesh_io.py`, `roadmesh_io.py`, `occ_writer.py`, `dds_atlas.py`).
-- `passes/` — Optimization pass modules grouped by milestone (`M1`: `shaders`, `config-sweep`, `tweak-sweep`, `bloat-clean`; `M2`: `field-slice`, `road-decimate`, `occ-gen`, `mesh-lod`; `M3`: `static-batch`, `lm-repack`, `hlod`, `destr-audit`).
-- `verify/` — Automated OpenBF2 binary-cap and frustum telemetry validator (`validator.py`).
-- `tests/` — `unittest` suite (`python3 -m unittest discover -s tests -v`).
-
-### Quick Run Example
+## Quick Commands
 
 ```bash
+# Offline toolchain & tests
 python3 cli.py list
 python3 cli.py shaders --dry-run --json
-python3 -m unittest discover -s tests -v
-python3 tools/simulate_static_batching.py
-python3 tools/compare_urban_maps.py
+python3 -m unittest discover -s offline/tests -v
+bash offline/native/build.sh
+
+# Benchmark harness & runtime DLL builds
+bash bench/hook/build.sh
+bash runtime/build.sh
+python3 bench/prbench.py timedemo --hotzone bench/demos/battle/omaha_beach_battle_gpm_cq_64_hotzone.json --label base --no-overlay --cpu-profile
+python3 bench/prbench.py compare bench/results/base/prbench_summary.json bench/results/opti/prbench_summary.json
 ```

@@ -12,6 +12,8 @@ namespace {
 
 HMODULE g_selfModule = nullptr;
 HMODULE g_realD3D9 = nullptr;
+HMODULE g_optDll = nullptr;
+bool g_optDllAttempted = false;
 HANDLE g_assertThread = nullptr;
 std::atomic<bool> g_stopAssertThread{false};
 
@@ -133,7 +135,21 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID /*lpvReserved*/)
 
 extern "C" {
 
+void loadOptDllOnce() {
+    if (g_optDllAttempted) return;
+    g_optDllAttempted = true;
+    const char* optPath = std::getenv("PRBENCH_OPT_DLL");
+    if (!optPath || optPath[0] == '\0') return;
+    g_optDll = LoadLibraryA(optPath);
+    if (g_optDll) {
+        using FnPrOptiInit = int(WINAPI*)();
+        auto pInit = reinterpret_cast<FnPrOptiInit>(GetProcAddress(g_optDll, "PrOpti_Init"));
+        if (pInit) pInit();
+    }
+}
+
 IDirect3D9* WINAPI Direct3DCreate9(UINT SDKVersion) {
+    loadOptDllOnce();
     if (!loadRealD3D9()) return nullptr;
     IDirect3D9* realD3D = pDirect3DCreate9(SDKVersion);
     if (!realD3D) return nullptr;

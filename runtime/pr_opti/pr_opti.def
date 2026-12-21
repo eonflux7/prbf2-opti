@@ -1,0 +1,5 @@
+LIBRARY pr_opti
+EXPORTS
+    PrOpti_Init
+    PrOpti_Shutdown
+    PrOpti_Version

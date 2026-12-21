@@ -1,4 +1,5 @@
 #include "cpu_profiler.h"
+#include "pr_offsets.h"
 
 #include <windows.h>
 #include <algorithm>
@@ -409,34 +410,36 @@ void CpuProfiler::ensureHooksInstalled() {
         coreInstalled_ = true;
 
         // PRBF2.exe (base 0x00400000) direct call sites verified against PRBF2.exe + OpenBF2
+        namespace E = proffsets::exe;
+        namespace R = proffsets::renddx9;
         auto exeCall = [&](uintptr_t siteRva, uintptr_t targetRva, int scope, const char* name) {
             patchDirectCall(exeBase + siteRva, exeBase + targetRva, scope, name);
         };
-        exeCall(0x00D139, 0x05BBB0, kCpuFrameInterpUpdate, "FrameInterp::update");
-        exeCall(0x00D18D, 0x062FF0, kCpuPythonUpdate,      "PythonHost::update");
-        exeCall(0x00D2AE, 0x3EB560, kCpuRagDoll,           "RagDoll::update");
-        exeCall(0x00D381, 0x05C190, kCpuFrameInterpApply,  "FrameInterp::interpolate");
-        exeCall(0x00D3B0, 0x044CD0, kCpuDemoVisualUpdate,  "Demo::visualUpdate");
-        exeCall(0x00D3E6, 0x05C4B0, kCpuFrameInterpPost,   "FrameInterp::postRender");
-        exeCall(0x0D5918, 0x0D4EA0, kCpuGameReceive,       "GameClient::receive");
-        exeCall(0x0D592E, 0x1C0460, kCpuGameStepWorld,     "GameClient::stepWorld");
-        exeCall(0x0D59D2, 0x0D34F0, kCpuGameTransmit,      "GameClient::transmit");
-        exeCall(0x1C0480, 0x040870, kCpuTriggerMgr,        "Game::updateTriggerMgr");
-        exeCall(0x1C05A2, 0x1C0260, kCpuSampleInput,       "GameClient::sampleInput");
-        exeCall(0x1C060E, 0x0D5460, kCpuPredictRemote,     "GameClient::predictRemote");
-        exeCall(0x1C0658, 0x040550, kCpuWorldCollision,    "Game::updateWorldCollision");
-        exeCall(0x1C066B, 0x1C01A0, kCpuStepLocalPred,     "GameClient::stepLocalPred");
+        exeCall(E::kCallSite_FrameInterpUpdate, E::kFn_FrameInterpUpdate, kCpuFrameInterpUpdate, "FrameInterp::update");
+        exeCall(E::kCallSite_PythonUpdate,      E::kFn_PythonUpdate,      kCpuPythonUpdate,      "PythonHost::update");
+        exeCall(E::kCallSite_RagDollUpdate,     E::kFn_RagDollUpdate,     kCpuRagDoll,           "RagDoll::update");
+        exeCall(E::kCallSite_FrameInterpApply,  E::kFn_FrameInterpApply,  kCpuFrameInterpApply,  "FrameInterp::interpolate");
+        exeCall(E::kCallSite_DemoVisualUpdate,  E::kFn_DemoVisualUpdate,  kCpuDemoVisualUpdate,  "Demo::visualUpdate");
+        exeCall(E::kCallSite_FrameInterpPost,   E::kFn_FrameInterpPost,   kCpuFrameInterpPost,   "FrameInterp::postRender");
+        exeCall(E::kCallSite_GameReceive,       E::kFn_GameReceive,       kCpuGameReceive,       "GameClient::receive");
+        exeCall(E::kCallSite_GameStepWorld,     E::kFn_GameStepWorld,     kCpuGameStepWorld,     "GameClient::stepWorld");
+        exeCall(E::kCallSite_GameTransmit,      E::kFn_GameTransmit,      kCpuGameTransmit,      "GameClient::transmit");
+        exeCall(E::kCallSite_TriggerMgr,        E::kFn_TriggerMgr,        kCpuTriggerMgr,        "Game::updateTriggerMgr");
+        exeCall(E::kCallSite_SampleInput,       E::kFn_SampleInput,       kCpuSampleInput,       "GameClient::sampleInput");
+        exeCall(E::kCallSite_PredictRemote,     E::kFn_PredictRemote,     kCpuPredictRemote,     "GameClient::predictRemote");
+        exeCall(E::kCallSite_WorldCollision,    E::kFn_WorldCollision,    kCpuWorldCollision,    "Game::updateWorldCollision");
+        exeCall(E::kCallSite_StepLocalPred,     E::kFn_StepLocalPred,     kCpuStepLocalPred,     "GameClient::stepLocalPred");
 
         if (rendBase) {
             auto rendCall = [&](uintptr_t siteRva, uintptr_t targetRva, int scope, const char* name) {
                 patchDirectCall(rendBase + siteRva, rendBase + targetRva, scope, name);
             };
-            rendCall(0x030716, 0x029410, kCpuHudFramePrep,   "HudMgr::framePrep");
-            rendCall(0x030C36, 0x03BAD0, kCpuWorldPassFlush, "RenderQueues::flushWorld");
-            rendCall(0x030D02, 0x02ABB0, kCpuRoadPass,       "Road::queuePass");
-            rendCall(0x030F2E, 0x0504C0, kCpuPostProd,       "PostProd::pass");
-            rendCall(0x0310D4, 0x051AB0, kCpuPostProd,       "PostProd::finish");
-            rendCall(0x031170, 0x029500, kCpuHudRender,      "HudMgr::render");
+            rendCall(R::kCallSite_HudFramePrep,   R::kFn_HudFramePrep,   kCpuHudFramePrep,   "HudMgr::framePrep");
+            rendCall(R::kCallSite_WorldPassFlush, R::kFn_WorldPassFlush, kCpuWorldPassFlush, "RenderQueues::flushWorld");
+            rendCall(R::kCallSite_RoadQueuePass,  R::kFn_RoadQueuePass,  kCpuRoadPass,       "Road::queuePass");
+            rendCall(R::kCallSite_PostProdPass,   R::kFn_PostProdPass,   kCpuPostProd,       "PostProd::pass");
+            rendCall(R::kCallSite_PostProdFinish, R::kFn_PostProdFinish, kCpuPostProd,       "PostProd::finish");
+            rendCall(R::kCallSite_HudRender,      R::kFn_HudRender,      kCpuHudRender,      "HudMgr::render");
         }
         logLine("core direct hooks installed: %d", installedHooks_);
     }
@@ -456,61 +459,64 @@ void CpuProfiler::ensureHooksInstalled() {
     };
 
     // PRBF2.exe singletons
-    void* gameObj = readPtr(exeBase, 0x59E348); // 0x99E348
-    tryVhook(0, gameObj, 0x2C / 4, exeBase + 0x0D5740, kCpuGameUpdate, "GameClient::update");
+    namespace E = proffsets::exe;
+    namespace R = proffsets::renddx9;
 
-    void* eventMgr = readPtr(exeBase, 0x5FF964); // 0x9FF964
-    tryVhook(1, eventMgr, 0x20 / 4, nullptr, kCpuEventMgr, "EventMgr::processEvents");
+    void* gameObj = readPtr(exeBase, E::kGlobal_GameClient);
+    tryVhook(0, gameObj, E::kSlot_GameClient_Update, exeBase + E::kFn_GameClientUpdate, kCpuGameUpdate, "GameClient::update");
 
-    void* frameEventMgr = readPtr(exeBase, 0x5FF968); // 0x9FF968
-    tryVhook(2, frameEventMgr, 0x20 / 4, nullptr, kCpuFrameEventMgr, "FrameEventMgr::process");
+    void* eventMgr = readPtr(exeBase, E::kGlobal_EventManager);
+    tryVhook(1, eventMgr, E::kSlot_EventMgr_Process, nullptr, kCpuEventMgr, "EventMgr::processEvents");
 
-    void* gameLogic = readPtr(exeBase, 0x59EF80); // 0x99EF80
-    tryVhook(3, gameLogic, 0x20 / 4, nullptr, kCpuGameLogic, "GameLogic::update");
+    void* frameEventMgr = readPtr(exeBase, E::kGlobal_FrameEventManager);
+    tryVhook(2, frameEventMgr, E::kSlot_FrameEventMgr_Process, nullptr, kCpuFrameEventMgr, "FrameEventMgr::process");
 
-    void* objMgr = readPtr(exeBase, 0x608F58); // 0xA08F58
-    tryVhook(4, objMgr, 0x28 / 4, nullptr, kCpuObjectUpdate,      "ObjectMgr::updateObjects");
-    tryVhook(5, objMgr, 0x2C / 4, nullptr, kCpuObjectFrameUpdate, "ObjectMgr::frameUpdates");
-    tryVhook(6, objMgr, 0xA4 / 4, nullptr, kCpuObjectGrid,        "ObjectMgr::updateGrid");
+    void* gameLogic = readPtr(exeBase, E::kGlobal_GameLogic);
+    tryVhook(3, gameLogic, E::kSlot_GameLogic_Update, nullptr, kCpuGameLogic, "GameLogic::update");
 
-    void* physNodeMgr = readPtr(exeBase, 0x605F94); // 0xA05F94
-    tryVhook(7, physNodeMgr, 0x20 / 4, nullptr, kCpuPhysicsNode, "PhysicsNodeMgr::update");
+    void* objMgr = readPtr(exeBase, E::kGlobal_ObjectManager);
+    tryVhook(4, objMgr, E::kSlot_ObjectMgr_UpdateObjects, nullptr, kCpuObjectUpdate,      "ObjectMgr::updateObjects");
+    tryVhook(5, objMgr, E::kSlot_ObjectMgr_FrameUpdates,  nullptr, kCpuObjectFrameUpdate, "ObjectMgr::frameUpdates");
+    tryVhook(6, objMgr, E::kSlot_ObjectMgr_UpdateGrid,    nullptr, kCpuObjectGrid,        "ObjectMgr::updateGrid");
 
-    void* bfSound = readPtr(exeBase, 0x623DC0); // 0xA23DC0
-    tryVhook(8, bfSound, 0x14 / 4, nullptr, kCpuSoundUpdate, "BF2Sound::update(demo)");
-    tryVhook(9, bfSound, 0x18 / 4, nullptr, kCpuSoundUpdate, "BF2Sound::update(live)");
+    void* physNodeMgr = readPtr(exeBase, E::kGlobal_PhysicsNodeManager);
+    tryVhook(7, physNodeMgr, E::kSlot_PhysicsNodeMgr_Update, nullptr, kCpuPhysicsNode, "PhysicsNodeMgr::update");
+
+    void* bfSound = readPtr(exeBase, E::kGlobal_BF2Sound);
+    tryVhook(8, bfSound, E::kSlot_BF2Sound_UpdateDemo, nullptr, kCpuSoundUpdate, "BF2Sound::update(demo)");
+    tryVhook(9, bfSound, E::kSlot_BF2Sound_UpdateLive, nullptr, kCpuSoundUpdate, "BF2Sound::update(live)");
 
     // RendDX9.dll singletons
     if (rendBase) {
-        void* renderer = readPtr(rendBase, 0x23D098);
-        if (renderer && isReadableRange(reinterpret_cast<uint8_t*>(renderer) + 0x5C0, sizeof(void*))) {
-            void* objDrawer = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(renderer) + 0x5C0);
-            tryVhook(10, objDrawer, 0x10 / 4, nullptr, kCpuObjDrawerCull,    "ObjectDrawer::cullPrep(4)");
-            tryVhook(11, objDrawer, 0x14 / 4, nullptr, kCpuObjDrawerCull,    "ObjectDrawer::cullPrep(5)");
-            tryVhook(12, objDrawer, 0x18 / 4, nullptr, kCpuObjDrawerEnqueue, "ObjectDrawer::enqueue(6)");
+        void* renderer = readPtr(rendBase, R::kGlobal_Renderer);
+        if (renderer && isReadableRange(reinterpret_cast<uint8_t*>(renderer) + R::kRenderer_ObjectDrawerOff, sizeof(void*))) {
+            void* objDrawer = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(renderer) + R::kRenderer_ObjectDrawerOff);
+            tryVhook(10, objDrawer, R::kSlot_ObjectDrawer_UpdateVisible, nullptr, kCpuObjDrawerCull,    "ObjectDrawer::cullPrep(4)");
+            tryVhook(11, objDrawer, R::kSlot_ObjectDrawer_DrawPrep,      nullptr, kCpuObjDrawerCull,    "ObjectDrawer::cullPrep(5)");
+            tryVhook(12, objDrawer, R::kSlot_ObjectDrawer_Enqueue,       nullptr, kCpuObjDrawerEnqueue, "ObjectDrawer::enqueue(6)");
         }
 
-        void* undergrowth = readPtr(rendBase, 0x24B8F0);
-        tryVhook(13, undergrowth, 0x24 / 4, nullptr, kCpuUndergrowthUpdate, "Undergrowth::update");
-        tryVhook(14, undergrowth, 0x20 / 4, nullptr, kCpuUndergrowthRender, "Undergrowth::render");
+        void* undergrowth = readPtr(rendBase, R::kGlobal_Undergrowth);
+        tryVhook(13, undergrowth, R::kSlot_Undergrowth_Update, nullptr, kCpuUndergrowthUpdate, "Undergrowth::update");
+        tryVhook(14, undergrowth, R::kSlot_Undergrowth_Render, nullptr, kCpuUndergrowthRender, "Undergrowth::render");
 
-        void* lightMgr = readPtr(rendBase, 0x24B914);
-        tryVhook(15, lightMgr, 0x10 / 4,  nullptr, kCpuLightMgrUpdate, "LightMgr::update");
-        tryVhook(16, lightMgr, 0x19C / 4, nullptr, kCpuShadowMaps,     "LightMgr::shadowMaps");
+        void* lightMgr = readPtr(rendBase, R::kGlobal_LightManager);
+        tryVhook(15, lightMgr, R::kSlot_LightMgr_Update,     nullptr, kCpuLightMgrUpdate, "LightMgr::update");
+        tryVhook(16, lightMgr, R::kSlot_LightMgr_ShadowMaps, nullptr, kCpuShadowMaps,     "LightMgr::shadowMaps");
 
-        void* particleMgr = readPtr(rendBase, 0x24B900);
-        tryVhook(17, particleMgr, 0x28 / 4, nullptr, kCpuParticleUpdate, "ParticleMgr::update");
-        tryVhook(18, particleMgr, 0x2C / 4, nullptr, kCpuParticleDraw,   "ParticleMgr::draw");
+        void* particleMgr = readPtr(rendBase, R::kGlobal_ParticleManager);
+        tryVhook(17, particleMgr, R::kSlot_ParticleMgr_Update, nullptr, kCpuParticleUpdate, "ParticleMgr::update");
+        tryVhook(18, particleMgr, R::kSlot_ParticleMgr_Draw,   nullptr, kCpuParticleDraw,   "ParticleMgr::draw");
 
-        void* decalMgr = readPtr(rendBase, 0x24B908);
-        tryVhook(19, decalMgr, 0x30 / 4, nullptr, kCpuDecalUpdate, "DecalMgr::update");
+        void* decalMgr = readPtr(rendBase, R::kGlobal_DecalManager);
+        tryVhook(19, decalMgr, R::kSlot_DecalMgr_Update, nullptr, kCpuDecalUpdate, "DecalMgr::update");
 
-        void* terrain = readPtr(rendBase, 0x24B930);
-        tryVhook(20, terrain, 0xB8 / 4, nullptr, kCpuTerrainBegin, "Terrain::worldBegin");
-        tryVhook(21, terrain, 0xBC / 4, nullptr, kCpuTerrainEnd,   "Terrain::worldEnd");
+        void* terrain = readPtr(rendBase, R::kGlobal_Terrain);
+        tryVhook(20, terrain, R::kSlot_Terrain_WorldBegin, nullptr, kCpuTerrainBegin, "Terrain::worldBegin");
+        tryVhook(21, terrain, R::kSlot_Terrain_WorldEnd,   nullptr, kCpuTerrainEnd,   "Terrain::worldEnd");
 
-        void* overGrowth = readPtr(rendBase, 0x258F38);
-        tryVhook(22, overGrowth, 0x34 / 4, nullptr, kCpuOverGrowthRender, "OverGrowth::render");
+        void* overGrowth = readPtr(rendBase, R::kGlobal_OverGrowth);
+        tryVhook(22, overGrowth, R::kSlot_OverGrowth_Render, nullptr, kCpuOverGrowthRender, "OverGrowth::render");
     }
 }
 

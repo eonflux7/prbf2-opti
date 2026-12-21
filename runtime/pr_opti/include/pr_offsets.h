@@ -1,0 +1,142 @@
+#pragma once
+
+#include <cstdint>
+
+// Verified retail binary offsets for Project Reality: BF2 v1.9.0.1
+//   - PRBF2.exe   (preferred base 0x00400000; matches vanilla BF2 1.50 PE addresses)
+//   - RendDX9.dll (preferred base 0x10000000; shifted ~+0x8E0 vs vanilla BF2 1.50 around renderFrame)
+//
+// Shared single source of truth between runtime/pr_opti/ and bench/hook/src/cpu_profiler.cpp.
+
+namespace proffsets {
+
+// ---------------------------------------------------------------------------
+// PRBF2.exe direct call sites & target RVAs (relative to PRBF2.exe module base)
+// ---------------------------------------------------------------------------
+namespace exe {
+
+constexpr uintptr_t kCallSite_FrameInterpUpdate = 0x00D139;
+constexpr uintptr_t kFn_FrameInterpUpdate       = 0x05BBB0;
+
+constexpr uintptr_t kCallSite_PythonUpdate      = 0x00D18D;
+constexpr uintptr_t kFn_PythonUpdate            = 0x062FF0;
+
+constexpr uintptr_t kCallSite_RagDollUpdate     = 0x00D2AE;
+constexpr uintptr_t kFn_RagDollUpdate           = 0x3EB560;
+
+constexpr uintptr_t kCallSite_FrameInterpApply  = 0x00D381;
+constexpr uintptr_t kFn_FrameInterpApply        = 0x05C190;
+
+constexpr uintptr_t kCallSite_DemoVisualUpdate  = 0x00D3B0;
+constexpr uintptr_t kFn_DemoVisualUpdate        = 0x044CD0;
+
+constexpr uintptr_t kCallSite_FrameInterpPost   = 0x00D3E6;
+constexpr uintptr_t kFn_FrameInterpPost         = 0x05C4B0;
+
+constexpr uintptr_t kCallSite_GameReceive       = 0x0D5918;
+constexpr uintptr_t kFn_GameReceive             = 0x0D4EA0;
+
+constexpr uintptr_t kCallSite_GameStepWorld     = 0x0D592E;
+constexpr uintptr_t kFn_GameStepWorld           = 0x1C0460;
+
+constexpr uintptr_t kCallSite_GameTransmit      = 0x0D59D2;
+constexpr uintptr_t kFn_GameTransmit            = 0x0D34F0;
+
+constexpr uintptr_t kCallSite_TriggerMgr        = 0x1C0480;
+constexpr uintptr_t kFn_TriggerMgr              = 0x040870;
+
+constexpr uintptr_t kCallSite_SampleInput       = 0x1C05A2;
+constexpr uintptr_t kFn_SampleInput             = 0x1C0260;
+
+constexpr uintptr_t kCallSite_PredictRemote     = 0x1C060E;
+constexpr uintptr_t kFn_PredictRemote           = 0x0D5460;
+
+constexpr uintptr_t kCallSite_WorldCollision    = 0x1C0658;
+constexpr uintptr_t kFn_WorldCollision          = 0x040550;
+
+constexpr uintptr_t kCallSite_StepLocalPred     = 0x1C066B;
+constexpr uintptr_t kFn_StepLocalPred           = 0x1C01A0;
+
+constexpr uintptr_t kFn_GameClientUpdate        = 0x0D5740;
+
+// Global singleton pointer RVAs
+constexpr uintptr_t kGlobal_GameClient          = 0x59E348; // 0x0099E348
+constexpr uintptr_t kGlobal_GameLogic           = 0x59EF80; // 0x0099EF80
+constexpr uintptr_t kGlobal_EventManager        = 0x5FF964; // 0x009FF964
+constexpr uintptr_t kGlobal_FrameEventManager   = 0x5FF968; // 0x009FF968
+constexpr uintptr_t kGlobal_PhysicsNodeManager  = 0x605F94; // 0x00A05F94
+constexpr uintptr_t kGlobal_ObjectManager       = 0x608F58; // 0x00A08F58
+constexpr uintptr_t kGlobal_BF2Sound            = 0x623DC0; // 0x00A23DC0
+
+// Vtable slot indices
+constexpr int kSlot_GameClient_Update           = 0x2C / 4;
+constexpr int kSlot_EventMgr_Process            = 0x20 / 4;
+constexpr int kSlot_FrameEventMgr_Process       = 0x20 / 4;
+constexpr int kSlot_GameLogic_Update            = 0x20 / 4;
+constexpr int kSlot_ObjectMgr_UpdateObjects     = 0x28 / 4;
+constexpr int kSlot_ObjectMgr_FrameUpdates      = 0x2C / 4;
+constexpr int kSlot_ObjectMgr_UpdateGrid        = 0xA4 / 4;
+constexpr int kSlot_PhysicsNodeMgr_Update       = 0x20 / 4;
+constexpr int kSlot_BF2Sound_UpdateDemo         = 0x14 / 4;
+constexpr int kSlot_BF2Sound_UpdateLive         = 0x18 / 4;
+
+} // namespace exe
+
+// ---------------------------------------------------------------------------
+// RendDX9.dll direct call sites, globals & vtable slots (relative to RendDX9 base)
+// ---------------------------------------------------------------------------
+namespace renddx9 {
+
+constexpr uintptr_t kCallSite_HudFramePrep      = 0x030716;
+constexpr uintptr_t kFn_HudFramePrep            = 0x029410;
+
+constexpr uintptr_t kCallSite_WorldPassFlush    = 0x030C36;
+constexpr uintptr_t kFn_WorldPassFlush          = 0x03BAD0;
+
+constexpr uintptr_t kCallSite_RoadQueuePass     = 0x030D02;
+constexpr uintptr_t kFn_RoadQueuePass           = 0x02ABB0;
+
+constexpr uintptr_t kCallSite_PostProdPass      = 0x030F2E;
+constexpr uintptr_t kFn_PostProdPass            = 0x0504C0;
+
+constexpr uintptr_t kCallSite_PostProdFinish    = 0x0310D4;
+constexpr uintptr_t kFn_PostProdFinish          = 0x051AB0;
+
+constexpr uintptr_t kCallSite_HudRender         = 0x031170;
+constexpr uintptr_t kFn_HudRender               = 0x029500;
+
+// Global singleton pointer RVAs
+constexpr uintptr_t kGlobal_Renderer            = 0x23D098;
+constexpr uintptr_t kRenderer_ObjectDrawerOff   = 0x5C0;
+
+constexpr uintptr_t kGlobal_Undergrowth         = 0x24B8F0;
+constexpr uintptr_t kGlobal_ParticleManager     = 0x24B900;
+constexpr uintptr_t kGlobal_DecalManager        = 0x24B908;
+constexpr uintptr_t kGlobal_LightManager        = 0x24B914;
+constexpr uintptr_t kGlobal_Terrain             = 0x24B930;
+constexpr uintptr_t kGlobal_OverGrowth          = 0x258F38;
+
+// Vtable slot indices
+constexpr int kSlot_ObjectDrawer_UpdateVisible  = 0x10 / 4;
+constexpr int kSlot_ObjectDrawer_DrawPrep       = 0x14 / 4;
+constexpr int kSlot_ObjectDrawer_Enqueue        = 0x18 / 4;
+
+constexpr int kSlot_Undergrowth_Render          = 0x20 / 4;
+constexpr int kSlot_Undergrowth_Update          = 0x24 / 4;
+
+constexpr int kSlot_LightMgr_Update             = 0x10 / 4;
+constexpr int kSlot_LightMgr_ShadowMaps         = 0x19C / 4;
+
+constexpr int kSlot_ParticleMgr_Update          = 0x28 / 4;
+constexpr int kSlot_ParticleMgr_Draw            = 0x2C / 4;
+
+constexpr int kSlot_DecalMgr_Update             = 0x30 / 4;
+
+constexpr int kSlot_Terrain_WorldBegin          = 0xB8 / 4;
+constexpr int kSlot_Terrain_WorldEnd            = 0xBC / 4;
+
+constexpr int kSlot_OverGrowth_Render           = 0x34 / 4;
+
+} // namespace renddx9
+
+} // namespace proffsets

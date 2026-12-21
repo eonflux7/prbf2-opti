@@ -3,13 +3,15 @@ set -euo pipefail
 
 HOOK_DIR="$(cd "$(dirname "$0")" && pwd)"
 BENCH_DIR="$(cd "$HOOK_DIR/.." && pwd)"
+REPO_ROOT="$(cd "$BENCH_DIR/.." && pwd)"
+PR_INC_DIR="$REPO_ROOT/runtime/pr_opti/include"
 OUT_DIR="$BENCH_DIR/build"
 mkdir -p "$OUT_DIR"
 
 COMPILE_CMD='
 set -euo pipefail
 mkdir -p /out/obj
-CXXFLAGS="-O2 -std=c++17 -Wall -Wextra -Wno-unused-parameter -DWIN32_LEAN_AND_MEAN -DNOMINMAX -DIMGUI_DISABLE_OBSOLETE_FUNCTIONS -I/hook/src -I/hook/third_party/imgui -I/hook/third_party/imgui/backends"
+CXXFLAGS="-O2 -std=c++17 -Wall -Wextra -Wno-unused-parameter -DWIN32_LEAN_AND_MEAN -DNOMINMAX -DIMGUI_DISABLE_OBSOLETE_FUNCTIONS -I/hook/src -I/pr_inc -I/hook/third_party/imgui -I/hook/third_party/imgui/backends"
 SRCS=(
   /hook/src/cpu_profiler.cpp
   /hook/src/dllmain.cpp
@@ -25,7 +27,7 @@ SRCS=(
 )
 OBJS=()
 newest_hdr=0
-for h in /hook/src/*.h; do
+for h in /hook/src/*.h /pr_inc/*.h; do
   [ -f "$h" ] || continue
   hm="$(stat -c %Y "$h")"
   if [ "$hm" -gt "$newest_hdr" ]; then newest_hdr="$hm"; fi
@@ -58,15 +60,17 @@ ls -lh /out/d3d9.dll
 '
 
 if command -v i686-w64-mingw32-g++ >/dev/null 2>&1; then
-  HOOK_MNT="$HOOK_DIR"
-  OUT_MNT="$OUT_DIR"
-  bash -c "${COMPILE_CMD//\/hook/$HOOK_MNT}"
+  CMD="${COMPILE_CMD//\/hook/$HOOK_DIR}"
+  CMD="${CMD//\/pr_inc/$PR_INC_DIR}"
+  CMD="${CMD//\/out/$OUT_DIR}"
+  bash -c "$CMD"
 else
   if ! podman image exists localhost/prbench-mingw:latest; then
     podman build -t localhost/prbench-mingw:latest -f "$HOOK_DIR/Containerfile" "$HOOK_DIR"
   fi
   podman run --rm \
     -v "$HOOK_DIR:/hook:ro" \
+    -v "$PR_INC_DIR:/pr_inc:ro" \
     -v "$OUT_DIR:/out:rw" \
     localhost/prbench-mingw:latest \
     bash -c "$COMPILE_CMD"

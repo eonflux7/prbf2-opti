@@ -25,14 +25,17 @@ output/
 *.collisionmesh
 *.occ
 
+# Native & runtime build outputs
+offline/native/build/
+runtime/build/
+*.dll
+
 # Benchmark build, shadow runtime, and output artifacts
 bench/build/
 bench/runtime/
 bench/results/
 bench/videos/
 bench/demos/battle/*.bf2demo
-native/build/
-*.dll
 
 # Logs & OS clutter
 *.log

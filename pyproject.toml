@@ -10,7 +10,7 @@ dependencies = []
 native = ["numpy>=2.0", "scipy>=1.14", "pillow>=10.0", "pybind11>=2.13"]
 
 [project.scripts]
-pr-opti = "cli:main"
+pr-opti = "offline.cli:main"
 
 [tool.ruff]
 line-length = 100
