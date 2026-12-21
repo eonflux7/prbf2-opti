@@ -31,8 +31,8 @@ from passes import PassSpec
 
 DEFAULT_INSET_M = 0.35
 DEFAULT_VOXEL_M = 0.50
-DEFAULT_MAX_BOXES = 4
-DEFAULT_MIN_FACE_AREA = 12.0
+DEFAULT_MAX_BOXES = 2
+DEFAULT_MIN_FACE_AREA = 20.0
 MAX_GRID_DIM = 64
 
 # Substrings that indicate non-occludable / open-frame / vegetation / thin objects
