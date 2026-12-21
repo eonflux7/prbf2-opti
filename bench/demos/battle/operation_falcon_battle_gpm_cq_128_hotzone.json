@@ -2,8 +2,8 @@
   "base_name": "operation_falcon_battle_gpm_cq_128",
   "cam": {
     "cam_path": "/home/eon/Projects/prbf2-opti-concept/bench/demos/battle/operation_falcon_battle_gpm_cq_128.bf2cam",
-    "cam_start_tick": 95250,
-    "cam_end_tick": 98550,
+    "cam_start_tick": 45450,
+    "cam_end_tick": 48750,
     "samples": 3301,
     "duration_sec": 110.0,
     "height_agl": 24.0,
@@ -11,62 +11,63 @@
     "arc_deg": 80.0,
     "smoothed_targets": [
       [
-        -353.6,
-        45.8,
-        421.5
+        138.8,
+        51.8,
+        656.2
       ],
       [
-        -347.6,
-        45.8,
-        419.0
+        121.0,
+        52.7,
+        644.8
       ],
       [
-        -344.3,
-        45.4,
-        429.0
+        116.7,
+        53.0,
+        641.2
       ],
       [
-        -356.9,
-        45.3,
-        415.7
+        125.4,
+        55.2,
+        613.0
       ],
       [
-        -356.8,
-        45.3,
-        403.2
+        131.3,
+        54.7,
+        615.2
       ],
       [
-        -339.5,
-        46.7,
-        366.5
+        107.3,
+        53.4,
+        619.0
       ],
       [
-        -321.9,
-        47.5,
-        348.6
+        83.5,
+        51.0,
+        638.2
       ]
     ]
   },
   "demo": {
     "demo_path": "/home/eon/Projects/prbf2-opti-concept/bench/demos/battle/operation_falcon_battle_gpm_cq_128.bf2demo",
-    "kept_frames": 0,
-    "cutoff_tick": 98700,
-    "compressed_mb": 72.07
+    "kept_frames": 41721,
+    "cutoff_tick": 48900,
+    "compressed_mb": 32.73
   },
   "demo_start_tick": 7200,
-  "skip_ticks_to_cam": 88050,
-  "zone_rank": 0,
-  "zone_score": 6522.4,
+  "skip_ticks_to_cam": 38250,
+  "zone_rank": 5,
+  "zone_score": 3715.0,
   "zone_counts": {
-    "death": 18,
-    "kit": 31,
-    "spawn": 58,
-    "missile": 58,
-    "destroy": 63
+    "death": 10,
+    "spawn": 36,
+    "veh": 4,
+    "kit": 28,
+    "destroy": 31,
+    "missile": 31
   },
   "zone_centroid": [
-    -337.1,
-    45.9,
-    388.8
+    114.4,
+    52.9,
+    636.9
   ]
 }
