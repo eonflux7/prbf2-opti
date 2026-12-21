@@ -109,6 +109,7 @@ MetricsTracker::~MetricsTracker() {
 void MetricsTracker::loadConfigFromEnv() {
     cfg_.overlayEnabled = getEnvBool("PRBENCH_OVERLAY", true);
     cfg_.autoRecord = getEnvBool("PRBENCH_AUTO_RECORD", true);
+    cfg_.cpuProfile = getEnvBool("PRBENCH_CPU_PROFILE", false);
     cfg_.warmupFrames = getEnvInt("PRBENCH_WARMUP_FRAMES", 30);
     cfg_.skipRenderFrames = getEnvInt("PRBENCH_SKIP_RENDER_FRAMES", 0);
     cfg_.maxFrames = getEnvInt("PRBENCH_MAX_FRAMES", 0);
@@ -140,11 +141,12 @@ void MetricsTracker::loadConfigFromEnv() {
     ensureOutDir();
     std::string logPath = cfg_.outDir + "\\prbench.log";
     if (std::FILE* fp = std::fopen(logPath.c_str(), "wb")) {
-        std::fprintf(fp, "[prbench] init label=%s overlay=%d skipRender=%d warmup=%d maxFrames=%d min3dDc=%d\n",
-            cfg_.runLabel.c_str(), cfg_.overlayEnabled ? 1 : 0,
+        std::fprintf(fp, "[prbench] init label=%s overlay=%d cpuProf=%d skipRender=%d warmup=%d maxFrames=%d min3dDc=%d\n",
+            cfg_.runLabel.c_str(), cfg_.overlayEnabled ? 1 : 0, cfg_.cpuProfile ? 1 : 0,
             cfg_.skipRenderFrames, cfg_.warmupFrames, cfg_.maxFrames, cfg_.min3dDrawCalls);
         std::fclose(fp);
     }
+    cpuProf_.configure(cfg_.cpuProfile, logPath);
 }
 
 void MetricsTracker::initQueries(IDirect3DDevice9* realDev) {
@@ -654,6 +656,12 @@ bool MetricsTracker::onPostPresent(IDirect3DDevice9* /*realDev*/) {
                 cur_.frameIndex, cur_.drawCalls, cur_.triangles, cur_.fps);
             std::fclose(fp);
         }
+        if (cfg_.cpuProfile && skipRenderRemaining_ == 0) {
+            cpuProf_.ensureHooksInstalled();
+            if (recording_ && warmupRemaining_ == 0) {
+                cpuProf_.setSamplingActive(true);
+            }
+        }
     }
 
     const bool ffActive = (scene3dActive_ && skipRenderRemaining_ > 0);
@@ -679,6 +687,7 @@ bool MetricsTracker::onPostPresent(IDirect3DDevice9* /*realDev*/) {
     bool shouldExit = false;
     if (recording_ && scene3dActive_) {
         if (skipRenderRemaining_ > 0) {
+            cpuProf_.onFrameEnd(false);
             skipRenderRemaining_--;
             if (skipRenderRemaining_ == 0) {
                 std::string logPath = cfg_.outDir + "\\prbench.log";
@@ -687,10 +696,22 @@ bool MetricsTracker::onPostPresent(IDirect3DDevice9* /*realDev*/) {
                         cur_.frameIndex, cur_.elapsedSec, warmupRemaining_);
                     std::fclose(fp);
                 }
+                if (cfg_.cpuProfile) {
+                    cpuProf_.ensureHooksInstalled();
+                    if (warmupRemaining_ == 0) {
+                        cpuProf_.setSamplingActive(true);
+                    }
+                }
             }
         } else if (warmupRemaining_ > 0) {
+            cpuProf_.onFrameEnd(false);
             warmupRemaining_--;
+            if (cfg_.cpuProfile && warmupRemaining_ == 0) {
+                cpuProf_.ensureHooksInstalled();
+                cpuProf_.setSamplingActive(true);
+            }
         } else {
+            cpuProf_.onFrameEnd(true);
             recorded_.push_back(cur_);
             for (const auto& kv : shaderMap_) {
                 const ShaderStats& st = kv.second;
@@ -730,6 +751,8 @@ bool MetricsTracker::onPostPresent(IDirect3DDevice9* /*realDev*/) {
                 shouldExit = true;
             }
         }
+    } else {
+        cpuProf_.onFrameEnd(false);
     }
 
     // Reset per-frame accumulators
@@ -755,14 +778,20 @@ void MetricsTracker::startRecording() {
     recorded_.reserve(4096);
     recShaderTotals_.clear();
     recPassTotals_.clear();
+    cpuProf_.resetRecorded();
     skipRenderRemaining_ = cfg_.skipRenderFrames;
     warmupRemaining_ = cfg_.warmupFrames;
     recording_ = true;
     flushed_ = false;
+    if (cfg_.cpuProfile && scene3dActive_ && skipRenderRemaining_ == 0 && warmupRemaining_ == 0) {
+        cpuProf_.ensureHooksInstalled();
+        cpuProf_.setSamplingActive(true);
+    }
 }
 
 void MetricsTracker::stopAndFlush() {
     recording_ = false;
+    cpuProf_.setSamplingActive(false);
     if (flushed_ || recorded_.empty()) return;
     flushed_ = true;
 
@@ -1019,7 +1048,64 @@ void MetricsTracker::writeSummaryJson(const std::string& path, const SummaryStat
             avgDc, avgTri, dcPct,
             (i + 1 < shaders.size()) ? "," : "");
     }
-    std::fprintf(fp, "  ]\n}\n");
+    std::fprintf(fp, "  ]");
+
+    // Emit optional per-subsystem CPU profile breakdown (when PRBENCH_CPU_PROFILE=1)
+    auto cpuReport = cpuProf_.buildReport(s.frames);
+    if (!cpuReport.empty()) {
+        // Roll up self ms by category
+        struct CatAccum {
+            std::string name;
+            double selfMs = 0.0;
+        };
+        std::unordered_map<std::string, CatAccum> catMap;
+        double sumSelfMs = 0.0;
+        for (const auto& r : cpuReport) {
+            sumSelfMs += r.avgSelfMs;
+            CatAccum& ca = catMap[r.category];
+            if (ca.name.empty()) ca.name = r.category;
+            ca.selfMs += r.avgSelfMs;
+        }
+        double unattrMs = std::max(0.0, s.avgFrameMs - sumSelfMs);
+        std::vector<CatAccum> cats;
+        cats.reserve(catMap.size() + 1);
+        for (const auto& kv : catMap) cats.push_back(kv.second);
+        cats.push_back(CatAccum{"Unattributed", unattrMs});
+        std::sort(cats.begin(), cats.end(), [](const CatAccum& a, const CatAccum& b) {
+            return a.selfMs > b.selfMs;
+        });
+
+        std::fprintf(fp, ",\n  \"cpu_hooks_installed\": %d,\n  \"cpu_categories\": [\n", cpuProf_.installedHookCount());
+        for (size_t i = 0; i < cats.size(); ++i) {
+            double pct = (s.avgFrameMs > 0.0001) ? (100.0 * cats[i].selfMs / s.avgFrameMs) : 0.0;
+            std::fprintf(fp,
+                "    {\"category\": \"%s\", \"avg_ms\": %.4f, \"frame_pct\": %.1f}%s\n",
+                escapeJsonStr(cats[i].name).c_str(),
+                cats[i].selfMs, pct,
+                (i + 1 < cats.size()) ? "," : "");
+        }
+        std::fprintf(fp, "  ],\n  \"cpu_subsystems\": [\n");
+        for (size_t i = 0; i < cpuReport.size(); ++i) {
+            const auto& r = cpuReport[i];
+            double selfPct = (s.avgFrameMs > 0.0001) ? (100.0 * r.avgSelfMs / s.avgFrameMs) : 0.0;
+            double inclPct = (s.avgFrameMs > 0.0001) ? (100.0 * r.avgInclMs / s.avgFrameMs) : 0.0;
+            std::fprintf(fp,
+                "    {\"name\": \"%s\", \"category\": \"%s\", \"avg_self_ms\": %.4f, \"self_pct\": %.1f, "
+                "\"avg_incl_ms\": %.4f, \"incl_pct\": %.1f, \"max_frame_self_ms\": %.3f, \"max_frame_incl_ms\": %.3f, "
+                "\"avg_ms_per_call\": %.4f, \"calls_per_frame\": %.3f, \"total_calls\": %llu}%s\n",
+                escapeJsonStr(r.name).c_str(),
+                escapeJsonStr(r.category).c_str(),
+                r.avgSelfMs, selfPct,
+                r.avgInclMs, inclPct,
+                r.maxFrameSelfMs, r.maxFrameInclMs,
+                r.avgMsPerCall, r.callsPerFrame,
+                static_cast<unsigned long long>(r.totalCalls),
+                (i + 1 < cpuReport.size()) ? "," : "");
+        }
+        std::fprintf(fp, "  ]\n}\n");
+    } else {
+        std::fprintf(fp, "\n}\n");
+    }
     std::fclose(fp);
 }
 

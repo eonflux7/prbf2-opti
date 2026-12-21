@@ -11,6 +11,7 @@ set -euo pipefail
 mkdir -p /out/obj
 CXXFLAGS="-O2 -std=c++17 -Wall -Wextra -Wno-unused-parameter -DWIN32_LEAN_AND_MEAN -DNOMINMAX -DIMGUI_DISABLE_OBSOLETE_FUNCTIONS -I/hook/src -I/hook/third_party/imgui -I/hook/third_party/imgui/backends"
 SRCS=(
+  /hook/src/cpu_profiler.cpp
   /hook/src/dllmain.cpp
   /hook/src/metrics.cpp
   /hook/src/overlay.cpp

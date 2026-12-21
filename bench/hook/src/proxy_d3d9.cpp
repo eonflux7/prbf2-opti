@@ -144,9 +144,12 @@ HRESULT ProxyDirect3DDevice9::runPresentHook(
         metrics_.onPrePresent(dev_, cachedBackBuf_);
         overlay_.render(dev_);
     }
+    const bool trackPresent = metrics_.config().cpuProfile;
+    if (trackPresent) CpuProfiler::enterDirect(kCpuPresent);
     HRESULT hr = realChain
         ? realChain->Present(src, dst, wnd, dirty, flags)
         : dev_->Present(src, dst, wnd, dirty);
+    if (trackPresent) CpuProfiler::exitDirect();
     if (hr == D3DERR_WASSTILLDRAWING) {
         presentBusy_ = true;
         return hr;

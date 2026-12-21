@@ -7,11 +7,14 @@
 #include <unordered_set>
 #include <vector>
 
+#include "cpu_profiler.h"
+
 namespace prbench {
 
 struct Config {
     bool overlayEnabled = true;
     bool autoRecord = true;
+    bool cpuProfile = false;   // Opt-in per-subsystem CPU hook profiler (PRBENCH_CPU_PROFILE=1)
     int warmupFrames = 30;
     int skipRenderFrames = 0;  // Fast-forward 3D frames (skipping GPU draws/Present) before warmup
     int maxFrames = 0;         // 0 = unlimited
@@ -191,6 +194,8 @@ public:
     void loadConfigFromEnv();
     const Config& config() const { return cfg_; }
     Config& configMut() { return cfg_; }
+    CpuProfiler& cpuProfiler() { return cpuProf_; }
+    const CpuProfiler& cpuProfiler() const { return cpuProf_; }
 
     void initQueries(IDirect3DDevice9* realDev);
     void releaseQueries();
@@ -328,6 +333,7 @@ private:
     int skipRenderRemaining_ = 0;
     int warmupRemaining_ = 0;
     std::vector<FrameRecord> recorded_;
+    CpuProfiler cpuProf_;
 };
 
 } // namespace prbench

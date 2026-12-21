@@ -481,6 +481,7 @@ def launch_prbf2(
         overlay_on = args.overlay
 
     env["PRBENCH_OVERLAY"] = "1" if overlay_on else "0"
+    env["PRBENCH_CPU_PROFILE"] = "1" if getattr(args, "cpu_profile", False) else "0"
     env["PRBENCH_AUTO_JOIN"] = "1" if getattr(args, "auto_join", False) else "0"
     env["PRBENCH_AUTO_RECORD"] = "0" if args.no_auto_record else "1"
     env["PRBENCH_WARMUP_FRAMES"] = str(args.warmup_frames)
@@ -581,6 +582,21 @@ def print_summary(s: dict[str, Any]) -> None:
     print(f"  Triangles / T/DC : {s.get('avg_triangles', 0)/1000.0:.1f}K  ({s.get('avg_tris_per_dc', 0):.1f} tris/DC)")
     print(f"  Unique Tex / Sh  : {s.get('avg_unique_textures', 0):.0f} tex  |  {s.get('avg_shader_switches', 0):.0f} shader switches")
     print(f"  Created VRAM     : Tex {s.get('created_tex_mb', 0):.1f} MB  |  Geom {s.get('created_geom_mb', 0):.1f} MB")
+    cpu_cats = s.get("cpu_categories")
+    if cpu_cats:
+        cat_str = " | ".join(f"{c['category']} {c['avg_ms']:.2f}ms ({c['frame_pct']:.1f}%)" for c in cpu_cats)
+        print(f"  CPU Categories   : {cat_str}")
+    cpu_subs = s.get("cpu_subsystems")
+    if cpu_subs:
+        print(f"  Top CPU Subsystems (hooks={s.get('cpu_hooks_installed', 0)}):")
+        for r in cpu_subs[:12]:
+            print(
+                f"    {r['name']:28s} [{r['category']:10s}] "
+                f"self={r['avg_self_ms']:6.3f}ms ({r['self_pct']:4.1f}%)  "
+                f"incl={r['avg_incl_ms']:6.3f}ms  "
+                f"max={r['max_frame_incl_ms']:6.2f}ms  "
+                f"calls/f={r['calls_per_frame']:.2f}"
+            )
 
 
 def cmd_build(args: argparse.Namespace) -> int:
@@ -869,6 +885,31 @@ def cmd_compare(args: argparse.Namespace) -> int:
               "-" if ((pct < -0.5 and higher_better) or (pct > 0.5 and not higher_better)) else " ")
         print(f"{name:22s} {fmt.format(b):>12s} {fmt.format(c):>12s} {delta:+12.2f} {pct:+8.1f}% {tag}")
     print("-" * 74)
+
+    b_subs = {r["name"]: r for r in base.get("cpu_subsystems", [])}
+    c_subs = {r["name"]: r for r in cand.get("cpu_subsystems", [])}
+    if b_subs and c_subs:
+        all_names = sorted(
+            set(b_subs.keys()) | set(c_subs.keys()),
+            key=lambda n: max(b_subs.get(n, {}).get("avg_self_ms", 0.0), c_subs.get(n, {}).get("avg_self_ms", 0.0)),
+            reverse=True,
+        )
+        print(f"\nCPU Subsystem Self-Time Comparison (ms/frame):")
+        print("-" * 78)
+        print(f"{'Subsystem':28s} {'Cat':10s} {'Base ms':>9s} {'Cand ms':>9s} {'Delta':>9s} {'%':>8s}")
+        print("-" * 78)
+        for name in all_names:
+            br = b_subs.get(name, {})
+            cr = c_subs.get(name, {})
+            bms = float(br.get("avg_self_ms", 0.0))
+            cms = float(cr.get("avg_self_ms", 0.0))
+            if max(bms, cms) < 0.02:
+                continue
+            cat = str(cr.get("category") or br.get("category") or "")
+            d = cms - bms
+            pct = ((cms - bms) / bms * 100.0) if bms > 1e-6 else 0.0
+            print(f"{name:28s} {cat:10s} {bms:9.3f} {cms:9.3f} {d:+9.3f} {pct:+7.1f}%")
+        print("-" * 78)
     return 0
 
 
@@ -1172,6 +1213,7 @@ def add_common_launch_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--no-hook", action="store_true", help="Run without d3d9.dll metrics hook")
     p.add_argument("--overlay", dest="overlay", action="store_true", default=None, help="Force ImGui overlay ON")
     p.add_argument("--no-overlay", dest="overlay", action="store_false", help="Force ImGui overlay OFF (zero overhead)")
+    p.add_argument("--cpu-profile", action="store_true", help="Enable per-subsystem CPU hook profiler (PRBF2.exe + RendDX9.dll)")
     p.add_argument("--no-auto-record", action="store_true", help="Wait for F9 to start recording")
     p.add_argument("--warmup-frames", type=int, default=30, help="3D frames skipped before recording")
     p.add_argument("--max-frames", type=int, default=0, help="Auto-exit after recording N 3D frames (0 = manual exit)")
