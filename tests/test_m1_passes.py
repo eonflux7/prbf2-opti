@@ -83,15 +83,48 @@ class TestMilestone1Passes(unittest.TestCase):
                 zf.writestr("realitygraphics.fxh", graphics_fxh)
                 zf.writestr("rashaderstm.fx", stm_fx)
 
-            cfg = RunConfig(pr_dir=pr_dir, out_dir=out_dir, dry_run=False)
-            report = shaders.run(cfg)
+            # Default mode: keep-depth (preserves retail PS log-depth to avoid prone near-plane clipping)
+            cfg_default = RunConfig(pr_dir=pr_dir, out_dir=out_dir, dry_run=False)
+            report_default = shaders.run(cfg_default)
+            self.assertEqual(report_default.status, "ok")
+            self.assertEqual(report_default.metrics["mode"], "keep-depth")
+            self.assertEqual(report_default.files_modified, 1)
+            self.assertEqual(report_default.metrics["vs_blocks_patched"], 0)
+            self.assertEqual(report_default.metrics["ps_blocks_patched"], 0)
+            self.assertTrue(report_default.metrics["parallax_and_tbn_guarded"])
+
+            with zipfile.ZipFile(out_dir / "content/shaders_client.zip", "r") as zf:
+                out_depth = zf.read("shared/realitydepth.fxh").decode("latin-1")
+                out_gfx = zf.read("realitygraphics.fxh").decode("latin-1")
+                out_stm = zf.read("rashaderstm.fx").decode("latin-1")
+                self.assertNotIn("RDepth_ApplyVSLogDepth", out_depth)
+                self.assertNotIn("PR_USE_PS_LOG_DEPTH", out_gfx)
+                self.assertIn("float Depth : DEPTH;", out_gfx)
+                self.assertIn("#if _PARALLAXDETAIL_", out_stm)
+                self.assertIn("#if defined(_PERPIXEL_) || _PARALLAXDETAIL_", out_stm)
+
+            vrep_default = verify_staging(cfg_default)
+            self.assertEqual(vrep_default.status, "ok")
+            self.assertEqual(vrep_default.metrics["shader_checks"]["depth_mode"], "keep-depth")
+            self.assertFalse(vrep_default.metrics["shader_checks"]["vs_log_depth_helper"])
+
+            # Explicit opt-in mode: vs-log-depth
+            out_dir_vs = root / "staging_vs"
+            cfg_vs = RunConfig(
+                pr_dir=pr_dir,
+                out_dir=out_dir_vs,
+                dry_run=False,
+                extra={"mode": "vs-log-depth"},
+            )
+            report = shaders.run(cfg_vs)
             self.assertEqual(report.status, "ok")
+            self.assertEqual(report.metrics["mode"], "vs-log-depth")
             self.assertEqual(report.files_modified, 3)
             self.assertEqual(report.metrics["vs_blocks_patched"], 1)
             self.assertEqual(report.metrics["ps_blocks_patched"], 1)
             self.assertTrue(report.metrics["parallax_and_tbn_guarded"])
 
-            with zipfile.ZipFile(out_dir / "content/shaders_client.zip", "r") as zf:
+            with zipfile.ZipFile(out_dir_vs / "content/shaders_client.zip", "r") as zf:
                 out_depth = zf.read("shared/realitydepth.fxh").decode("latin-1")
                 out_gfx = zf.read("realitygraphics.fxh").decode("latin-1")
                 out_stm = zf.read("rashaderstm.fx").decode("latin-1")
@@ -101,8 +134,9 @@ class TestMilestone1Passes(unittest.TestCase):
                 self.assertIn("#if _PARALLAXDETAIL_", out_stm)
                 self.assertIn("#if defined(_PERPIXEL_) || _PARALLAXDETAIL_", out_stm)
 
-            vrep = verify_staging(cfg)
+            vrep = verify_staging(cfg_vs)
             self.assertEqual(vrep.status, "ok")
+            self.assertEqual(vrep.metrics["shader_checks"]["depth_mode"], "vs-log-depth")
             self.assertTrue(vrep.metrics["shader_checks"]["vs_log_depth_helper"])
 
     def test_config_sweep_and_bloat_clean_and_verify(self) -> None:

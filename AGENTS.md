@@ -29,7 +29,7 @@ python3 bench/prbench.py compare bench/results/base/prbench_summary.json bench/r
 ```
 
 ## Non-Negotiable Safety Invariants
-1. **No Z-fighting regression:** Never blindly disable log-depth. Use VS-only log-depth (removing pixel-shader `DEPTH` output to restore Early-Z) and verify on `the_falklands`, `burning_sands`, and `fallujah_west`.
+1. **No Z-fighting or prone near-clip regression:** Never disable log-depth, and preserve retail PS log-depth (`shaders --mode keep-depth`, default). VS-only log-depth breaks DX9 clip-space near-plane clipping and screen-space depth interpolation on flat/low-tessellated planes intersecting the camera (verified in retail `PRBF2.exe`: clips foreground terrain into the skybox when prone at `+25cm` on `fallujah_west`, with zero GPU speedup).
 2. **Cover & sightlines:** Never shrink `cullRadiusScale` on cover objects (walls, fences, trenches, sandbags, crates, rocks, vehicles/wrecks, buildings). Lock open boundary edges (windows/doorways/parapets) during QEM LOD simplification.
 3. **Crop field concealment:** Never convert `fields.con` to `Undergrowth` or thin distant LODs into transparent gaps. Slice giant fields to `32–48m` tiles with height-matched canopy LODs.
 4. **Gameplay & physics fidelity (matched server+client builds):** Both `server.zip` and `client.zip` (and shared server/client content zips) are shipped together, so server-side optimizations (merged `.collisionmesh` chunks, `staticobjects.con` rewrites, converting decorative destructibles) are allowed. Keep client/server archives in sync and preserve effective collision shapes, material IDs (penetration/damage), navmeshes (`.qtr`), capture zones, spawners, and gameplay-referenced objects.

@@ -1,4 +1,4 @@
-"""Milestone 1: VS-LogDepth Early-Z restoration, dead parallax & redundant normalize cleanup."""
+"""Milestone 1: Safe shader optimizations (dead parallax/TBN guard, crack dedup, gated mountain fetches) + optional depth modes."""
 
 from __future__ import annotations
 
@@ -263,9 +263,12 @@ def patch_terrain_hi_mountain_fetches(text: str) -> tuple[str, bool]:
 def add_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--mode",
-        choices=("vs-log-depth", "ps-log-depth-terrain-only", "keep-depth"),
-        default="vs-log-depth",
-        help="Depth precision strategy for shaders_client.zip.",
+        choices=("keep-depth", "vs-log-depth", "ps-log-depth-terrain-only"),
+        default="keep-depth",
+        help=(
+            "Depth precision strategy for shaders_client.zip (default: keep-depth, "
+            "preserving retail PS log-depth to avoid prone near-plane terrain/floor clipping)."
+        ),
     )
     parser.add_argument(
         "--no-strip-dead-parallax",
@@ -277,7 +280,7 @@ def add_args(parser: argparse.ArgumentParser) -> None:
 
 
 def run(cfg: RunConfig) -> PassReport:
-    mode = str(cfg.extra.get("mode", "vs-log-depth"))
+    mode = str(cfg.extra.get("mode", "keep-depth"))
     strip_parallax = bool(cfg.extra.get("strip_dead_parallax", True))
 
     stager = ArchiveStager(cfg.pr_dir, cfg.out_dir, dry_run=cfg.dry_run)
@@ -369,7 +372,7 @@ def run(cfg: RunConfig) -> PassReport:
 SPEC = PassSpec(
     name="shaders",
     milestone="M1",
-    summary="Patch shaders_client.zip (VS-LogDepth Early-Z, dead parallax, tangent norm)",
+    summary="Patch shaders_client.zip (dead parallax/TBN guard, crack dedup, gated mountain fetches)",
     run=run,
     add_args=add_args,
 )

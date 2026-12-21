@@ -42,7 +42,12 @@ def verify_staging(cfg: RunConfig) -> PassReport:
     warnings: list[str] = []
     files_inspected = 0
     zips_checked = 0
-    shader_checks = {"checked": False, "vs_log_depth_helper": False, "unguarded_ps_depth": 0}
+    shader_checks = {
+        "checked": False,
+        "depth_mode": "keep-depth",
+        "vs_log_depth_helper": False,
+        "unguarded_ps_depth": 0,
+    }
     map_checks = {"maps_checked": 0, "quality_lod_present": 0, "backup_files_remaining": 0}
     binary_checks = {
         "staticmeshes_checked": 0,
@@ -66,6 +71,7 @@ def verify_staging(cfg: RunConfig) -> PassReport:
 
                 if rel == "content/shaders_client.zip":
                     shader_checks["checked"] = True
+                    gfx_txt: str | None = None
                     for info in zf.infolist():
                         norm = normalize_vfs_path(info.filename)
                         if not (norm.endswith(".fx") or norm.endswith(".fxh")):
@@ -74,10 +80,17 @@ def verify_staging(cfg: RunConfig) -> PassReport:
                         txt = zf.read(info.filename).decode("latin-1", errors="ignore")
                         if norm == "shared/realitydepth.fxh" and "RDepth_ApplyVSLogDepth" in txt:
                             shader_checks["vs_log_depth_helper"] = True
-                        if norm == "realitygraphics.fxh" and _RE_STRUCT_DEPTH.search(txt):
-                            if "PR_USE_PS_LOG_DEPTH" not in txt:
-                                errors.append("realitygraphics.fxh still has unguarded DEPTH output")
-                                shader_checks["unguarded_ps_depth"] += 1
+                            shader_checks["depth_mode"] = "vs-log-depth"
+                        elif norm == "realitygraphics.fxh":
+                            gfx_txt = txt
+                    if (
+                        shader_checks["vs_log_depth_helper"]
+                        and gfx_txt is not None
+                        and _RE_STRUCT_DEPTH.search(gfx_txt)
+                        and "PR_USE_PS_LOG_DEPTH" not in gfx_txt
+                    ):
+                        errors.append("realitygraphics.fxh still has unguarded DEPTH output")
+                        shader_checks["unguarded_ps_depth"] += 1
                 elif rel.startswith("levels/") and rel.endswith("/server.zip"):
                     map_checks["maps_checked"] += 1
                     for info in zf.infolist():
