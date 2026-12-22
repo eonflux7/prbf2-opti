@@ -15,6 +15,12 @@ namespace proffsets {
 // ---------------------------------------------------------------------------
 namespace exe {
 
+constexpr uintptr_t kCallSite_DemoUpdateTicks   = 0x00CCF0;
+constexpr uintptr_t kFn_DemoUpdateTicks         = 0x044D40;
+
+constexpr uintptr_t kCallSite_UpdateInput       = 0x00CD1C;
+constexpr uintptr_t kFn_UpdateInput             = 0x003190;
+
 constexpr uintptr_t kCallSite_FrameInterpUpdate = 0x00D139;
 constexpr uintptr_t kFn_FrameInterpUpdate       = 0x05BBB0;
 
@@ -32,6 +38,12 @@ constexpr uintptr_t kFn_DemoVisualUpdate        = 0x044CD0;
 
 constexpr uintptr_t kCallSite_FrameInterpPost   = 0x00D3E6;
 constexpr uintptr_t kFn_FrameInterpPost         = 0x05C4B0;
+
+constexpr uintptr_t kCallSite_BF2ConsoleUpdate  = 0x00D419;
+constexpr uintptr_t kFn_BF2ConsoleUpdate        = 0x046B20;
+
+constexpr uintptr_t kCallSite_DemoEndMainLoop   = 0x00D591;
+constexpr uintptr_t kFn_DemoEndMainLoop         = 0x0455A0;
 
 constexpr uintptr_t kCallSite_GameReceive       = 0x0D5918;
 constexpr uintptr_t kFn_GameReceive             = 0x0D4EA0;
@@ -60,6 +72,7 @@ constexpr uintptr_t kFn_StepLocalPred           = 0x1C01A0;
 constexpr uintptr_t kFn_GameClientUpdate        = 0x0D5740;
 
 // Global singleton pointer RVAs
+constexpr uintptr_t kGlobal_HudInfoLayer        = 0x58734C; // 0x0098734C (HudInformationLayer*)
 constexpr uintptr_t kGlobal_GameClient          = 0x59E348; // 0x0099E348
 constexpr uintptr_t kGlobal_GameLogic           = 0x59EF80; // 0x0099EF80
 constexpr uintptr_t kGlobal_EventManager        = 0x5FF964; // 0x009FF964
@@ -67,19 +80,31 @@ constexpr uintptr_t kGlobal_FrameEventManager   = 0x5FF968; // 0x009FF968
 constexpr uintptr_t kGlobal_PhysicsNodeManager  = 0x605F94; // 0x00A05F94
 constexpr uintptr_t kGlobal_ObjectManager       = 0x608F58; // 0x00A08F58
 constexpr uintptr_t kGlobal_WindManager         = 0x608F60; // 0x00A08F60
+constexpr uintptr_t kGlobal_PlayerManager       = 0x608F64; // 0x00A08F64
 constexpr uintptr_t kGlobal_BF2Sound            = 0x623DC0; // 0x00A23DC0
 constexpr uintptr_t kGlobal_HudManager          = 0x610890; // 0x00A10890 (BF2HudManager*)
 constexpr uintptr_t kVtable_BF2HudManager       = 0x526130; // 0x00926130
 constexpr uintptr_t kFn_HudMgr_EnablePointer    = 0x3510C0; // 0x007510C0 (slot +0x16C)
 constexpr uintptr_t kFn_HudMgr_DisablePointer   = 0x351300; // 0x00751300 (slot +0x170)
+constexpr int       kSlot_HudMgr_Paint          = 0x1C / 4;
 constexpr int       kSlot_HudMgr_EnablePointer  = 0x16C / 4;
 constexpr int       kSlot_HudMgr_DisablePointer = 0x170 / 4;
+constexpr int       kSlot_HudMgr_ExecCommands   = 0x360 / 4;
+constexpr int       kSlot_HudInfoLayer_Update   = 0x54 / 4;
+constexpr int       kSlot_Player_FrameUpdate    = 0x30 / 4;
 constexpr uintptr_t kHudMgr_PointerEnabledOff   = 0x15C;    // bool m_field15c
 
 // BfSound, Soldier & ObjectManager vtables / helpers (verified in retail PRBF2.exe)
 constexpr uintptr_t kVtable_BF2Sound            = 0x53C028; // 0x0093C028
 constexpr uintptr_t kVtable_Soldier             = 0x4E80F8; // 0x008E80F8
 constexpr uintptr_t kVtable_ObjectManager       = 0x5202E0; // 0x009202E0
+constexpr uintptr_t kVtable_BinTreeCuller       = 0x520578; // 0x00920578
+constexpr uintptr_t kGlobal_CID_PcoTemplate     = 0x51C404; // 0x0091C404
+constexpr uintptr_t kGlobal_CID_SoldierTemplate = 0x51C240; // 0x0091C240
+constexpr uintptr_t kCallSite_PlayerGasClouds   = 0x102810; // 0x00502810 inside Player::handleFrameUpdate
+constexpr uintptr_t kFn_Player_HandleGasClouds  = 0x101DA0; // 0x00501DA0
+constexpr uintptr_t kFn_Player_HandleBlurryVis  = 0x0FC920; // 0x004FC920
+constexpr uintptr_t kFn_Player_HasGasImmunity   = 0x0FEF90; // 0x004FEF90
 constexpr uintptr_t kFn_BF2Sound_UpdateDemo     = 0x3DEAE0; // 0x007DEAE0 (slot 5, +0x14, 4-arg)
 constexpr uintptr_t kFn_BF2Sound_UpdateLive     = 0x3DE9A0; // 0x007DE9A0 (slot 6, +0x18, 1-arg)
 constexpr uintptr_t kFn_ObjMgr_GetFromGrid      = 0x3267E0; // 0x007267E0 (slot 16, +0x40)
@@ -160,6 +185,19 @@ namespace renddx9 {
 constexpr uintptr_t kCallSite_HudFramePrep      = 0x030716;
 constexpr uintptr_t kFn_HudFramePrep            = 0x029410;
 
+constexpr uintptr_t kCallSite_EnvMapUpdate      = 0x030726;
+constexpr uintptr_t kFn_EnvMapUpdate            = 0x1C0C60;
+
+constexpr uintptr_t kCallSite_LightPrepareFrame = 0x03077D;
+constexpr uintptr_t kFn_LightPrepareFrame       = 0x0F03E0;
+
+constexpr uintptr_t kCallSite_ClearMainRT       = 0x0307B0;
+constexpr uintptr_t kCallSite_Clear1PZ          = 0x030F51;
+constexpr uintptr_t kFn_RendererClearRT         = 0x005750;
+
+constexpr uintptr_t kCallSite_PsmBeginFrame     = 0x0307C4;
+constexpr uintptr_t kFn_PsmBeginFrame           = 0x0D3400;
+
 constexpr uintptr_t kCallSite_WorldPassFlush    = 0x030C36;
 constexpr uintptr_t kFn_WorldPassFlush          = 0x03BAD0;
 
@@ -174,6 +212,18 @@ constexpr uintptr_t kFn_PostProdFinish          = 0x051AB0;
 
 constexpr uintptr_t kCallSite_HudRender         = 0x031170;
 constexpr uintptr_t kFn_HudRender               = 0x029500;
+
+constexpr uintptr_t kCallSite_PsmEndFrame       = 0x03146C;
+constexpr uintptr_t kFn_PsmEndFrame             = 0x0D3420;
+
+constexpr uintptr_t kCallSite_QueryIssueEnd     = 0x031504;
+constexpr uintptr_t kFn_QueryIssueEnd           = 0x004000;
+
+constexpr uintptr_t kCallSite_QueryWaitDone     = 0x031529;
+constexpr uintptr_t kFn_QueryWaitDone           = 0x0040C0;
+
+constexpr uintptr_t kCallSite_GeomStreamTick    = 0x031530;
+constexpr uintptr_t kFn_GeomStreamTick          = 0x02E6D0;
 
 // L7 TextureManager::sweep(postLoad) RVAs (RendDX9.dll)
 constexpr uintptr_t kCallSite_TexSweepPostLoad  = 0x00DAEF; // inside ResourceManager::postLoadLevel
@@ -196,9 +246,17 @@ constexpr uintptr_t kGlobal_StaticMeshRenderer  = 0x24B8F8;
 constexpr uintptr_t kGlobal_SkinnedMeshRenderer = 0x24B8FC;
 constexpr uintptr_t kGlobal_ParticleManager     = 0x24B900;
 constexpr uintptr_t kGlobal_DecalManager        = 0x24B908;
+constexpr uintptr_t kGlobal_RoadCompiled        = 0x24B90C;
 constexpr uintptr_t kGlobal_LightManager        = 0x24B914;
+constexpr uintptr_t kGlobal_SkyDome             = 0x24B918;
 constexpr uintptr_t kGlobal_Terrain             = 0x24B930;
 constexpr uintptr_t kGlobal_OverGrowth          = 0x258F38;
+constexpr int       kSlot_Renderer_RenderFrame  = 0x28 / 4; // relative to primary vtable 0x1E0468
+constexpr int       kSlot_RenderQueue_Flush     = 0x0C / 4;
+constexpr uintptr_t kFn_RenderQueue_Flush       = 0x03BA40;
+constexpr int       kSlot_SkyDome_Update        = 0x10 / 4;
+constexpr int       kSlot_SkyDome_Pass          = 0xA8 / 4;
+constexpr int       kSlot_RenderPath_Notify     = 0x0C / 4;
 
 // Phase 2B mesh & render-queue RVAs (verified in retail RendDX9.dll)
 constexpr uintptr_t kVtable_RenderQueue         = 0x1E1848;
@@ -249,6 +307,7 @@ constexpr int kSlot_PSM_ClearMeshList               = 0x40 / 4;
 
 // ObjectDrawer vtable, globals & internal cullPrep call sites (verified in retail RendDX9.dll)
 constexpr uintptr_t kVtable_ObjectDrawer            = 0x21AFF0;
+constexpr uintptr_t kVtable_FlagPredicator          = 0x222BD8;
 constexpr uintptr_t kGlobal_ObjectDrawerVisualTick  = 0x239638;
 constexpr uintptr_t kFn_MeshBoundsFinalize          = 0x1C6570;
 

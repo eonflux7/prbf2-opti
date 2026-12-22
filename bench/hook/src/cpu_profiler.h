@@ -24,26 +24,39 @@ enum CpuScopeId : int {
     kCpuGameTransmit,
 
     // Per-Frame World / Script (BF2Engine::mainLoop)
+    kCpuDemoUpdateTicks,
+    kCpuUpdateInput,
+    kCpuHudInfoUpdate,
     kCpuFrameInterpUpdate,
     kCpuPythonUpdate,
     kCpuFrameEventMgr,
     kCpuObjectGrid,
     kCpuRagDoll,
     kCpuObjectFrameUpdate,
+    kCpuPlayersFrameUpdate,
     kCpuFrameInterpApply,
     kCpuDemoVisualUpdate,
     kCpuFrameInterpPost,
+    kCpuBF2ConsoleUpdate,
+    kCpuHudExecCommands,
+    kCpuDemoEndMainLoop,
 
-    // Render Prep (RendDX9.dll, before BeginScene)
+    // Render Container & Prep (RendDX9.dll, before BeginScene)
+    kCpuRendererRenderFrame,
     kCpuObjDrawerCull,
+    kCpuSkyDomeUpdate,
     kCpuUndergrowthUpdate,
     kCpuLightMgrUpdate,
     kCpuParticleUpdate,
     kCpuDecalUpdate,
     kCpuHudFramePrep,
+    kCpuEnvMapUpdate,
 
     // Render Draw Submission (RendDX9.dll, inside BeginScene..EndScene)
+    kCpuLightPrepareFrame,
     kCpuShadowMaps,
+    kCpuClearRT,
+    kCpuPsmBracket,
     kCpuObjDrawerEnqueue,
     kCpuTerrainBegin,
     kCpuOverGrowthRender,
@@ -51,12 +64,20 @@ enum CpuScopeId : int {
     kCpuUndergrowthRender,
     kCpuTerrainEnd,
     kCpuRoadPass,
+    kCpuRoadListener,
+    kCpuSkyDomeRender,
+    kCpuDecalRender,
+    kCpuTranspPassFlush,
     kCpuParticleDraw,
     kCpuPostProd,
     kCpuHudRender,
+    kCpuEndScene,
 
-    // Presentation / DXVK sync
+    // Presentation / Post-Present / DXVK sync
+    kCpuBenchPrePresent,
     kCpuPresent,
+    kCpuGpuFenceWait,
+    kCpuGeomStreamTick,
 
     kCpuScopeCount
 };
@@ -124,7 +145,7 @@ private:
     size_t stubUsed_ = 0;
     std::vector<CodePatch> codePatches_;
     std::vector<VtablePatch> vtablePatches_;
-    bool hookDone_[64] = {};
+    bool hookDone_[96] = {};
 };
 
 } // namespace prbench

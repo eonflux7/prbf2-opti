@@ -142,16 +142,18 @@ HRESULT ProxyDirect3DDevice9::runPresentHook(
         metrics_.onPostPresent(dev_);
         return SUCCEEDED(hr) ? D3D_OK : hr;
     }
+    const bool trackCpu = metrics_.config().cpuProfile;
     if (!presentBusy_) {
+        if (trackCpu) CpuProfiler::enterDirect(kCpuBenchPrePresent);
         metrics_.onPrePresent(dev_, cachedBackBuf_);
         overlay_.render(dev_);
+        if (trackCpu) CpuProfiler::exitDirect();
     }
-    const bool trackPresent = metrics_.config().cpuProfile;
-    if (trackPresent) CpuProfiler::enterDirect(kCpuPresent);
+    if (trackCpu) CpuProfiler::enterDirect(kCpuPresent);
     HRESULT hr = realChain
         ? realChain->Present(src, dst, wnd, dirty, flags)
         : dev_->Present(src, dst, wnd, dirty);
-    if (trackPresent) CpuProfiler::exitDirect();
+    if (trackCpu) CpuProfiler::exitDirect();
     if (hr == D3DERR_WASSTILLDRAWING) {
         presentBusy_ = true;
         return hr;
@@ -213,7 +215,11 @@ HRESULT STDMETHODCALLTYPE ProxyDirect3DDevice9::BeginScene() {
 
 HRESULT STDMETHODCALLTYPE ProxyDirect3DDevice9::EndScene() {
     metrics_.onEndScene();
-    return dev_->EndScene();
+    const bool trackCpu = metrics_.config().cpuProfile;
+    if (trackCpu) CpuProfiler::enterDirect(kCpuEndScene);
+    HRESULT hr = dev_->EndScene();
+    if (trackCpu) CpuProfiler::exitDirect();
+    return hr;
 }
 
 HRESULT STDMETHODCALLTYPE ProxyDirect3DDevice9::SetRenderTarget(DWORD idx, IDirect3DSurface9* rt) {

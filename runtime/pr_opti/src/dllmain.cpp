@@ -10,6 +10,7 @@
 #include "enqueue_opt.h"
 #include "file_index_opt.h"
 #include "frame_arena.h"
+#include "frame_opt.h"
 #include "hud_opt.h"
 #include "light_mgr_opt.h"
 #include "load_opt.h"
@@ -119,6 +120,7 @@ void initOnce() {
     if (rendMod) {
         if (g_cfg.optCullPrep) {
             propti::installObjectDrawerHooks(exeMod, rendMod, g_cfg, &g_pool, &logLine);
+            propti::installFrameOptHooks(exeMod, rendMod, g_cfg, &logLine);
         }
         if (g_cfg.optLightFast) {
             propti::initLightManagerOpt(rendMod, g_cfg, &logLine);
@@ -154,6 +156,7 @@ __declspec(dllexport) void WINAPI PrOpti_Shutdown() {
     propti::logHudOptStats(&logLine);
     propti::logTexPrefetchStats(&logLine);
     propti::logObjectDrawerStats(&logLine);
+    propti::logFrameOptStats(&logLine);
     propti::logEnqueueStats(&logLine);
     propti::logOverGrowthStats(&logLine);
     propti::logOverlapStats(&logLine);
@@ -180,6 +183,7 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
         propti::logHudOptStats(&logLine);
         propti::logTexPrefetchStats(&logLine);
         propti::logObjectDrawerStats(&logLine);
+    propti::logFrameOptStats(&logLine);
         propti::logEnqueueStats(&logLine);
         propti::logOverGrowthStats(&logLine);
         propti::logOverlapStats(&logLine);

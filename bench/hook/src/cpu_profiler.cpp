@@ -34,26 +34,39 @@ static const ScopeMeta kScopeMeta[kCpuScopeCount] = {
     {"GameClient::transmit",       "Sim"},
 
     // Per-Frame World / Script
+    {"Demo::updateTicks",          "World"},
+    {"BF2Engine::updateInput",     "World"},
+    {"HudInfoLayer::update",       "World"},
     {"FrameInterp::update",        "World"},
     {"PythonHost::update",         "Script"},
     {"FrameEventMgr::process",     "World"},
     {"ObjectMgr::updateGrid",      "World"},
     {"RagDoll::update",            "World"},
     {"ObjectMgr::frameUpdates",    "World"},
+    {"Players::frameUpdate",       "World"},
     {"FrameInterp::interpolate",   "World"},
     {"Demo::visualUpdate",         "World"},
     {"FrameInterp::postRender",    "World"},
+    {"BF2Console::update",         "World"},
+    {"HudMgr::execCommands",       "World"},
+    {"Demo::endMainLoop",          "World"},
 
-    // Render Prep (before BeginScene)
+    // Render Container & Prep (before BeginScene)
+    {"Renderer::renderFrame",      "RenderOther"},
     {"ObjectDrawer::cullPrep",     "RenderPrep"},
+    {"SkyDome::update",            "RenderPrep"},
     {"Undergrowth::update",        "RenderPrep"},
     {"LightMgr::update",           "RenderPrep"},
     {"ParticleMgr::update",        "RenderPrep"},
     {"DecalMgr::update",           "RenderPrep"},
     {"HudMgr::framePrep",          "RenderPrep"},
+    {"EnvMapMgr::update",          "RenderPrep"},
 
     // Render Draw (inside BeginScene)
+    {"LightMgr::prepareFrame",     "RenderDraw"},
     {"LightMgr::shadowMaps",       "RenderDraw"},
+    {"Renderer::clearRT",          "RenderDraw"},
+    {"ParticleMgr::bracket",       "RenderDraw"},
     {"ObjectDrawer::enqueue",      "RenderDraw"},
     {"Terrain::worldBegin",        "RenderDraw"},
     {"OverGrowth::render",         "RenderDraw"},
@@ -61,12 +74,20 @@ static const ScopeMeta kScopeMeta[kCpuScopeCount] = {
     {"Undergrowth::render",        "RenderDraw"},
     {"Terrain::worldEnd",          "RenderDraw"},
     {"Road::queuePass",            "RenderDraw"},
+    {"Road::renderListener",       "RenderDraw"},
+    {"SkyDome::render",            "RenderDraw"},
+    {"DecalMgr::render",           "RenderDraw"},
+    {"RenderQueues::flushTransp",  "RenderDraw"},
     {"ParticleMgr::draw",          "RenderDraw"},
     {"PostProd::pass",             "RenderDraw"},
     {"HudMgr::render",             "RenderDraw"},
+    {"D3D9::EndScene",             "RenderDraw"},
 
-    // Present
+    // Present / Post-Present
+    {"prbench::prePresent",        "Bench"},
     {"D3D9::Present",              "Present"},
+    {"Renderer::gpuFenceWait",     "Present"},
+    {"Renderer::geomStreamTick",   "RenderPost"},
 };
 
 struct StackEntry {
@@ -415,12 +436,16 @@ void CpuProfiler::ensureHooksInstalled() {
         auto exeCall = [&](uintptr_t siteRva, uintptr_t targetRva, int scope, const char* name) {
             patchDirectCall(exeBase + siteRva, exeBase + targetRva, scope, name);
         };
+        exeCall(E::kCallSite_DemoUpdateTicks,   E::kFn_DemoUpdateTicks,   kCpuDemoUpdateTicks,   "Demo::updateTicks");
+        exeCall(E::kCallSite_UpdateInput,       E::kFn_UpdateInput,       kCpuUpdateInput,       "BF2Engine::updateInput");
         exeCall(E::kCallSite_FrameInterpUpdate, E::kFn_FrameInterpUpdate, kCpuFrameInterpUpdate, "FrameInterp::update");
         exeCall(E::kCallSite_PythonUpdate,      E::kFn_PythonUpdate,      kCpuPythonUpdate,      "PythonHost::update");
         exeCall(E::kCallSite_RagDollUpdate,     E::kFn_RagDollUpdate,     kCpuRagDoll,           "RagDoll::update");
         exeCall(E::kCallSite_FrameInterpApply,  E::kFn_FrameInterpApply,  kCpuFrameInterpApply,  "FrameInterp::interpolate");
         exeCall(E::kCallSite_DemoVisualUpdate,  E::kFn_DemoVisualUpdate,  kCpuDemoVisualUpdate,  "Demo::visualUpdate");
         exeCall(E::kCallSite_FrameInterpPost,   E::kFn_FrameInterpPost,   kCpuFrameInterpPost,   "FrameInterp::postRender");
+        exeCall(E::kCallSite_BF2ConsoleUpdate,  E::kFn_BF2ConsoleUpdate,  kCpuBF2ConsoleUpdate,  "BF2Console::update");
+        exeCall(E::kCallSite_DemoEndMainLoop,   E::kFn_DemoEndMainLoop,   kCpuDemoEndMainLoop,   "Demo::endMainLoop");
         exeCall(E::kCallSite_GameReceive,       E::kFn_GameReceive,       kCpuGameReceive,       "GameClient::receive");
         exeCall(E::kCallSite_GameStepWorld,     E::kFn_GameStepWorld,     kCpuGameStepWorld,     "GameClient::stepWorld");
         exeCall(E::kCallSite_GameTransmit,      E::kFn_GameTransmit,      kCpuGameTransmit,      "GameClient::transmit");
@@ -434,12 +459,21 @@ void CpuProfiler::ensureHooksInstalled() {
             auto rendCall = [&](uintptr_t siteRva, uintptr_t targetRva, int scope, const char* name) {
                 patchDirectCall(rendBase + siteRva, rendBase + targetRva, scope, name);
             };
-            rendCall(R::kCallSite_HudFramePrep,   R::kFn_HudFramePrep,   kCpuHudFramePrep,   "HudMgr::framePrep");
-            rendCall(R::kCallSite_WorldPassFlush, R::kFn_WorldPassFlush, kCpuWorldPassFlush, "RenderQueues::flushWorld");
-            rendCall(R::kCallSite_RoadQueuePass,  R::kFn_RoadQueuePass,  kCpuRoadPass,       "Road::queuePass");
-            rendCall(R::kCallSite_PostProdPass,   R::kFn_PostProdPass,   kCpuPostProd,       "PostProd::pass");
-            rendCall(R::kCallSite_PostProdFinish, R::kFn_PostProdFinish, kCpuPostProd,       "PostProd::finish");
-            rendCall(R::kCallSite_HudRender,      R::kFn_HudRender,      kCpuHudRender,      "HudMgr::render");
+            rendCall(R::kCallSite_HudFramePrep,      R::kFn_HudFramePrep,      kCpuHudFramePrep,      "HudMgr::framePrep");
+            rendCall(R::kCallSite_EnvMapUpdate,      R::kFn_EnvMapUpdate,      kCpuEnvMapUpdate,      "EnvMapMgr::update");
+            rendCall(R::kCallSite_LightPrepareFrame, R::kFn_LightPrepareFrame, kCpuLightPrepareFrame, "LightMgr::prepareFrame");
+            rendCall(R::kCallSite_ClearMainRT,       R::kFn_RendererClearRT,   kCpuClearRT,           "Renderer::clearRT(main)");
+            rendCall(R::kCallSite_Clear1PZ,          R::kFn_RendererClearRT,   kCpuClearRT,           "Renderer::clearRT(1p)");
+            rendCall(R::kCallSite_PsmBeginFrame,     R::kFn_PsmBeginFrame,     kCpuPsmBracket,        "ParticleMgr::beginFrame");
+            rendCall(R::kCallSite_WorldPassFlush,    R::kFn_WorldPassFlush,    kCpuWorldPassFlush,    "RenderQueues::flushWorld");
+            rendCall(R::kCallSite_RoadQueuePass,     R::kFn_RoadQueuePass,     kCpuRoadPass,          "Road::queuePass");
+            rendCall(R::kCallSite_PostProdPass,      R::kFn_PostProdPass,      kCpuPostProd,          "PostProd::pass");
+            rendCall(R::kCallSite_PostProdFinish,    R::kFn_PostProdFinish,    kCpuPostProd,          "PostProd::finish");
+            rendCall(R::kCallSite_HudRender,         R::kFn_HudRender,         kCpuHudRender,         "HudMgr::overlayTex");
+            rendCall(R::kCallSite_PsmEndFrame,       R::kFn_PsmEndFrame,       kCpuPsmBracket,        "ParticleMgr::endFrame");
+            rendCall(R::kCallSite_QueryIssueEnd,     R::kFn_QueryIssueEnd,     kCpuGpuFenceWait,      "Renderer::gpuFenceIssue");
+            rendCall(R::kCallSite_QueryWaitDone,     R::kFn_QueryWaitDone,     kCpuGpuFenceWait,      "Renderer::gpuFenceWait");
+            rendCall(R::kCallSite_GeomStreamTick,    R::kFn_GeomStreamTick,    kCpuGeomStreamTick,    "Renderer::geomStreamTick");
         }
         logLine("core direct hooks installed: %d", installedHooks_);
     }
@@ -486,14 +520,51 @@ void CpuProfiler::ensureHooksInstalled() {
     tryVhook(8, bfSound, E::kSlot_BF2Sound_UpdateDemo, nullptr, kCpuSoundUpdate, "BF2Sound::update(demo)");
     tryVhook(9, bfSound, E::kSlot_BF2Sound_UpdateLive, nullptr, kCpuSoundUpdate, "BF2Sound::update(live)");
 
+    void* hudInfo = readPtr(exeBase, E::kGlobal_HudInfoLayer);
+    tryVhook(23, hudInfo, E::kSlot_HudInfoLayer_Update, nullptr, kCpuHudInfoUpdate, "HudInfoLayer::update");
+
+    void* hudMgr = readPtr(exeBase, E::kGlobal_HudManager);
+    tryVhook(24, hudMgr, E::kSlot_HudMgr_Paint,        nullptr, kCpuHudRender,       "HudMgr::paint");
+    tryVhook(25, hudMgr, E::kSlot_HudMgr_ExecCommands, nullptr, kCpuHudExecCommands, "HudMgr::execCommands");
+
+    // Hook Player::handleFrameUpdate via first player in PlayerManager::getPlayers()
+    if (!hookDone_[26]) {
+        void* pm = readPtr(exeBase, E::kGlobal_PlayerManager);
+        if (pm && isReadableRange(pm, sizeof(void*))) {
+            using FnGetPlayers = void* (__attribute__((thiscall)) *)(void*);
+            void** pmVt = *reinterpret_cast<void***>(pm);
+            if (pmVt && isReadableRange(pmVt + 0x40 / 4, sizeof(void*))) {
+                void* listPtr = reinterpret_cast<FnGetPlayers>(pmVt[0x40 / 4])(pm);
+                // VC7.1 std::list: +0x04 = _Myhead sentinel; sentinel->next = [head+0x00]; node->val = [node+0x08]
+                if (listPtr && isReadableRange(listPtr, 8)) {
+                    void* head = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(listPtr) + 4);
+                    if (head && isReadableRange(head, 12)) {
+                        void* firstNode = *reinterpret_cast<void**>(head);
+                        if (firstNode && firstNode != head && isReadableRange(firstNode, 12)) {
+                            void* firstPlayer = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(firstNode) + 8);
+                            tryVhook(26, firstPlayer, E::kSlot_Player_FrameUpdate, nullptr, kCpuPlayersFrameUpdate, "Players::frameUpdate");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // RendDX9.dll singletons
     if (rendBase) {
         void* renderer = readPtr(rendBase, R::kGlobal_Renderer);
+        tryVhook(27, renderer, R::kSlot_Renderer_RenderFrame, rendBase + R::kFn_Renderer_Render, kCpuRendererRenderFrame, "Renderer::renderFrame");
         if (renderer && isReadableRange(reinterpret_cast<uint8_t*>(renderer) + R::kRenderer_ObjectDrawerOff, sizeof(void*))) {
             void* objDrawer = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(renderer) + R::kRenderer_ObjectDrawerOff);
             tryVhook(10, objDrawer, R::kSlot_ObjectDrawer_Draw,          nullptr, kCpuObjDrawerCull,    "ObjectDrawer::cullPrep(4)");
             tryVhook(11, objDrawer, R::kSlot_ObjectDrawer_UpdateVisible, nullptr, kCpuObjDrawerCull,    "ObjectDrawer::cullPrep(5)");
             tryVhook(12, objDrawer, R::kSlot_ObjectDrawer_Enqueue,       nullptr, kCpuObjDrawerEnqueue, "ObjectDrawer::enqueue(6)");
+        }
+
+        void* renderQueues = readPtr(rendBase, R::kGlobal_RenderQueues);
+        if (renderQueues && isReadableRange(reinterpret_cast<uint8_t*>(renderQueues) + 0x08, sizeof(void*))) {
+            void* transpQueue = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(renderQueues) + 0x08);
+            tryVhook(28, transpQueue, R::kSlot_RenderQueue_Flush, rendBase + R::kFn_RenderQueue_Flush, kCpuTranspPassFlush, "RenderQueues::flushTransp");
         }
 
         void* undergrowth = readPtr(rendBase, R::kGlobal_Undergrowth);
@@ -510,6 +581,21 @@ void CpuProfiler::ensureHooksInstalled() {
 
         void* decalMgr = readPtr(rendBase, R::kGlobal_DecalManager);
         tryVhook(19, decalMgr, R::kSlot_DecalMgr_Update, nullptr, kCpuDecalUpdate, "DecalMgr::update");
+        if (decalMgr) {
+            tryVhook(29, reinterpret_cast<uint8_t*>(decalMgr) + 0x04, R::kSlot_RenderPath_Notify, nullptr, kCpuDecalRender, "DecalMgr::render");
+        }
+
+        void* skyDome = readPtr(rendBase, R::kGlobal_SkyDome);
+        if (skyDome) {
+            tryVhook(30, skyDome, R::kSlot_SkyDome_Update, nullptr, kCpuSkyDomeUpdate, "SkyDome::update");
+            tryVhook(31, reinterpret_cast<uint8_t*>(skyDome) + 0x04, R::kSlot_RenderPath_Notify, nullptr, kCpuSkyDomeRender, "SkyDome::render(0)");
+            tryVhook(32, skyDome, R::kSlot_SkyDome_Pass, nullptr, kCpuSkyDomeRender, "SkyDome::render(pass)");
+        }
+
+        void* roadCompiled = readPtr(rendBase, R::kGlobal_RoadCompiled);
+        if (roadCompiled) {
+            tryVhook(33, reinterpret_cast<uint8_t*>(roadCompiled) + 0x24, R::kSlot_RenderPath_Notify, nullptr, kCpuRoadListener, "Road::renderListener");
+        }
 
         void* terrain = readPtr(rendBase, R::kGlobal_Terrain);
         tryVhook(20, terrain, R::kSlot_Terrain_WorldBegin, nullptr, kCpuTerrainBegin, "Terrain::worldBegin");

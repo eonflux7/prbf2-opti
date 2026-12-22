@@ -17,6 +17,7 @@ SRCS=(
   /rt/pr_opti/src/console_opt.cpp
   /rt/pr_opti/src/enqueue_opt.cpp
   /rt/pr_opti/src/file_index_opt.cpp
+  /rt/pr_opti/src/frame_opt.cpp
   /rt/pr_opti/src/hud_opt.cpp
   /rt/pr_opti/src/light_mgr_opt.cpp
   /rt/pr_opti/src/load_opt.cpp
