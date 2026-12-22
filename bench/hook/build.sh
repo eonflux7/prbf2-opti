@@ -34,6 +34,7 @@ for h in /hook/src/*.h /pr_inc/*.h; do
   hm="$(stat -c %Y "$h")"
   if [ "$hm" -gt "$newest_hdr" ]; then newest_hdr="$hm"; fi
 done
+PIDS=()
 for s in "${SRCS[@]}"; do
   base="$(basename "$s" .cpp)"
   obj="/out/obj/${base}.o"
@@ -46,10 +47,14 @@ for s in "${SRCS[@]}"; do
     if [ "$newest_hdr" -gt "$om" ]; then need=1; fi
   fi
   if [ "$need" -eq 1 ]; then
+    rm -f "$obj"
     i686-w64-mingw32-g++ $CXXFLAGS -c "$s" -o "$obj" &
+    PIDS+=("$!")
   fi
 done
-wait
+for p in "${PIDS[@]}"; do
+  wait "$p"
+done
 i686-w64-mingw32-g++ -shared -m32 \
   -static -static-libgcc -static-libstdc++ \
   -Wl,--enable-stdcall-fixup -Wl,--kill-at \

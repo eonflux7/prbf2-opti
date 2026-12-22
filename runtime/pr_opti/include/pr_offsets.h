@@ -68,6 +68,13 @@ constexpr uintptr_t kGlobal_PhysicsNodeManager  = 0x605F94; // 0x00A05F94
 constexpr uintptr_t kGlobal_ObjectManager       = 0x608F58; // 0x00A08F58
 constexpr uintptr_t kGlobal_WindManager         = 0x608F60; // 0x00A08F60
 constexpr uintptr_t kGlobal_BF2Sound            = 0x623DC0; // 0x00A23DC0
+constexpr uintptr_t kGlobal_HudManager          = 0x610890; // 0x00A10890 (BF2HudManager*)
+constexpr uintptr_t kVtable_BF2HudManager       = 0x526130; // 0x00926130
+constexpr uintptr_t kFn_HudMgr_EnablePointer    = 0x3510C0; // 0x007510C0 (slot +0x16C)
+constexpr uintptr_t kFn_HudMgr_DisablePointer   = 0x351300; // 0x00751300 (slot +0x170)
+constexpr int       kSlot_HudMgr_EnablePointer  = 0x16C / 4;
+constexpr int       kSlot_HudMgr_DisablePointer = 0x170 / 4;
+constexpr uintptr_t kHudMgr_PointerEnabledOff   = 0x15C;    // bool m_field15c
 
 // BfSound, Soldier & ObjectManager vtables / helpers (verified in retail PRBF2.exe)
 constexpr uintptr_t kVtable_BF2Sound            = 0x53C028; // 0x0093C028
@@ -180,6 +187,7 @@ constexpr int       kSlot_Renderer_Render       = 0x18 / 4;
 constexpr uintptr_t kGlobal_RendererBase        = 0x23B970;
 constexpr uintptr_t kGlobal_Renderer            = 0x23D098;
 constexpr uintptr_t kRenderer_ObjectDrawerOff   = 0x5C0;
+constexpr uintptr_t kRenderer_DrawHudOff        = 0x6B1; // uint8_t m_drawHud (console setter NOP'd in PR, flag still honored by renderFrame)
 constexpr uintptr_t kGlobal_RenderEntryPool     = 0x23DE08;
 constexpr uintptr_t kGlobal_RenderQueues        = 0x23E408;
 

@@ -1,4 +1,5 @@
 #include "overlay.h"
+#include "pr_offsets.h"
 
 #include "imgui.h"
 #include "backends/imgui_impl_dx9.h"
@@ -16,17 +17,48 @@ namespace {
 
 Overlay* g_activeOverlay = nullptr;
 
-// Direct LoadGameLogic::isDone() hook (PRBF2.exe vtable 0x008A2C08, slot 11 +0x2C = 0x004A4510)
-// Skips the flaky Flash "SQUAD ASSIGNMENT" / "JOIN GAME" click completely once loading finishes.
-using FnLoadGameIsDone = bool(__thiscall*)(void* self);
+// Direct LoadGameLogic::beginFrame() hook (PRBF2.exe vtable 0x008A2C08, slot 11 +0x2C = 0x004A4510)
+// Pushes MenuEvent(type=15) (the exact ActionScript "readyToPlay" event) to ISwiffHost::pushEvent (+0x2C)
+// so 1440p/4K/windowed timedemos skip "SQUAD ASSIGNMENT" in 1 frame without fragile SendInput clicks.
+struct Vc71MenuEvent {
+    int type;
+    uint32_t alval;
+    uint32_t first;
+    uint32_t last;
+    uint32_t end;
+};
+using FnLoadGameBeginFrame = bool(__thiscall*)(void* self);
+using FnSwiffPushEvent = int(__thiscall*)(void* host, Vc71MenuEvent* ev);
 void** g_loadLogicDoneSlot = nullptr;
-FnLoadGameIsDone g_origLoadLogicIsDone = nullptr;
+FnLoadGameBeginFrame g_origLoadLogicIsDone = nullptr;
 volatile bool g_directAutoReadyArmed = false;
 
 bool __fastcall hookLoadGameLogicIsDone(void* self, void* /*edx*/) {
+    static bool s_sawLoadingFlag = false;
+    static DWORD s_lastPushMs = 0;
     if (g_directAutoReadyArmed && self) {
-        *(reinterpret_cast<uint8_t*>(self) + 0x9) = 1;
-        return true;
+        void* host = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(self) + 0x10);
+        if (host) {
+            uint8_t loading1 = *reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(host) + 0x7B8);
+            uint8_t loading2 = *reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(host) + 0xEA8);
+            if (loading1 || loading2) {
+                s_sawLoadingFlag = true;
+            } else {
+                DWORD now = GetTickCount();
+                if (now - s_lastPushMs >= 200) {
+                    void** hvt = *reinterpret_cast<void***>(host);
+                    if (hvt) {
+                        auto fnPush = reinterpret_cast<FnSwiffPushEvent>(hvt[0x2C / 4]);
+                        if (fnPush) {
+                            Vc71MenuEvent ev{15, 0, 0, 0, 0};
+                            fnPush(host, &ev);
+                            s_lastPushMs = now;
+                        }
+                    }
+                }
+            }
+            (void)s_sawLoadingFlag;
+        }
     }
     return g_origLoadLogicIsDone ? g_origLoadLogicIsDone(self) : false;
 }
@@ -43,7 +75,7 @@ void installDirectAutoReadyHook() {
     if (*slot != expected) return;
     DWORD oldProt = 0;
     if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &oldProt)) return;
-    g_origLoadLogicIsDone = reinterpret_cast<FnLoadGameIsDone>(*slot);
+    g_origLoadLogicIsDone = reinterpret_cast<FnLoadGameBeginFrame>(*slot);
     *slot = reinterpret_cast<void*>(&hookLoadGameLogicIsDone);
     VirtualProtect(slot, sizeof(void*), oldProt, &oldProt);
     g_loadLogicDoneSlot = slot;
@@ -59,6 +91,93 @@ void removeDirectAutoReadyHook() {
     }
     g_loadLogicDoneSlot = nullptr;
     g_origLoadLogicIsDone = nullptr;
+}
+
+// In-engine HUD & pointer suppression for clean benchmark/video captures.
+// PRBF2 NOP'd the `renderer.drawHud` console setter in RendDX9.dll, but renderFrame
+// still honors the Renderer+0x6B1 byte directly, and BF2HudManager::disablePointer()
+// disables the software cursor (meme::Pointer) cleanly in-engine.
+using FnHudEnablePointer = void(__thiscall*)(void* self, intptr_t tex, int mode);
+using FnHudDisablePointer = void(__thiscall*)(void* self);
+void** g_hudEnablePtrSlot = nullptr;
+FnHudEnablePointer g_origHudEnablePointer = nullptr;
+volatile bool g_suppressPointerArmed = false;
+
+void __fastcall hookHudEnablePointer(void* self, void* /*edx*/, intptr_t tex, int mode) {
+    if (g_suppressPointerArmed && self) {
+        void** vt = *reinterpret_cast<void***>(self);
+        if (vt) {
+            auto fnDisable = reinterpret_cast<FnHudDisablePointer>(vt[proffsets::exe::kSlot_HudMgr_DisablePointer]);
+            if (fnDisable) fnDisable(self);
+        }
+        return;
+    }
+    if (g_origHudEnablePointer) {
+        g_origHudEnablePointer(self, tex, mode);
+    }
+}
+
+void installHudPointerSuppressHook() {
+    if (g_hudEnablePtrSlot) return;
+    uintptr_t exeBase = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
+    if (!exeBase) return;
+    void** vt = reinterpret_cast<void**>(exeBase + proffsets::exe::kVtable_BF2HudManager);
+    void** slot = &vt[proffsets::exe::kSlot_HudMgr_EnablePointer];
+    void* expected = reinterpret_cast<void*>(exeBase + proffsets::exe::kFn_HudMgr_EnablePointer);
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(slot, &mbi, sizeof(mbi)) == 0 || mbi.State != MEM_COMMIT) return;
+    if (*slot != expected) return;
+    DWORD oldProt = 0;
+    if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &oldProt)) return;
+    g_origHudEnablePointer = reinterpret_cast<FnHudEnablePointer>(*slot);
+    *slot = reinterpret_cast<void*>(&hookHudEnablePointer);
+    VirtualProtect(slot, sizeof(void*), oldProt, &oldProt);
+    g_hudEnablePtrSlot = slot;
+}
+
+void removeHudPointerSuppressHook() {
+    g_suppressPointerArmed = false;
+    if (!g_hudEnablePtrSlot || !g_origHudEnablePointer) return;
+    DWORD oldProt = 0;
+    if (VirtualProtect(g_hudEnablePtrSlot, sizeof(void*), PAGE_READWRITE, &oldProt)) {
+        *g_hudEnablePtrSlot = reinterpret_cast<void*>(g_origHudEnablePointer);
+        VirtualProtect(g_hudEnablePtrSlot, sizeof(void*), oldProt, &oldProt);
+    }
+    g_hudEnablePtrSlot = nullptr;
+    g_origHudEnablePointer = nullptr;
+}
+
+void applyEngineHudAndCursorHide(bool hideHud, bool hideCursor) {
+    if (hideHud) {
+        HMODULE hRend = GetModuleHandleA("RendDX9.dll");
+        if (hRend) {
+            uintptr_t rendBase = reinterpret_cast<uintptr_t>(hRend);
+            uintptr_t* pRenderer = reinterpret_cast<uintptr_t*>(rendBase + proffsets::renddx9::kGlobal_Renderer);
+            uintptr_t renderer = *pRenderer;
+            if (renderer > 0x10000) {
+                *reinterpret_cast<uint8_t*>(renderer + proffsets::renddx9::kRenderer_DrawHudOff) = 0;
+            }
+        }
+    }
+    if (hideCursor || hideHud) {
+        g_suppressPointerArmed = true;
+        uintptr_t exeBase = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
+        if (exeBase) {
+            void* hudMgr = *reinterpret_cast<void**>(exeBase + proffsets::exe::kGlobal_HudManager);
+            if (hudMgr) {
+                void** vt = *reinterpret_cast<void***>(hudMgr);
+                if (vt == reinterpret_cast<void**>(exeBase + proffsets::exe::kVtable_BF2HudManager)) {
+                    uint8_t enabled = *reinterpret_cast<uint8_t*>(
+                        reinterpret_cast<uintptr_t>(hudMgr) + proffsets::exe::kHudMgr_PointerEnabledOff);
+                    if (enabled) {
+                        auto fnDisable = reinterpret_cast<FnHudDisablePointer>(
+                            vt[proffsets::exe::kSlot_HudMgr_DisablePointer]);
+                        if (fnDisable) fnDisable(hudMgr);
+                    }
+                }
+            }
+        }
+    }
 }
 
 LRESULT CALLBACK prbenchWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -139,6 +258,14 @@ bool Overlay::init(IDirect3DDevice9* realDev, HWND hwnd, MetricsTracker* metrics
     autoJoin_ = (aj && aj[0] == '1');
     if (autoJoin_) {
         installDirectAutoReadyHook();
+        g_directAutoReadyArmed = true;
+    }
+    const char* hh = std::getenv("PRBENCH_HIDE_HUD");
+    hideHud_ = (hh && hh[0] == '1');
+    const char* hc = std::getenv("PRBENCH_HIDE_CURSOR");
+    hideCursor_ = hideHud_ || (hc ? (hc[0] == '1') : autoJoin_);
+    if (hideCursor_) {
+        installHudPointerSuppressHook();
     }
     autoJoinLoadReady_ = false;
     autoJoinSawLoad_ = false;
@@ -155,6 +282,7 @@ bool Overlay::init(IDirect3DDevice9* realDev, HWND hwnd, MetricsTracker* metrics
 void Overlay::shutdown() {
     if (!initialized_) return;
     removeDirectAutoReadyHook();
+    removeHudPointerSuppressHook();
     if (hwnd_ && origWndProc_) {
         SetWindowLongPtrA(hwnd_, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(origWndProc_));
         origWndProc_ = nullptr;
@@ -247,37 +375,20 @@ void Overlay::render(IDirect3DDevice9* realDev) {
     // after a load-finish frame stall. We wait for that transition instead of clicking mid-load.
     // OpenBF2 LoadGameLogic ignores WM_LBUTTONDOWN and polls DirectInput mouse->buttonDown(1),
     // so we move the cursor and hold a real SendInput left-click across frames (~120ms).
+    // Wait for loading bar to finish (utex <= 16, fps > 400), then push MenuEvent(15)
+    // ("readyToPlay" -> RemoveLoadingScreen) directly via menuLogic->getSwiffHost()->pushEvent().
     if (autoJoin_) {
         if (metrics_->is3dActive()) {
             removeDirectAutoReadyHook();
-            if (autoJoinPhase_ == 2) {
-                INPUT up{};
-                up.type = INPUT_MOUSE;
-                up.mi.dwFlags = MOUSEEVENTF_LEFTUP;
-                SendInput(1, &up, sizeof(INPUT));
-                autoJoinPhase_ = 0;
-            }
-            // Park cursor at bottom-right corner so BF2's software cursor stays out of center frame
-            if (hwnd_) {
-                RECT rc{};
-                if (GetClientRect(hwnd_, &rc) && rc.right > 0 && rc.bottom > 0) {
-                    POINT sp{rc.right - 1, rc.bottom - 1};
-                    ClientToScreen(hwnd_, &sp);
-                    SetCursorPos(sp.x, sp.y);
-                    PostMessageA(hwnd_, WM_MOUSEMOVE, 0, MAKELPARAM(rc.right - 1, rc.bottom - 1));
-                }
-            }
             autoJoin_ = false;
         } else if (!autoJoinLoadReady_) {
             const FrameRecord& lf = metrics_->lastFrame();
             if (lf.uniqueTextures >= 17 || lf.frameIndex >= 1) {
                 autoJoinSawLoad_ = true;
             }
-            // Wait for 3 consecutive post-load idle frames (progress bar gone: utex<=16, fps>900).
-            // Never trigger on mid-load frame stalls (>1000ms), which can fire before GameClient::load ends.
             static int s_idleStreak = 0;
             if (lf.frameIndex == 0) s_idleStreak = 0;
-            if (autoJoinSawLoad_ && lf.frameIndex >= 5 && lf.uniqueTextures <= 16 && lf.fps > 900.0) {
+            if (autoJoinSawLoad_ && lf.frameIndex >= 5 && lf.uniqueTextures <= 16 && lf.fps > 400.0) {
                 ++s_idleStreak;
             } else {
                 s_idleStreak = 0;
@@ -285,61 +396,62 @@ void Overlay::render(IDirect3DDevice9* realDev) {
             if (s_idleStreak >= 3) {
                 autoJoinLoadReady_ = true;
                 g_directAutoReadyArmed = true;
-                autoJoinReadyAtMs_ = GetTickCount() + 500; // SendInput fallback only if direct hook didn't transition
-                lastAutoJoinMs_ = autoJoinReadyAtMs_;
-            }
-        } else if (hwnd_) {
-            DWORD now = GetTickCount();
-            DWORD interval = (autoJoinPhase_ == 0) ? 80 : 60;
-            if (now >= autoJoinReadyAtMs_ && now - lastAutoJoinMs_ >= interval) {
-                lastAutoJoinMs_ = now;
-                RECT rc{};
-                if (GetClientRect(hwnd_, &rc) && rc.right > 0 && rc.bottom > 0) {
-                    struct ProbePt { float x; float y; };
-                    // PR bottom-right "SQUAD ASSIGNMENT" button (bottom-center fallback for vanilla BF2)
-                    static const ProbePt kProbes[] = {
-                        {0.90f, 0.96f},
-                        {0.86f, 0.96f},
-                        {0.94f, 0.96f},
-                        {0.50f, 0.93f},
-                    };
-                    const int nProbes = static_cast<int>(sizeof(kProbes) / sizeof(kProbes[0]));
-                    const ProbePt& pt = kProbes[autoJoinProbeIdx_ % nProbes];
-                    int cx = static_cast<int>(rc.right * pt.x);
-                    int cy = static_cast<int>(rc.bottom * pt.y);
-                    LPARAM lp = MAKELPARAM(cx, cy);
-
-                    POINT sp{cx, cy};
-                    ClientToScreen(hwnd_, &sp);
-
-                    INPUT inp{};
-                    inp.type = INPUT_MOUSE;
-
-                    if (autoJoinPhase_ == 0) {
-                        SetCursorPos(sp.x, sp.y);
-                        PostMessageA(hwnd_, WM_MOUSEMOVE, 0, lp);
-                        autoJoinPhase_ = 1;
-                    } else if (autoJoinPhase_ == 1) {
-                        SetCursorPos(sp.x, sp.y);
-                        PostMessageA(hwnd_, WM_LBUTTONDOWN, MK_LBUTTON, lp);
-                        inp.mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
-                        SendInput(1, &inp, sizeof(INPUT));
-                        autoJoinPhase_ = 2;
-                    } else {
-                        PostMessageA(hwnd_, WM_LBUTTONUP, 0, lp);
-                        inp.mi.dwFlags = MOUSEEVENTF_LEFTUP;
-                        SendInput(1, &inp, sizeof(INPUT));
-                        autoJoinPhase_ = 0;
-                        autoJoinProbeIdx_++;
-                        if (!autoJoinDbgSaved_ && autoJoinProbeIdx_ >= 12) {
-                            autoJoinDbgSaved_ = true;
-                            std::string dbgPath = metrics_->config().outDir + "\\autojoin_debug.bmp";
-                            captureScreenshotBmp(realDev, dbgPath);
-                        }
-                    }
+                autoJoinReadyAtMs_ = GetTickCount() + 50;
+                lastAutoJoinMs_ = 0;
+                std::string logPath = metrics_->config().outDir + "\\prbench.log";
+                if (std::FILE* fp = std::fopen(logPath.c_str(), "ab")) {
+                    std::fprintf(fp, "[prbench] autoJoinLoadReady at frame=%d fps=%.1f utex=%u\n",
+                        lf.frameIndex, lf.fps, lf.uniqueTextures);
+                    std::fclose(fp);
                 }
             }
+        } else {
+            DWORD now = GetTickCount();
+            if (now >= autoJoinReadyAtMs_ && now - lastAutoJoinMs_ >= 200) {
+                lastAutoJoinMs_ = now;
+                uintptr_t exeBase = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
+                void* menuLogic = exeBase ? *reinterpret_cast<void**>(exeBase + 0x587358) : nullptr;
+                void* host = nullptr;
+                if (menuLogic) {
+                    using FnGetHost = void*(__thiscall*)(void*);
+                    void** mvt = *reinterpret_cast<void***>(menuLogic);
+                    if (mvt && mvt[0x20 / 4]) {
+                        host = reinterpret_cast<FnGetHost>(mvt[0x20 / 4])(menuLogic);
+                    }
+                }
+                if (host) {
+                    uint8_t l1 = *reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(host) + 0x7B8);
+                    uint8_t l2 = *reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(host) + 0xEA8);
+                    void** hvt = *reinterpret_cast<void***>(host);
+                    int rcPush = -1;
+                    if (hvt && hvt[0x2C / 4]) {
+                        Vc71MenuEvent ev{15, 0, 0, 0, 0};
+                        rcPush = reinterpret_cast<FnSwiffPushEvent>(hvt[0x2C / 4])(host, &ev);
+                    }
+                    if (autoJoinProbeIdx_ < 5) {
+                        std::string logPath = metrics_->config().outDir + "\\prbench.log";
+                        if (std::FILE* fp = std::fopen(logPath.c_str(), "ab")) {
+                            std::fprintf(fp, "[prbench] autoJoin pushEvent(15) try=%d menu=%p host=%p l1=%u l2=%u rc=%d\n",
+                                autoJoinProbeIdx_, menuLogic, host, l1, l2, rcPush);
+                            std::fclose(fp);
+                        }
+                    }
+                } else if (autoJoinProbeIdx_ < 5) {
+                    std::string logPath = metrics_->config().outDir + "\\prbench.log";
+                    if (std::FILE* fp = std::fopen(logPath.c_str(), "ab")) {
+                        std::fprintf(fp, "[prbench] autoJoin try=%d menu=%p host=null\n", autoJoinProbeIdx_, menuLogic);
+                        std::fclose(fp);
+                    }
+                }
+                autoJoinProbeIdx_++;
+            }
         }
+    }
+
+    // Suppress in-engine HUD (Renderer+0x6B1) and/or software cursor (BF2HudManager::disablePointer)
+    // once 3D gameplay rendering is active (leaving loading screens intact).
+    if ((hideHud_ || hideCursor_) && metrics_->is3dActive() && !interactive_) {
+        applyEngineHudAndCursorHide(hideHud_, hideCursor_);
     }
 
     // Handle manual or scheduled clean screenshots BEFORE drawing ImGui

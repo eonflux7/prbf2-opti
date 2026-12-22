@@ -521,6 +521,14 @@ def launch_prbf2(
     if opt_flags:
         env["PR_OPTI_FLAGS"] = opt_flags
     env["PRBENCH_AUTO_JOIN"] = "1" if getattr(args, "auto_join", False) else "0"
+    hide_hud = getattr(args, "hide_hud", None)
+    if hide_hud is None:
+        hide_hud = bool(getattr(args, "video_out", None))
+    env["PRBENCH_HIDE_HUD"] = "1" if hide_hud else "0"
+    hide_cursor = getattr(args, "hide_cursor", None)
+    if hide_cursor is None:
+        hide_cursor = bool(hide_hud or getattr(args, "auto_join", False))
+    env["PRBENCH_HIDE_CURSOR"] = "1" if hide_cursor else "0"
     env["PRBENCH_AUTO_RECORD"] = "0" if args.no_auto_record else "1"
     env["PRBENCH_WARMUP_FRAMES"] = str(args.warmup_frames)
     env["PRBENCH_SKIP_RENDER_FRAMES"] = str(getattr(args, "skip_render_frames", 0) or 0)
@@ -1255,6 +1263,10 @@ def add_common_launch_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--no-hook", action="store_true", help="Run without d3d9.dll metrics hook")
     p.add_argument("--overlay", dest="overlay", action="store_true", default=None, help="Force ImGui overlay ON")
     p.add_argument("--no-overlay", dest="overlay", action="store_false", help="Force ImGui overlay OFF (zero overhead)")
+    p.add_argument("--hide-hud", dest="hide_hud", action="store_true", default=None, help="Suppress all in-engine HUD & cursor once 3D starts (default ON with --video-out)")
+    p.add_argument("--keep-hud", dest="hide_hud", action="store_false", help="Keep in-engine HUD visible even during --video-out")
+    p.add_argument("--hide-cursor", dest="hide_cursor", action="store_true", default=None, help="Suppress BF2 software mouse cursor in-engine (default ON in timedemos)")
+    p.add_argument("--keep-cursor", dest="hide_cursor", action="store_false", help="Keep BF2 software mouse cursor visible")
     p.add_argument("--cpu-profile", action="store_true", help="Enable per-subsystem CPU hook profiler (PRBF2.exe + RendDX9.dll)")
     p.add_argument("--load-profile", action="store_true", help="Enable startup & map-load phase timing profiler")
     p.add_argument("--opt-dll", default=None, help="Path to 32-bit runtime optimization DLL (e.g. runtime/build/pr_opti.dll)")

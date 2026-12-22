@@ -48,6 +48,8 @@ private:
     bool initialized_ = false;
     bool overlayVisible_ = true;
     bool interactive_ = false;
+    bool hideHud_ = false;
+    bool hideCursor_ = false;
     bool autoJoin_ = false;
     bool autoJoinLoadReady_ = false;
     bool autoJoinSawLoad_ = false;
