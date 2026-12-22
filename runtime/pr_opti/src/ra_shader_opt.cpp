@@ -44,21 +44,39 @@ struct RaBoundParameterRaw {
 static_assert(sizeof(RaBoundParameterRaw) == 0x50, "RaBoundParameter must be 80 bytes");
 static_assert(offsetof(RaBoundParameterRaw, offset) == 0x30, "RaBoundParameter::offset at +0x30");
 
+struct VC71String {
+    uint32_t alval;
+    union {
+        char buf[16];
+        const char* ptr;
+    } bx;
+    uint32_t len;
+    uint32_t cap;
+
+    const char* c_str() const {
+        return (cap >= 16u) ? (bx.ptr ? bx.ptr : "") : bx.buf;
+    }
+};
+static_assert(sizeof(VC71String) == 28, "VC7.1 std::string must be 28 bytes");
+
 struct RaShaderRaw {
-    void* vptr;                                    // +0x000
-    void* queue;                                   // +0x004
+    void* vptr;                                        // +0x000
+    void* queue;                                       // +0x004
     VC71Vector<RaBoundParameterRaw> instanceParams[5]; // +0x008..+0x057
     VC71Vector<RaBoundParameterRaw> globalParams[5];   // +0x058..+0x0A7
     VC71Vector<RaBoundParameterRaw> templateParams[5]; // +0x0A8..+0x0F7
-    uint8_t pad0F8[0x54];                          // +0x0F8..+0x14B
-    IDirect3DDevice9* device;                      // +0x14C
-    uint8_t pad150[0x14];                          // +0x150..+0x163
-    D3DXHANDLE activeTechnique;                    // +0x164
-    D3DXHANDLE defaultTechnique;                   // +0x168
-    ID3DXEffect* effect;                           // +0x16C
+    uint8_t pad0F8[0x20];                              // +0x0F8..+0x117
+    VC71String name;                                   // +0x118..+0x133
+    uint8_t pad134[0x18];                              // +0x134..+0x14B
+    IDirect3DDevice9* device;                          // +0x14C
+    uint8_t pad150[0x14];                              // +0x150..+0x163
+    D3DXHANDLE activeTechnique;                        // +0x164
+    D3DXHANDLE defaultTechnique;                       // +0x168
+    ID3DXEffect* effect;                               // +0x16C
 };
 static_assert(offsetof(RaShaderRaw, instanceParams) == 0x008, "instanceParams offset");
 static_assert(offsetof(RaShaderRaw, templateParams) == 0x0A8, "templateParams offset");
+static_assert(offsetof(RaShaderRaw, name) == 0x118, "name offset");
 static_assert(offsetof(RaShaderRaw, device) == 0x14C, "device offset");
 static_assert(offsetof(RaShaderRaw, activeTechnique) == 0x164, "activeTechnique offset");
 static_assert(offsetof(RaShaderRaw, effect) == 0x16C, "effect offset");
@@ -93,6 +111,9 @@ struct CtabConstant {
     uint16_t klass;      // 0=SCALAR, 1=VECTOR, 2=MATRIX_ROWS, 3=MATRIX_COLUMNS, 4=OBJECT, 5=STRUCT
     uint16_t rows;
     uint16_t cols;
+    uint16_t elements;
+    uint16_t structMembers;
+    std::string memberDebug; // e.g. "dir(1x3),color(1x4)"
     bool exclusive;      // true iff no other CTAB constant overlaps [regIndex, regIndex + regCount)
 };
 
@@ -147,14 +168,40 @@ void parseShaderCtab(const DWORD* bytecode,
                             while (len < maxLen && namePtr[len] != '\0') ++len;
                             if (len == 0 || len == maxLen) continue;
 
-                            uint16_t klass = 0, rows = 0, cols = 0;
+                            uint16_t klass = 0, rows = 0, cols = 0, elements = 0, structMembers = 0;
+                            uint32_t memberInfoOff = 0;
+                            std::string memberDebug;
                             if (typeOff + 16 <= ctabLen) {
                                 std::memcpy(&klass, ctab + typeOff, 2);
                                 std::memcpy(&rows, ctab + typeOff + 4, 2);
                                 std::memcpy(&cols, ctab + typeOff + 6, 2);
+                                std::memcpy(&elements, ctab + typeOff + 8, 2);
+                                std::memcpy(&structMembers, ctab + typeOff + 10, 2);
+                                std::memcpy(&memberInfoOff, ctab + typeOff + 12, 4);
+                                if (klass == 5 && structMembers > 0 && structMembers <= 16 &&
+                                    memberInfoOff + static_cast<size_t>(structMembers) * 8 <= ctabLen) {
+                                    for (uint16_t mi = 0; mi < structMembers; ++mi) {
+                                        uint32_t mNameOff = 0, mTypeOff = 0;
+                                        std::memcpy(&mNameOff, ctab + memberInfoOff + mi * 8, 4);
+                                        std::memcpy(&mTypeOff, ctab + memberInfoOff + mi * 8 + 4, 4);
+                                        if (mNameOff < ctabLen) {
+                                            const char* mn = reinterpret_cast<const char*>(ctab + mNameOff);
+                                            uint16_t mr = 0, mc = 0;
+                                            if (mTypeOff + 8 <= ctabLen) {
+                                                std::memcpy(&mr, ctab + mTypeOff + 4, 2);
+                                                std::memcpy(&mc, ctab + mTypeOff + 6, 2);
+                                            }
+                                            if (!memberDebug.empty()) memberDebug += ",";
+                                            char mbuf[64];
+                                            std::snprintf(mbuf, sizeof(mbuf), "%s(%ux%u)", mn, mr, mc);
+                                            memberDebug += mbuf;
+                                        }
+                                    }
+                                }
                             }
                             std::string key = lowerAscii(namePtr);
-                            outMap[key] = CtabConstant{regSet, regIdx, regCnt, klass, rows, cols, true};
+                            outMap[key] = CtabConstant{regSet, regIdx, regCnt, klass, rows, cols,
+                                                       elements, structMembers, std::move(memberDebug), true};
                         }
                         // Mark register exclusivity across FLOAT4 registers (regSet == 2)
                         uint16_t regUse[256] = {};
@@ -201,6 +248,12 @@ enum class HolderKind : uint8_t {
     Mat4,
     Texture,
     EngineTexture,
+    LightRecordPtr,
+    // Deduplicated ID3DXEffect fallback kinds (skip redundant Set* calls with identical payload)
+    DedupLights68,
+    DedupBool,
+    DedupFloatSplat,
+    DedupFloat,
     EffectFallback
 };
 
@@ -215,7 +268,8 @@ struct DirectOp {
     int16_t psReg;        // -1 if not bound in PS
     uint16_t psCount;
     int16_t samplerStage; // -1 if not a texture
-    D3DXHANDLE fallbackHandle; // used only when kind == EffectFallback
+    uint8_t dedupTag;     // 1=LightMapOffset (Vec4), 2=Transparency (FloatSplat/Vec4)
+    D3DXHANDLE fallbackHandle; // used only when kind == EffectFallback / Dedup*
     const char* debugName;     // borrowed bp.desc.Name for telemetry
 };
 
@@ -223,9 +277,20 @@ struct PassPlan {
     RaShaderRaw* shader = nullptr;
     D3DXHANDLE technique = nullptr;
     bool canBypass = false;
+    bool isStm = false;
     std::vector<DirectOp> templateFallbackOps; // ID3DXEffect ops run during applyTemplate
-    std::vector<DirectOp> instanceFallbackOps; // ID3DXEffect ops run during applyInstance
-    std::vector<DirectOp> directConstOps;      // Direct D3D9 float constant ops run AFTER CommitChanges() in draw()
+    std::vector<DirectOp> instanceFallbackOps; // ID3DXEffect / Dedup ops run during applyInstance
+    std::vector<DirectOp> directConstOps;      // Direct D3D9 float constant + LightMap tex ops run AFTER preDrawApply()
+};
+
+struct CachedMaterialDip {
+    void* material = nullptr;
+    int primitiveCount = 0;
+    int startIndexBase = 0;
+    int numVertices = 0;
+    int minIndex = 0;
+    int baseVertex = 0;
+    int primType = 0;
 };
 
 // ---------------------------------------------------------------------------
@@ -242,6 +307,8 @@ using FnEndPass          = void (__attribute__((thiscall)) *)(RaShaderRaw*);
 using FnStateMgrPreDraw  = void (__attribute__((thiscall)) *)(void*);
 using FnDrawWalkNear     = void (__attribute__((thiscall)) *)(void*);
 
+using FnDrawWalkDefault  = void (__attribute__((thiscall)) *)(void*);
+
 uint8_t* g_rendBase = nullptr;
 void** g_raShaderConstantsPtr = nullptr;
 void** g_stateManagerPtr = nullptr;
@@ -250,6 +317,7 @@ FnStateMgrPreDraw g_stateMgrPreDraw = nullptr;
 FnBeginPass g_raBeginPass = nullptr;
 FnEndPass g_raEndPass = nullptr;
 FnDrawWalkNear g_origDrawWalkNear = nullptr;
+FnDrawWalkDefault g_origDrawWalkDefault = nullptr;
 LogFn g_raLogFn = nullptr;
 
 FnBegin g_origBegin = nullptr;
@@ -269,42 +337,114 @@ void* g_vtEngineTexture = nullptr;
 void* g_vtBool = nullptr;
 void* g_vtFloatSplat = nullptr;
 void* g_vtMat4 = nullptr;
+void* g_vtLightRecordPtr = nullptr;
 
 std::unordered_map<uint64_t, PassPlan> g_planCache;
 const PassPlan* g_activePlan = nullptr;
 RaShaderRaw* g_pendingShader = nullptr;
 D3DXHANDLE g_pendingTech = nullptr;
 
-// Per-pass texture redundancy cache & effect dirty tracking (reset on begin/end)
+// Per-pass direct & dedup caches (reset on begin/end)
 IDirect3DBaseTexture9* g_lastTex[16] = {};
 bool g_lastTexValid[16] = {};
+uint32_t g_directTexTouchedMask = 0;
+
 bool g_effectDirty = true;
+bool g_materialStateDirty = true;
+bool g_inWalkNearBucket = false;
+CachedMaterialDip g_cachedMat{};
+
+// Direct constant dedup (cleared whenever g_stateMgrPreDraw runs)
+float g_lastLmOff[4] = {};
+bool g_lastLmOffValid = false;
+float g_lastOgAmb[4] = {};
+bool g_lastOgAmbValid = false;
+float g_lastTransp = 0.0f;
+bool g_lastTranspValid = false;
+uint8_t g_lastDirectLights[60] = {};
+bool g_lastDirectLightsValid = false;
+
+// ID3DXEffect fallback dedup (valid across an entire RaShader begin..end pass)
+uint8_t g_lastLights[68] = {};
+D3DXHANDLE g_lastLightsHandle = nullptr;
+bool g_lastLightsValid = false;
+
+uint8_t g_lastBoolVal = 0;
+D3DXHANDLE g_lastBoolHandle = nullptr;
+bool g_lastBoolValid = false;
+
+float g_lastFsplatVal = 0.0f;
+D3DXHANDLE g_lastFsplatHandle = nullptr;
+bool g_lastFsplatValid = false;
+
+float g_lastFloatVal = 0.0f;
+D3DXHANDLE g_lastFloatHandle = nullptr;
+bool g_lastFloatValid = false;
+
+inline int64_t qpcNowRa() {
+    LARGE_INTEGER li;
+    QueryPerformanceCounter(&li);
+    return li.QuadPart;
+}
+
+inline void resetDirectCachesAfterPreDraw() {
+    std::memset(g_lastTexValid, 0, sizeof(g_lastTexValid));
+    g_lastLmOffValid = false;
+    g_lastOgAmbValid = false;
+    g_lastTranspValid = false;
+    g_lastDirectLightsValid = false;
+}
+
+inline void resetAllPassCaches() {
+    resetDirectCachesAfterPreDraw();
+    g_directTexTouchedMask = 0;
+    g_effectDirty = true;
+    g_materialStateDirty = true;
+    g_lastLightsValid = false;
+    g_lastLightsHandle = nullptr;
+    g_lastBoolValid = false;
+    g_lastBoolHandle = nullptr;
+    g_lastFsplatValid = false;
+    g_lastFsplatHandle = nullptr;
+    g_lastFloatValid = false;
+    g_lastFloatHandle = nullptr;
+}
 
 // Telemetry
 uint64_t g_statPlansCompiled = 0;
 uint64_t g_statPlansBypassed = 0;
 uint64_t g_statPlansFallback = 0;
+uint64_t g_statPlansStm = 0;
 uint64_t g_statBypassTemplate = 0;
 uint64_t g_statBypassInstance = 0;
 uint64_t g_statFallbackTemplate = 0;
 uint64_t g_statFallbackInstance = 0;
 uint64_t g_statConstWrites = 0;
+uint64_t g_statConstSkipped = 0;
 uint64_t g_statTexWrites = 0;
 uint64_t g_statTexSkipped = 0;
 uint64_t g_statEffectFallbackOps = 0;
+uint64_t g_statDedupSkipped = 0;
 uint64_t g_statDeadParamsSkipped = 0;
 uint64_t g_statCommitSkipped = 0;
+uint64_t g_statPreDrawSkipped = 0;
 uint64_t g_statCommitRun = 0;
 uint64_t g_statWalkNearCalls = 0;
 uint64_t g_statWalkNearEntries = 0;
 uint64_t g_statWalkNearGroups = 0;
+int64_t  g_ticksWalkNear = 0;
+uint64_t g_statWalkDefCalls = 0;
+uint64_t g_statWalkDefEntries = 0;
+int64_t  g_ticksWalkDef = 0;
 std::unordered_map<const char*, uint64_t> g_fallbackNameCounts;
+std::vector<std::string> g_compiledPlanSummary;
 
 inline HolderKind classifyHolderVtbl(void* vt) {
     if (vt == g_vtVec4) return HolderKind::Vec4;
     if (vt == g_vtMat4) return HolderKind::Mat4;
     if (vt == g_vtTexture) return HolderKind::Texture;
     if (vt == g_vtEngineTexture) return HolderKind::EngineTexture;
+    if (vt == g_vtLightRecordPtr) return HolderKind::LightRecordPtr;
     if (vt == g_vtFloat) return HolderKind::Float;
     if (vt == g_vtFloatSplat) return HolderKind::FloatSplat;
     if (vt == g_vtVec3) return HolderKind::Vec3;
@@ -330,6 +470,9 @@ bool compileParamSet(RaShaderRaw* self,
                      const VC71Vector<RaBoundParameterRaw> set[5],
                      const std::unordered_map<std::string, CtabConstant>& vsConsts,
                      const std::unordered_map<std::string, CtabConstant>& psConsts,
+                     bool isStmShader,
+                     bool isOgShader,
+                     bool isInstanceSet,
                      std::vector<DirectOp>& outDirectOps,
                      std::vector<DirectOp>& outFallbackOps,
                      uint32_t& directCount,
@@ -378,6 +521,7 @@ bool compileParamSet(RaShaderRaw* self,
             op.vsReg = -1;
             op.psReg = -1;
             op.samplerStage = -1;
+            op.dedupTag = 0;
             op.fallbackHandle = bp.handle;
             op.debugName = rawName;
 
@@ -385,49 +529,98 @@ bool compileParamSet(RaShaderRaw* self,
             if (kind != HolderKind::Unknown && rawName && rawName[0]) {
                 std::string lname = lowerAscii(rawName);
 
-                const bool isDirectFloatKind = (kind == HolderKind::Mat4);
-
-                if (!isDirectFloatKind) {
-                    // Keep non-Mat4 uniforms on ID3DXEffect (FX2.0 effect-level preshaders live
-                    // outside the D3D9 VS/PS bytecode, so Mat4-only guarantees 100% pixel parity).
-                    resolved = false;
-                } else {
-                    bool okReg = true;
-                    bool foundAny = false;
-                    auto itVs = vsConsts.find(lname);
-                    if (itVs != vsConsts.end()) {
-                        const auto& c = itVs->second;
-                        if (c.regSet != 2 || !c.exclusive) {
-                            okReg = false;
-                        } else if (kind == HolderKind::Vec4 && !(c.klass == 1 && c.rows == 1 && c.cols == 4 && c.regCount == 1)) {
-                            okReg = false;
-                        } else if (kind == HolderKind::Mat4 && !((c.klass == 2 || c.klass == 3) && c.regCount <= 4)) {
-                            okReg = false;
-                        } else {
-                            op.vsReg = static_cast<int16_t>(c.regIndex);
-                            op.vsCount = c.regCount;
-                            op.vsTranspose = (c.klass == 3) ? 1u : 0u;
-                            foundAny = true;
-                        }
-                    }
-                    auto itPs = psConsts.find(lname);
-                    if (okReg && itPs != psConsts.end()) {
-                        const auto& c = itPs->second;
-                        if (c.regSet != 2 || !c.exclusive) {
-                            okReg = false;
-                        } else if (kind == HolderKind::Vec4 && !(c.klass == 1 && c.rows == 1 && c.cols == 4 && c.regCount == 1)) {
-                            okReg = false;
-                        } else if (kind == HolderKind::Mat4 && !((c.klass == 2 || c.klass == 3) && c.regCount <= 4)) {
-                            okReg = false;
-                        } else {
-                            op.psReg = static_cast<int16_t>(c.regIndex);
-                            op.psCount = c.regCount;
-                            op.psTranspose = (c.klass == 3) ? 1u : 0u;
-                            foundAny = true;
-                        }
-                    }
-                    if (okReg && foundAny) {
+                // Strictly allowlist verified preshader-free direct bindings:
+                // - Mat4 on all shaders (World, WorldViewProjection, etc.)
+                // - LightMapOffset (Vec4), Transparency (FloatSplat/Vec4), LightMap (Texture), Lights (Light[1])
+                //   on RaShaderSTM (verified preshader-free in retail RaShaderSTM.fx).
+                // - OverGrowthAmbient (Vec4), Transparency (FloatSplat/Vec4), Lights (Light[1])
+                //   on OverGrowth shaders (leaf/leafog/trunkog/trunkstmbase/trunkstmdetail).
+                if (isStmShader && isInstanceSet && kind == HolderKind::Texture && lname == "lightmap") {
+                    auto itSamp = psConsts.find("samplelightmap");
+                    if (itSamp != psConsts.end() && itSamp->second.regSet == 3 && itSamp->second.regIndex < 16) {
+                        op.samplerStage = static_cast<int16_t>(itSamp->second.regIndex);
                         resolved = true;
+                    }
+                } else if ((isStmShader || isOgShader) && isInstanceSet && kind == HolderKind::LightRecordPtr && lname == "lights") {
+                    // Verified in retail RaShaderSTM.fx & OverGrowth shaders:
+                    //   struct Light { float3 pos; float3 dir; float4 color; float4 specularColor; float attenuation; };
+                    auto checkLightStruct = [](const CtabConstant& c) -> bool {
+                        return c.regSet == 2 && c.exclusive && c.klass == 5 &&
+                               c.elements <= 1 && c.regCount >= 1 && c.regCount <= 5 &&
+                               c.memberDebug == "pos(1x3),dir(1x3),color(1x4),specularColor(1x4),attenuation(1x1)";
+                    };
+                    bool okL = true;
+                    bool foundL = false;
+                    auto itVs = vsConsts.find("lights");
+                    if (itVs != vsConsts.end()) {
+                        if (!checkLightStruct(itVs->second)) {
+                            okL = false;
+                        } else {
+                            op.vsReg = static_cast<int16_t>(itVs->second.regIndex);
+                            op.vsCount = itVs->second.regCount;
+                            foundL = true;
+                        }
+                    }
+                    auto itPs = psConsts.find("lights");
+                    if (okL && itPs != psConsts.end()) {
+                        if (!checkLightStruct(itPs->second)) {
+                            okL = false;
+                        } else {
+                            op.psReg = static_cast<int16_t>(itPs->second.regIndex);
+                            op.psCount = itPs->second.regCount;
+                            foundL = true;
+                        }
+                    }
+                    if (okL && foundL) {
+                        resolved = true;
+                    }
+                } else {
+                    const bool isAllowlistedFloat =
+                        (kind == HolderKind::Mat4) ||
+                        (isStmShader && isInstanceSet && kind == HolderKind::Vec4 && lname == "lightmapoffset") ||
+                        (isOgShader  && isInstanceSet && kind == HolderKind::Vec4 && lname == "overgrowthambient") ||
+                        ((isStmShader || isOgShader) && isInstanceSet && (kind == HolderKind::FloatSplat || kind == HolderKind::Vec4) && lname == "transparency");
+
+                    if (isAllowlistedFloat) {
+                        bool okReg = true;
+                        bool foundAny = false;
+                        auto checkConst = [&](const CtabConstant& c) -> bool {
+                            if (c.regSet != 2 || !c.exclusive) return false;
+                            if (kind == HolderKind::Mat4) {
+                                return (c.klass == 2 || c.klass == 3) && c.regCount <= 4;
+                            }
+                            return (c.klass == 1 && c.rows == 1 && c.cols == 4 && c.regCount == 1);
+                        };
+                        auto itVs = vsConsts.find(lname);
+                        if (itVs != vsConsts.end()) {
+                            const auto& c = itVs->second;
+                            if (!checkConst(c)) {
+                                okReg = false;
+                            } else {
+                                op.vsReg = static_cast<int16_t>(c.regIndex);
+                                op.vsCount = c.regCount;
+                                op.vsTranspose = (c.klass == 3) ? 1u : 0u;
+                                foundAny = true;
+                            }
+                        }
+                        auto itPs = psConsts.find(lname);
+                        if (okReg && itPs != psConsts.end()) {
+                            const auto& c = itPs->second;
+                            if (!checkConst(c)) {
+                                okReg = false;
+                            } else {
+                                op.psReg = static_cast<int16_t>(c.regIndex);
+                                op.psCount = c.regCount;
+                                op.psTranspose = (c.klass == 3) ? 1u : 0u;
+                                foundAny = true;
+                            }
+                        }
+                        if (okReg && foundAny) {
+                            if (lname == "lightmapoffset") op.dedupTag = 1;
+                            else if (lname == "transparency") op.dedupTag = 2;
+                            else if (lname == "overgrowthambient") op.dedupTag = 3;
+                            resolved = true;
+                        }
                     }
                 }
             }
@@ -436,7 +629,20 @@ bool compileParamSet(RaShaderRaw* self,
                 ++directCount;
                 outDirectOps.push_back(op);
             } else {
-                op.kind = HolderKind::EffectFallback;
+                // For instance params that stay on ID3DXEffect fallback, deduplicate unchanged
+                // payloads (Lights 68B, AlphaTest Bool, Transparency FloatSplat, WindSpeed Float)
+                // so identical values skip ID3DXEffect::Set* AND avoid dirtying CommitChanges()!
+                if (isInstanceSet && kind == HolderKind::LightRecordPtr) {
+                    op.kind = HolderKind::DedupLights68;
+                } else if (isInstanceSet && kind == HolderKind::Bool) {
+                    op.kind = HolderKind::DedupBool;
+                } else if (isInstanceSet && kind == HolderKind::FloatSplat) {
+                    op.kind = HolderKind::DedupFloatSplat;
+                } else if (isInstanceSet && kind == HolderKind::Float) {
+                    op.kind = HolderKind::DedupFloat;
+                } else {
+                    op.kind = HolderKind::EffectFallback;
+                }
                 ++fallbackCount;
                 outFallbackOps.push_back(op);
             }
@@ -452,8 +658,22 @@ void parseLiveShaderCtab(IDirect3DDevice9* dev,
                          bool& psHasPres) {
     vsHasPres = false;
     psHasPres = false;
+    // CRITICAL: ID3DXEffect::BeginPass(0) routes SetVertexShader/SetPixelShader through
+    // StateManager's deferred mirror (+0x1E80 / +0x1E88), so the D3D9 device STILL holds the
+    // PREVIOUS shader until StateManager::preDrawApply() runs! Read StateManager's mirror first!
     IDirect3DVertexShader9* vs = nullptr;
-    if (SUCCEEDED(dev->GetVertexShader(&vs)) && vs) {
+    IDirect3DPixelShader9* ps = nullptr;
+    bool releaseVs = false;
+    bool releasePs = false;
+    if (g_stateManagerPtr && *g_stateManagerPtr) {
+        auto* smBase = static_cast<uint8_t*>(*g_stateManagerPtr);
+        vs = *reinterpret_cast<IDirect3DVertexShader9**>(smBase + 0x1E80);
+        ps = *reinterpret_cast<IDirect3DPixelShader9**>(smBase + 0x1E88);
+    }
+    if (!vs && SUCCEEDED(dev->GetVertexShader(&vs)) && vs) releaseVs = true;
+    if (!ps && SUCCEEDED(dev->GetPixelShader(&ps)) && ps) releasePs = true;
+
+    if (vs) {
         UINT sz = 0;
         if (SUCCEEDED(vs->GetFunction(nullptr, &sz)) && sz >= 16 && sz <= 256 * 1024) {
             std::vector<DWORD> buf((sz + 3) / 4);
@@ -461,10 +681,9 @@ void parseLiveShaderCtab(IDirect3DDevice9* dev,
                 parseShaderCtab(buf.data(), vsConsts, vsHasPres);
             }
         }
-        vs->Release();
+        if (releaseVs) vs->Release();
     }
-    IDirect3DPixelShader9* ps = nullptr;
-    if (SUCCEEDED(dev->GetPixelShader(&ps)) && ps) {
+    if (ps) {
         UINT sz = 0;
         if (SUCCEEDED(ps->GetFunction(nullptr, &sz)) && sz >= 16 && sz <= 256 * 1024) {
             std::vector<DWORD> buf((sz + 3) / 4);
@@ -472,7 +691,7 @@ void parseLiveShaderCtab(IDirect3DDevice9* dev,
                 parseShaderCtab(buf.data(), psConsts, psHasPres);
             }
         }
-        ps->Release();
+        if (releasePs) ps->Release();
     }
 }
 
@@ -490,6 +709,14 @@ const PassPlan* getOrCompilePlan(RaShaderRaw* self, RenderQueueEntryRaw* entry) 
     plan.canBypass = false;
     ++g_statPlansCompiled;
 
+    std::string shaderName = lowerAscii(self->name.c_str());
+    const bool isStmShader = (shaderName.rfind("stm", 0) == 0);
+    // Verified preshader-free via same-frame pixel-diff (v5 vs v6 ridge diff = 0.0040, 99.925% <=2):
+    const bool isOgShader =
+        (shaderName == "leaf" || shaderName == "leafog" || shaderName == "trunkog" ||
+         shaderName == "trunkstmbase" || shaderName == "trunkstmdetail");
+    plan.isStm = isStmShader;
+
     std::unordered_map<std::string, CtabConstant> vsConsts;
     std::unordered_map<std::string, CtabConstant> psConsts;
     bool vsHasPres = false, psHasPres = false;
@@ -499,8 +726,10 @@ const PassPlan* getOrCompilePlan(RaShaderRaw* self, RenderQueueEntryRaw* entry) 
     uint32_t fallbackCnt = 0;
     if ((!vsConsts.empty() || !psConsts.empty()) && !vsHasPres && !psHasPres) {
         bool okT = compileParamSet(self, entry, self->templateParams, vsConsts, psConsts,
+                                   isStmShader, isOgShader, false,
                                    plan.directConstOps, plan.templateFallbackOps, directCnt, fallbackCnt);
         bool okI = okT && compileParamSet(self, entry, self->instanceParams, vsConsts, psConsts,
+                                          isStmShader, isOgShader, true,
                                           plan.directConstOps, plan.instanceFallbackOps, directCnt, fallbackCnt);
         if (okI && directCnt > 0) {
             plan.canBypass = true;
@@ -513,8 +742,34 @@ const PassPlan* getOrCompilePlan(RaShaderRaw* self, RenderQueueEntryRaw* entry) 
 
     if (plan.canBypass) {
         ++g_statPlansBypassed;
+        if (isStmShader) ++g_statPlansStm;
     } else {
         ++g_statPlansFallback;
+    }
+
+    if (g_compiledPlanSummary.size() < 24) {
+        std::string extra;
+        if (isStmShader) {
+            auto itL = psConsts.find("lights");
+            if (itL != psConsts.end()) {
+                char lbuf[128];
+                std::snprintf(lbuf, sizeof(lbuf), ",Lps=c%u[%u]{%s}",
+                              itL->second.regIndex, itL->second.regCount, itL->second.memberDebug.c_str());
+                extra += lbuf;
+            }
+            auto itLv = vsConsts.find("lights");
+            if (itLv != vsConsts.end()) {
+                char lbuf[128];
+                std::snprintf(lbuf, sizeof(lbuf), ",Lvs=c%u[%u]{%s}",
+                              itLv->second.regIndex, itLv->second.regCount, itLv->second.memberDebug.c_str());
+                extra += lbuf;
+            }
+        }
+        char buf[256];
+        std::snprintf(buf, sizeof(buf), "%s(stm=%d,byp=%d,d=%u,f=%u%s)",
+                      shaderName.c_str(), isStmShader ? 1 : 0, plan.canBypass ? 1 : 0,
+                      directCnt, fallbackCnt, extra.c_str());
+        g_compiledPlanSummary.emplace_back(buf);
     }
 
     auto res = g_planCache.emplace(key, std::move(plan));
@@ -569,6 +824,21 @@ void executeDirectOps(IDirect3DDevice9* dev,
         }
         case HolderKind::Vec4: {
             const float* v = reinterpret_cast<const float*>(payload);
+            if (op.dedupTag == 1) {
+                if (g_lastLmOffValid && std::memcmp(g_lastLmOff, v, 16) == 0) {
+                    ++g_statConstSkipped;
+                    break;
+                }
+                std::memcpy(g_lastLmOff, v, 16);
+                g_lastLmOffValid = true;
+            } else if (op.dedupTag == 3) {
+                if (g_lastOgAmbValid && std::memcmp(g_lastOgAmb, v, 16) == 0) {
+                    ++g_statConstSkipped;
+                    break;
+                }
+                std::memcpy(g_lastOgAmb, v, 16);
+                g_lastOgAmbValid = true;
+            }
             if (op.vsReg >= 0) {
                 dev->SetVertexShaderConstantF(static_cast<UINT>(op.vsReg), v, 1);
                 ++g_statConstWrites;
@@ -608,6 +878,14 @@ void executeDirectOps(IDirect3DDevice9* dev,
         case HolderKind::Float:
         case HolderKind::FloatSplat: {
             const float f = *reinterpret_cast<const float*>(payload);
+            if (op.dedupTag == 2) {
+                if (g_lastTranspValid && g_lastTransp == f) {
+                    ++g_statConstSkipped;
+                    break;
+                }
+                g_lastTransp = f;
+                g_lastTranspValid = true;
+            }
             float tmp[4] = {f, f, f, f};
             if (op.vsReg >= 0) {
                 dev->SetVertexShaderConstantF(static_cast<UINT>(op.vsReg), tmp, 1);
@@ -654,6 +932,7 @@ void executeDirectOps(IDirect3DDevice9* dev,
                 dev->SetTexture(static_cast<DWORD>(st), tex);
                 g_lastTex[st] = tex;
                 g_lastTexValid[st] = true;
+                g_directTexTouchedMask |= (1u << static_cast<uint32_t>(st));
                 ++g_statTexWrites;
             }
             break;
@@ -670,8 +949,107 @@ void executeDirectOps(IDirect3DDevice9* dev,
                 dev->SetTexture(static_cast<DWORD>(st), tex);
                 g_lastTex[st] = tex;
                 g_lastTexValid[st] = true;
+                g_directTexTouchedMask |= (1u << static_cast<uint32_t>(st));
                 ++g_statTexWrites;
             }
+            break;
+        }
+        case HolderKind::LightRecordPtr: {
+            const float* f = *reinterpret_cast<const float* const*>(payload);
+            if (!f || (op.vsReg < 0 && op.psReg < 0)) break;
+            if (g_lastDirectLightsValid && std::memcmp(g_lastDirectLights, f, 60) == 0) {
+                ++g_statConstSkipped;
+                break;
+            }
+            std::memcpy(g_lastDirectLights, f, 60);
+            g_lastDirectLightsValid = true;
+            float regs[5][4];
+            regs[0][0] = f[0];  regs[0][1] = f[1];  regs[0][2] = f[2];  regs[0][3] = 0.0f; // pos
+            regs[1][0] = f[3];  regs[1][1] = f[4];  regs[1][2] = f[5];  regs[1][3] = 0.0f; // dir
+            regs[2][0] = f[6];  regs[2][1] = f[7];  regs[2][2] = f[8];  regs[2][3] = f[9]; // color
+            regs[3][0] = f[10]; regs[3][1] = f[11]; regs[3][2] = f[12]; regs[3][3] = f[13];// specularColor
+            regs[4][0] = f[14]; regs[4][1] = 0.0f;  regs[4][2] = 0.0f;  regs[4][3] = 0.0f; // attenuation
+            if (op.vsReg >= 0) {
+                dev->SetVertexShaderConstantF(static_cast<UINT>(op.vsReg), &regs[0][0], op.vsCount);
+                ++g_statConstWrites;
+            }
+            if (op.psReg >= 0) {
+                dev->SetPixelShaderConstantF(static_cast<UINT>(op.psReg), &regs[0][0], op.psCount);
+                ++g_statConstWrites;
+            }
+            break;
+        }
+        case HolderKind::DedupLights68: {
+            const void* lightPtr = *reinterpret_cast<const void* const*>(payload);
+            if (lightPtr && g_lastLightsValid && g_lastLightsHandle == op.fallbackHandle &&
+                std::memcmp(g_lastLights, lightPtr, 68) == 0) {
+                ++g_statDedupSkipped;
+                break;
+            }
+            using ApplyFn = int (__attribute__((thiscall)) *)(void*, void*, D3DXHANDLE);
+            void** vt = *reinterpret_cast<void***>(holder);
+            reinterpret_cast<ApplyFn>(vt[0])(holder, effect, op.fallbackHandle);
+            if (lightPtr) {
+                std::memcpy(g_lastLights, lightPtr, 68);
+                g_lastLightsHandle = op.fallbackHandle;
+                g_lastLightsValid = true;
+            } else {
+                g_lastLightsValid = false;
+            }
+            g_effectDirty = true;
+            ++g_statEffectFallbackOps;
+            if (op.debugName) ++g_fallbackNameCounts[op.debugName];
+            break;
+        }
+        case HolderKind::DedupBool: {
+            const uint8_t bval = *payload;
+            if (g_lastBoolValid && g_lastBoolHandle == op.fallbackHandle && g_lastBoolVal == bval) {
+                ++g_statDedupSkipped;
+                break;
+            }
+            using ApplyFn = int (__attribute__((thiscall)) *)(void*, void*, D3DXHANDLE);
+            void** vt = *reinterpret_cast<void***>(holder);
+            reinterpret_cast<ApplyFn>(vt[0])(holder, effect, op.fallbackHandle);
+            g_lastBoolVal = bval;
+            g_lastBoolHandle = op.fallbackHandle;
+            g_lastBoolValid = true;
+            g_effectDirty = true;
+            ++g_statEffectFallbackOps;
+            if (op.debugName) ++g_fallbackNameCounts[op.debugName];
+            break;
+        }
+        case HolderKind::DedupFloatSplat: {
+            const float fval = *reinterpret_cast<const float*>(payload);
+            if (g_lastFsplatValid && g_lastFsplatHandle == op.fallbackHandle && g_lastFsplatVal == fval) {
+                ++g_statDedupSkipped;
+                break;
+            }
+            using ApplyFn = int (__attribute__((thiscall)) *)(void*, void*, D3DXHANDLE);
+            void** vt = *reinterpret_cast<void***>(holder);
+            reinterpret_cast<ApplyFn>(vt[0])(holder, effect, op.fallbackHandle);
+            g_lastFsplatVal = fval;
+            g_lastFsplatHandle = op.fallbackHandle;
+            g_lastFsplatValid = true;
+            g_effectDirty = true;
+            ++g_statEffectFallbackOps;
+            if (op.debugName) ++g_fallbackNameCounts[op.debugName];
+            break;
+        }
+        case HolderKind::DedupFloat: {
+            const float fval = *reinterpret_cast<const float*>(payload);
+            if (g_lastFloatValid && g_lastFloatHandle == op.fallbackHandle && g_lastFloatVal == fval) {
+                ++g_statDedupSkipped;
+                break;
+            }
+            using ApplyFn = int (__attribute__((thiscall)) *)(void*, void*, D3DXHANDLE);
+            void** vt = *reinterpret_cast<void***>(holder);
+            reinterpret_cast<ApplyFn>(vt[0])(holder, effect, op.fallbackHandle);
+            g_lastFloatVal = fval;
+            g_lastFloatHandle = op.fallbackHandle;
+            g_lastFloatValid = true;
+            g_effectDirty = true;
+            ++g_statEffectFallbackOps;
+            if (op.debugName) ++g_fallbackNameCounts[op.debugName];
             break;
         }
         case HolderKind::EffectFallback: {
@@ -698,8 +1076,8 @@ uint32_t __attribute__((thiscall)) hookRaShaderBegin(RaShaderRaw* self, RenderQu
     g_activePlan = nullptr;
     g_pendingShader = nullptr;
     g_pendingTech = nullptr;
-    g_effectDirty = true;
-    std::memset(g_lastTexValid, 0, sizeof(g_lastTexValid));
+    g_cachedMat.material = nullptr;
+    resetAllPassCaches();
 
     uint32_t passes = g_origBegin(self, entry);
     if (passes == 1 && self && self->effect && self->activeTechnique && self->device) {
@@ -718,11 +1096,23 @@ uint32_t __attribute__((thiscall)) hookRaShaderBegin(RaShaderRaw* self, RenderQu
 }
 
 void __attribute__((thiscall)) hookRaShaderEnd(RaShaderRaw* self) {
+    // Restore any texture stages bypassed directly onto D3D9 so StateManager's mirror stays 100% in sync.
+    if (g_directTexTouchedMask != 0 && self && self->device && g_stateManagerPtr && *g_stateManagerPtr) {
+        auto* smBase = static_cast<uint8_t*>(*g_stateManagerPtr);
+        for (uint32_t st = 0; st < 16; ++st) {
+            if (g_directTexTouchedMask & (1u << st)) {
+                auto* smTex = *reinterpret_cast<IDirect3DBaseTexture9**>(smBase + 0x1204 + 4 + st * 16);
+                if (!g_lastTexValid[st] || g_lastTex[st] != smTex) {
+                    self->device->SetTexture(static_cast<DWORD>(st), smTex);
+                }
+            }
+        }
+    }
     g_activePlan = nullptr;
     g_pendingShader = nullptr;
     g_pendingTech = nullptr;
-    g_effectDirty = true;
-    std::memset(g_lastTexValid, 0, sizeof(g_lastTexValid));
+    g_cachedMat.material = nullptr;
+    resetAllPassCaches();
     g_origEnd(self);
 }
 
@@ -731,6 +1121,7 @@ void __attribute__((thiscall)) hookRaShaderApplyTemplate(RaShaderRaw* self, Rend
         g_pendingShader = nullptr;
         g_activePlan = getOrCompilePlan(self, entry);
     }
+    g_materialStateDirty = true;
     if (g_activePlan && g_activePlan->canBypass && g_activePlan->shader == self && entry) {
         ++g_statBypassTemplate;
         if (!g_activePlan->templateFallbackOps.empty()) {
@@ -739,6 +1130,7 @@ void __attribute__((thiscall)) hookRaShaderApplyTemplate(RaShaderRaw* self, Rend
         return;
     }
     ++g_statFallbackTemplate;
+    g_effectDirty = true;
     g_origApplyTemplate(self, entry);
 }
 
@@ -777,12 +1169,54 @@ void __attribute__((thiscall)) hookRaShaderDraw(RaShaderRaw* self, RenderQueueEn
 
     using IntSlotFn = int (__attribute__((thiscall)) *)(void*);
     void* material = entry->material;
-    void** slots = *static_cast<void***>(material);
-    const int primitiveCount = reinterpret_cast<IntSlotFn>(slots[0x10 / 4])(material);
-    if (!primitiveCount) return;
+    int primitiveCount = 0;
+    int startIndexBase = 0;
+    int numVertices = 0;
+    int minIndex = 0;
+    int baseVertex = 0;
+    int primType = 0;
 
-    // 1. Flush StateManager (+ ID3DXEffect::CommitChanges() ONLY when fallback effect state is dirty).
-    if (!g_effectDirty && g_effectManagerPtr && *g_effectManagerPtr) {
+    if (g_inWalkNearBucket && g_cachedMat.material == material) {
+        primitiveCount = g_cachedMat.primitiveCount;
+        if (!primitiveCount) return;
+        startIndexBase = g_cachedMat.startIndexBase;
+        numVertices    = g_cachedMat.numVertices;
+        minIndex       = g_cachedMat.minIndex;
+        baseVertex     = g_cachedMat.baseVertex;
+        primType       = g_cachedMat.primType;
+    } else {
+        void** slots = *static_cast<void***>(material);
+        primitiveCount = reinterpret_cast<IntSlotFn>(slots[0x10 / 4])(material);
+        if (!primitiveCount) {
+            if (g_inWalkNearBucket) {
+                g_cachedMat.material = material;
+                g_cachedMat.primitiveCount = 0;
+            }
+            return;
+        }
+        startIndexBase = reinterpret_cast<IntSlotFn>(slots[0x20 / 4])(material);
+        numVertices    = reinterpret_cast<IntSlotFn>(slots[0x08 / 4])(material);
+        minIndex       = reinterpret_cast<IntSlotFn>(slots[0x1C / 4])(material);
+        baseVertex     = reinterpret_cast<IntSlotFn>(slots[0x18 / 4])(material);
+        primType       = reinterpret_cast<IntSlotFn>(slots[0x14 / 4])(material);
+        if (g_inWalkNearBucket) {
+            g_cachedMat.material       = material;
+            g_cachedMat.primitiveCount = primitiveCount;
+            g_cachedMat.startIndexBase = startIndexBase;
+            g_cachedMat.numVertices    = numVertices;
+            g_cachedMat.minIndex       = minIndex;
+            g_cachedMat.baseVertex     = baseVertex;
+            g_cachedMat.primType       = primType;
+        }
+    }
+
+    // 1. Flush StateManager (+ ID3DXEffect::CommitChanges()) ONLY when needed!
+    //    Inside a drawWalkNear material bucket, after draw #1 flushes streams/template/effect,
+    //    draws #2..#N with !g_effectDirty && !g_materialStateDirty need NEITHER CommitChanges NOR preDrawApply!
+    if (g_inWalkNearBucket && !g_effectDirty && !g_materialStateDirty) {
+        ++g_statPreDrawSkipped;
+        ++g_statCommitSkipped;
+    } else if (!g_effectDirty && g_effectManagerPtr && *g_effectManagerPtr) {
         auto* effMgr = static_cast<uint8_t*>(*g_effectManagerPtr);
         void*& activeEff = *reinterpret_cast<void**>(effMgr + 0xA0);
         if (activeEff == self->effect) {
@@ -794,23 +1228,22 @@ void __attribute__((thiscall)) hookRaShaderDraw(RaShaderRaw* self, RenderQueueEn
             g_stateMgrPreDraw(*g_stateManagerPtr);
             ++g_statCommitRun;
         }
+        g_materialStateDirty = false;
+        resetDirectCachesAfterPreDraw();
     } else {
         g_stateMgrPreDraw(*g_stateManagerPtr);
         g_effectDirty = false;
+        g_materialStateDirty = false;
+        resetDirectCachesAfterPreDraw();
         ++g_statCommitRun;
     }
 
-    // 2. Upload direct VS/PS float constants AFTER CommitChanges() so ID3DXEffect cannot overwrite them.
+    // 2. Upload direct VS/PS float constants + LightMap texture AFTER preDrawApply() so ID3DXEffect cannot overwrite them.
     executeDirectOps(self->device, self->effect, entry, g_activePlan->directConstOps);
 
     // 3. Issue DrawIndexedPrimitive directly.
-    const int startIndex  = reinterpret_cast<IntSlotFn>(slots[0x20 / 4])(material)
-                          + static_cast<int>(entry->tail10C);
-    const int numVertices = reinterpret_cast<IntSlotFn>(slots[0x08 / 4])(material);
-    const int minIndex    = reinterpret_cast<IntSlotFn>(slots[0x1C / 4])(material);
-    const int baseVertex  = reinterpret_cast<IntSlotFn>(slots[0x18 / 4])(material);
-    const int type        = reinterpret_cast<IntSlotFn>(slots[0x14 / 4])(material);
-    self->device->DrawIndexedPrimitive(static_cast<D3DPRIMITIVETYPE>(type), baseVertex,
+    const int startIndex = startIndexBase + static_cast<int>(entry->tail10C);
+    self->device->DrawIndexedPrimitive(static_cast<D3DPRIMITIVETYPE>(primType), baseVertex,
                                        static_cast<UINT>(minIndex), static_cast<UINT>(numVertices),
                                        static_cast<UINT>(startIndex), static_cast<UINT>(primitiveCount));
 }
@@ -838,6 +1271,7 @@ std::vector<MatBucket> g_walkNearBuckets;
 std::vector<uint32_t> g_walkNearNext;
 
 void __attribute__((thiscall)) hookRenderQueueDrawWalkNear(void* rawSelf) {
+    const int64_t t0 = qpcNowRa();
     auto* q = static_cast<uint8_t*>(rawSelf);
     if (!q || q[0x288] == 0) return; // !enabled
 
@@ -848,6 +1282,7 @@ void __attribute__((thiscall)) hookRenderQueueDrawWalkNear(void* rawSelf) {
     // Small queues (<= 8 entries): retail scan is <= 36 comparisons; skip hash setup.
     if (count <= 8 || !g_raBeginPass || !g_raEndPass) {
         g_origDrawWalkNear(rawSelf);
+        g_ticksWalkNear += (qpcNowRa() - t0);
         return;
     }
 
@@ -858,6 +1293,7 @@ void __attribute__((thiscall)) hookRenderQueueDrawWalkNear(void* rawSelf) {
     auto* shader = *reinterpret_cast<RaShaderRaw**>(reinterpret_cast<uint8_t*>(items[0]) + 0x138);
     if (!shader) {
         g_origDrawWalkNear(rawSelf);
+        g_ticksWalkNear += (qpcNowRa() - t0);
         return;
     }
 
@@ -904,6 +1340,7 @@ void __attribute__((thiscall)) hookRenderQueueDrawWalkNear(void* rawSelf) {
 
     if (overflow) {
         g_origDrawWalkNear(rawSelf);
+        g_ticksWalkNear += (qpcNowRa() - t0);
         return;
     }
 
@@ -911,6 +1348,7 @@ void __attribute__((thiscall)) hookRenderQueueDrawWalkNear(void* rawSelf) {
     *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(shader) + 0x154) = q + 0x10;
     void** shVtbl = *reinterpret_cast<void***>(shader);
     if (!reinterpret_cast<FnBegin>(shVtbl[0x08 / 4])(shader, items[0])) {
+        g_ticksWalkNear += (qpcNowRa() - t0);
         return;
     }
     g_raBeginPass(shader, 0);
@@ -930,10 +1368,13 @@ void __attribute__((thiscall)) hookRenderQueueDrawWalkNear(void* rawSelf) {
             needRetailFallback = true;
             break;
         }
+        g_materialStateDirty = true;
+        g_cachedMat.material = nullptr;
         RenderQueueEntryRaw* firstEntry = items[bucket.head];
         shVtbl = *reinterpret_cast<void***>(shader);
         reinterpret_cast<FnApplyTemplate>(shVtbl[0x14 / 4])(shader, firstEntry);
 
+        g_inWalkNearBucket = true;
         uint32_t idx = bucket.head;
         while (idx != 0xFFFFFFFFu) {
             RenderQueueEntryRaw* e = items[idx];
@@ -942,6 +1383,8 @@ void __attribute__((thiscall)) hookRenderQueueDrawWalkNear(void* rawSelf) {
             reinterpret_cast<FnDraw>(shVtbl[0x18 / 4])(shader, e);
             idx = g_walkNearNext[idx];
         }
+        g_inWalkNearBucket = false;
+        g_cachedMat.material = nullptr;
     }
 
     g_raEndPass(shader);
@@ -957,6 +1400,17 @@ void __attribute__((thiscall)) hookRenderQueueDrawWalkNear(void* rawSelf) {
         vec.last = vec.first + w;
         if (w > 0) g_origDrawWalkNear(rawSelf);
     }
+    g_ticksWalkNear += (qpcNowRa() - t0);
+}
+
+void __attribute__((thiscall)) hookRenderQueueDrawWalkDefault(void* rawSelf) {
+    auto* q = static_cast<uint8_t*>(rawSelf);
+    const uint32_t count = q ? static_cast<uint32_t>(reinterpret_cast<VC71Vector<RenderQueueEntryRaw*>*>(q + 0x278)->size()) : 0;
+    const int64_t t0 = qpcNowRa();
+    g_origDrawWalkDefault(rawSelf);
+    g_ticksWalkDef += (qpcNowRa() - t0);
+    ++g_statWalkDefCalls;
+    g_statWalkDefEntries += count;
 }
 
 bool patchVtableSlot(uint8_t* base, uintptr_t vtableRva, int slotIdx, uintptr_t expectedFnRva,
@@ -1006,6 +1460,7 @@ bool installRaShaderHooks(HMODULE rendMod, const Config& cfg, LogFn logFn) {
     g_vtBool          = base + kVtable_RaParam_Bool;
     g_vtFloatSplat    = base + kVtable_RaParam_FloatSplat;
     g_vtMat4          = base + kVtable_RaParam_Mat4;
+    g_vtLightRecordPtr = base + kVtable_RaParam_LightRecordPtr;
 
     int ok = 0;
     void* origBegin = nullptr;
@@ -1040,34 +1495,68 @@ bool installRaShaderHooks(HMODULE rendMod, const Config& cfg, LogFn logFn) {
         g_origDrawWalkNear = reinterpret_cast<FnDrawWalkNear>(origWalkNear);
     }
 
-    logFn("RaShader Phase 1C/1D hooks installed: %d/5 vtable slots, walkNear=%d", ok, okWalk ? 1 : 0);
+    void* origWalkDef = nullptr;
+    bool okDef = patchVtableSlot(base, kVtable_RenderQueue, kSlot_RenderQueue_DrawWalkDefault,
+                                 kFn_RenderQueue_DrawWalkDefault,
+                                 reinterpret_cast<void*>(&hookRenderQueueDrawWalkDefault),
+                                 &origWalkDef, "RenderQueue::drawWalkDefault", logFn);
+    if (okDef) {
+        g_origDrawWalkDefault = reinterpret_cast<FnDrawWalkDefault>(origWalkDef);
+    }
+
+    logFn("RaShader Phase 1C/1D/1E hooks installed: %d/5 vtable slots, walkNear=%d walkDef=%d",
+          ok, okWalk ? 1 : 0, okDef ? 1 : 0);
     return ok == 5;
 }
 
 void logRaShaderStats(LogFn logFn) {
     if (!logFn || g_statPlansCompiled == 0) return;
-    logFn("RaShader stats: plans=%llu (bypass=%llu fallback=%llu) "
-          "tmplBypass=%llu instBypass=%llu constWrites=%llu texWrites=%llu texSkipped=%llu "
-          "effectFallbackOps=%llu deadSkipped=%llu commitSkip=%llu commitRun=%llu",
+    LARGE_INTEGER freq{};
+    QueryPerformanceFrequency(&freq);
+    const double tickToMs = (freq.QuadPart > 0) ? (1000.0 / static_cast<double>(freq.QuadPart)) : 0.0;
+
+    logFn("RaShader stats: plans=%llu (bypass=%llu stm=%llu fallback=%llu) "
+          "tmplBypass=%llu instBypass=%llu constWrites=%llu constSkip=%llu texWrites=%llu texSkip=%llu "
+          "effectFallbackOps=%llu dedupSkip=%llu deadSkip=%llu preDrawSkip=%llu commitSkip=%llu commitRun=%llu",
           static_cast<unsigned long long>(g_statPlansCompiled),
           static_cast<unsigned long long>(g_statPlansBypassed),
+          static_cast<unsigned long long>(g_statPlansStm),
           static_cast<unsigned long long>(g_statPlansFallback),
           static_cast<unsigned long long>(g_statBypassTemplate),
           static_cast<unsigned long long>(g_statBypassInstance),
           static_cast<unsigned long long>(g_statConstWrites),
+          static_cast<unsigned long long>(g_statConstSkipped),
           static_cast<unsigned long long>(g_statTexWrites),
           static_cast<unsigned long long>(g_statTexSkipped),
           static_cast<unsigned long long>(g_statEffectFallbackOps),
+          static_cast<unsigned long long>(g_statDedupSkipped),
           static_cast<unsigned long long>(g_statDeadParamsSkipped),
+          static_cast<unsigned long long>(g_statPreDrawSkipped),
           static_cast<unsigned long long>(g_statCommitSkipped),
           static_cast<unsigned long long>(g_statCommitRun));
     if (g_statWalkNearCalls > 0) {
-        logFn("RenderQueue::drawWalkNear stats: calls=%llu entries=%llu groups=%llu (avgEntries=%.1f avgGroups=%.1f)",
+        logFn("RenderQueue::drawWalkNear stats: calls=%llu entries=%llu groups=%llu (avgEntries=%.1f avgGroups=%.1f totalMs=%.2f)",
               static_cast<unsigned long long>(g_statWalkNearCalls),
               static_cast<unsigned long long>(g_statWalkNearEntries),
               static_cast<unsigned long long>(g_statWalkNearGroups),
               static_cast<double>(g_statWalkNearEntries) / static_cast<double>(g_statWalkNearCalls),
-              static_cast<double>(g_statWalkNearGroups) / static_cast<double>(g_statWalkNearCalls));
+              static_cast<double>(g_statWalkNearGroups) / static_cast<double>(g_statWalkNearCalls),
+              static_cast<double>(g_ticksWalkNear) * tickToMs);
+    }
+    if (g_statWalkDefCalls > 0) {
+        logFn("RenderQueue::drawWalkDefault stats: calls=%llu entries=%llu (avgEntries=%.1f totalMs=%.2f)",
+              static_cast<unsigned long long>(g_statWalkDefCalls),
+              static_cast<unsigned long long>(g_statWalkDefEntries),
+              static_cast<double>(g_statWalkDefEntries) / static_cast<double>(g_statWalkDefCalls),
+              static_cast<double>(g_ticksWalkDef) * tickToMs);
+    }
+    if (!g_compiledPlanSummary.empty()) {
+        std::string line = "RaShader plans:";
+        for (const auto& s : g_compiledPlanSummary) {
+            line += " ";
+            line += s;
+        }
+        logFn("%s", line.c_str());
     }
     if (!g_fallbackNameCounts.empty()) {
         std::vector<std::pair<uint64_t, const char*>> top;

@@ -968,10 +968,10 @@ void __attribute__((thiscall)) hookObjectDrawerEnqueue(ObjectDrawerRaw* self, fl
     g_ticksFallbackStatic += (tFb1 - tFb0);
 
     const size_t fbCount = g_mainFallback.size();
+    const int64_t tMainFb0 = qpcNow();
     for (size_t i = 0; i < fbCount; ++i) {
         void* geom = g_mainFallback[i];
         const uint8_t kind = g_mainFallbackKind[i];
-        const int64_t a = qpcNow();
         if (kind == 2) {
             // BundledMesh: throttle redundant updateHeightOverTerrain() via m_heightFrame (+0x2E4)
             auto* bm = static_cast<uint8_t*>(geom);
@@ -988,6 +988,7 @@ void __attribute__((thiscall)) hookObjectDrawerEnqueue(ObjectDrawerRaw* self, fl
                 }
             }
             reinterpret_cast<FnGeomDraw>(vtblOf(geom)[0x18 / 4])(geom, renderView, occluder, 1);
+            ++g_statBundledCount;
         } else if (kind == 3) {
             // SkinnedMesh: throttle redundant updateHeightOverTerrain() via m_heightmapCluster (+0x54)
             auto* skm = static_cast<uint8_t*>(geom);
@@ -1006,26 +1007,15 @@ void __attribute__((thiscall)) hookObjectDrawerEnqueue(ObjectDrawerRaw* self, fl
             } else {
                 reinterpret_cast<FnGeomDraw>(vtblOf(geom)[0x18 / 4])(geom, renderView, occluder, 1);
             }
-        } else {
-            reinterpret_cast<FnGeomDraw>(vtblOf(geom)[0x18 / 4])(geom, renderView, occluder, 1);
-        }
-        const int64_t b = qpcNow();
-        if (kind == 1) {
-            g_ticksFallbackStatic += (b - a);
-            ++g_statStaticFallback;
-        } else if (kind == 2) {
-            g_ticksBundled += (b - a);
-            ++g_statBundledCount;
-        } else if (kind == 3) {
-            g_ticksSkinned += (b - a);
             ++g_statSkinnedCount;
         } else {
-            g_ticksOther += (b - a);
-            ++g_statOtherCount;
+            reinterpret_cast<FnGeomDraw>(vtblOf(geom)[0x18 / 4])(geom, renderView, occluder, 1);
+            if (kind == 1) ++g_statStaticFallback;
+            else ++g_statOtherCount;
         }
     }
-
     const int64_t tEnd = qpcNow();
+    g_ticksSkinned += (tEnd - tMainFb0);
     g_ticksTotal += (tEnd - t0);
 
     // Trigger Phase 2C Stage 1 join + Stage 2 (BfSound::update) async launch right before Terrain::worldBegin / flushWorld.

@@ -206,14 +206,72 @@ struct SortEntry {
     void* obj;
 };
 
+struct CullConstsRaw {
+    float minCullDistance;   // +0x00
+    float radiusBias;        // +0x04
+    float cullConstScale;    // +0x08
+    float distanceCullConst; // +0x0C
+    float cameraX;           // +0x10
+    float cameraY;           // +0x14
+    float cameraZ;           // +0x18
+    float fadeStep;          // +0x1C
+    float radiusThreshold;   // +0x20
+};
+static_assert(sizeof(CullConstsRaw) == 0x24, "CullConstsRaw must be 36 bytes");
+
+struct ObjectManagerRaw {
+    void* vptr;                              // +0x000
+    uint8_t pad004[0x04];                    // +0x004
+    void* quadTreeCuller;                    // +0x008
+    uint8_t pad00C[0x04];                    // +0x00C
+    void* gridCuller;                        // +0x010
+    void* noCollisionGridCuller;             // +0x014
+    void* noCollisionQuadTreeCuller;         // +0x018
+    uint8_t pad01C[0x100];                   // +0x01C..+0x11B
+    VC71Vector<void*> rendVisibleObjects;    // +0x11C
+    VC71Vector<void*> rendAllVisibleObjects; // +0x12C
+    uint8_t pad13C[0x0C];                    // +0x13C..+0x147
+    float minCullDistance;                   // +0x148
+};
+static_assert(offsetof(ObjectManagerRaw, quadTreeCuller) == 0x008, "quadTreeCuller offset");
+static_assert(offsetof(ObjectManagerRaw, gridCuller) == 0x010, "gridCuller offset");
+static_assert(offsetof(ObjectManagerRaw, noCollisionGridCuller) == 0x014, "noCollGrid offset");
+static_assert(offsetof(ObjectManagerRaw, noCollisionQuadTreeCuller) == 0x018, "noCollQuad offset");
+static_assert(offsetof(ObjectManagerRaw, rendVisibleObjects) == 0x11C, "rendVisibleObjects offset");
+static_assert(offsetof(ObjectManagerRaw, rendAllVisibleObjects) == 0x12C, "rendAllVisibleObjects offset");
+static_assert(offsetof(ObjectManagerRaw, minCullDistance) == 0x148, "minCullDistance offset");
+
 using FnMeshBoundsFinalize = void (__attribute__((thiscall)) *)(LocalBoundingBoxRaw*);
+using FnGetFromGrid = void (__attribute__((thiscall)) *)(ObjectManagerRaw*, const void*, VC71Vector<void*>*, void*, uint32_t, float, float);
+using FnCullerGetObjects = void (__attribute__((thiscall)) *)(void*, const void*, VC71Vector<void*>*, VC71Vector<void*>*, void*);
+using FnFrustumInside = uint8_t (__attribute__((thiscall)) *)(const void*, const Vec3*, float);
+using FnObjMgrSetCullConsts = void (__attribute__((thiscall)) *)(ObjectManagerRaw*, void*, CullConstsRaw*, CullConstsRaw*);
+using FnObjMgrCullHierarchy = void (__attribute__((thiscall)) *)(ObjectManagerRaw*, void*, VC71Vector<void*>*, void*, const CullConstsRaw*, const CullConstsRaw*);
+using FnPtrVecResize = void (__attribute__((thiscall)) *)(VC71Vector<void*>*, uint32_t, void*);
 
 uint8_t* g_visualTickPtr = nullptr;
 void* g_vtableSoldier = nullptr;
 void* g_vtableSkinnedMesh = nullptr;
 FnMeshBoundsFinalize g_meshBoundsFinalize = nullptr;
+FnGetFromGrid g_origGetFromGrid = nullptr;
+FnGetFromGrid g_origGetNoCollFromGrid = nullptr;
+FnFrustumInside g_frustumInside = nullptr;
+FnObjMgrSetCullConsts g_objMgrSetCullConsts = nullptr;
+FnObjMgrCullHierarchy g_objMgrCullHierarchy = nullptr;
+FnPtrVecResize g_ptrVecResize = nullptr;
+void** g_exeRendererPtr = nullptr;
+uint32_t* g_rendWhollyVisCount = nullptr;
+uint32_t* g_rendCulledObjCount = nullptr;
+
+constexpr uint32_t kMaxGridWorkers = 8u;
+VC71Vector<void*> g_gridWorkerOut[kMaxGridWorkers]{};
+
 ThreadPool* g_pool = nullptr;
 bool g_mtCullPrep = false;
+
+int64_t g_ticksGridCuller = 0;
+int64_t g_ticksGridPar = 0;
+uint64_t g_statGridParDispatches = 0;
 
 std::vector<SortEntry> g_sortScratch;
 std::vector<Plane3> g_flatPlanes;
@@ -823,6 +881,185 @@ bool __attribute__((thiscall)) hookIsBoundsOccluded(ObjectDrawerRaw* self, Local
 }
 
 // ---------------------------------------------------------------------------
+// Parallel ObjectManager::getObjectsFromGrid / getNoCollisionObjectsFromGrid
+// ---------------------------------------------------------------------------
+
+struct GridCullWorkCtx {
+    ObjectManagerRaw* self;
+    const void* frustum;
+    void* predicator;
+    bool frustumTestEachObject;
+    CullConstsRaw baseConsts;
+    void* const* visArr;
+    uint32_t visCount;
+    void* const* allArr;
+    uint32_t allCount;
+};
+
+void gridCullWorkerSlice(uint32_t begin, uint32_t end, uint32_t workerIdx, void* rawCtx) {
+    auto* ctx = static_cast<GridCullWorkCtx*>(rawCtx);
+    const uint32_t wIdx = (workerIdx < kMaxGridWorkers) ? workerIdx : 0u;
+    VC71Vector<void*>& wOut = g_gridWorkerOut[wIdx];
+
+    CullConstsRaw c = ctx->baseConsts;
+    CullConstsRaw sc = ctx->baseConsts;
+
+    const uint32_t vCnt = ctx->visCount;
+    for (uint32_t i = begin; i < end; ++i) {
+        void* obj = nullptr;
+        if (i < vCnt) {
+            obj = ctx->visArr[i];
+        } else {
+            obj = ctx->allArr[i - vCnt];
+            if (ctx->frustumTestEachObject) {
+                const float radius = objectVisualBoundingRadius(obj);
+                const Vec3& pos = objectAbsolutePosition(obj);
+                if (!g_frustumInside(ctx->frustum, &pos, radius)) {
+                    continue;
+                }
+            }
+        }
+        g_objMgrSetCullConsts(ctx->self, obj, &c, &sc);
+        g_objMgrCullHierarchy(ctx->self, obj, &wOut, ctx->predicator, &c, &sc);
+    }
+}
+
+void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const void* frustum,
+                               VC71Vector<void*>* out, void* predicator,
+                               uint32_t frustumTestEachObject, float unused, float fadeStep) {
+    // Only accelerate when our thread pool & exe helpers are available and predicator isn't the rare no-cull flag.
+    if (!self || !frustum || !out || !g_mtCullPrep || !g_pool || !g_pool->active() ||
+        !g_frustumInside || !g_objMgrSetCullConsts || !g_objMgrCullHierarchy ||
+        !g_ptrVecResize || !g_exeRendererPtr || !*g_exeRendererPtr) {
+        if (collision) g_origGetFromGrid(self, frustum, out, predicator, frustumTestEachObject, unused, fadeStep);
+        else g_origGetNoCollFromGrid(self, frustum, out, predicator, frustumTestEachObject, unused, fadeStep);
+        return;
+    }
+
+    // Check predicator no-distance-cull flag (0x01000000); defer that rare path to retail.
+    if (predicator) {
+        using FnPredFlags = uint32_t (__attribute__((thiscall)) *)(void*);
+        if ((reinterpret_cast<FnPredFlags>(vtblOf(predicator)[0x04 / 4])(predicator) & 0x01000000u) != 0) {
+            if (collision) g_origGetFromGrid(self, frustum, out, predicator, frustumTestEachObject, unused, fadeStep);
+            else g_origGetNoCollFromGrid(self, frustum, out, predicator, frustumTestEachObject, unused, fadeStep);
+            return;
+        }
+    }
+
+    const int64_t t0 = qpcNow();
+
+    // 1. Clear scratch vectors and query the grid + quadtree cullers (exact retail order).
+    self->rendAllVisibleObjects.last = self->rendAllVisibleObjects.first;
+    self->rendVisibleObjects.last = self->rendVisibleObjects.first;
+
+    void* cullerA = collision ? self->gridCuller : self->noCollisionGridCuller;
+    void* cullerB = collision ? self->quadTreeCuller : self->noCollisionQuadTreeCuller;
+    if (cullerA) {
+        reinterpret_cast<FnCullerGetObjects>(vtblOf(cullerA)[0x34 / 4])(
+            cullerA, frustum, &self->rendVisibleObjects, &self->rendAllVisibleObjects, predicator);
+    }
+    if (cullerB) {
+        reinterpret_cast<FnCullerGetObjects>(vtblOf(cullerB)[0x34 / 4])(
+            cullerB, frustum, &self->rendVisibleObjects, &self->rendAllVisibleObjects, predicator);
+    }
+
+    const uint32_t visCount = static_cast<uint32_t>(self->rendVisibleObjects.size());
+    const uint32_t allCount = static_cast<uint32_t>(self->rendAllVisibleObjects.size());
+    if (g_rendWhollyVisCount) *g_rendWhollyVisCount += allCount;
+
+    const int64_t t1 = qpcNow();
+    g_ticksGridCuller += (t1 - t0);
+
+    const uint32_t totalCand = visCount + allCount;
+    if (totalCand == 0) {
+        out->last = out->first;
+        return;
+    }
+
+    // 2. Build CullConsts exactly matching PRBF2.exe 0x007257E4..0x007258A9.
+    using FnGetView = void* (__attribute__((thiscall)) *)(void*);
+    using FnGetFloat = float (__attribute__((thiscall)) *)(void*);
+    void* renderer = *g_exeRendererPtr;
+    void* view = reinterpret_cast<FnGetView>(vtblOf(renderer)[0x48 / 4])(renderer);
+    const float zoom = reinterpret_cast<FnGetFloat>(vtblOf(view)[0x28 / 4])(view);
+    const float farPlane = reinterpret_cast<FnGetFloat>(vtblOf(view)[0x3C / 4])(view);
+    const float minCull = self->minCullDistance;
+
+    const auto* frBytes = static_cast<const uint8_t*>(frustum);
+    CullConstsRaw baseConsts{};
+    baseConsts.minCullDistance = zoom * minCull * minCull;
+    baseConsts.radiusBias      = farPlane;
+    baseConsts.cullConstScale  = zoom * 10.0f;
+    baseConsts.cameraX         = *reinterpret_cast<const float*>(frBytes + 0x1A4);
+    baseConsts.cameraY         = *reinterpret_cast<const float*>(frBytes + 0x1A8);
+    baseConsts.cameraZ         = *reinterpret_cast<const float*>(frBytes + 0x1AC);
+    baseConsts.fadeStep        = fadeStep;
+
+    const uint32_t numSlots = std::min<uint32_t>(kMaxGridWorkers, g_pool->workerCount() + 1u);
+    for (uint32_t w = 0; w < numSlots; ++w) {
+        g_gridWorkerOut[w].last = g_gridWorkerOut[w].first;
+    }
+
+    GridCullWorkCtx ctx{};
+    ctx.self = self;
+    ctx.frustum = frustum;
+    ctx.predicator = predicator;
+    ctx.frustumTestEachObject = (frustumTestEachObject & 0xFFu) != 0;
+    ctx.baseConsts = baseConsts;
+    ctx.visArr = self->rendVisibleObjects.first;
+    ctx.visCount = visCount;
+    ctx.allArr = self->rendAllVisibleObjects.first;
+    ctx.allCount = allCount;
+
+    if (totalCand >= 128u) {
+        ++g_statGridParDispatches;
+        const uint32_t grain = std::max<uint32_t>(64u, totalCand / (numSlots * 4u));
+        g_pool->parallelFor(totalCand, grain, &gridCullWorkerSlice, &ctx);
+    } else {
+        gridCullWorkerSlice(0, totalCand, 0, &ctx);
+    }
+
+    // 3. Deterministic concatenation into `out` (zero alloc once capacity warms up).
+    uint32_t totalOut = 0;
+    for (uint32_t w = 0; w < numSlots; ++w) {
+        totalOut += static_cast<uint32_t>(g_gridWorkerOut[w].size());
+    }
+
+    const size_t outCap = out->first ? static_cast<size_t>(out->end - out->first) : 0u;
+    if (totalOut > outCap) {
+        g_ptrVecResize(out, totalOut, nullptr);
+    } else {
+        out->last = out->first + totalOut;
+    }
+
+    void** dst = out->first;
+    for (uint32_t w = 0; w < numSlots; ++w) {
+        const size_t cnt = g_gridWorkerOut[w].size();
+        if (cnt > 0) {
+            std::memcpy(dst, g_gridWorkerOut[w].first, cnt * sizeof(void*));
+            dst += cnt;
+        }
+    }
+
+    if (g_rendCulledObjCount) *g_rendCulledObjCount += totalOut;
+    g_ticksGridPar += (qpcNow() - t1);
+}
+
+void __attribute__((thiscall)) hookGetObjectsFromGrid(ObjectManagerRaw* self, const void* frustum,
+                                                      VC71Vector<void*>* out, void* predicator,
+                                                      uint32_t frustumTestEachObject,
+                                                      float unused, float fadeStep) {
+    runGetObjectsFromGridFast(self, true, frustum, out, predicator, frustumTestEachObject, unused, fadeStep);
+}
+
+void __attribute__((thiscall)) hookGetNoCollisionObjectsFromGrid(ObjectManagerRaw* self, const void* frustum,
+                                                                 VC71Vector<void*>* out, void* predicator,
+                                                                 uint32_t frustumTestEachObject,
+                                                                 float unused, float fadeStep) {
+    runGetObjectsFromGridFast(self, false, frustum, out, predicator, frustumTestEachObject, unused, fadeStep);
+}
+
+// ---------------------------------------------------------------------------
 // Patching helpers (strict verification before write)
 // ---------------------------------------------------------------------------
 
@@ -943,8 +1180,39 @@ bool installObjectDrawerHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg
         g_origDraw = reinterpret_cast<FnODFloat>(origDraw);
     }
 
-    logFn("ObjectDrawer Phase 1A/2A hooks installed: %d/9 patches (mt_cull=%d soldierVtbl=%p)",
-          ok, g_mtCullPrep ? 1 : 0, g_vtableSoldier);
+    // Hook ObjectManager::getObjectsFromGrid (+0x40) and getNoCollisionObjectsFromGrid (+0x4C) in PRBF2.exe
+    int okGrid = 0;
+    if (exeMod && g_mtCullPrep) {
+        uint8_t* exeBase = reinterpret_cast<uint8_t*>(exeMod);
+        using namespace proffsets::exe;
+        g_frustumInside       = reinterpret_cast<FnFrustumInside>(exeBase + kFn_Frustum_Inside);
+        g_objMgrSetCullConsts = reinterpret_cast<FnObjMgrSetCullConsts>(exeBase + kFn_ObjMgr_SetCullConsts);
+        g_objMgrCullHierarchy = reinterpret_cast<FnObjMgrCullHierarchy>(exeBase + kFn_ObjMgr_CullHierarchy);
+        g_ptrVecResize        = reinterpret_cast<FnPtrVecResize>(exeBase + kFn_PtrVec_Resize);
+        g_exeRendererPtr      = reinterpret_cast<void**>(exeBase + kGlobal_ExeRenderer);
+        g_rendWhollyVisCount  = reinterpret_cast<uint32_t*>(exeBase + kGlobal_RendWhollyVisCount);
+        g_rendCulledObjCount  = reinterpret_cast<uint32_t*>(exeBase + kGlobal_RendCulledObjCount);
+
+        void* origG1 = nullptr;
+        void* origG2 = nullptr;
+        if (patchVtableSlot(exeBase, kVtable_ObjectManager, kSlot_ObjMgr_GetFromGrid,
+                            kFn_ObjMgr_GetFromGrid,
+                            reinterpret_cast<void*>(&hookGetObjectsFromGrid), &origG1,
+                            "ObjMgr::getFromGrid", logFn)) {
+            g_origGetFromGrid = reinterpret_cast<FnGetFromGrid>(origG1);
+            ++okGrid;
+        }
+        if (patchVtableSlot(exeBase, kVtable_ObjectManager, kSlot_ObjMgr_GetNoCollFromGrid,
+                            kFn_ObjMgr_GetNoCollFromGrid,
+                            reinterpret_cast<void*>(&hookGetNoCollisionObjectsFromGrid), &origG2,
+                            "ObjMgr::getNoCollFromGrid", logFn)) {
+            g_origGetNoCollFromGrid = reinterpret_cast<FnGetFromGrid>(origG2);
+            ++okGrid;
+        }
+    }
+
+    logFn("ObjectDrawer Phase 1A/2A hooks installed: %d/9 patches, gridHooks=%d/2 (mt_cull=%d soldierVtbl=%p)",
+          ok, okGrid, g_mtCullPrep ? 1 : 0, g_vtableSoldier);
     return ok == 9;
 }
 
@@ -963,10 +1231,13 @@ void logObjectDrawerStats(LogFn logFn) {
     if (g_statUpdateVisCalls > 0) {
         const double toMs = 1000.0 / static_cast<double>(g_qpcFreq);
         const double inv = 1.0 / static_cast<double>(g_statUpdateVisCalls);
-        logFn("ObjectDrawer QPC/f: updateVis=%.3fms draw=%.3fms (total=%.3fms) | sort=%.3f buildOcc=%.3f cull=%.3f visDist=%.3f (soldiersRun=%.1f skip=%.1f others=%.1f)",
+        logFn("ObjectDrawer QPC/f: updateVis=%.3fms draw=%.3fms (total=%.3fms) | gridCull=%.3f gridPar=%.3f (dispatches=%llu) sort=%.3f buildOcc=%.3f cull=%.3f visDist=%.3f (soldiersRun=%.1f skip=%.1f others=%.1f)",
               g_ticksUpdateVis * toMs * inv,
               g_ticksDraw * toMs * inv,
               (g_ticksUpdateVis + g_ticksDraw) * toMs * inv,
+              g_ticksGridCuller * toMs * inv,
+              g_ticksGridPar * toMs * inv,
+              static_cast<unsigned long long>(g_statGridParDispatches),
               g_ticksSort * toMs * inv,
               g_ticksBuildOcc * toMs * inv,
               g_ticksCull * toMs * inv,

@@ -69,11 +69,23 @@ constexpr uintptr_t kGlobal_ObjectManager       = 0x608F58; // 0x00A08F58
 constexpr uintptr_t kGlobal_WindManager         = 0x608F60; // 0x00A08F60
 constexpr uintptr_t kGlobal_BF2Sound            = 0x623DC0; // 0x00A23DC0
 
-// BfSound & Soldier vtables (verified in retail PRBF2.exe)
+// BfSound, Soldier & ObjectManager vtables / helpers (verified in retail PRBF2.exe)
 constexpr uintptr_t kVtable_BF2Sound            = 0x53C028; // 0x0093C028
 constexpr uintptr_t kVtable_Soldier             = 0x4E80F8; // 0x008E80F8
+constexpr uintptr_t kVtable_ObjectManager       = 0x5202E0; // 0x009202E0
 constexpr uintptr_t kFn_BF2Sound_UpdateDemo     = 0x3DEAE0; // 0x007DEAE0 (slot 5, +0x14, 4-arg)
 constexpr uintptr_t kFn_BF2Sound_UpdateLive     = 0x3DE9A0; // 0x007DE9A0 (slot 6, +0x18, 1-arg)
+constexpr uintptr_t kFn_ObjMgr_GetFromGrid      = 0x3267E0; // 0x007267E0 (slot 16, +0x40)
+constexpr uintptr_t kFn_ObjMgr_GetNoCollFromGrid = 0x326810; // 0x00726810 (slot 19, +0x4C)
+constexpr uintptr_t kFn_ObjMgr_SetCullConsts    = 0x3219B0; // 0x007219B0
+constexpr uintptr_t kFn_ObjMgr_CullHierarchy    = 0x324990; // 0x00724990
+constexpr uintptr_t kFn_Frustum_Inside          = 0x2DC780; // 0x006DC780
+constexpr uintptr_t kFn_PtrVec_Resize           = 0x05B820; // 0x0045B820
+constexpr uintptr_t kGlobal_ExeRenderer         = 0x5A557C; // 0x009A557C
+constexpr uintptr_t kGlobal_RendWhollyVisCount  = 0x60F740; // 0x00A0F740
+constexpr uintptr_t kGlobal_RendCulledObjCount  = 0x60F73C; // 0x00A0F73C
+constexpr int kSlot_ObjMgr_GetFromGrid          = 0x40 / 4;
+constexpr int kSlot_ObjMgr_GetNoCollFromGrid    = 0x4C / 4;
 
 // Vtable slot indices
 constexpr int kSlot_GameClient_Update           = 0x2C / 4;
@@ -138,8 +150,12 @@ constexpr uintptr_t kGlobal_ShaderComboFlags        = 0x23A9D0;
 constexpr uintptr_t kGlobal_StaticMeshQualityMasks  = 0x25B8A8;
 
 constexpr uintptr_t kFn_RenderQueue_Add             = 0x03BEC0;
+constexpr uintptr_t kFn_RenderQueue_FlushWithArg    = 0x03BF40; // slot 2 (+0x08)
+constexpr int       kSlot_RenderQueue_FlushWithArg  = 0x08 / 4;
 constexpr uintptr_t kFn_RenderQueue_DrawWalkNear    = 0x03BD10; // slot 5 (+0x14)
 constexpr int       kSlot_RenderQueue_DrawWalkNear  = 0x14 / 4;
+constexpr uintptr_t kFn_RenderQueue_DrawWalkDefault = 0x03BB10; // slot 6 (+0x18)
+constexpr int       kSlot_RenderQueue_DrawWalkDefault = 0x18 / 4;
 constexpr uintptr_t kFn_Mat4_FullInvert             = 0x078960;
 constexpr uintptr_t kFn_RenderEntryPool_Acquire     = 0x0D1960;
 constexpr uintptr_t kFn_StaticMesh_FindShaderBits   = 0x117250;
@@ -231,6 +247,7 @@ constexpr uintptr_t kVtable_RaParam_EngineTexture = 0x1E14BC;
 constexpr uintptr_t kVtable_RaParam_Bool          = 0x1E1E78;
 constexpr uintptr_t kVtable_RaParam_FloatSplat    = 0x1E1E80;
 constexpr uintptr_t kVtable_RaParam_Mat4          = 0x1E1E94;
+constexpr uintptr_t kVtable_RaParam_LightRecordPtr = 0x1DD3FC;
 
 // LightManager vtable slots
 constexpr int kSlot_LightMgr_GatherForGeometry  = 0x20 / 4;
