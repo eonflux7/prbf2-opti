@@ -257,12 +257,33 @@ def resample_to_video_fps(track: TelemetryTrack, n_vid_frames: int, vid_fps: flo
     run_p1[-1] = float(track.summary["p1_low_fps"])
     run_p01[-1] = float(track.summary["p01_low_fps"])
 
+    # Cancel the 30 Hz simulation-tick alternating sawtooth at renderFps=60
+    # (odd frames = sim tick + render, even frames = render only) via an exact
+    # 4-frame (66.7 ms = 2 sim ticks) causal boxcar. Preserves real spikes/dips
+    # while eliminating the artificial 2-frame square wave.
+    def _boxcar_even(arr: np.ndarray, k: int = 4) -> np.ndarray:
+        out = np.empty_like(arr)
+        cs = np.cumsum(arr)
+        for idx in range(len(arr)):
+            j0 = idx - k + 1
+            if j0 <= 0:
+                out[idx] = cs[idx] / float(idx + 1)
+            else:
+                out[idx] = (cs[idx] - cs[j0 - 1]) / float(k)
+        return out
+
+    fms_plot = _boxcar_even(fms_60, 4)
+    fps_plot = 1000.0 / np.maximum(0.05, fms_plot)
+    cpu_plot = _boxcar_even(cpu_60, 4)
+    gpu_plot = _boxcar_even(gpu_60, 4)
+    dc_plot = _boxcar_even(dc_60, 4)
+
     return {
-        "fms_60": fms_60,
-        "fps_60": fps_60,
-        "cpu_60": cpu_60,
-        "gpu_60": gpu_60,
-        "dc_60": dc_60,
+        "fms_60": fms_plot,
+        "fps_60": fps_plot,
+        "cpu_60": cpu_plot,
+        "gpu_60": gpu_plot,
+        "dc_60": dc_plot,
         "tri_60": tri_60,
         "disp_fps": disp_fps,
         "disp_fms": disp_fms,
