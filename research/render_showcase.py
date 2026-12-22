@@ -1299,8 +1299,9 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Render 1440p60 PR:BF2 3-way split-screen RTSS showcase video")
     ap.add_argument("--manifest", default=None, help="JSON manifest specifying 30s hotzone clips & triple telemetry dirs")
     ap.add_argument("--out", default=str(REPO_ROOT / "bench" / "videos" / "prbf2_hotzone_showcase_1440p60.mp4"))
-    ap.add_argument("--crf", type=int, default=16)
-    ap.add_argument("--preset", default="medium")
+    ap.add_argument("--encoder", choices=("nvenc", "x264"), default="nvenc", help="FFmpeg video encoder (default nvenc)")
+    ap.add_argument("--crf", type=int, default=15, help="CQ (nvenc) or CRF (x264) quality")
+    ap.add_argument("--preset", default="p7", help="Encoder preset (p1-p7 for nvenc, slow/medium/fast for x264)")
     ap.add_argument("--right-graph", choices=("fps", "cpu", "dc"), default="fps", help="Secondary right-hand graph metric")
     ap.add_argument("--preview-dir", default=None, help="Render preliminary 1440p PNG test frames instead of MP4")
     ap.add_argument("--bg-image", default=None, help="Optional background image override for preview frame")
@@ -1321,6 +1322,27 @@ def main() -> int:
     out_path = Path(args.out).expanduser().resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
+    if args.encoder == "nvenc":
+        vcodec_args = [
+            "-c:v", "h264_nvenc",
+            "-preset", args.preset if args.preset.startswith("p") else "p7",
+            "-tune", "hq",
+            "-rc", "vbr",
+            "-cq", str(args.crf),
+            "-b:v", "0",
+            "-multipass", "fullres",
+            "-spatial-aq", "1",
+            "-temporal-aq", "1",
+            "-rc-lookahead", "32",
+            "-bf", "3",
+        ]
+    else:
+        vcodec_args = [
+            "-c:v", "libx264",
+            "-crf", str(args.crf),
+            "-preset", args.preset if not args.preset.startswith("p") else "medium",
+        ]
+
     enc_cmd = [
         "ffmpeg", "-y", "-hide_banner", "-loglevel", "warning",
         "-f", "rawvideo",
@@ -1328,14 +1350,12 @@ def main() -> int:
         "-s", f"{W}x{H}",
         "-r", str(FPS),
         "-i", "-",
-        "-c:v", "libx264",
-        "-crf", str(args.crf),
-        "-preset", args.preset,
+        *vcodec_args,
         "-pix_fmt", "yuv420p",
         "-movflags", "+faststart",
         str(out_path),
     ]
-    print(f"[showcase] Encoding -> {out_path} ({W}x{H} @ {FPS}fps, CRF {args.crf}, preset {args.preset})")
+    print(f"[showcase] Encoding -> {out_path} ({W}x{H} @ {FPS}fps, {args.encoder} q={args.crf}, preset {args.preset})")
     enc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE)
     assert enc.stdin is not None
 

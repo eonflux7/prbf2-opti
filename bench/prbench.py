@@ -552,6 +552,25 @@ def launch_prbf2(
             fifo_path.unlink()
         os.mkfifo(fifo_path)
         vid_fps = int(getattr(args, "fps", 60) or 60)
+        vid_enc = getattr(args, "video_encoder", "nvenc")
+        vid_crf = str(getattr(args, "video_crf", 14))
+        if vid_enc == "nvenc":
+            vcodec_args = [
+                "-c:v", "h264_nvenc",
+                "-preset", "p6",
+                "-tune", "hq",
+                "-rc", "vbr",
+                "-cq", vid_crf,
+                "-b:v", "0",
+                "-spatial-aq", "1",
+                "-temporal-aq", "1",
+            ]
+        else:
+            vcodec_args = [
+                "-c:v", "libx264",
+                "-crf", vid_crf,
+                "-preset", "fast",
+            ]
         ffmpeg_cmd = [
             "ffmpeg", "-y", "-hide_banner", "-loglevel", "warning",
             "-f", "rawvideo",
@@ -559,14 +578,12 @@ def launch_prbf2(
             "-s", f"{args.width}x{args.height}",
             "-r", str(vid_fps),
             "-i", str(fifo_path),
-            "-c:v", "libx264",
-            "-crf", str(getattr(args, "video_crf", 14)),
-            "-preset", "fast",
+            *vcodec_args,
             "-pix_fmt", "yuv420p",
             "-movflags", "+faststart",
             str(video_out_path),
         ]
-        print(f"[prbench] Video   : {video_out_path} ({args.width}x{args.height} @ {vid_fps} fps via FIFO)")
+        print(f"[prbench] Video   : {video_out_path} ({args.width}x{args.height} @ {vid_fps} fps via FIFO, {vid_enc} q={vid_crf})")
         ffmpeg_proc = subprocess.Popen(ffmpeg_cmd)
         env["PRBENCH_VIDEO_OUT"] = to_wine_path(fifo_path)
 
@@ -675,17 +692,18 @@ def cmd_timedemo(args: argparse.Namespace) -> int:
         if not args.cam:
             args.cam = hz["cam"]["cam_path"]
         args.sync_camera = True
+        fps_scale = float(args.fps) / 30.0
         if not args.skip_render_frames:
-            args.skip_render_frames = int(hz.get("skip_ticks_to_cam", 0))
+            args.skip_render_frames = int(round(int(hz.get("skip_ticks_to_cam", 0)) * fps_scale))
         if args.warmup_frames == 30:
-            # Default 5s (150 frames at 30fps) full-render pre-roll matching analyze_demo.py
-            args.warmup_frames = 150
+            # Default 5s (150 ticks at 30Hz) full-render pre-roll matching analyze_demo.py
+            args.warmup_frames = int(round(150 * fps_scale))
         if args.max_frames == 0:
-            cam_samples = int(hz["cam"]["samples"])
-            args.max_frames = max(300, cam_samples - args.warmup_frames - 15)
+            cam_samples = int(round(int(hz["cam"]["samples"]) * fps_scale))
+            args.max_frames = max(300, cam_samples - args.warmup_frames - int(round(15 * fps_scale)))
         print(
             f"[prbench] Hotzone loaded: {hz_path.name} "
-            f"(skip_render={args.skip_render_frames}, warmup={args.warmup_frames}, max_frames={args.max_frames})"
+            f"(fps={args.fps}, skip_render={args.skip_render_frames}, warmup={args.warmup_frames}, max_frames={args.max_frames})"
         )
 
     if not args.demo:
@@ -1306,7 +1324,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_td.add_argument("--fps", type=int, default=30, help="Demo target renderFps")
     p_td.add_argument("--fov", type=float, default=85.0, help="Demo FOV in degrees")
     p_td.add_argument("--video-out", default=None, help="Optional MP4 output path for frame-locked raw backbuffer capture")
-    p_td.add_argument("--video-crf", type=int, default=14, help="x264 CRF quality for --video-out (default 14)")
+    p_td.add_argument("--video-encoder", choices=("nvenc", "x264"), default="nvenc", help="Video encoder for --video-out (default nvenc)")
+    p_td.add_argument("--video-crf", type=int, default=14, help="CQ/CRF quality for --video-out (default 14)")
     p_td.add_argument("--gamemode", default=None, help="Optional game mode (auto-detected from _gpm_<mode>_<layer> filename)")
     p_td.add_argument("--max-players", type=int, default=0, help="Optional layer size 16/32/64/128 (auto-detected from filename)")
     p_td.set_defaults(func=cmd_timedemo)
