@@ -1,0 +1,547 @@
+#include "overlap_opt.h"
+
+#include <atomic>
+#include <cstdint>
+#include <cstring>
+
+#include "pr_offsets.h"
+
+namespace propti {
+
+namespace {
+
+struct Vec3 {
+    float x, y, z;
+};
+
+struct Mat4 {
+    float m[16];
+};
+
+// ---------------------------------------------------------------------------
+// Dedicated low-latency single-job Win32 async lane (one per overlapped subsystem)
+// ---------------------------------------------------------------------------
+
+class AsyncLane {
+public:
+    using JobFn = void (*)(void* ctx);
+
+    void start() {
+        if (thread_) return;
+        stopFlag_ = false;
+        busy_ = false;
+        thread_ = CreateThread(nullptr, 0, &AsyncLane::threadEntry, this, 0, &tid_);
+    }
+
+    void stop() {
+        if (!thread_) return;
+        AcquireSRWLockExclusive(&lock_);
+        while (busy_) {
+            SleepConditionVariableSRW(&cvDone_, &lock_, INFINITE, 0);
+        }
+        stopFlag_ = true;
+        WakeConditionVariable(&cvWork_);
+        ReleaseSRWLockExclusive(&lock_);
+
+        WaitForSingleObject(thread_, 5000);
+        CloseHandle(thread_);
+        thread_ = nullptr;
+        tid_ = 0;
+    }
+
+    bool active() const { return thread_ != nullptr; }
+    DWORD threadId() const { return tid_; }
+
+    // Submit a job; caller guarantees previous job was already joined.
+    void submit(JobFn fn, void* ctx) {
+        if (!thread_) {
+            fn(ctx);
+            return;
+        }
+        AcquireSRWLockExclusive(&lock_);
+        fn_ = fn;
+        ctx_ = ctx;
+        busy_ = true;
+        WakeConditionVariable(&cvWork_);
+        ReleaseSRWLockExclusive(&lock_);
+    }
+
+    // Block until in-flight job completes. Safe if called recursively from lane thread itself (no-op).
+    bool join() {
+        if (!thread_ || GetCurrentThreadId() == tid_) return false;
+        if (!busyFlag_.load(std::memory_order_acquire) && !busy_) return false;
+        AcquireSRWLockExclusive(&lock_);
+        bool waited = false;
+        while (busy_) {
+            waited = true;
+            SleepConditionVariableSRW(&cvDone_, &lock_, INFINITE, 0);
+        }
+        ReleaseSRWLockExclusive(&lock_);
+        return waited;
+    }
+
+    void markBusyFast() { busyFlag_.store(true, std::memory_order_release); }
+
+private:
+    static DWORD WINAPI threadEntry(LPVOID raw) {
+        static_cast<AsyncLane*>(raw)->run();
+        return 0;
+    }
+
+    void run() {
+        for (;;) {
+            JobFn fn = nullptr;
+            void* ctx = nullptr;
+            AcquireSRWLockExclusive(&lock_);
+            while (!stopFlag_ && !busy_) {
+                SleepConditionVariableSRW(&cvWork_, &lock_, INFINITE, 0);
+            }
+            if (stopFlag_ && !busy_) {
+                ReleaseSRWLockExclusive(&lock_);
+                return;
+            }
+            fn = fn_;
+            ctx = ctx_;
+            ReleaseSRWLockExclusive(&lock_);
+
+            if (fn) fn(ctx);
+
+            AcquireSRWLockExclusive(&lock_);
+            busy_ = false;
+            busyFlag_.store(false, std::memory_order_release);
+            WakeConditionVariable(&cvDone_);
+            ReleaseSRWLockExclusive(&lock_);
+        }
+    }
+
+    HANDLE thread_ = nullptr;
+    DWORD tid_ = 0;
+    SRWLOCK lock_ = SRWLOCK_INIT;
+    CONDITION_VARIABLE cvWork_ = CONDITION_VARIABLE_INIT;
+    CONDITION_VARIABLE cvDone_ = CONDITION_VARIABLE_INIT;
+    bool stopFlag_ = false;
+    bool busy_ = false;
+    std::atomic<bool> busyFlag_{false};
+    JobFn fn_ = nullptr;
+    void* ctx_ = nullptr;
+};
+
+// ---------------------------------------------------------------------------
+// Function pointer types & state
+// ---------------------------------------------------------------------------
+
+using FnPsmUpdate         = void (__attribute__((thiscall)) *)(void*, float);
+using FnPsmOnPathDraw     = void (__attribute__((thiscall)) *)(void*, bool, bool);
+using FnPsmCreateInst     = void* (__attribute__((thiscall)) *)(void*, void*);
+using FnPsmRemoveInst     = void (__attribute__((thiscall)) *)(void*, void*);
+using FnPsmVoid           = void (__attribute__((thiscall)) *)(void*);
+using FnPsmApplySettings  = void (__attribute__((thiscall)) *)(void*, const void*);
+using FnTerrainWorldBegin = void (__attribute__((thiscall)) *)(void*);
+
+using FnSoundUpdateDemo   = void (__attribute__((thiscall)) *)(void*, int, const Mat4*, const Vec3*, bool);
+using FnSoundUpdateLive   = void (__attribute__((thiscall)) *)(void*, int);
+
+bool g_enabled = false;
+uint8_t* g_rendBase = nullptr;
+AsyncLane g_psmLane;
+AsyncLane g_soundLane;
+
+FnPsmUpdate         g_origPsmUpdate = nullptr;
+FnPsmOnPathDraw     g_origPsmOnPathDraw = nullptr;
+FnPsmCreateInst     g_origPsmCreateInst = nullptr;
+FnPsmRemoveInst     g_origPsmRemoveInst = nullptr;
+FnPsmVoid           g_origPsmClearAll = nullptr;
+FnPsmVoid           g_origPsmTogglePause = nullptr;
+FnPsmApplySettings  g_origPsmApplySettings = nullptr;
+FnPsmVoid           g_origPsmClearMeshList = nullptr;
+
+FnTerrainWorldBegin g_origTerrainWorldBegin = nullptr;
+bool g_terrainHooked = false;
+
+FnSoundUpdateDemo   g_origSoundUpdateDemo = nullptr;
+FnSoundUpdateLive   g_origSoundUpdateLive = nullptr;
+
+struct PsmJobCtx {
+    void* self;
+    float dt;
+};
+PsmJobCtx g_psmJob{};
+bool g_psmInFlight = false;
+
+struct SoundJobCtx {
+    bool valid = false;
+    bool isDemo = false;
+    void* self = nullptr;
+    int steps = 0;
+    Mat4 listener{};
+    Vec3 velocity{};
+    bool windActive = false;
+};
+SoundJobCtx g_pendingSound{};
+SoundJobCtx g_activeSound{};
+bool g_soundInFlight = false;
+
+uint64_t g_renderFrameSeq = 0;
+uint64_t g_lastSoundFrameSeq = 0;
+bool g_stage2LaunchedThisFrame = false;
+
+// Telemetry
+int64_t g_qpcFreq = 1;
+uint64_t g_statPsmAsync = 0;
+uint64_t g_statPsmJoinWaits = 0;
+int64_t  g_ticksPsmJoinWait = 0;
+int64_t  g_ticksPsmWorker = 0;
+
+uint64_t g_statSoundAsync = 0;
+uint64_t g_statSoundSync = 0;
+uint64_t g_statSoundJoinWaits = 0;
+int64_t  g_ticksSoundJoinWait = 0;
+int64_t  g_ticksSoundWorker = 0;
+
+inline int64_t qpcNow() {
+    LARGE_INTEGER li;
+    QueryPerformanceCounter(&li);
+    return li.QuadPart;
+}
+
+void runPsmJob(void* raw) {
+    auto* job = static_cast<PsmJobCtx*>(raw);
+    const int64_t t0 = qpcNow();
+    g_origPsmUpdate(job->self, job->dt);
+    g_ticksPsmWorker += (qpcNow() - t0);
+}
+
+void runSoundJob(void* raw) {
+    auto* job = static_cast<SoundJobCtx*>(raw);
+    const int64_t t0 = qpcNow();
+    if (job->isDemo) {
+        g_origSoundUpdateDemo(job->self, job->steps, &job->listener, &job->velocity, job->windActive);
+    } else {
+        g_origSoundUpdateLive(job->self, job->steps);
+    }
+    g_ticksSoundWorker += (qpcNow() - t0);
+}
+
+inline void joinPsmIfNeeded() {
+    if (!g_psmInFlight) return;
+    if (GetCurrentThreadId() == g_psmLane.threadId()) return;
+    const int64_t t0 = qpcNow();
+    if (g_psmLane.join()) {
+        ++g_statPsmJoinWaits;
+        g_ticksPsmJoinWait += (qpcNow() - t0);
+    }
+    g_psmInFlight = false;
+}
+
+inline void joinSoundIfNeeded() {
+    if (!g_soundInFlight) return;
+    if (GetCurrentThreadId() == g_soundLane.threadId()) return;
+    const int64_t t0 = qpcNow();
+    if (g_soundLane.join()) {
+        ++g_statSoundJoinWaits;
+        g_ticksSoundJoinWait += (qpcNow() - t0);
+    }
+    g_soundInFlight = false;
+}
+
+void launchPendingSoundAsync() {
+    if (!g_pendingSound.valid || g_stage2LaunchedThisFrame) return;
+    joinSoundIfNeeded();
+    g_activeSound = g_pendingSound;
+    g_pendingSound.valid = false;
+    g_stage2LaunchedThisFrame = true;
+    g_soundInFlight = true;
+    g_soundLane.markBusyFast();
+    g_soundLane.submit(&runSoundJob, &g_activeSound);
+    ++g_statSoundAsync;
+}
+
+void flushPendingSoundSync() {
+    joinSoundIfNeeded();
+    if (!g_pendingSound.valid) return;
+    SoundJobCtx job = g_pendingSound;
+    g_pendingSound.valid = false;
+    if (job.isDemo) {
+        g_origSoundUpdateDemo(job.self, job.steps, &job.listener, &job.velocity, job.windActive);
+    } else {
+        g_origSoundUpdateLive(job.self, job.steps);
+    }
+    ++g_statSoundSync;
+}
+
+// ---------------------------------------------------------------------------
+// Lazy Terrain::worldBegin hook (guarantees Stage 1 join + Stage 2 launch
+// even when mt_enqueue=0 and mt_overlap=1!)
+// ---------------------------------------------------------------------------
+
+void __attribute__((thiscall)) hookTerrainWorldBegin(void* self) {
+    onEnqueueEndOverlapHook();
+    g_origTerrainWorldBegin(self);
+}
+
+void ensureTerrainHooked() {
+    if (g_terrainHooked || !g_rendBase) return;
+    void* terrain = *reinterpret_cast<void**>(g_rendBase + proffsets::renddx9::kGlobal_Terrain);
+    if (!terrain) return;
+    void** vtbl = *reinterpret_cast<void***>(terrain);
+    if (!vtbl) return;
+    constexpr int slot = proffsets::renddx9::kSlot_Terrain_WorldBegin;
+    void* cur = vtbl[slot];
+    if (!cur || cur == reinterpret_cast<void*>(&hookTerrainWorldBegin)) {
+        g_terrainHooked = true;
+        return;
+    }
+    DWORD oldProt = 0;
+    if (VirtualProtect(&vtbl[slot], sizeof(void*), PAGE_READWRITE, &oldProt)) {
+        g_origTerrainWorldBegin = reinterpret_cast<FnTerrainWorldBegin>(cur);
+        vtbl[slot] = reinterpret_cast<void*>(&hookTerrainWorldBegin);
+        VirtualProtect(&vtbl[slot], sizeof(void*), oldProt, &oldProt);
+        g_terrainHooked = true;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ParticleSystemManager hooks
+// ---------------------------------------------------------------------------
+
+void __attribute__((thiscall)) hookPsmUpdate(void* self, float dt) {
+    ensureTerrainHooked();
+    ++g_renderFrameSeq;
+    g_stage2LaunchedThisFrame = false;
+
+    joinPsmIfNeeded();
+    if (g_psmLane.active()) {
+        g_psmJob.self = self;
+        g_psmJob.dt = dt;
+        g_psmInFlight = true;
+        g_psmLane.markBusyFast();
+        g_psmLane.submit(&runPsmJob, &g_psmJob);
+        ++g_statPsmAsync;
+    } else {
+        g_origPsmUpdate(self, dt);
+    }
+}
+
+void __attribute__((thiscall)) hookPsmOnPathDraw(void* self, bool firstPerson, bool secondPass) {
+    // Ensure both Stage 1 (ParticleMgr::update) and Stage 2 (BfSound::update) are complete.
+    joinPsmIfNeeded();
+    joinSoundIfNeeded();
+    g_origPsmOnPathDraw(self, firstPerson, secondPass);
+}
+
+void* __attribute__((thiscall)) hookPsmCreateInstance(void* self, void* tmpl) {
+    joinPsmIfNeeded();
+    return g_origPsmCreateInst(self, tmpl);
+}
+
+void __attribute__((thiscall)) hookPsmRemoveInstance(void* self, void* inst) {
+    joinPsmIfNeeded();
+    g_origPsmRemoveInst(self, inst);
+}
+
+void __attribute__((thiscall)) hookPsmClearAll(void* self) {
+    joinPsmIfNeeded();
+    g_origPsmClearAll(self);
+}
+
+void __attribute__((thiscall)) hookPsmTogglePause(void* self) {
+    joinPsmIfNeeded();
+    g_origPsmTogglePause(self);
+}
+
+void __attribute__((thiscall)) hookPsmApplySettings(void* self, const void* cfg) {
+    joinPsmIfNeeded();
+    g_origPsmApplySettings(self, cfg);
+}
+
+void __attribute__((thiscall)) hookPsmClearMeshList(void* self) {
+    joinPsmIfNeeded();
+    g_origPsmClearMeshList(self);
+}
+
+// ---------------------------------------------------------------------------
+// BfSound hooks
+// ---------------------------------------------------------------------------
+
+void __attribute__((thiscall)) hookSoundUpdateDemo(void* self, int steps, const Mat4* listener,
+                                                   const Vec3* velocity, bool windActive) {
+    joinSoundIfNeeded();
+    if (g_pendingSound.valid) {
+        flushPendingSoundSync();
+    }
+
+    // Only defer when renderFrame is actively running every frame (not during skip_render/loading/menus).
+    if (g_soundLane.active() && listener && velocity && g_renderFrameSeq > 0 &&
+        g_renderFrameSeq != g_lastSoundFrameSeq) {
+        g_lastSoundFrameSeq = g_renderFrameSeq;
+        g_pendingSound.valid = true;
+        g_pendingSound.isDemo = true;
+        g_pendingSound.self = self;
+        g_pendingSound.steps = steps;
+        g_pendingSound.listener = *listener;
+        g_pendingSound.velocity = *velocity;
+        g_pendingSound.windActive = windActive;
+        return;
+    }
+
+    g_lastSoundFrameSeq = g_renderFrameSeq;
+    g_origSoundUpdateDemo(self, steps, listener, velocity, windActive);
+    ++g_statSoundSync;
+}
+
+void __attribute__((thiscall)) hookSoundUpdateLive(void* self, int steps) {
+    joinSoundIfNeeded();
+    if (g_pendingSound.valid) {
+        flushPendingSoundSync();
+    }
+
+    if (g_soundLane.active() && g_renderFrameSeq > 0 && g_renderFrameSeq != g_lastSoundFrameSeq) {
+        g_lastSoundFrameSeq = g_renderFrameSeq;
+        g_pendingSound.valid = true;
+        g_pendingSound.isDemo = false;
+        g_pendingSound.self = self;
+        g_pendingSound.steps = steps;
+        return;
+    }
+
+    g_lastSoundFrameSeq = g_renderFrameSeq;
+    g_origSoundUpdateLive(self, steps);
+    ++g_statSoundSync;
+}
+
+bool patchVtableSlot(uint8_t* base, uintptr_t vtableRva, int slotIdx, uintptr_t expectedFnRva,
+                     void* replacement, void** outOrig, const char* label, LogFn logFn) {
+    void** vtbl = reinterpret_cast<void**>(base + vtableRva);
+    void* expectedFn = base + expectedFnRva;
+    if (vtbl[slotIdx] != expectedFn) {
+        logFn("skip vslot %s[%d]: actual %p != expected %p", label, slotIdx, vtbl[slotIdx], expectedFn);
+        return false;
+    }
+    DWORD oldProt = 0;
+    if (!VirtualProtect(&vtbl[slotIdx], sizeof(void*), PAGE_READWRITE, &oldProt)) {
+        logFn("skip vslot %s[%d]: VirtualProtect failed", label, slotIdx);
+        return false;
+    }
+    if (outOrig) *outOrig = vtbl[slotIdx];
+    vtbl[slotIdx] = replacement;
+    VirtualProtect(&vtbl[slotIdx], sizeof(void*), oldProt, &oldProt);
+    return true;
+}
+
+} // namespace
+
+bool installOverlapHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, LogFn logFn) {
+    if (!cfg.mtOverlap || !rendMod) return false;
+
+    LARGE_INTEGER freq;
+    QueryPerformanceFrequency(&freq);
+    g_qpcFreq = (freq.QuadPart > 0) ? freq.QuadPart : 1;
+
+    g_rendBase = reinterpret_cast<uint8_t*>(rendMod);
+    uint8_t* exeBase = reinterpret_cast<uint8_t*>(exeMod);
+
+    int psmOk = 0;
+    using namespace proffsets::renddx9;
+    void* orig = nullptr;
+
+    if (patchVtableSlot(g_rendBase, kVtable_ParticleManager, kSlot_ParticleMgr_Update,
+                        kFn_PSM_Update, reinterpret_cast<void*>(&hookPsmUpdate), &orig, "PSM::update", logFn)) {
+        g_origPsmUpdate = reinterpret_cast<FnPsmUpdate>(orig);
+        ++psmOk;
+    }
+    if (patchVtableSlot(g_rendBase, kVtable_ParticleManager, kSlot_ParticleMgr_Draw,
+                        kFn_PSM_OnPathDraw, reinterpret_cast<void*>(&hookPsmOnPathDraw), &orig, "PSM::onPathDraw", logFn)) {
+        g_origPsmOnPathDraw = reinterpret_cast<FnPsmOnPathDraw>(orig);
+        ++psmOk;
+    }
+    if (patchVtableSlot(g_rendBase, kVtable_ParticleManager, kSlot_PSM_CreateInstance,
+                        kFn_PSM_CreateInstance, reinterpret_cast<void*>(&hookPsmCreateInstance), &orig, "PSM::createInst", logFn)) {
+        g_origPsmCreateInst = reinterpret_cast<FnPsmCreateInst>(orig);
+        ++psmOk;
+    }
+    if (patchVtableSlot(g_rendBase, kVtable_ParticleManager, kSlot_PSM_RemoveInstance,
+                        kFn_PSM_RemoveInstance, reinterpret_cast<void*>(&hookPsmRemoveInstance), &orig, "PSM::removeInst", logFn)) {
+        g_origPsmRemoveInst = reinterpret_cast<FnPsmRemoveInst>(orig);
+        ++psmOk;
+    }
+    if (patchVtableSlot(g_rendBase, kVtable_ParticleManager, kSlot_PSM_ClearAll,
+                        kFn_PSM_ClearAll, reinterpret_cast<void*>(&hookPsmClearAll), &orig, "PSM::clearAll", logFn)) {
+        g_origPsmClearAll = reinterpret_cast<FnPsmVoid>(orig);
+        ++psmOk;
+    }
+    if (patchVtableSlot(g_rendBase, kVtable_ParticleManager, kSlot_PSM_TogglePause,
+                        kFn_PSM_TogglePause, reinterpret_cast<void*>(&hookPsmTogglePause), &orig, "PSM::togglePause", logFn)) {
+        g_origPsmTogglePause = reinterpret_cast<FnPsmVoid>(orig);
+        ++psmOk;
+    }
+    if (patchVtableSlot(g_rendBase, kVtable_ParticleManager, kSlot_PSM_ApplySettings,
+                        kFn_PSM_ApplySettings, reinterpret_cast<void*>(&hookPsmApplySettings), &orig, "PSM::applySettings", logFn)) {
+        g_origPsmApplySettings = reinterpret_cast<FnPsmApplySettings>(orig);
+        ++psmOk;
+    }
+    if (patchVtableSlot(g_rendBase, kVtable_ParticleManager, kSlot_PSM_ClearMeshList,
+                        kFn_PSM_ClearMeshList, reinterpret_cast<void*>(&hookPsmClearMeshList), &orig, "PSM::clearMeshList", logFn)) {
+        g_origPsmClearMeshList = reinterpret_cast<FnPsmVoid>(orig);
+        ++psmOk;
+    }
+
+    if (psmOk == 8) {
+        g_psmLane.start();
+    }
+
+    int soundOk = 0;
+    if (exeBase) {
+        using namespace proffsets::exe;
+        if (patchVtableSlot(exeBase, kVtable_BF2Sound, kSlot_BF2Sound_UpdateDemo,
+                            kFn_BF2Sound_UpdateDemo, reinterpret_cast<void*>(&hookSoundUpdateDemo),
+                            &orig, "BfSound::updateDemo", logFn)) {
+            g_origSoundUpdateDemo = reinterpret_cast<FnSoundUpdateDemo>(orig);
+            ++soundOk;
+        }
+        if (patchVtableSlot(exeBase, kVtable_BF2Sound, kSlot_BF2Sound_UpdateLive,
+                            kFn_BF2Sound_UpdateLive, reinterpret_cast<void*>(&hookSoundUpdateLive),
+                            &orig, "BfSound::updateLive", logFn)) {
+            g_origSoundUpdateLive = reinterpret_cast<FnSoundUpdateLive>(orig);
+            ++soundOk;
+        }
+        if (soundOk == 2) {
+            g_soundLane.start();
+        }
+    }
+
+    g_enabled = (psmOk == 8) || (soundOk == 2);
+    logFn("overlap hooks installed: psm=%d/8 (lane=%d) sound=%d/2 (lane=%d)",
+          psmOk, g_psmLane.active() ? 1 : 0, soundOk, g_soundLane.active() ? 1 : 0);
+    return g_enabled;
+}
+
+void onEnqueueEndOverlapHook() {
+    if (!g_enabled) return;
+    // Stage 1 barrier: finish ParticleMgr::update before OverGrowth::render touches WindManager.
+    joinPsmIfNeeded();
+    // Stage 2 launch: run deferred BfSound::update while main thread runs Terrain/OverGrowth/flushWorld.
+    launchPendingSoundAsync();
+}
+
+void shutdownOverlapHooks() {
+    g_psmLane.stop();
+    g_soundLane.stop();
+}
+
+void logOverlapStats(LogFn logFn) {
+    if (!logFn || !g_enabled) return;
+    const double toMs = 1000.0 / static_cast<double>(g_qpcFreq);
+    const double psmAvgWorker = g_statPsmAsync ? (g_ticksPsmWorker * toMs / g_statPsmAsync) : 0.0;
+    const double psmAvgWait   = g_statPsmAsync ? (g_ticksPsmJoinWait * toMs / g_statPsmAsync) : 0.0;
+    const double sndAvgWorker = g_statSoundAsync ? (g_ticksSoundWorker * toMs / g_statSoundAsync) : 0.0;
+    const double sndAvgWait   = g_statSoundAsync ? (g_ticksSoundJoinWait * toMs / g_statSoundAsync) : 0.0;
+    logFn("overlap stats: psmAsync=%llu (worker=%.3fms wait=%.3fms waits=%llu) soundAsync=%llu sync=%llu (worker=%.3fms wait=%.3fms waits=%llu)",
+          static_cast<unsigned long long>(g_statPsmAsync), psmAvgWorker, psmAvgWait,
+          static_cast<unsigned long long>(g_statPsmJoinWaits),
+          static_cast<unsigned long long>(g_statSoundAsync),
+          static_cast<unsigned long long>(g_statSoundSync),
+          sndAvgWorker, sndAvgWait,
+          static_cast<unsigned long long>(g_statSoundJoinWaits));
+}
+
+} // namespace propti

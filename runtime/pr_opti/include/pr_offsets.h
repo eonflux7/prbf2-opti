@@ -66,7 +66,13 @@ constexpr uintptr_t kGlobal_EventManager        = 0x5FF964; // 0x009FF964
 constexpr uintptr_t kGlobal_FrameEventManager   = 0x5FF968; // 0x009FF968
 constexpr uintptr_t kGlobal_PhysicsNodeManager  = 0x605F94; // 0x00A05F94
 constexpr uintptr_t kGlobal_ObjectManager       = 0x608F58; // 0x00A08F58
+constexpr uintptr_t kGlobal_WindManager         = 0x608F60; // 0x00A08F60
 constexpr uintptr_t kGlobal_BF2Sound            = 0x623DC0; // 0x00A23DC0
+
+// BfSound vtable & update functions (verified in retail PRBF2.exe)
+constexpr uintptr_t kVtable_BF2Sound            = 0x53C028; // 0x0093C028
+constexpr uintptr_t kFn_BF2Sound_UpdateDemo     = 0x3DEAE0; // 0x007DEAE0 (slot 5, +0x14, 4-arg)
+constexpr uintptr_t kFn_BF2Sound_UpdateLive     = 0x3DE9A0; // 0x007DE9A0 (slot 6, +0x18, 1-arg)
 
 // Vtable slot indices
 constexpr int kSlot_GameClient_Update           = 0x2C / 4;
@@ -106,15 +112,53 @@ constexpr uintptr_t kCallSite_HudRender         = 0x031170;
 constexpr uintptr_t kFn_HudRender               = 0x029500;
 
 // Global singleton pointer RVAs
+constexpr uintptr_t kGlobal_RendererBase        = 0x23B970;
 constexpr uintptr_t kGlobal_Renderer            = 0x23D098;
 constexpr uintptr_t kRenderer_ObjectDrawerOff   = 0x5C0;
+constexpr uintptr_t kGlobal_RenderEntryPool     = 0x23DE08;
+constexpr uintptr_t kGlobal_RenderQueues        = 0x23E408;
 
 constexpr uintptr_t kGlobal_Undergrowth         = 0x24B8F0;
+constexpr uintptr_t kGlobal_StaticMeshRenderer  = 0x24B8F8;
 constexpr uintptr_t kGlobal_ParticleManager     = 0x24B900;
 constexpr uintptr_t kGlobal_DecalManager        = 0x24B908;
 constexpr uintptr_t kGlobal_LightManager        = 0x24B914;
 constexpr uintptr_t kGlobal_Terrain             = 0x24B930;
 constexpr uintptr_t kGlobal_OverGrowth          = 0x258F38;
+
+// Phase 2B mesh & render-queue RVAs (verified in retail RendDX9.dll)
+constexpr uintptr_t kVtable_RenderQueue         = 0x1E1848;
+constexpr uintptr_t kVtable_StaticMesh          = 0x21B158;
+constexpr uintptr_t kVtable_BundledMesh         = 0x21B350;
+constexpr uintptr_t kVtable_SkinnedMesh         = 0x221410;
+constexpr uintptr_t kVtable_ParticleManager     = 0x219978;
+
+constexpr uintptr_t kGlobal_ShaderComboFlags        = 0x23A9D0;
+constexpr uintptr_t kGlobal_StaticMeshQualityMasks  = 0x25B8A8;
+
+constexpr uintptr_t kFn_RenderQueue_Add             = 0x03BEC0;
+constexpr uintptr_t kFn_Mat4_FullInvert             = 0x078960;
+constexpr uintptr_t kFn_RenderEntryPool_Acquire     = 0x0D1960;
+constexpr uintptr_t kFn_StaticMesh_FindShaderBits   = 0x117250;
+constexpr uintptr_t kFn_SkinnedMesh_UpdateLod       = 0x1A7660;
+constexpr uintptr_t kFn_SkinnedMesh_UpdateBones     = 0x1A7850;
+
+// ParticleSystemManager vtable functions (verified at kVtable_ParticleManager)
+constexpr uintptr_t kFn_PSM_CreateInstance          = 0x0D4320; // slot 5  (+0x14)
+constexpr uintptr_t kFn_PSM_RemoveInstance          = 0x0D54C0; // slot 6  (+0x18)
+constexpr uintptr_t kFn_PSM_ClearAll                = 0x0D4DA0; // slot 9  (+0x24)
+constexpr uintptr_t kFn_PSM_Update                  = 0x0D56D0; // slot 10 (+0x28)
+constexpr uintptr_t kFn_PSM_OnPathDraw              = 0x0D4EA0; // slot 11 (+0x2C)
+constexpr uintptr_t kFn_PSM_TogglePause             = 0x0D3880; // slot 13 (+0x34)
+constexpr uintptr_t kFn_PSM_ApplySettings           = 0x0D3D20; // slot 15 (+0x3C)
+constexpr uintptr_t kFn_PSM_ClearMeshList           = 0x0D7B00; // slot 16 (+0x40)
+
+constexpr int kSlot_PSM_CreateInstance              = 0x14 / 4;
+constexpr int kSlot_PSM_RemoveInstance              = 0x18 / 4;
+constexpr int kSlot_PSM_ClearAll                    = 0x24 / 4;
+constexpr int kSlot_PSM_TogglePause                 = 0x34 / 4;
+constexpr int kSlot_PSM_ApplySettings               = 0x3C / 4;
+constexpr int kSlot_PSM_ClearMeshList               = 0x40 / 4;
 
 // ObjectDrawer vtable, globals & internal cullPrep call sites (verified in retail RendDX9.dll)
 constexpr uintptr_t kVtable_ObjectDrawer            = 0x21AFF0;

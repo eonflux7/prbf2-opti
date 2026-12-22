@@ -6,9 +6,11 @@
 #include <string>
 
 #include "config.h"
+#include "enqueue_opt.h"
 #include "frame_arena.h"
 #include "light_mgr_opt.h"
 #include "object_drawer_opt.h"
+#include "overlap_opt.h"
 #include "pr_offsets.h"
 #include "ra_shader_opt.h"
 #include "thread_pool.h"
@@ -90,7 +92,8 @@ void initOnce() {
         logLine("worker pool started: %u workers", g_pool.workerCount());
     }
 
-    // Hook modules (Phase 1A/2A ObjectDrawer, Phase 1B LightManager, Phase 1C RaShader) attach here.
+    // Hook modules (Phase 1A/2A ObjectDrawer, Phase 1B LightManager, Phase 1C RaShader,
+    // Phase 2B parallel enqueue, Phase 2C async overlap) attach here.
     if (rendMod) {
         if (g_cfg.optCullPrep) {
             propti::installObjectDrawerHooks(rendMod, g_cfg, &g_pool, &logLine);
@@ -100,6 +103,12 @@ void initOnce() {
         }
         if (g_cfg.optRaShader) {
             propti::installRaShaderHooks(rendMod, g_cfg, &logLine);
+        }
+        if (g_cfg.mtEnqueue) {
+            propti::installEnqueueHooks(exeMod, rendMod, g_cfg, &g_pool, &logLine);
+        }
+        if (g_cfg.mtOverlap) {
+            propti::installOverlapHooks(exeMod, rendMod, g_cfg, &logLine);
         }
     }
 }
@@ -115,8 +124,11 @@ __declspec(dllexport) int WINAPI PrOpti_Init() {
 
 __declspec(dllexport) void WINAPI PrOpti_Shutdown() {
     propti::logObjectDrawerStats(&logLine);
+    propti::logEnqueueStats(&logLine);
+    propti::logOverlapStats(&logLine);
     propti::logLightManagerStats(&logLine);
     propti::logRaShaderStats(&logLine);
+    propti::shutdownOverlapHooks();
     g_pool.stop();
 }
 
@@ -132,9 +144,12 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
         DisableThreadLibraryCalls(hinstDLL);
     } else if (fdwReason == DLL_PROCESS_DETACH) {
         propti::logObjectDrawerStats(&logLine);
+        propti::logEnqueueStats(&logLine);
+        propti::logOverlapStats(&logLine);
         propti::logLightManagerStats(&logLine);
         propti::logRaShaderStats(&logLine);
         if (lpvReserved == nullptr) {
+            propti::shutdownOverlapHooks();
             g_pool.stop();
         }
     }

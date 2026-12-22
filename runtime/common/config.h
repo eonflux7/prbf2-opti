@@ -15,9 +15,9 @@ struct Config {
     bool optRaShader = true;     // Phase 1C: direct D3D9 constant binding bypassing ID3DXEffect
 
     // Tier 2 (Targeted worker-thread parallelization; requires thread-safe Memory.dll)
-    bool mtCullPrep = false;     // Phase 2A: parallel occluder culling
-    bool mtEnqueue = false;      // Phase 2B: parallel ObjectDrawer::enqueue + thread-local queue merge
-    bool mtOverlap = false;      // Phase 2C: overlap ParticleMgr / RagDoll / BfSound pre-BeginScene
+    bool mtCullPrep = true;      // Phase 2A: parallel occluder culling
+    bool mtEnqueue = true;       // Phase 2B: parallel ObjectDrawer::enqueue + thread-local queue merge
+    bool mtOverlap = true;       // Phase 2C: overlap ParticleMgr / BfSound asynchronously
     bool mtOverGrowth = false;   // Phase 2D: parallel OverGrowth cell prep
 
     int workerThreads = 4;       // 0 = auto (clamped physical/logical cores, max 6)
