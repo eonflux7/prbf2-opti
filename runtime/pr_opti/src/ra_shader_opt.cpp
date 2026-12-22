@@ -246,12 +246,16 @@ enum class HolderKind : uint8_t {
     Int,
     Bool,
     Mat4,
+    MatrixPointerArray,
     Texture,
     EngineTexture,
     LightRecordPtr,
+    RenderStateBool,
+    RenderStateInt,
     // Deduplicated ID3DXEffect fallback kinds (skip redundant Set* calls with identical payload)
     DedupLights68,
     DedupBool,
+    DedupInt,
     DedupFloatSplat,
     DedupFloat,
     EffectFallback
@@ -262,13 +266,17 @@ struct DirectOp {
     HolderKind kind;
     uint8_t vsTranspose;  // 1 if D3DXPC_MATRIX_COLUMNS in VS
     uint8_t psTranspose;  // 1 if D3DXPC_MATRIX_COLUMNS in PS
+    uint8_t vsRegsPerMat; // MatrixPointerArray: float4 regs per matrix in VS (3 for 4x3 col-major, 4 for row-major)
+    uint8_t psRegsPerMat; // MatrixPointerArray: float4 regs per matrix in PS
+    uint8_t rsSlot;       // RenderState*: cache slot 0..3
+    uint8_t rsD3dState;   // RenderState*: D3DRS_* enum value (14, 15, 24, 27)
     uint32_t byteOffset;  // offset of holder inside block (+4 is payload)
     int16_t vsReg;        // -1 if not bound in VS
     uint16_t vsCount;
     int16_t psReg;        // -1 if not bound in PS
     uint16_t psCount;
     int16_t samplerStage; // -1 if not a texture
-    uint8_t dedupTag;     // 1=LightMapOffset, 2=Transparency, 3=OverGrowthAmbient, 4=PosUnpack, 5=NormalUnpack, 6=TexUnpack, 7=WindSpeed
+    uint8_t dedupTag;     // 1=LightMapOffset, 2=Transparency, 3=OverGrowthAmbient, 4=PosUnpack, 5=NormalUnpack, 6=TexUnpack, 7=WindSpeed, 8=HemiMapSkyColor, 9=HeightOverTerrain, 10=InvHemiHeightScale, 11=StaticGloss
     D3DXHANDLE fallbackHandle; // used only when kind == EffectFallback / Dedup*
     const char* debugName;     // borrowed bp.desc.Name for telemetry
 };
@@ -337,6 +345,7 @@ void* g_vtInt = nullptr;
 void* g_vtEngineTexture = nullptr;
 void* g_vtBool = nullptr;
 void* g_vtFloatSplat = nullptr;
+void* g_vtMatrixPointerArray = nullptr;
 void* g_vtMat4 = nullptr;
 void* g_vtLightRecordPtr = nullptr;
 
@@ -371,8 +380,20 @@ float g_lastTexUnpack = 0.0f;
 bool g_lastTexUnpackValid = false;
 float g_lastWindSpeed = 0.0f;
 bool g_lastWindSpeedValid = false;
+float g_lastHemiSky[4] = {};
+bool g_lastHemiSkyValid = false;
+float g_lastHeightOverTerrain = 0.0f;
+bool g_lastHeightOverTerrainValid = false;
+float g_lastInvHemiScale = 0.0f;
+bool g_lastInvHemiScaleValid = false;
+float g_lastStaticGloss[4] = {};
+bool g_lastStaticGlossValid = false;
 uint8_t g_lastDirectLights[60] = {};
 bool g_lastDirectLightsValid = false;
+
+// Direct StateManager::SetRenderState cache (slots: 0=AlphaTest, 1=AlphaRef, 2=AlphaBlend, 3=ZWrite)
+DWORD g_lastRsVal[4] = {};
+bool g_lastRsValid[4] = {};
 
 // ID3DXEffect fallback dedup (valid across an entire RaShader begin..end pass)
 uint8_t g_lastLights[68] = {};
@@ -382,6 +403,10 @@ bool g_lastLightsValid = false;
 uint8_t g_lastBoolVal = 0;
 D3DXHANDLE g_lastBoolHandle = nullptr;
 bool g_lastBoolValid = false;
+
+int32_t g_lastIntVal = 0;
+D3DXHANDLE g_lastIntHandle = nullptr;
+bool g_lastIntValid = false;
 
 float g_lastFsplatVal = 0.0f;
 D3DXHANDLE g_lastFsplatHandle = nullptr;
@@ -406,20 +431,27 @@ inline void resetDirectCachesAfterPreDraw() {
     g_lastNormUnpackValid = false;
     g_lastTexUnpackValid = false;
     g_lastWindSpeedValid = false;
+    g_lastHemiSkyValid = false;
+    g_lastHeightOverTerrainValid = false;
+    g_lastInvHemiScaleValid = false;
+    g_lastStaticGlossValid = false;
     g_lastDirectLightsValid = false;
     g_templateDirectDirty = true;
 }
 
 inline void resetAllPassCaches() {
     resetDirectCachesAfterPreDraw();
+    std::memset(g_lastRsValid, 0, sizeof(g_lastRsValid));
     g_directTexTouchedMask = 0;
-    g_effectDirty = true;
+    g_effectDirty = false;
     g_materialStateDirty = true;
     g_templateDirectDirty = true;
     g_lastLightsValid = false;
     g_lastLightsHandle = nullptr;
     g_lastBoolValid = false;
     g_lastBoolHandle = nullptr;
+    g_lastIntValid = false;
+    g_lastIntHandle = nullptr;
     g_lastFsplatValid = false;
     g_lastFsplatHandle = nullptr;
     g_lastFloatValid = false;
@@ -460,6 +492,7 @@ std::vector<std::string> g_compiledPlanSummary;
 inline HolderKind classifyHolderVtbl(void* vt) {
     if (vt == g_vtVec4) return HolderKind::Vec4;
     if (vt == g_vtMat4) return HolderKind::Mat4;
+    if (vt == g_vtMatrixPointerArray) return HolderKind::MatrixPointerArray;
     if (vt == g_vtTexture) return HolderKind::Texture;
     if (vt == g_vtEngineTexture) return HolderKind::EngineTexture;
     if (vt == g_vtLightRecordPtr) return HolderKind::LightRecordPtr;
@@ -490,6 +523,8 @@ bool compileParamSet(RaShaderRaw* self,
                      const std::unordered_map<std::string, CtabConstant>& psConsts,
                      bool isStmShader,
                      bool isOgShader,
+                     bool isBmShader,
+                     bool isSmShader,
                      bool isInstanceSet,
                      std::vector<DirectOp>& outDirectOps,
                      std::vector<DirectOp>& outFallbackOps,
@@ -499,6 +534,7 @@ bool compileParamSet(RaShaderRaw* self,
     static constexpr uint8_t kOrder[5] = {0, 1, 2, 4, 3};
     ID3DXEffect* effect = self->effect;
     D3DXHANDLE tech = self->activeTechnique;
+    const bool isMeshShader = isStmShader || isOgShader || isBmShader || isSmShader;
 
     for (int oi = 0; oi < 5; ++oi) {
         const uint8_t bIdx = kOrder[oi];
@@ -544,18 +580,53 @@ bool compileParamSet(RaShaderRaw* self,
             op.debugName = rawName;
 
             bool resolved = false;
+            bool resolvedPreDrawRs = false;
             if (kind != HolderKind::Unknown && rawName && rawName[0]) {
                 std::string lname = lowerAscii(rawName);
 
+                // 0. Technique pass render-state bindings (AlphaTest, AlphaTestRef, AlphaBlendEnable, DepthWrite)
+                //    Verified in retail RaShaderBM.fx, RaShaderSM.fx, RaShaderSTM.fx, RaShaderTrunkSTMDetail.fx.
+                //    Must NOT exist in VS/PS CTAB (purely pass render state -> StateManager::SetRenderState).
+                if (isMeshShader &&
+                    vsConsts.find(lname) == vsConsts.end() &&
+                    psConsts.find(lname) == psConsts.end()) {
+                    if (kind == HolderKind::Bool && lname == "alphatest") {
+                        op.kind = HolderKind::RenderStateBool;
+                        op.rsSlot = 0;
+                        op.rsD3dState = 15; // D3DRS_ALPHATESTENABLE
+                        resolvedPreDrawRs = true;
+                    } else if ((isBmShader || isSmShader) && kind == HolderKind::Int && lname == "alphatestref") {
+                        op.kind = HolderKind::RenderStateInt;
+                        op.rsSlot = 1;
+                        op.rsD3dState = 24; // D3DRS_ALPHAREF
+                        resolvedPreDrawRs = true;
+                    } else if (isBmShader && kind == HolderKind::Bool && lname == "alphablendenable") {
+                        op.kind = HolderKind::RenderStateBool;
+                        op.rsSlot = 2;
+                        op.rsD3dState = 27; // D3DRS_ALPHABLENDENABLE
+                        resolvedPreDrawRs = true;
+                    } else if (isBmShader && kind == HolderKind::Bool && lname == "depthwrite") {
+                        op.kind = HolderKind::RenderStateBool;
+                        op.rsSlot = 3;
+                        op.rsD3dState = 14; // D3DRS_ZWRITEENABLE
+                        resolvedPreDrawRs = true;
+                    }
+                }
+
                 // Strictly allowlist verified preshader-free direct bindings:
-                // - Mat4 on all shaders (World, WorldViewProjection, etc.)
+                // - Mat4 on all shaders (World, WorldViewProjection, ShadowProjMat, etc.)
+                // - MatrixPointerArray on RaShaderSM (MatBones) & RaShaderBM (GeomBones)
                 // - LightMapOffset (Vec4), Transparency (FloatSplat/Vec4), LightMap (Texture), Lights (Light[1])
                 //   on RaShaderSTM (verified preshader-free in retail RaShaderSTM.fx).
                 // - OverGrowthAmbient (Vec4), Transparency (FloatSplat/Vec4), Lights (Light[1]), WindSpeed (Float)
                 //   on OverGrowth shaders (leaf/leafog/trunkog/trunkstmbase/trunkstmdetail).
-                // - Template textures (DiffuseMap/DetailMap/NormalMap/DirtMap/CrackMap/CrackNormalMap) and
-                //   unpack constants (PosUnpack/NormalUnpack/TexUnpack) on RaShaderSTM & OverGrowth shaders.
-                if ((isStmShader || isOgShader) && (kind == HolderKind::Texture || kind == HolderKind::EngineTexture)) {
+                // - HemiMapSkyColor (Vec4), HeightOverTerrain (Float), InvHemiHeightScale (Float), StaticGloss (Float/Vec4),
+                //   Reflectivity (Float), Lights (Light[1]), Transparency (FloatSplat/Vec4), ObjectSpaceCamPos (Vec4)
+                //   on RaShaderBM & RaShaderSM.
+                // - Template textures (DiffuseMap/DetailMap/NormalMap/DirtMap/CrackMap/CrackNormalMap/GIMap/CubeMap)
+                //   and unpack constants (PosUnpack/NormalUnpack/TexUnpack) on STM/OG/BM/SM shaders.
+                if (!resolvedPreDrawRs && isMeshShader &&
+                    (kind == HolderKind::Texture || kind == HolderKind::EngineTexture)) {
                     const char* sampName = nullptr;
                     if (isInstanceSet && isStmShader && kind == HolderKind::Texture && lname == "lightmap") {
                         sampName = "samplelightmap";
@@ -566,6 +637,8 @@ bool compileParamSet(RaShaderRaw* self,
                         else if (lname == "dirtmap") sampName = "sampledirtmap";
                         else if (lname == "crackmap") sampName = "samplecrackmap";
                         else if (lname == "cracknormalmap") sampName = "samplecracknormalmap";
+                        else if (lname == "gimap") sampName = "samplegimap";
+                        else if (lname == "cubemap") sampName = "samplecubemap";
                     }
                     if (sampName) {
                         auto itSamp = psConsts.find(sampName);
@@ -574,8 +647,9 @@ bool compileParamSet(RaShaderRaw* self,
                             resolved = true;
                         }
                     }
-                } else if ((isStmShader || isOgShader) && isInstanceSet && kind == HolderKind::LightRecordPtr && lname == "lights") {
-                    // Verified in retail RaShaderSTM.fx & OverGrowth shaders:
+                } else if (!resolvedPreDrawRs && isMeshShader && isInstanceSet &&
+                           kind == HolderKind::LightRecordPtr && lname == "lights") {
+                    // Verified in retail RaShaderSTM.fx, RaShaderBM.fx, RaShaderSM.fx & OverGrowth shaders:
                     //   struct Light { float3 pos; float3 dir; float4 color; float4 specularColor; float attenuation; };
                     auto checkLightStruct = [](const CtabConstant& c) -> bool {
                         return c.regSet == 2 && c.exclusive && c.klass == 5 &&
@@ -607,16 +681,60 @@ bool compileParamSet(RaShaderRaw* self,
                     if (okL && foundL) {
                         resolved = true;
                     }
-                } else {
+                } else if (!resolvedPreDrawRs && isInstanceSet && kind == HolderKind::MatrixPointerArray &&
+                           ((isSmShader && lname == "matbones") || (isBmShader && lname == "geombones"))) {
+                    auto checkBoneArray = [](const CtabConstant& c, uint8_t& outTranspose, uint8_t& outRegsPerMat) -> bool {
+                        if (c.regSet != 2 || !c.exclusive) return false;
+                        if (c.klass != 2 && c.klass != 3) return false;
+                        if (c.rows != 4 || (c.cols != 3 && c.cols != 4)) return false;
+                        if (c.elements > 26) return false;
+                        const uint8_t rpm = static_cast<uint8_t>((c.klass == 3) ? c.cols : c.rows);
+                        const uint32_t maxElems = (c.elements > 0) ? c.elements : 1u;
+                        if (c.regCount == 0 || c.regCount > maxElems * rpm) return false;
+                        outTranspose = (c.klass == 3) ? 1u : 0u;
+                        outRegsPerMat = rpm;
+                        return true;
+                    };
+                    bool okB = true;
+                    bool foundB = false;
+                    auto itVs = vsConsts.find(lname);
+                    if (itVs != vsConsts.end()) {
+                        if (!checkBoneArray(itVs->second, op.vsTranspose, op.vsRegsPerMat)) {
+                            okB = false;
+                        } else {
+                            op.vsReg = static_cast<int16_t>(itVs->second.regIndex);
+                            op.vsCount = itVs->second.regCount;
+                            foundB = true;
+                        }
+                    }
+                    auto itPs = psConsts.find(lname);
+                    if (okB && itPs != psConsts.end()) {
+                        if (!checkBoneArray(itPs->second, op.psTranspose, op.psRegsPerMat)) {
+                            okB = false;
+                        } else {
+                            op.psReg = static_cast<int16_t>(itPs->second.regIndex);
+                            op.psCount = itPs->second.regCount;
+                            foundB = true;
+                        }
+                    }
+                    if (okB && foundB) {
+                        resolved = true;
+                    }
+                } else if (!resolvedPreDrawRs) {
                     const bool isAllowlistedFloat =
                         (kind == HolderKind::Mat4) ||
                         (isStmShader && isInstanceSet && kind == HolderKind::Vec4 && lname == "lightmapoffset") ||
                         (isOgShader  && isInstanceSet && kind == HolderKind::Vec4 && (lname == "overgrowthambient" || lname == "objectspacecampos")) ||
-                        ((isStmShader || isOgShader) && isInstanceSet && (kind == HolderKind::FloatSplat || kind == HolderKind::Vec4) && lname == "transparency") ||
+                        ((isBmShader || isSmShader) && isInstanceSet && kind == HolderKind::Vec4 && (lname == "hemimapskycolor" || lname == "objectspacecampos")) ||
+                        ((isBmShader || isSmShader) && isInstanceSet && kind == HolderKind::Float && lname == "heightoverterrain") ||
+                        (isMeshShader && isInstanceSet && (kind == HolderKind::FloatSplat || kind == HolderKind::Vec4) && lname == "transparency") ||
                         (isOgShader  && isInstanceSet && kind == HolderKind::Float && lname == "windspeed") ||
-                        ((isStmShader || isOgShader) && !isInstanceSet && kind == HolderKind::Vec4 && lname == "posunpack") ||
-                        ((isStmShader || isOgShader) && !isInstanceSet && kind == HolderKind::Vec2 && lname == "normalunpack") ||
-                        ((isStmShader || isOgShader) && !isInstanceSet && (kind == HolderKind::Float || kind == HolderKind::FloatSplat) && lname == "texunpack");
+                        (isMeshShader && !isInstanceSet && kind == HolderKind::Vec4 && lname == "posunpack") ||
+                        (isMeshShader && !isInstanceSet && kind == HolderKind::Vec2 && lname == "normalunpack") ||
+                        (isMeshShader && !isInstanceSet && (kind == HolderKind::Float || kind == HolderKind::FloatSplat) && lname == "texunpack") ||
+                        (isBmShader  && !isInstanceSet && kind == HolderKind::Float && lname == "invhemiheightscale") ||
+                        ((isBmShader || isSmShader) && !isInstanceSet && (kind == HolderKind::Float || kind == HolderKind::FloatSplat || kind == HolderKind::Vec4) && lname == "staticgloss") ||
+                        ((isBmShader || isSmShader) && !isInstanceSet && kind == HolderKind::Float && lname == "reflectivity");
 
                     if (isAllowlistedFloat) {
                         bool okReg = true;
@@ -635,7 +753,7 @@ bool compileParamSet(RaShaderRaw* self,
                             if (kind == HolderKind::FloatSplat) {
                                 return (c.klass == 0 || c.klass == 1) && c.rows == 1 && (c.cols == 1 || c.cols == 4) && c.regCount == 1;
                             }
-                            return (c.klass == 1 && c.rows == 1 && c.cols == 4 && c.regCount == 1);
+                            return (c.klass == 1 && c.rows == 1 && (c.cols == 3 || c.cols == 4) && c.regCount == 1);
                         };
                         auto itVs = vsConsts.find(lname);
                         if (itVs != vsConsts.end()) {
@@ -669,23 +787,33 @@ bool compileParamSet(RaShaderRaw* self,
                             else if (lname == "normalunpack") op.dedupTag = 5;
                             else if (lname == "texunpack") op.dedupTag = 6;
                             else if (lname == "windspeed") op.dedupTag = 7;
+                            else if (lname == "hemimapskycolor") op.dedupTag = 8;
+                            else if (lname == "heightoverterrain") op.dedupTag = 9;
+                            else if (lname == "invhemiheightscale") op.dedupTag = 10;
+                            else if (lname == "staticgloss") op.dedupTag = 11;
                             resolved = true;
                         }
                     }
                 }
             }
 
-            if (resolved) {
+            if (resolvedPreDrawRs) {
+                // Direct StateManager::SetRenderState runs before preDrawApply (and before applyTransparentPassStates)
+                ++directCount;
+                outFallbackOps.push_back(op);
+            } else if (resolved) {
                 ++directCount;
                 outDirectOps.push_back(op);
             } else {
                 // For params that stay on ID3DXEffect fallback, deduplicate unchanged
-                // payloads (Lights 68B, AlphaTest Bool, Transparency FloatSplat, WindSpeed Float)
+                // payloads (Lights 68B, Bool, Int, Transparency FloatSplat, WindSpeed Float)
                 // so identical values skip ID3DXEffect::Set* AND avoid dirtying CommitChanges()!
                 if (isInstanceSet && kind == HolderKind::LightRecordPtr) {
                     op.kind = HolderKind::DedupLights68;
                 } else if (kind == HolderKind::Bool) {
                     op.kind = HolderKind::DedupBool;
+                } else if (kind == HolderKind::Int) {
+                    op.kind = HolderKind::DedupInt;
                 } else if (isInstanceSet && kind == HolderKind::FloatSplat) {
                     op.kind = HolderKind::DedupFloatSplat;
                 } else if (isInstanceSet && kind == HolderKind::Float) {
@@ -765,6 +893,9 @@ const PassPlan* getOrCompilePlan(RaShaderRaw* self, RenderQueueEntryRaw* entry) 
     const bool isOgShader =
         (shaderName == "leaf" || shaderName == "leafog" || shaderName == "trunkog" ||
          shaderName == "trunkstmbase" || shaderName == "trunkstmdetail");
+    const bool isBmShader =
+        (shaderName.rfind("bm", 0) == 0 && shaderName != "bmadditive" && shaderName != "bmzonly");
+    const bool isSmShader = (shaderName.rfind("sm", 0) == 0);
     plan.isStm = isStmShader;
 
     std::unordered_map<std::string, CtabConstant> vsConsts;
@@ -776,10 +907,10 @@ const PassPlan* getOrCompilePlan(RaShaderRaw* self, RenderQueueEntryRaw* entry) 
     uint32_t fallbackCnt = 0;
     if ((!vsConsts.empty() || !psConsts.empty()) && !vsHasPres && !psHasPres) {
         bool okT = compileParamSet(self, entry, self->templateParams, vsConsts, psConsts,
-                                   isStmShader, isOgShader, false,
+                                   isStmShader, isOgShader, isBmShader, isSmShader, false,
                                    plan.directTemplateOps, plan.templateFallbackOps, directCnt, fallbackCnt);
         bool okI = okT && compileParamSet(self, entry, self->instanceParams, vsConsts, psConsts,
-                                          isStmShader, isOgShader, true,
+                                          isStmShader, isOgShader, isBmShader, isSmShader, true,
                                           plan.directConstOps, plan.instanceFallbackOps, directCnt, fallbackCnt);
         if (okI && directCnt > 0) {
             plan.canBypass = true;
@@ -798,22 +929,25 @@ const PassPlan* getOrCompilePlan(RaShaderRaw* self, RenderQueueEntryRaw* entry) 
         ++g_statPlansFallback;
     }
 
-    if (g_compiledPlanSummary.size() < 24) {
+    if (g_compiledPlanSummary.size() < 40) {
         std::string extra;
-        if (isStmShader) {
-            auto itL = psConsts.find("lights");
-            if (itL != psConsts.end()) {
-                char lbuf[128];
-                std::snprintf(lbuf, sizeof(lbuf), ",Lps=c%u[%u]{%s}",
-                              itL->second.regIndex, itL->second.regCount, itL->second.memberDebug.c_str());
-                extra += lbuf;
+        if (isBmShader || isSmShader) {
+            const char* bKey = isBmShader ? "geombones" : "matbones";
+            auto itBv = vsConsts.find(bKey);
+            if (itBv != vsConsts.end()) {
+                char bbuf[96];
+                std::snprintf(bbuf, sizeof(bbuf), ",Bvs=c%u[%u](k%u,%ux%u,e%u)",
+                              itBv->second.regIndex, itBv->second.regCount,
+                              itBv->second.klass, itBv->second.rows, itBv->second.cols, itBv->second.elements);
+                extra += bbuf;
             }
-            auto itLv = vsConsts.find("lights");
-            if (itLv != vsConsts.end()) {
-                char lbuf[128];
-                std::snprintf(lbuf, sizeof(lbuf), ",Lvs=c%u[%u]{%s}",
-                              itLv->second.regIndex, itLv->second.regCount, itLv->second.memberDebug.c_str());
-                extra += lbuf;
+            auto itBp = psConsts.find(bKey);
+            if (itBp != psConsts.end()) {
+                char bbuf[96];
+                std::snprintf(bbuf, sizeof(bbuf), ",Bps=c%u[%u](k%u,%ux%u,e%u)",
+                              itBp->second.regIndex, itBp->second.regCount,
+                              itBp->second.klass, itBp->second.rows, itBp->second.cols, itBp->second.elements);
+                extra += bbuf;
             }
         }
         char buf[256];
@@ -873,6 +1007,90 @@ void executeDirectOps(IDirect3DDevice9* dev,
             }
             break;
         }
+        case HolderKind::MatrixPointerArray: {
+            const float* const* ptrs = *reinterpret_cast<const float* const* const*>(payload);
+            const uint32_t rawCount = *reinterpret_cast<const uint32_t*>(payload + 4);
+            if (!ptrs || rawCount == 0) break;
+            const uint32_t nMat = (rawCount <= 26u) ? rawCount : 26u;
+
+            auto packBones = [](float* dst, const float* const* srcPtrs, uint32_t mats,
+                                uint8_t transpose, uint8_t rpm, uint32_t maxRegs) -> uint32_t {
+                uint32_t totalRegs = mats * static_cast<uint32_t>(rpm);
+                if (totalRegs > maxRegs) totalRegs = maxRegs;
+                const uint32_t neededMats = (totalRegs + rpm - 1u) / rpm;
+                float* out = dst;
+                if (transpose) {
+                    for (uint32_t k = 0; k < neededMats; ++k) {
+                        const float* m = srcPtrs[k];
+                        if (!m) {
+                            std::memset(out, 0, static_cast<size_t>(rpm) * 16u);
+                        } else {
+                            out[0] = m[0]; out[1] = m[4]; out[2]  = m[8];  out[3]  = m[12];
+                            if (rpm >= 2) { out[4] = m[1]; out[5] = m[5]; out[6]  = m[9];  out[7]  = m[13]; }
+                            if (rpm >= 3) { out[8] = m[2]; out[9] = m[6]; out[10] = m[10]; out[11] = m[14]; }
+                            if (rpm >= 4) { out[12] = m[3]; out[13] = m[7]; out[14] = m[11]; out[15] = m[15]; }
+                        }
+                        out += static_cast<size_t>(rpm) * 4u;
+                    }
+                } else {
+                    const size_t bytesPerMat = static_cast<size_t>(rpm) * 16u;
+                    for (uint32_t k = 0; k < neededMats; ++k) {
+                        const float* m = srcPtrs[k];
+                        if (!m) std::memset(out, 0, bytesPerMat);
+                        else    std::memcpy(out, m, bytesPerMat);
+                        out += static_cast<size_t>(rpm) * 4u;
+                    }
+                }
+                return totalRegs;
+            };
+
+            float buf[26 * 16];
+            bool packedVs = false;
+            if (op.vsReg >= 0 && op.vsCount > 0 && op.vsRegsPerMat > 0) {
+                const uint32_t regs = packBones(buf, ptrs, nMat, op.vsTranspose, op.vsRegsPerMat, op.vsCount);
+                if (regs > 0) {
+                    dev->SetVertexShaderConstantF(static_cast<UINT>(op.vsReg), buf, regs);
+                    ++g_statConstWrites;
+                }
+                packedVs = true;
+            }
+            if (op.psReg >= 0 && op.psCount > 0 && op.psRegsPerMat > 0) {
+                uint32_t regs = 0;
+                if (packedVs && op.psTranspose == op.vsTranspose && op.psRegsPerMat == op.vsRegsPerMat &&
+                    op.psCount <= op.vsCount) {
+                    regs = std::min<uint32_t>(nMat * static_cast<uint32_t>(op.psRegsPerMat), op.psCount);
+                } else {
+                    regs = packBones(buf, ptrs, nMat, op.psTranspose, op.psRegsPerMat, op.psCount);
+                }
+                if (regs > 0) {
+                    dev->SetPixelShaderConstantF(static_cast<UINT>(op.psReg), buf, regs);
+                    ++g_statConstWrites;
+                }
+            }
+            break;
+        }
+        case HolderKind::RenderStateBool:
+        case HolderKind::RenderStateInt: {
+            const DWORD val = (op.kind == HolderKind::RenderStateBool)
+                ? ((*payload != 0) ? 1u : 0u)
+                : static_cast<DWORD>(*reinterpret_cast<const int32_t*>(payload));
+            const uint8_t slot = op.rsSlot;
+            if (g_lastRsValid[slot] && g_lastRsVal[slot] == val) {
+                ++g_statConstSkipped;
+                break;
+            }
+            if (g_stateManagerPtr && *g_stateManagerPtr) {
+                using FnSetRS = HRESULT (__stdcall *)(void*, DWORD, DWORD);
+                void* sm = *g_stateManagerPtr;
+                void** vt = *reinterpret_cast<void***>(sm);
+                reinterpret_cast<FnSetRS>(vt[0x1C / 4])(sm, static_cast<DWORD>(op.rsD3dState), val);
+                g_lastRsVal[slot] = val;
+                g_lastRsValid[slot] = true;
+                g_materialStateDirty = true;
+                ++g_statConstWrites;
+            }
+            break;
+        }
         case HolderKind::Vec4: {
             const float* v = reinterpret_cast<const float*>(payload);
             if (op.dedupTag == 1) {
@@ -896,6 +1114,20 @@ void executeDirectOps(IDirect3DDevice9* dev,
                 }
                 std::memcpy(g_lastPosUnpack, v, 16);
                 g_lastPosUnpackValid = true;
+            } else if (op.dedupTag == 8) {
+                if (g_lastHemiSkyValid && std::memcmp(g_lastHemiSky, v, 16) == 0) {
+                    ++g_statConstSkipped;
+                    break;
+                }
+                std::memcpy(g_lastHemiSky, v, 16);
+                g_lastHemiSkyValid = true;
+            } else if (op.dedupTag == 11) {
+                if (g_lastStaticGlossValid && std::memcmp(g_lastStaticGloss, v, 16) == 0) {
+                    ++g_statConstSkipped;
+                    break;
+                }
+                std::memcpy(g_lastStaticGloss, v, 16);
+                g_lastStaticGlossValid = true;
             }
             if (op.vsReg >= 0) {
                 dev->SetVertexShaderConstantF(static_cast<UINT>(op.vsReg), v, 1);
@@ -965,6 +1197,27 @@ void executeDirectOps(IDirect3DDevice9* dev,
                 }
                 g_lastWindSpeed = f;
                 g_lastWindSpeedValid = true;
+            } else if (op.dedupTag == 9) {
+                if (g_lastHeightOverTerrainValid && g_lastHeightOverTerrain == f) {
+                    ++g_statConstSkipped;
+                    break;
+                }
+                g_lastHeightOverTerrain = f;
+                g_lastHeightOverTerrainValid = true;
+            } else if (op.dedupTag == 10) {
+                if (g_lastInvHemiScaleValid && g_lastInvHemiScale == f) {
+                    ++g_statConstSkipped;
+                    break;
+                }
+                g_lastInvHemiScale = f;
+                g_lastInvHemiScaleValid = true;
+            } else if (op.dedupTag == 11) {
+                if (g_lastStaticGlossValid && g_lastStaticGloss[0] == f) {
+                    ++g_statConstSkipped;
+                    break;
+                }
+                g_lastStaticGloss[0] = g_lastStaticGloss[1] = g_lastStaticGloss[2] = g_lastStaticGloss[3] = f;
+                g_lastStaticGlossValid = true;
             }
             float tmp[4] = {f, f, f, f};
             if (op.vsReg >= 0) {
@@ -1093,6 +1346,23 @@ void executeDirectOps(IDirect3DDevice9* dev,
             g_lastBoolVal = bval;
             g_lastBoolHandle = op.fallbackHandle;
             g_lastBoolValid = true;
+            g_effectDirty = true;
+            ++g_statEffectFallbackOps;
+            if (op.debugName) ++g_fallbackNameCounts[op.debugName];
+            break;
+        }
+        case HolderKind::DedupInt: {
+            const int32_t ival = *reinterpret_cast<const int32_t*>(payload);
+            if (g_lastIntValid && g_lastIntHandle == op.fallbackHandle && g_lastIntVal == ival) {
+                ++g_statDedupSkipped;
+                break;
+            }
+            using ApplyFn = int (__attribute__((thiscall)) *)(void*, void*, D3DXHANDLE);
+            void** vt = *reinterpret_cast<void***>(holder);
+            reinterpret_cast<ApplyFn>(vt[0])(holder, effect, op.fallbackHandle);
+            g_lastIntVal = ival;
+            g_lastIntHandle = op.fallbackHandle;
+            g_lastIntValid = true;
             g_effectDirty = true;
             ++g_statEffectFallbackOps;
             if (op.debugName) ++g_fallbackNameCounts[op.debugName];
@@ -1503,6 +1773,7 @@ inline void applyTransparentPassStates(void* sm) {
     setRS(sm, 27, 1); // D3DRS_ALPHABLENDENABLE = TRUE
     setRS(sm, 19, 5); // D3DRS_SRCBLEND = D3DBLEND_SRCALPHA
     setRS(sm, 20, 6); // D3DRS_DESTBLEND = D3DBLEND_INVSRCALPHA
+    std::memset(g_lastRsValid, 0, sizeof(g_lastRsValid));
 }
 
 void __attribute__((thiscall)) hookRenderQueueDrawWalkDefault(void* rawSelf) {
@@ -1731,10 +2002,11 @@ bool installRaShaderHooks(HMODULE rendMod, const Config& cfg, LogFn logFn) {
     g_vtVec2          = base + kVtable_RaParam_Vec2;
     g_vtInt           = base + kVtable_RaParam_Int;
     g_vtEngineTexture = base + kVtable_RaParam_EngineTexture;
-    g_vtBool          = base + kVtable_RaParam_Bool;
-    g_vtFloatSplat    = base + kVtable_RaParam_FloatSplat;
-    g_vtMat4          = base + kVtable_RaParam_Mat4;
-    g_vtLightRecordPtr = base + kVtable_RaParam_LightRecordPtr;
+    g_vtBool               = base + kVtable_RaParam_Bool;
+    g_vtFloatSplat         = base + kVtable_RaParam_FloatSplat;
+    g_vtMatrixPointerArray = base + kVtable_RaParam_MatrixPointerArray;
+    g_vtMat4               = base + kVtable_RaParam_Mat4;
+    g_vtLightRecordPtr     = base + kVtable_RaParam_LightRecordPtr;
 
     int ok = 0;
     void* origBegin = nullptr;

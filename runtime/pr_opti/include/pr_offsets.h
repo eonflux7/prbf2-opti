@@ -193,6 +193,7 @@ constexpr uintptr_t kGlobal_RenderQueues        = 0x23E408;
 
 constexpr uintptr_t kGlobal_Undergrowth         = 0x24B8F0;
 constexpr uintptr_t kGlobal_StaticMeshRenderer  = 0x24B8F8;
+constexpr uintptr_t kGlobal_SkinnedMeshRenderer = 0x24B8FC;
 constexpr uintptr_t kGlobal_ParticleManager     = 0x24B900;
 constexpr uintptr_t kGlobal_DecalManager        = 0x24B908;
 constexpr uintptr_t kGlobal_LightManager        = 0x24B914;
@@ -206,8 +207,10 @@ constexpr uintptr_t kVtable_BundledMesh         = 0x21B350;
 constexpr uintptr_t kVtable_SkinnedMesh         = 0x221410;
 constexpr uintptr_t kVtable_ParticleManager     = 0x219978;
 
-constexpr uintptr_t kGlobal_ShaderComboFlags        = 0x23A9D0;
-constexpr uintptr_t kGlobal_StaticMeshQualityMasks  = 0x25B8A8;
+constexpr uintptr_t kGlobal_ShaderComboFlags         = 0x23A9D0;
+constexpr uintptr_t kGlobal_StaticMeshQualityMasks   = 0x25B8A8;
+constexpr uintptr_t kGlobal_SkinnedMeshQualityMasks  = 0x25B580;
+constexpr uintptr_t kGlobal_PlayerManager            = 0x244AE0;
 
 constexpr uintptr_t kFn_RenderQueue_Add             = 0x03BEC0;
 constexpr uintptr_t kFn_RenderQueue_FlushWithArg    = 0x03BF40; // slot 2 (+0x08)
@@ -219,8 +222,13 @@ constexpr int       kSlot_RenderQueue_DrawWalkDefault = 0x18 / 4;
 constexpr uintptr_t kFn_Mat4_FullInvert             = 0x078960;
 constexpr uintptr_t kFn_RenderEntryPool_Acquire     = 0x0D1960;
 constexpr uintptr_t kFn_StaticMesh_FindShaderBits   = 0x117250;
+constexpr uintptr_t kFn_SkinnedMesh_FindShaderBits  = 0x10F5C0;
+constexpr uintptr_t kFn_SkinnedMesh_UpdateHeight    = 0x1A6F00;
 constexpr uintptr_t kFn_SkinnedMesh_UpdateLod       = 0x1A7660;
 constexpr uintptr_t kFn_SkinnedMesh_UpdateBones     = 0x1A7850;
+constexpr uintptr_t kFn_SkinnedMeshRenderer_Mode    = 0x124030;
+constexpr uintptr_t kFn_Renderer_PostTime           = 0x028BF0;
+constexpr uintptr_t kFn_LightMgr_FadeSeconds        = 0x15C8F0;
 
 // ParticleSystemManager vtable functions (verified at kVtable_ParticleManager)
 constexpr uintptr_t kFn_PSM_CreateInstance          = 0x0D4320; // slot 5  (+0x14)
@@ -304,10 +312,12 @@ constexpr uintptr_t kVtable_RaParam_Vec3          = 0x1E1494;
 constexpr uintptr_t kVtable_RaParam_Vec2          = 0x1E149C;
 constexpr uintptr_t kVtable_RaParam_Int           = 0x1E14A8;
 constexpr uintptr_t kVtable_RaParam_EngineTexture = 0x1E14BC;
-constexpr uintptr_t kVtable_RaParam_Bool          = 0x1E1E78;
-constexpr uintptr_t kVtable_RaParam_FloatSplat    = 0x1E1E80;
-constexpr uintptr_t kVtable_RaParam_Mat4          = 0x1E1E94;
-constexpr uintptr_t kVtable_RaParam_LightRecordPtr = 0x1DD3FC;
+constexpr uintptr_t kVtable_RaParam_Bool               = 0x1E1E78;
+constexpr uintptr_t kVtable_RaParam_FloatSplat         = 0x1E1E80;
+constexpr uintptr_t kVtable_RaParam_MatrixPointerArray = 0x1E1E8C;
+constexpr uintptr_t kVtable_RaParam_Mat4               = 0x1E1E94;
+constexpr uintptr_t kVtable_RaParam_Bytes              = 0x1E1E9C;
+constexpr uintptr_t kVtable_RaParam_LightRecordPtr     = 0x1DD3FC;
 
 // LightManager vtable slots
 constexpr int kSlot_LightMgr_GatherForGeometry  = 0x20 / 4;
