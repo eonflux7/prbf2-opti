@@ -104,6 +104,12 @@ constexpr uintptr_t kFn_GSIStartAvailableCheck  = 0x1A07C0; // 0x005A07C0 (__fas
 constexpr uintptr_t kGlobal_GSIAvailSock        = 0x5EBD10; // 0x009EBD10 (SOCKET, 0xFFFFFFFF = INVALID_SOCKET)
 constexpr uintptr_t kGlobal_GSIAvailResult      = 0x5EBD70; // 0x009EBD70 (GSIACResult, 1 = GSIACAvailable)
 constexpr uintptr_t kGlobal_GSIAvailGameName    = 0x5EBD78; // 0x009EBD78 (char[64])
+constexpr uintptr_t kGlobal_FileManager         = 0x5FFCA8; // 0x009FFCA8
+constexpr uintptr_t kVtable_FileManager         = 0x510950; // 0x00910950
+constexpr uintptr_t kFileMgr_ArchivesOff        = 0x08;     // VC7.1 std::map (+0x0C _Myhead, +0x10 _Mysize)
+constexpr uintptr_t kFileMgr_LastFromArchiveOff = 0x6C;     // bool m_isLastFileOpenedFromArchive
+constexpr uintptr_t kZipArchive_PathOff         = 0x28;     // VC7.1 std::string m_path
+constexpr uintptr_t kZipArchive_EntriesOff      = 0x60;     // VC7.1 std::map (+0x64 _Myhead, +0x68 _Mysize)
 
 } // namespace exe
 
@@ -276,6 +282,13 @@ constexpr int kSlot_Terrain_WorldBegin          = 0xB8 / 4;
 constexpr int kSlot_Terrain_WorldEnd            = 0xBC / 4;
 
 constexpr int kSlot_OverGrowth_Render           = 0x34 / 4;
+
+// Load-time optimization RVAs (RendDX9.dll)
+constexpr uintptr_t kGlobal_FirstLevelShaderReload = 0x238248; // uint8_t, init 1 -> set 0 (L2a)
+constexpr uintptr_t kCallSite_CompileEffect_Read   = 0x035FA9; // call 0x10034B80 (L2b)
+constexpr uintptr_t kFn_EffectMgr_ReadEffectFile   = 0x034B80;
+constexpr uintptr_t kPatch_DeferredShaderDef1      = 0x042C7E; // C6 45 0F 00 -> 01 (L2c findOrCreateShader)
+constexpr uintptr_t kPatch_DeferredShaderDef2      = 0x042D3F; // C6 45 0B 00 -> 01 (L2c getShader)
 
 } // namespace renddx9
 

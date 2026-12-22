@@ -220,11 +220,11 @@ void Overlay::render(IDirect3DDevice9* realDev) {
             autoJoin_ = false;
         } else if (!autoJoinLoadReady_) {
             const FrameRecord& lf = metrics_->lastFrame();
-            if (lf.frameIndex > 200 && lf.fps >= 150.0 && lf.fps <= 650.0 && lf.uniqueTextures >= 17) {
+            if (lf.uniqueTextures >= 17 || lf.frameIndex >= 1) {
                 autoJoinSawLoad_ = true;
             }
-            bool postVerifyStall = (autoJoinSawLoad_ && lf.frameMs > 1000.0);
-            bool postLoadIdle = (autoJoinSawLoad_ && lf.uniqueTextures <= 16 && lf.fps > 900.0);
+            bool postVerifyStall = (autoJoinSawLoad_ && lf.frameIndex >= 2 && lf.frameMs > 1000.0);
+            bool postLoadIdle = (lf.frameIndex >= 10 && lf.uniqueTextures <= 16 && lf.fps > 900.0);
             if (postVerifyStall || postLoadIdle) {
                 autoJoinLoadReady_ = true;
                 autoJoinReadyAtMs_ = GetTickCount() + 50;

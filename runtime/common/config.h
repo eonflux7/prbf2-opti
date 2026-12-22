@@ -21,7 +21,11 @@ struct Config {
     bool mtOverGrowth = false;   // Phase 2D: parallel OverGrowth cell prep
 
     // Load-time optimizations (100% client-side, zero gameplay/template-ID drift)
-    bool optFastGameSpy = true;  // L1: bypass dead GameSpy availability check timeout (saves ~32s)
+    bool optFastGameSpy = true;           // L1: bypass dead GameSpy availability check timeout (~32s)
+    bool optSkipFirstShaderReload = true; // L2a: skip redundant first-load shader wipe (~3.2s)
+    bool optSingleReadCfx = true;         // L2b: fix shipped .cfx cache double-read bug
+    bool optDeferredShaders = true;       // L2c: enable GSDeferredShaderPermutation lazy shader build
+    bool optFastArchiveIndex = true;      // L5: unified O(1) archive hash index + negative loose-file cache
 
     int workerThreads = 4;       // 0 = auto (clamped physical/logical cores, max 6)
 };
