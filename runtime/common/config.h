@@ -26,6 +26,7 @@ struct Config {
     bool optSingleReadCfx = true;         // L2b: fix shipped .cfx cache double-read bug
     bool optDeferredShaders = true;       // L2c: enable GSDeferredShaderPermutation lazy shader build
     bool optFastArchiveIndex = true;      // L5: unified O(1) archive hash index + negative loose-file cache
+    bool optFastConsole = true;           // L6: zero-alloc OldConsole::executeLine + O(1) ConsoleObjects cache
 
     int workerThreads = 4;       // 0 = auto (clamped physical/logical cores, max 6)
 };

@@ -111,6 +111,28 @@ constexpr uintptr_t kFileMgr_LastFromArchiveOff = 0x6C;     // bool m_isLastFile
 constexpr uintptr_t kZipArchive_PathOff         = 0x28;     // VC7.1 std::string m_path
 constexpr uintptr_t kZipArchive_EntriesOff      = 0x60;     // VC7.1 std::map (+0x64 _Myhead, +0x68 _Mysize)
 
+// L6 OldConsole & ConsoleObjects RVAs (PRBF2.exe)
+constexpr uintptr_t kGlobal_OldConsole          = 0x578F14; // 0x00978F14
+constexpr uintptr_t kGlobal_ConsoleObjects      = 0x578DA0; // 0x00978DA0
+constexpr uintptr_t kGlobal_ActiveConsole       = 0x60390C; // 0x00A0390C
+constexpr uintptr_t kFn_ConsoleObj_Get          = 0x0C3D60; // 0x004C3D60 (ConsoleObjects::getConsoleObject)
+constexpr uintptr_t kIat_Vc71Str_Ctor           = 0x47F31C; // MSVCP71!basic_string()
+constexpr uintptr_t kIat_Vc71Str_Dtor           = 0x47F228; // MSVCP71!~basic_string()
+constexpr uintptr_t kIat_Vc71Str_AssignCStr     = 0x47F388; // MSVCP71!operator=(const char*)
+constexpr uintptr_t kIat_Vc71Str_AppendStr      = 0x47F1F0; // MSVCP71!operator+=(const string&)
+constexpr int       kSlot_OldConsole_ExecLine   = 0x08 / 4;
+constexpr uintptr_t kOldConsole_CompilerOff     = 0x08;
+constexpr uintptr_t kOldConsole_AccessOff       = 0x144;
+constexpr uintptr_t kOldConsole_CurLevelOff     = 0x898;
+constexpr uintptr_t kOldConsole_FromArchiveOff  = 0x8A0;
+constexpr uintptr_t kOldConsole_CmdHookOff      = 0x8EC;
+constexpr uintptr_t kConsoleLevel_WhileRecOff   = 0x18;
+constexpr uintptr_t kConsoleLevel_RemDepthOff   = 0x80;
+constexpr uintptr_t kConsoleLevel_NoExecOff     = 0x84;
+constexpr uintptr_t kConsoleLevel_ExecutingOff  = 0x8C;
+constexpr uintptr_t kConsoleLevel_IfOpenOff     = 0x8E;
+constexpr uintptr_t kConsoleLevel_ReturningOff  = 0x90;
+
 } // namespace exe
 
 // ---------------------------------------------------------------------------

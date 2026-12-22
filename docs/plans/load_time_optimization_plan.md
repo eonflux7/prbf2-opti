@@ -244,3 +244,30 @@ Candidate Tier 3 passes (especially clean in OpenBF2's native C++ codebase):
 - **Template & gameplay parity (L5/L6):** Verify zero new console errors, identical `ObjectTemplateManager` template count and networkable IDs, identical HUD layout, and clean playback of all 4 100-player battle demos (`omaha_beach`, `donbas`, `burning_sands`, `operation_falcon`).
 - **32-bit VA memory safety (L5/L7):** Monitor virtual address usage under 32-bit `PRBF2.exe` (keep prefetch ring <= 64 MB, release all temporary load-time caches/prefetch buffers at `ECCore CEPostLoad` exit so steady-state gameplay RAM footprint is unchanged).
 - **Runtime toggleability:** Every `pr_opti.dll` load optimization gets its own `pr_opti.ini` flag (defaulting on once verified) so any individual pass can be A/B isolated cleanly.
+
+---
+
+## 8. Measured Results (Implemented: Milestones A, B, C)
+
+### A. Full Load Time (`omaha_beach`, 30-frame `--load-profile`)
+
+| Stage | Total Wall Time | Delta vs Prev | Cumulative | Key Measured Scope Reductions |
+|---|---:|---:|---:|---|
+| **Baseline** (`load_prof_omaha_v2`) | **80.00 s** | — | — | Retail `PRBF2.exe` + `RendDX9.dll` |
+| **Milestone A** (`L1`, `L3`, `L4`) | **47.42 s** | **-32.58 s** | **-40.7%** | `GSIStartAvailableCheck` bypassed 8× 4 s timeouts |
+| **Milestone B** (`L2a/b/c`, `L5`) | **40.98 s** | **-6.44 s** | **-48.8%** | Shaders `3,513 -> 655` (-81.4%); `postLoadLevel` `11.19 s -> 6.94 s`; `FileManager::open` `2,272 ms -> 381 ms` (42,627 O(1) archive hits) |
+| **Milestone C** (`L6`, `LoadGameLogic::isDone` auto-ready) | **33.22 s** | **-7.76 s** | **-58.5% (2.4× faster)** | `OldConsole::run` `21.65 s -> 13.54 s` (-8.11 s); `loadAllConFiles` `12.16 s -> 5.85 s` (>2×); direct auto-ready skips mouse clicks (215 ms transition) |
+
+### B. 100-Player Battle Hotzone Benchmark (`omaha_beach`, `skip=19,650`, `warmup=150`, `max_frames=300`)
+
+| Metric | Baseline | Milestone A (`L1+L3+L4`) | Milestone C (`L1+L2+L3+L4+L5+L6` + direct auto-ready) |
+|---|---:|---:|---:|
+| Fast-Forward (`19,650` frames) | 162.5 s | 45.6 s (3.6×) | ~45 s (19,610 renders skipped) |
+| **Total Wall Time** | **~300 s** | **~100 s** | **84 s (3.6× faster)** |
+| Parity (DCs / Tris / Unique Tex / VRAM) | 4,219 / 754.5K / 462 / 965.3+527.2 MB | Exact match | Exact match (85.5 FPS avg, 4,219 DCs, 754.5K tris, 462 tex, 965.3+527.2 MB) |
+
+### C. Notes & Deferred Items
+- **Cross-map verification:** `burning_sands_battle_gpm_cq_128` loaded cleanly in **37.42 s** (192.2 FPS, direct auto-ready, exit code 0).
+- **L7 (Parallel DDS ZIP prefetch):** Deferred for now — retail `client.zip` stores DDS files deflated (`381/381` on `omaha_beach`, `61.4 MB -> 160.6 MB`, accounting for `TextureMgr::sweep(postLoad)`'s 4.07 s), and `localhost/prbench-mingw:latest` has no `zlib.h`/`libz.a`; can be added later by bundling `miniz` or calling `PRBF2.exe`'s static `zlib` if ~2.5 s more is desired.
+- **Remaining `OldConsole::run` (~13.5 s):** ~5.8 s is inside `HudManager::init`'s `hudBuilder.*::execute()` C++ bodies (node creation + HUD textures/fonts), not script parsing.
+

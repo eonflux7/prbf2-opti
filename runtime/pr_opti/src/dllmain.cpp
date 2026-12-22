@@ -6,6 +6,7 @@
 #include <string>
 
 #include "config.h"
+#include "console_opt.h"
 #include "enqueue_opt.h"
 #include "file_index_opt.h"
 #include "frame_arena.h"
@@ -66,7 +67,7 @@ void initOnce() {
     HMODULE rendMod = GetModuleHandleA("RendDX9.dll");
     HMODULE memMod = GetModuleHandleA("Memory.dll");
 
-    logLine("loaded: enabled=%d cull=%d light_fast=%d rashader=%d mt_cull=%d mt_enq=%d mt_ovl=%d l1_gsi=%d l2a=%d l2b=%d l2c=%d l5=%d threads=%d",
+    logLine("loaded: enabled=%d cull=%d light_fast=%d rashader=%d mt_cull=%d mt_enq=%d mt_ovl=%d l1_gsi=%d l2a=%d l2b=%d l2c=%d l5=%d l6=%d threads=%d",
             g_cfg.enabled ? 1 : 0,
             g_cfg.optCullPrep ? 1 : 0,
             g_cfg.optLightFast ? 1 : 0,
@@ -79,6 +80,7 @@ void initOnce() {
             g_cfg.optSingleReadCfx ? 1 : 0,
             g_cfg.optDeferredShaders ? 1 : 0,
             g_cfg.optFastArchiveIndex ? 1 : 0,
+            g_cfg.optFastConsole ? 1 : 0,
             g_cfg.workerThreads);
     logLine("modules: exe=%p RendDX9=%p Memory=%p", exeMod, rendMod, memMod);
 
@@ -90,6 +92,7 @@ void initOnce() {
     // Load-time optimizations (install early, before SwiffHost::init / level load)
     propti::installLoadOptHooks(exeMod, rendMod, g_cfg, &logLine);
     propti::installFileIndexHooks(exeMod, g_cfg, &logLine);
+    propti::installConsoleOptHooks(exeMod, g_cfg, &logLine);
 
     if (g_cfg.mtCullPrep || g_cfg.mtEnqueue || g_cfg.mtOverlap || g_cfg.mtOverGrowth) {
         int workers = g_cfg.workerThreads;
@@ -136,6 +139,7 @@ __declspec(dllexport) int WINAPI PrOpti_Init() {
 __declspec(dllexport) void WINAPI PrOpti_Shutdown() {
     propti::logLoadOptStats(&logLine);
     propti::logFileIndexStats(&logLine);
+    propti::logConsoleOptStats(&logLine);
     propti::logObjectDrawerStats(&logLine);
     propti::logEnqueueStats(&logLine);
     propti::logOverlapStats(&logLine);
@@ -158,6 +162,7 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
     } else if (fdwReason == DLL_PROCESS_DETACH) {
         propti::logLoadOptStats(&logLine);
         propti::logFileIndexStats(&logLine);
+        propti::logConsoleOptStats(&logLine);
         propti::logObjectDrawerStats(&logLine);
         propti::logEnqueueStats(&logLine);
         propti::logOverlapStats(&logLine);

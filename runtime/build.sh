@@ -14,6 +14,7 @@ SRCS=(
   /rt/common/config.cpp
   /rt/common/thread_pool.cpp
   /rt/pr_opti/src/dllmain.cpp
+  /rt/pr_opti/src/console_opt.cpp
   /rt/pr_opti/src/enqueue_opt.cpp
   /rt/pr_opti/src/file_index_opt.cpp
   /rt/pr_opti/src/light_mgr_opt.cpp

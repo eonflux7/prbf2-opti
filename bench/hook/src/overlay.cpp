@@ -16,6 +16,51 @@ namespace {
 
 Overlay* g_activeOverlay = nullptr;
 
+// Direct LoadGameLogic::isDone() hook (PRBF2.exe vtable 0x008A2C08, slot 11 +0x2C = 0x004A4510)
+// Skips the flaky Flash "SQUAD ASSIGNMENT" / "JOIN GAME" click completely once loading finishes.
+using FnLoadGameIsDone = bool(__thiscall*)(void* self);
+void** g_loadLogicDoneSlot = nullptr;
+FnLoadGameIsDone g_origLoadLogicIsDone = nullptr;
+volatile bool g_directAutoReadyArmed = false;
+
+bool __fastcall hookLoadGameLogicIsDone(void* self, void* /*edx*/) {
+    if (g_directAutoReadyArmed && self) {
+        *(reinterpret_cast<uint8_t*>(self) + 0x9) = 1;
+        return true;
+    }
+    return g_origLoadLogicIsDone ? g_origLoadLogicIsDone(self) : false;
+}
+
+void installDirectAutoReadyHook() {
+    if (g_loadLogicDoneSlot) return;
+    uintptr_t exeBase = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
+    if (!exeBase) return;
+    void** vt = reinterpret_cast<void**>(exeBase + 0x4A2C08);
+    void** slot = &vt[0x2C / 4];
+    void* expected = reinterpret_cast<void*>(exeBase + 0x0A4510);
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(slot, &mbi, sizeof(mbi)) == 0 || mbi.State != MEM_COMMIT) return;
+    if (*slot != expected) return;
+    DWORD oldProt = 0;
+    if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &oldProt)) return;
+    g_origLoadLogicIsDone = reinterpret_cast<FnLoadGameIsDone>(*slot);
+    *slot = reinterpret_cast<void*>(&hookLoadGameLogicIsDone);
+    VirtualProtect(slot, sizeof(void*), oldProt, &oldProt);
+    g_loadLogicDoneSlot = slot;
+}
+
+void removeDirectAutoReadyHook() {
+    g_directAutoReadyArmed = false;
+    if (!g_loadLogicDoneSlot || !g_origLoadLogicIsDone) return;
+    DWORD oldProt = 0;
+    if (VirtualProtect(g_loadLogicDoneSlot, sizeof(void*), PAGE_READWRITE, &oldProt)) {
+        *g_loadLogicDoneSlot = reinterpret_cast<void*>(g_origLoadLogicIsDone);
+        VirtualProtect(g_loadLogicDoneSlot, sizeof(void*), oldProt, &oldProt);
+    }
+    g_loadLogicDoneSlot = nullptr;
+    g_origLoadLogicIsDone = nullptr;
+}
+
 LRESULT CALLBACK prbenchWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     if (g_activeOverlay) {
         return g_activeOverlay->handleWndProc(hwnd, msg, wParam, lParam);
@@ -92,6 +137,9 @@ bool Overlay::init(IDirect3DDevice9* realDev, HWND hwnd, MetricsTracker* metrics
 
     const char* aj = std::getenv("PRBENCH_AUTO_JOIN");
     autoJoin_ = (aj && aj[0] == '1');
+    if (autoJoin_) {
+        installDirectAutoReadyHook();
+    }
     autoJoinLoadReady_ = false;
     autoJoinSawLoad_ = false;
     autoJoinProbeIdx_ = 0;
@@ -106,6 +154,7 @@ bool Overlay::init(IDirect3DDevice9* realDev, HWND hwnd, MetricsTracker* metrics
 
 void Overlay::shutdown() {
     if (!initialized_) return;
+    removeDirectAutoReadyHook();
     if (hwnd_ && origWndProc_) {
         SetWindowLongPtrA(hwnd_, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(origWndProc_));
         origWndProc_ = nullptr;
@@ -200,6 +249,7 @@ void Overlay::render(IDirect3DDevice9* realDev) {
     // so we move the cursor and hold a real SendInput left-click across frames (~120ms).
     if (autoJoin_) {
         if (metrics_->is3dActive()) {
+            removeDirectAutoReadyHook();
             if (autoJoinPhase_ == 2) {
                 INPUT up{};
                 up.type = INPUT_MOUSE;
@@ -223,11 +273,19 @@ void Overlay::render(IDirect3DDevice9* realDev) {
             if (lf.uniqueTextures >= 17 || lf.frameIndex >= 1) {
                 autoJoinSawLoad_ = true;
             }
-            bool postVerifyStall = (autoJoinSawLoad_ && lf.frameIndex >= 2 && lf.frameMs > 1000.0);
-            bool postLoadIdle = (lf.frameIndex >= 10 && lf.uniqueTextures <= 16 && lf.fps > 900.0);
-            if (postVerifyStall || postLoadIdle) {
+            // Wait for 3 consecutive post-load idle frames (progress bar gone: utex<=16, fps>900).
+            // Never trigger on mid-load frame stalls (>1000ms), which can fire before GameClient::load ends.
+            static int s_idleStreak = 0;
+            if (lf.frameIndex == 0) s_idleStreak = 0;
+            if (autoJoinSawLoad_ && lf.frameIndex >= 5 && lf.uniqueTextures <= 16 && lf.fps > 900.0) {
+                ++s_idleStreak;
+            } else {
+                s_idleStreak = 0;
+            }
+            if (s_idleStreak >= 3) {
                 autoJoinLoadReady_ = true;
-                autoJoinReadyAtMs_ = GetTickCount() + 50;
+                g_directAutoReadyArmed = true;
+                autoJoinReadyAtMs_ = GetTickCount() + 500; // SendInput fallback only if direct hook didn't transition
                 lastAutoJoinMs_ = autoJoinReadyAtMs_;
             }
         } else if (hwnd_) {
