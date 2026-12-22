@@ -15,6 +15,7 @@ CXXFLAGS="-O2 -std=c++17 -Wall -Wextra -Wno-unused-parameter -DWIN32_LEAN_AND_ME
 SRCS=(
   /hook/src/cpu_profiler.cpp
   /hook/src/dllmain.cpp
+  /hook/src/load_profiler.cpp
   /hook/src/metrics.cpp
   /hook/src/overlay.cpp
   /hook/src/proxy_d3d9.cpp

@@ -491,8 +491,8 @@ void CpuProfiler::ensureHooksInstalled() {
         void* renderer = readPtr(rendBase, R::kGlobal_Renderer);
         if (renderer && isReadableRange(reinterpret_cast<uint8_t*>(renderer) + R::kRenderer_ObjectDrawerOff, sizeof(void*))) {
             void* objDrawer = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(renderer) + R::kRenderer_ObjectDrawerOff);
-            tryVhook(10, objDrawer, R::kSlot_ObjectDrawer_UpdateVisible, nullptr, kCpuObjDrawerCull,    "ObjectDrawer::cullPrep(4)");
-            tryVhook(11, objDrawer, R::kSlot_ObjectDrawer_DrawPrep,      nullptr, kCpuObjDrawerCull,    "ObjectDrawer::cullPrep(5)");
+            tryVhook(10, objDrawer, R::kSlot_ObjectDrawer_Draw,          nullptr, kCpuObjDrawerCull,    "ObjectDrawer::cullPrep(4)");
+            tryVhook(11, objDrawer, R::kSlot_ObjectDrawer_UpdateVisible, nullptr, kCpuObjDrawerCull,    "ObjectDrawer::cullPrep(5)");
             tryVhook(12, objDrawer, R::kSlot_ObjectDrawer_Enqueue,       nullptr, kCpuObjDrawerEnqueue, "ObjectDrawer::enqueue(6)");
         }
 

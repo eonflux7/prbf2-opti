@@ -1,5 +1,6 @@
 #include <initguid.h>
 #include "proxy_d3d9.h"
+#include "load_profiler.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -46,6 +47,7 @@ ProxyDirect3DDevice9::ProxyDirect3DDevice9(
         hwnd_, ovOk ? 1 : 0, pp ? pp->BackBufferWidth : 0, pp ? pp->BackBufferHeight : 0,
         pp ? (pp->Windowed ? 1 : 0) : -1);
     traceLog(metrics_.config().outDir, buf);
+    LoadProfiler::onCreateDevice();
     g_activeDevice = this;
 }
 
@@ -203,6 +205,7 @@ HRESULT STDMETHODCALLTYPE ProxyDirect3DDevice9::BeginScene() {
     if (!loggedFirstBegin) {
         loggedFirstBegin = true;
         traceLog(metrics_.config().outDir, "first BeginScene()");
+        LoadProfiler::onFirstBeginScene();
     }
     metrics_.onBeginScene(dev_);
     return dev_->BeginScene();
@@ -286,7 +289,9 @@ HRESULT STDMETHODCALLTYPE ProxyDirect3DDevice9::DrawIndexedPrimitiveUP(
 HRESULT STDMETHODCALLTYPE ProxyDirect3DDevice9::CreateTexture(
     UINT w, UINT h, UINT lvls, DWORD usage, D3DFORMAT fmt, D3DPOOL pool,
     IDirect3DTexture9** out, HANDLE* shared) {
+    int64_t t0 = LoadProfiler::isActive() ? LoadProfiler::nowTicks() : 0;
     HRESULT hr = dev_->CreateTexture(w, h, lvls, usage, fmt, pool, out, shared);
+    if (t0) LoadProfiler::recordD3DCall(kLoadD3DCreateTex, LoadProfiler::nowTicks() - t0);
     if (SUCCEEDED(hr)) metrics_.onCreateTexture(w, h, lvls, fmt);
     return hr;
 }
@@ -294,7 +299,9 @@ HRESULT STDMETHODCALLTYPE ProxyDirect3DDevice9::CreateTexture(
 HRESULT STDMETHODCALLTYPE ProxyDirect3DDevice9::CreateVertexBuffer(
     UINT len, DWORD usage, DWORD fvf, D3DPOOL pool,
     IDirect3DVertexBuffer9** out, HANDLE* shared) {
+    int64_t t0 = LoadProfiler::isActive() ? LoadProfiler::nowTicks() : 0;
     HRESULT hr = dev_->CreateVertexBuffer(len, usage, fvf, pool, out, shared);
+    if (t0) LoadProfiler::recordD3DCall(kLoadD3DCreateVB, LoadProfiler::nowTicks() - t0);
     if (SUCCEEDED(hr)) metrics_.onCreateVertexBuffer(len);
     return hr;
 }
@@ -302,21 +309,27 @@ HRESULT STDMETHODCALLTYPE ProxyDirect3DDevice9::CreateVertexBuffer(
 HRESULT STDMETHODCALLTYPE ProxyDirect3DDevice9::CreateIndexBuffer(
     UINT len, DWORD usage, D3DFORMAT fmt, D3DPOOL pool,
     IDirect3DIndexBuffer9** out, HANDLE* shared) {
+    int64_t t0 = LoadProfiler::isActive() ? LoadProfiler::nowTicks() : 0;
     HRESULT hr = dev_->CreateIndexBuffer(len, usage, fmt, pool, out, shared);
+    if (t0) LoadProfiler::recordD3DCall(kLoadD3DCreateIB, LoadProfiler::nowTicks() - t0);
     if (SUCCEEDED(hr)) metrics_.onCreateIndexBuffer(len);
     return hr;
 }
 
 HRESULT STDMETHODCALLTYPE ProxyDirect3DDevice9::CreateVertexShader(
     const DWORD* fn, IDirect3DVertexShader9** out) {
+    int64_t t0 = LoadProfiler::isActive() ? LoadProfiler::nowTicks() : 0;
     HRESULT hr = dev_->CreateVertexShader(fn, out);
+    if (t0) LoadProfiler::recordD3DCall(kLoadD3DCreateVS, LoadProfiler::nowTicks() - t0);
     if (SUCCEEDED(hr) && out && *out) metrics_.onCreateVertexShader(fn, *out);
     return hr;
 }
 
 HRESULT STDMETHODCALLTYPE ProxyDirect3DDevice9::CreatePixelShader(
     const DWORD* fn, IDirect3DPixelShader9** out) {
+    int64_t t0 = LoadProfiler::isActive() ? LoadProfiler::nowTicks() : 0;
     HRESULT hr = dev_->CreatePixelShader(fn, out);
+    if (t0) LoadProfiler::recordD3DCall(kLoadD3DCreatePS, LoadProfiler::nowTicks() - t0);
     if (SUCCEEDED(hr) && out && *out) metrics_.onCreatePixelShader(fn, *out);
     return hr;
 }

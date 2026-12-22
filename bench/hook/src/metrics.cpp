@@ -1,4 +1,5 @@
 #include "metrics.h"
+#include "load_profiler.h"
 
 #include <windows.h>
 #include <algorithm>
@@ -643,6 +644,9 @@ bool MetricsTracker::onPostPresent(IDirect3DDevice9* /*realDev*/) {
     lastPresentQpc_ = now.QuadPart;
 
     cur_.frameIndex = totalFrames_++;
+    if (cur_.frameIndex == 0) {
+        LoadProfiler::onFrame0();
+    }
     cur_.elapsedSec = static_cast<double>(now.QuadPart - startQpc_) / static_cast<double>(qpcFreq_);
     cur_.frameMs = frameMs;
     cur_.fps = (frameMs > 0.0001) ? (1000.0 / frameMs) : 0.0;
@@ -650,6 +654,7 @@ bool MetricsTracker::onPostPresent(IDirect3DDevice9* /*realDev*/) {
     // Latch 3D active once real scene geometry appears
     if (!scene3dActive_ && static_cast<int>(cur_.drawCalls) >= cfg_.min3dDrawCalls) {
         scene3dActive_ = true;
+        LoadProfiler::onScene3dActive();
         std::string logPath = cfg_.outDir + "\\prbench.log";
         if (std::FILE* fp = std::fopen(logPath.c_str(), "ab")) {
             std::fprintf(fp, "[prbench] 3D scene active at frame=%d dc=%u tris=%u fps=%.1f\n",

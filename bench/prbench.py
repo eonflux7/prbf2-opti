@@ -513,6 +513,8 @@ def launch_prbf2(
 
     env["PRBENCH_OVERLAY"] = "1" if overlay_on else "0"
     env["PRBENCH_CPU_PROFILE"] = "1" if getattr(args, "cpu_profile", False) else "0"
+    env["PRBENCH_LOAD_PROFILE"] = "1" if getattr(args, "load_profile", False) else "0"
+    env["PRBENCH_LAUNCH_EPOCH_MS"] = str(int(time.time() * 1000))
     if opt_dll is not None:
         env["PRBENCH_OPT_DLL"] = to_wine_path(RUNTIME_DIR / "pr_opti.dll")
     opt_flags = getattr(args, "opt_flags", None)
@@ -605,6 +607,10 @@ def launch_prbf2(
     if summary_path.is_file():
         print("\n[prbench] Run summary:")
         print_summary(json.loads(summary_path.read_text(encoding="utf-8")))
+    load_log = out_dir / "prbench_load.log"
+    if load_log.is_file():
+        print("\n[prbench] Load profile:")
+        print(load_log.read_text(encoding="utf-8", errors="ignore").rstrip())
     return proc.returncode
 
 
@@ -1250,6 +1256,7 @@ def add_common_launch_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--overlay", dest="overlay", action="store_true", default=None, help="Force ImGui overlay ON")
     p.add_argument("--no-overlay", dest="overlay", action="store_false", help="Force ImGui overlay OFF (zero overhead)")
     p.add_argument("--cpu-profile", action="store_true", help="Enable per-subsystem CPU hook profiler (PRBF2.exe + RendDX9.dll)")
+    p.add_argument("--load-profile", action="store_true", help="Enable startup & map-load phase timing profiler")
     p.add_argument("--opt-dll", default=None, help="Path to 32-bit runtime optimization DLL (e.g. runtime/build/pr_opti.dll)")
     p.add_argument("--memory-dll", default=None, help="Path to drop-in replacement 32-bit Memory.dll")
     p.add_argument("--opt-flags", default=None, help="PR_OPTI_FLAGS string passed to runtime optimization DLL")
