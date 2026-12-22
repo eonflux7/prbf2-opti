@@ -116,10 +116,37 @@ constexpr uintptr_t kGlobal_LightManager        = 0x24B914;
 constexpr uintptr_t kGlobal_Terrain             = 0x24B930;
 constexpr uintptr_t kGlobal_OverGrowth          = 0x258F38;
 
+// ObjectDrawer vtable, globals & internal cullPrep call sites (verified in retail RendDX9.dll)
+constexpr uintptr_t kVtable_ObjectDrawer            = 0x21AFF0;
+constexpr uintptr_t kGlobal_ObjectDrawerVisualTick  = 0x239638;
+constexpr uintptr_t kFn_MeshBoundsFinalize          = 0x1C6570;
+
+constexpr uintptr_t kFn_ObjectDrawer_Draw           = 0x0F9400; // slot 4 (+0x10)
+constexpr uintptr_t kFn_ObjectDrawer_UpdateVisible  = 0x0F9C20; // slot 5 (+0x14)
+constexpr uintptr_t kFn_ObjectDrawer_Enqueue        = 0x0F81F0; // slot 6 (+0x18)
+constexpr uintptr_t kFn_ObjectDrawer_IsGeomOccluded = 0x0F86B0; // slot 14 (+0x38)
+constexpr uintptr_t kFn_ObjectDrawer_IsBndsOccluded = 0x0F8490; // slot 15 (+0x3C)
+
+constexpr uintptr_t kFn_ObjectDrawer_Sort           = 0x0FAD10;
+constexpr uintptr_t kFn_ObjectDrawer_BuildOccluders = 0x0F9790;
+constexpr uintptr_t kFn_ObjectDrawer_CullObjects    = 0x0F88C0;
+constexpr uintptr_t kFn_ObjectDrawer_VisualDistUpd  = 0x0F8310;
+
+constexpr uintptr_t kCallSite_OD_UpdateVis_Sort     = 0x0F9C81;
+constexpr uintptr_t kCallSite_OD_UpdateVis_BuildOcc = 0x0F9CC3;
+constexpr uintptr_t kCallSite_OD_UpdateVis_Cull     = 0x0F9CCB;
+constexpr uintptr_t kCallSite_OD_UpdateVis_VisDist  = 0x0F9CED;
+
+constexpr uintptr_t kCallSite_OD_Draw_Sort          = 0x0F94EF;
+constexpr uintptr_t kCallSite_OD_Draw_Cull          = 0x0F9513;
+constexpr uintptr_t kCallSite_OD_Draw_VisDist       = 0x0F9535;
+
 // Vtable slot indices
 constexpr int kSlot_ObjectDrawer_UpdateVisible  = 0x10 / 4;
 constexpr int kSlot_ObjectDrawer_DrawPrep       = 0x14 / 4;
 constexpr int kSlot_ObjectDrawer_Enqueue        = 0x18 / 4;
+constexpr int kSlot_ObjectDrawer_IsGeomOccluded = 0x38 / 4;
+constexpr int kSlot_ObjectDrawer_IsBndsOccluded = 0x3C / 4;
 
 constexpr int kSlot_Undergrowth_Render          = 0x20 / 4;
 constexpr int kSlot_Undergrowth_Update          = 0x24 / 4;

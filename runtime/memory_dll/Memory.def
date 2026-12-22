@@ -1,0 +1,34 @@
+LIBRARY Memory.dll
+EXPORTS
+    "?addMemoryName@memory@hfe@dice@@YAHPBD@Z" = mem_addMemoryName @1
+    "?bf_free@memory@hfe@dice@@YAXPAX@Z" = mem_bf_free @2
+    "?bf_malloc@memory@hfe@dice@@YAPAXIH@Z" = mem_bf_malloc @3
+    "?dump_active_allocations_to_file@memory@hfe@dice@@YAPBDPBD@Z" = mem_dump_active_allocations_to_file @4
+    "?dump_allocations_to_file@memory@hfe@dice@@YAPBDPBDH@Z" = mem_dump_allocations_to_file @5
+    "?endMemoryTrace@memory@hfe@dice@@YAXH@Z" = mem_endMemoryTrace @6
+    "?getSizeOfAllocation@memory@hfe@dice@@YAHPAX@Z" = mem_getSizeOfAllocation @7
+    "?getStatus@memory@hfe@dice@@YAPADPBD@Z" = mem_getStatus @8
+    "?get_accumulated_allocation_call_count@memory@hfe@dice@@YAHXZ" = mem_get_accumulated_allocation_call_count @9
+    "?get_accumulated_bytes_allocated@memory@hfe@dice@@YA_JXZ" = mem_get_accumulated_bytes_allocated @10
+    "?get_callstack_debug_str@memory@hfe@dice@@YAXPADHH@Z" = mem_get_callstack_debug_str @11
+    "?get_max_alloc_size@memory@hfe@dice@@YAIXZ" = mem_get_max_alloc_size @12
+    "?get_total_allocation_call_count@memory@hfe@dice@@YAHXZ" = mem_get_total_allocation_call_count @13
+    "?get_total_bytes_allocated@memory@hfe@dice@@YAHXZ" = mem_get_total_bytes_allocated @14
+    "?histogramClearCurrent@memory@hfe@dice@@YAXXZ" = mem_histogramClearCurrent @15
+    "?histogramClearPeaks@memory@hfe@dice@@YAXXZ" = mem_histogramClearPeaks @16
+    "?histogramCurrentUsedMemory@memory@hfe@dice@@YAIXZ" = mem_histogramCurrentUsedMemory @17
+    "?histogramDumpToFile@memory@hfe@dice@@YAXPBD@Z" = mem_histogramDumpToFile @18
+    "?histogramPeakUsedMemory@memory@hfe@dice@@YAIXZ" = mem_histogramPeakUsedMemory @19
+    "?memoryTraceReport@memory@hfe@dice@@YAPBDXZ" = mem_memoryTraceReport @20
+    "?memoryTraceReportToFile@memory@hfe@dice@@YAXPBD@Z" = mem_memoryTraceReportToFile @21
+    "?memoryTraceReset@memory@hfe@dice@@YAXXZ" = mem_memoryTraceReset @22
+    "?memory_update_modules@memory@hfe@dice@@YAXPBD@Z" = mem_memory_update_modules @23
+    "?nextPhysicFrame@memory@hfe@dice@@YAXXZ" = mem_nextPhysicFrame @24
+    "?nextVisualFrame@memory@hfe@dice@@YAXXZ" = mem_nextVisualFrame @25
+    "?register_err_callback@memory@hfe@dice@@YAXP6AX_NPBD@Z@Z" = mem_register_err_callback @26
+    "?reset_max_alloc_size@memory@hfe@dice@@YAXXZ" = mem_reset_max_alloc_size @27
+    "?resourceTraceAllocate@memory@hfe@dice@@YAXAAHPBDH@Z" = mem_resourceTraceAllocate @28
+    "?resourceTraceFree@memory@hfe@dice@@YAXAAHPBDH@Z" = mem_resourceTraceFree @29
+    "?set_all_allocations_to_zero@memory@hfe@dice@@YAXXZ" = mem_set_all_allocations_to_zero @30
+    "?set_max_alloc_size@memory@hfe@dice@@YAXI@Z" = mem_set_max_alloc_size @31
+    "?startMemoryTrace@memory@hfe@dice@@YAXAAHPBD@Z" = mem_startMemoryTrace @32

@@ -1,0 +1,827 @@
+#include "object_drawer_opt.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <vector>
+
+#include "pr_offsets.h"
+
+namespace propti {
+
+namespace {
+
+// ---------------------------------------------------------------------------
+// Retail VC7.1 / RendDX9.dll ABI structs (verified via disassembly)
+// ---------------------------------------------------------------------------
+
+template <typename T>
+struct VC71Vector {
+    uint32_t alval;
+    T* first;
+    T* last;
+    T* end;
+
+    size_t size() const {
+        return first ? static_cast<size_t>(last - first) : 0;
+    }
+    bool empty() const {
+        return !first || first == last;
+    }
+};
+static_assert(sizeof(VC71Vector<void*>) == 16, "VC7.1 std::vector is 16 bytes");
+
+struct Vec3 {
+    float x, y, z;
+};
+
+struct Plane3 {
+    Vec3 normal;
+    float d;
+};
+static_assert(sizeof(Plane3) == 16, "Plane3 is 16 bytes");
+
+struct Mat4 {
+    float m[16];
+};
+
+struct LocalBoundingBoxRaw {
+    Vec3 minPt;              // +0x00
+    Vec3 maxPt;              // +0x0C
+    float radiusFromOrigin;  // +0x18
+    float pad1C;             // +0x1C
+    uint8_t derivedDirty;    // +0x20
+    uint8_t pad21[15];       // +0x21..+0x2F
+    Vec3 centre;             // +0x30
+};
+static_assert(offsetof(LocalBoundingBoxRaw, radiusFromOrigin) == 0x18, "radiusFromOrigin offset");
+static_assert(offsetof(LocalBoundingBoxRaw, derivedDirty) == 0x20, "derivedDirty offset");
+static_assert(offsetof(LocalBoundingBoxRaw, centre) == 0x30, "centre offset");
+
+struct StaticMeshOccluderEdgeRaw {
+    uint8_t points[2];
+    uint8_t marks[2];
+};
+static_assert(sizeof(StaticMeshOccluderEdgeRaw) == 4, "StaticMeshOccluderEdge is 4 bytes");
+
+struct StaticMeshOccluderFaceRaw {
+    Plane3 plane;                              // +0x00
+    const VC71Vector<uint16_t>* edgeRefs;      // +0x10
+};
+static_assert(sizeof(StaticMeshOccluderFaceRaw) == 20, "StaticMeshOccluderFace is 20 bytes");
+
+struct StaticMeshOccluderRecordRaw {
+    VC71Vector<StaticMeshOccluderFaceRaw> faces;   // +0x00
+    VC71Vector<Vec3> points;                       // +0x10
+    VC71Vector<StaticMeshOccluderEdgeRaw>* edges;  // +0x20
+};
+static_assert(offsetof(StaticMeshOccluderRecordRaw, edges) == 0x20, "edges offset");
+
+struct ObjectDrawerRaw {
+    void* vptr;                       // +0x00
+    void* eventVptr;                  // +0x04
+    int32_t refCount;                 // +0x08
+    uint8_t byte0C;                   // +0x0C
+    uint8_t updateVisibleHasRun;      // +0x0D
+    uint8_t byte0E;                   // +0x0E
+    uint8_t pad0F;                    // +0x0F
+    uint8_t trees[24];                // +0x10..+0x27
+    void* renderView;                 // +0x28
+    void* occluder;                   // +0x2C
+    VC71Vector<void*> visibleSet;     // +0x30
+    VC71Vector<void*> drawSet;        // +0x40
+    VC71Vector<VC71Vector<Plane3>> vector50; // +0x50 (left empty; we use flat arena)
+    uint8_t byte60;                   // +0x60 occlusion enabled
+    uint8_t pad61[3];
+    float float64;                    // +0x64 occluder max distance
+    uint8_t byte68;                   // +0x68 precise box test enabled
+    uint8_t pad69[3];
+    float float6C;                    // +0x6C occluder facing angle threshold
+    uint8_t byte70;                   // +0x70
+    uint8_t pad71[3];
+    int32_t culledCount;              // +0x74
+    uint32_t dword78;                 // +0x78
+    uint32_t dword7C;                 // +0x7C
+    uint32_t dword80;                 // +0x80
+    uint32_t dword84;                 // +0x84
+    uint8_t byte88;                   // +0x88
+    uint8_t pad89[3];
+};
+static_assert(offsetof(ObjectDrawerRaw, renderView) == 0x28, "renderView offset");
+static_assert(offsetof(ObjectDrawerRaw, visibleSet) == 0x30, "visibleSet offset");
+static_assert(offsetof(ObjectDrawerRaw, drawSet) == 0x40, "drawSet offset");
+static_assert(offsetof(ObjectDrawerRaw, byte60) == 0x60, "byte60 offset");
+static_assert(offsetof(ObjectDrawerRaw, float64) == 0x64, "float64 offset");
+static_assert(offsetof(ObjectDrawerRaw, byte68) == 0x68, "byte68 offset");
+static_assert(offsetof(ObjectDrawerRaw, float6C) == 0x6C, "float6C offset");
+static_assert(offsetof(ObjectDrawerRaw, dword7C) == 0x7C, "dword7C offset");
+static_assert(offsetof(ObjectDrawerRaw, dword80) == 0x80, "dword80 offset");
+static_assert(offsetof(ObjectDrawerRaw, dword84) == 0x84, "dword84 offset");
+
+// Retail vtable helpers
+inline void** vtblOf(void* obj) {
+    return *reinterpret_cast<void***>(obj);
+}
+
+inline uint32_t objectFlags(void* obj) {
+    return *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(obj) + 0x04);
+}
+
+inline void* objectGeometry(void* obj) {
+    return *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(obj) + 0x38);
+}
+
+inline const Vec3& objectAbsolutePosition(void* obj) {
+    using Fn = const Vec3& (__attribute__((thiscall)) *)(void*);
+    return reinterpret_cast<Fn>(vtblOf(obj)[0x68 / 4])(obj);
+}
+
+inline const Mat4& objectAbsoluteTransformation(void* obj) {
+    using Fn = const Mat4& (__attribute__((thiscall)) *)(void*);
+    return reinterpret_cast<Fn>(vtblOf(obj)[0x80 / 4])(obj);
+}
+
+inline const Mat4& objectVisualAbsoluteTransformation(void* obj) {
+    using Fn = const Mat4& (__attribute__((thiscall)) *)(void*);
+    return reinterpret_cast<Fn>(vtblOf(obj)[0x8C / 4])(obj);
+}
+
+inline float objectVisualBoundingRadius(void* obj) {
+    using Fn = float (__attribute__((thiscall)) *)(void*);
+    return reinterpret_cast<Fn>(vtblOf(obj)[0x90 / 4])(obj);
+}
+
+inline void objectHandleVisualUpdate(void* obj, float time, float dist) {
+    using Fn = void (__attribute__((thiscall)) *)(void*, float, float);
+    reinterpret_cast<Fn>(vtblOf(obj)[0xA4 / 4])(obj, time, dist);
+}
+
+inline const Mat4* viewGetMatrixPtr(void* view) {
+    using Fn = const Mat4* (__attribute__((thiscall)) *)(void*);
+    return reinterpret_cast<Fn>(vtblOf(view)[0x64 / 4])(view);
+}
+
+inline uint32_t geomSortKey(void* geom) {
+    using Fn = uint32_t (__attribute__((thiscall)) *)(void*);
+    return reinterpret_cast<Fn>(vtblOf(geom)[0x38 / 4])(geom);
+}
+
+inline const LocalBoundingBoxRaw& geomLocalBounds(void* geom) {
+    using Fn = const LocalBoundingBoxRaw& (__attribute__((thiscall)) *)(void*);
+    return reinterpret_cast<Fn>(vtblOf(geom)[0x40 / 4])(geom);
+}
+
+inline float geomBoundingRadius(void* geom) {
+    using Fn = float (__attribute__((thiscall)) *)(void*);
+    return reinterpret_cast<Fn>(vtblOf(geom)[0x44 / 4])(geom);
+}
+
+inline const Mat4* geomTransformation(void* geom) {
+    using Fn = const Mat4* (__attribute__((thiscall)) *)(void*);
+    return reinterpret_cast<Fn>(vtblOf(geom)[0x48 / 4])(geom);
+}
+
+inline int geomOccluderRecordCount(void* geom) {
+    using Fn = int (__attribute__((thiscall)) *)(void*);
+    return reinterpret_cast<Fn>(vtblOf(geom)[0xE8 / 4])(geom);
+}
+
+inline const StaticMeshOccluderRecordRaw* geomOccluderRecord(void* geom, int idx) {
+    using Fn = const StaticMeshOccluderRecordRaw* (__attribute__((thiscall)) *)(void*, int);
+    return reinterpret_cast<Fn>(vtblOf(geom)[0xEC / 4])(geom, idx);
+}
+
+// ---------------------------------------------------------------------------
+// Persistent zero-alloc-per-frame arenas & state
+// ---------------------------------------------------------------------------
+
+struct OccluderRange {
+    uint32_t start;
+    uint32_t count;
+};
+
+struct SortEntry {
+    uint32_t key;
+    void* obj;
+};
+
+using FnMeshBoundsFinalize = void (__attribute__((thiscall)) *)(LocalBoundingBoxRaw*);
+
+uint8_t* g_visualTickPtr = nullptr;
+FnMeshBoundsFinalize g_meshBoundsFinalize = nullptr;
+ThreadPool* g_pool = nullptr;
+bool g_mtCullPrep = false;
+
+std::vector<SortEntry> g_sortScratch;
+std::vector<Plane3> g_flatPlanes;
+std::vector<OccluderRange> g_flatRanges;
+std::vector<uint8_t> g_hiddenFlags;
+
+// Telemetry counters
+uint64_t g_statSortCalls = 0;
+uint64_t g_statSortObjects = 0;
+uint64_t g_statBuildCalls = 0;
+uint64_t g_statOccludersBuilt = 0;
+uint64_t g_statCullCalls = 0;
+uint64_t g_statCullTested = 0;
+uint64_t g_statCullHidden = 0;
+uint64_t g_statMtCullDispatches = 0;
+
+// ---------------------------------------------------------------------------
+// 1. Key-cached sort (eliminates O(N log N) virtual calls in std::sort)
+// ---------------------------------------------------------------------------
+
+void __attribute__((thiscall)) hookObjectDrawerSort(int /*count*/, void** first, void** last, uint32_t /*comp*/) {
+    if (!first || !last || last <= first) return;
+    const size_t n = static_cast<size_t>(last - first);
+    ++g_statSortCalls;
+    g_statSortObjects += n;
+    if (n <= 1) return;
+
+    g_sortScratch.resize(n);
+    SortEntry* entries = g_sortScratch.data();
+    for (size_t i = 0; i < n; ++i) {
+        void* obj = first[i];
+        void* geom = obj ? objectGeometry(obj) : nullptr;
+        entries[i].key = geom ? geomSortKey(geom) : 0xFFFFFFFFu;
+        entries[i].obj = obj;
+    }
+
+    std::sort(entries, entries + n, [](const SortEntry& a, const SortEntry& b) {
+        return a.key < b.key;
+    });
+
+    for (size_t i = 0; i < n; ++i) {
+        first[i] = entries[i].obj;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Flat occluder plane arena builder (zero heap allocs per occluder)
+// ---------------------------------------------------------------------------
+
+inline void normalizeNormal(Vec3& n) {
+    const float lenSq = n.x * n.x + n.y * n.y + n.z * n.z;
+    constexpr float kEps = 1.1920928955078125e-7f;
+    if (std::fabs(lenSq - 1.0f) < kEps) return;
+    if (lenSq < kEps) {
+        n.x = n.y = n.z = 0.0f;
+        return;
+    }
+    const float invLen = 1.0f / std::sqrt(lenSq);
+    n.x *= invLen;
+    n.y *= invLen;
+    n.z *= invLen;
+}
+
+void __attribute__((thiscall)) hookBuildOccluders(ObjectDrawerRaw* self, VC71Vector<void*>* objects) {
+    ++g_statBuildCalls;
+    g_flatPlanes.clear();
+    g_flatRanges.clear();
+
+    if (!self || !self->renderView || !objects || objects->empty()) return;
+
+    const Mat4* viewMat = viewGetMatrixPtr(self->renderView);
+    if (!viewMat) return;
+
+    const float camX = viewMat->m[12];
+    const float camY = viewMat->m[13];
+    const float camZ = viewMat->m[14];
+    const float fwdX = viewMat->m[8];
+    const float fwdY = viewMat->m[9];
+    const float fwdZ = viewMat->m[10];
+
+    const double maxDistSq = static_cast<double>(self->float64) * static_cast<double>(self->float64);
+    const float angleThreshold = self->float6C;
+
+    void** cur = objects->first;
+    void** end = objects->last;
+
+    for (; cur != end; ++cur) {
+        void* obj = *cur;
+        if (!obj) continue;
+        void* geom = objectGeometry(obj);
+        if (!geom) continue;
+
+        const int recordCount = geomOccluderRecordCount(geom);
+        if (recordCount <= 0) continue;
+
+        const Vec3& pos = objectAbsolutePosition(obj);
+        const double dx = static_cast<double>(pos.x) - camX;
+        const double dy = static_cast<double>(pos.y) - camY;
+        const double dz = static_cast<double>(pos.z) - camZ;
+        if (dx * dx + dy * dy + dz * dz > maxDistSq) continue;
+
+        for (int rIdx = 0; rIdx < recordCount; ++rIdx) {
+            const StaticMeshOccluderRecordRaw* rec = geomOccluderRecord(geom, rIdx);
+            if (!rec || rec->faces.empty() || !rec->edges) continue;
+
+            const size_t faceCount = rec->faces.size();
+            const size_t edgeCount = rec->edges->size();
+            StaticMeshOccluderEdgeRaw* edges = rec->edges->first;
+            const StaticMeshOccluderFaceRaw* faces = rec->faces.first;
+            const size_t refCount = faces[0].edgeRefs ? faces[0].edgeRefs->size() : 0;
+
+            const uint32_t startPlane = static_cast<uint32_t>(g_flatPlanes.size());
+
+            for (size_t fIdx = 0; fIdx < faceCount; ++fIdx) {
+                const StaticMeshOccluderFaceRaw& face = faces[fIdx];
+                const Plane3& plane = face.plane;
+                const double dist = static_cast<double>(plane.normal.x) * camX +
+                                    static_cast<double>(plane.normal.y) * camY +
+                                    static_cast<double>(plane.normal.z) * camZ +
+                                    plane.d;
+                uint8_t selected = 0;
+                if (!(dist <= 0.0)) {
+                    const double facing = -static_cast<double>(fwdX) * plane.normal.x -
+                                          static_cast<double>(fwdY) * plane.normal.y -
+                                          static_cast<double>(fwdZ) * plane.normal.z;
+                    if (facing > angleThreshold) {
+                        g_flatPlanes.push_back(plane);
+                        selected = 1;
+                    }
+                }
+                if (face.edgeRefs && face.edgeRefs->first) {
+                    const uint16_t* refs = face.edgeRefs->first;
+                    for (size_t ri = 0; ri < refCount; ++ri) {
+                        const uint16_t ref = refs[ri];
+                        edges[ref & 0xFFu].marks[(ref >> 8) ? 0 : 1] = selected;
+                    }
+                }
+            }
+
+            if (g_flatPlanes.size() == startPlane) continue;
+
+            const Vec3* points = rec->points.first;
+            for (size_t eIdx = 0; eIdx < edgeCount; ++eIdx) {
+                const StaticMeshOccluderEdgeRaw& edge = edges[eIdx];
+                if (static_cast<uint32_t>(edge.marks[0]) + edge.marks[1] != 1u) continue;
+
+                const Vec3& a = points[edge.points[0]];
+                const Vec3& b = points[edge.points[1]];
+                const double ax = static_cast<double>(a.x) - camX;
+                const double ay = static_cast<double>(a.y) - camY;
+                const double az = static_cast<double>(a.z) - camZ;
+                const double ex = static_cast<double>(b.x) - a.x;
+                const double ey = static_cast<double>(b.y) - a.y;
+                const double ez = static_cast<double>(b.z) - a.z;
+
+                Plane3 sil;
+                sil.normal.x = static_cast<float>(ez * ay - ey * az);
+                sil.normal.y = static_cast<float>(az * ex - ez * ax);
+                sil.normal.z = static_cast<float>(ey * ax - ay * ex);
+                normalizeNormal(sil.normal);
+                if (edge.marks[0]) {
+                    sil.normal.x = -sil.normal.x;
+                    sil.normal.y = -sil.normal.y;
+                    sil.normal.z = -sil.normal.z;
+                }
+                sil.d = static_cast<float>(-(static_cast<double>(sil.normal.x) * b.x +
+                                             static_cast<double>(sil.normal.y) * b.y +
+                                             static_cast<double>(sil.normal.z) * b.z));
+                g_flatPlanes.push_back(sil);
+            }
+
+            const uint32_t count = static_cast<uint32_t>(g_flatPlanes.size()) - startPlane;
+            g_flatRanges.push_back(OccluderRange{startPlane, count});
+        }
+    }
+
+    g_statOccludersBuilt += g_flatRanges.size();
+}
+
+// ---------------------------------------------------------------------------
+// 3. O(N) single-pass + Phase 2A parallel occluder culling
+// ---------------------------------------------------------------------------
+
+inline void buildTransformedCorners(const LocalBoundingBoxRaw& bounds, const Mat4& world, Vec3 outCorners[8]) {
+    const float* m = world.m;
+    const float minX = bounds.minPt.x, minY = bounds.minPt.y, minZ = bounds.minPt.z;
+    const float maxX = bounds.maxPt.x, maxY = bounds.maxPt.y, maxZ = bounds.maxPt.z;
+    for (uint32_t i = 0; i < 8; ++i) {
+        const float x = (i & 4u) ? maxX : minX;
+        const float y = (i & 2u) ? maxY : minY;
+        const float z = (i & 1u) ? maxZ : minZ;
+        outCorners[i].x = x * m[0] + y * m[4] + z * m[8] + m[12];
+        outCorners[i].y = x * m[1] + y * m[5] + z * m[9] + m[13];
+        outCorners[i].z = x * m[2] + y * m[6] + z * m[10] + m[14];
+    }
+}
+
+inline bool testObjectHidden(void* obj,
+                             bool precise,
+                             const Plane3* planes,
+                             const OccluderRange* ranges,
+                             size_t numOccluders) {
+    const Vec3& centre = objectAbsolutePosition(obj);
+    const float cx = centre.x, cy = centre.y, cz = centre.z;
+    const float radius = objectVisualBoundingRadius(obj);
+    const float negRadius = -radius;
+    void* const geom = precise ? objectGeometry(obj) : nullptr;
+
+    Vec3 corners[8];
+    bool boxBuilt = false;
+
+    for (size_t o = 0; o < numOccluders; ++o) {
+        const Plane3* p = planes + ranges[o].start;
+        const uint32_t pCount = ranges[o].count;
+        bool hidden = true;
+
+        for (uint32_t i = 0; i < pCount; ++i) {
+            const Plane3& pl = p[i];
+            const float dist = pl.normal.x * cx + pl.normal.y * cy + pl.normal.z * cz + pl.d;
+            if (precise && dist > 0.0f) {
+                hidden = false;
+                break;
+            }
+            if (dist > negRadius) {
+                if (!precise || !geom) {
+                    hidden = false;
+                    break;
+                }
+                if (!boxBuilt) {
+                    buildTransformedCorners(geomLocalBounds(geom), objectAbsoluteTransformation(obj), corners);
+                    boxBuilt = true;
+                }
+                for (uint32_t c = 0; c < 8; ++c) {
+                    if (corners[c].x * pl.normal.x + corners[c].y * pl.normal.y +
+                        corners[c].z * pl.normal.z + pl.d > 0.0f) {
+                        hidden = false;
+                        break;
+                    }
+                }
+                if (!hidden) break;
+            }
+        }
+        if (hidden) return true;
+    }
+    return false;
+}
+
+struct ParallelCullCtx {
+    void** objects;
+    uint8_t* hiddenFlags;
+    const Plane3* planes;
+    const OccluderRange* ranges;
+    size_t numOccluders;
+    bool precise;
+};
+
+void cullSliceWorker(uint32_t begin, uint32_t end, uint32_t /*workerIdx*/, void* rawCtx) {
+    auto* ctx = static_cast<ParallelCullCtx*>(rawCtx);
+    void** objs = ctx->objects;
+    uint8_t* flags = ctx->hiddenFlags;
+    const Plane3* planes = ctx->planes;
+    const OccluderRange* ranges = ctx->ranges;
+    const size_t numOcc = ctx->numOccluders;
+    const bool precise = ctx->precise;
+
+    for (uint32_t i = begin; i < end; ++i) {
+        flags[i] = testObjectHidden(objs[i], precise, planes, ranges, numOcc) ? 1u : 0u;
+    }
+}
+
+void __attribute__((thiscall)) hookCullObjects(ObjectDrawerRaw* self, VC71Vector<void*>* set) {
+    ++g_statCullCalls;
+    if (!self || !set || set->empty()) return;
+
+    const size_t numOcc = g_flatRanges.size();
+    if (numOcc == 0) return; // Fast O(1) exit when no occluders exist this frame
+
+    void** first = set->first;
+    const size_t count = set->size();
+    g_statCullTested += count;
+
+    const bool precise = self->byte68 != 0;
+    const Plane3* planes = g_flatPlanes.data();
+    const OccluderRange* ranges = g_flatRanges.data();
+
+    uint32_t hiddenWithGeom = 0;
+    size_t write = 0;
+
+    if (g_mtCullPrep && g_pool && g_pool->active() && count >= 96) {
+        ++g_statMtCullDispatches;
+        g_hiddenFlags.resize(count);
+        ParallelCullCtx ctx{first, g_hiddenFlags.data(), planes, ranges, numOcc, precise};
+        g_pool->parallelFor(static_cast<uint32_t>(count), 48, &cullSliceWorker, &ctx);
+
+        const uint8_t* flags = g_hiddenFlags.data();
+        for (size_t i = 0; i < count; ++i) {
+            if (flags[i]) {
+                if (objectGeometry(first[i])) ++hiddenWithGeom;
+            } else {
+                first[write++] = first[i];
+            }
+        }
+    } else {
+        for (size_t i = 0; i < count; ++i) {
+            void* obj = first[i];
+            if (testObjectHidden(obj, precise, planes, ranges, numOcc)) {
+                if (objectGeometry(obj)) ++hiddenWithGeom;
+            } else {
+                first[write++] = obj;
+            }
+        }
+    }
+
+    g_statCullHidden += (count - write);
+    set->last = first + write;
+    self->dword7C += hiddenWithGeom;
+}
+
+// ---------------------------------------------------------------------------
+// 4. Visual distance update (hoisted view->getViewMatrixPtr() out of loop)
+// ---------------------------------------------------------------------------
+
+void __attribute__((thiscall)) hookVisualDistanceUpdate(ObjectDrawerRaw* self, VC71Vector<void*>* set, float time) {
+    if (!self || !set || !g_visualTickPtr) return;
+    if (self->byte0C && *g_visualTickPtr != 1) return;
+
+    if (!set->empty() && self->renderView) {
+        const Mat4* viewMat = viewGetMatrixPtr(self->renderView);
+        const float camX = viewMat->m[12];
+        const float camY = viewMat->m[13];
+        const float camZ = viewMat->m[14];
+
+        void** cur = set->first;
+        void** end = set->last;
+        for (; cur != end; ++cur) {
+            void* obj = *cur;
+            if ((objectFlags(obj) & 0x00001000u) == 0) continue;
+
+            const Mat4& objMat = objectVisualAbsoluteTransformation(obj);
+            const float dx = camX - objMat.m[12];
+            const float dy = camY - objMat.m[13];
+            const float dz = camZ - objMat.m[14];
+            const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+            objectHandleVisualUpdate(obj, time, dist);
+        }
+    }
+
+    *g_visualTickPtr = self->byte0C ? 0u : 1u;
+}
+
+// ---------------------------------------------------------------------------
+// 5. isGeometryOccluded (+0x38) & isBoundsOccluded (+0x3C) using flat arena
+// ---------------------------------------------------------------------------
+
+bool __attribute__((thiscall)) hookIsGeometryOccluded(ObjectDrawerRaw* self, void* geometry) {
+    if (!self || !self->byte60 || !geometry || g_flatRanges.empty()) return false;
+
+    const Mat4* transform = geomTransformation(geometry);
+    const float cx = transform->m[12];
+    const float cy = transform->m[13];
+    const float cz = transform->m[14];
+    const float radius = geomBoundingRadius(geometry);
+    const float negRadius = -radius;
+
+    const Plane3* planes = g_flatPlanes.data();
+    const OccluderRange* ranges = g_flatRanges.data();
+    const size_t numOcc = g_flatRanges.size();
+
+    if (self->byte68) {
+        Vec3 corners[8];
+        bool boxBuilt = false;
+        for (size_t o = 0; o < numOcc; ++o) {
+            const Plane3* p = planes + ranges[o].start;
+            const uint32_t pCount = ranges[o].count;
+            bool hidden = true;
+            for (uint32_t i = 0; i < pCount; ++i) {
+                const Plane3& pl = p[i];
+                const float dist = pl.normal.x * cx + pl.normal.y * cy + pl.normal.z * cz + pl.d;
+                if (dist > 0.0f) {
+                    hidden = false;
+                    break;
+                }
+                if (dist > negRadius) {
+                    if (!boxBuilt) {
+                        buildTransformedCorners(geomLocalBounds(geometry), *transform, corners);
+                        boxBuilt = true;
+                    }
+                    for (uint32_t c = 0; c < 8; ++c) {
+                        if (corners[c].x * pl.normal.x + corners[c].y * pl.normal.y +
+                            corners[c].z * pl.normal.z + pl.d > 0.0f) {
+                            hidden = false;
+                            break;
+                        }
+                    }
+                    if (!hidden) break;
+                }
+            }
+            if (hidden) {
+                ++self->dword80;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    for (size_t o = 0; o < numOcc; ++o) {
+        const Plane3* p = planes + ranges[o].start;
+        const uint32_t pCount = ranges[o].count;
+        bool hidden = true;
+        for (uint32_t i = 0; i < pCount; ++i) {
+            const Plane3& pl = p[i];
+            const float dist = pl.normal.x * cx + pl.normal.y * cy + pl.normal.z * cz + pl.d;
+            if (dist > negRadius) {
+                hidden = false;
+                break;
+            }
+        }
+        if (hidden) {
+            ++self->dword80;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool __attribute__((thiscall)) hookIsBoundsOccluded(ObjectDrawerRaw* self, LocalBoundingBoxRaw* bounds) {
+    if (!self || !self->byte60 || !bounds || g_flatRanges.empty()) return false;
+
+    if (bounds->derivedDirty && g_meshBoundsFinalize) {
+        g_meshBoundsFinalize(bounds);
+    }
+
+    const float cx = bounds->centre.x;
+    const float cy = bounds->centre.y;
+    const float cz = bounds->centre.z;
+    const float radius = bounds->radiusFromOrigin;
+    const float negRadius = -radius;
+
+    const Plane3* planes = g_flatPlanes.data();
+    const OccluderRange* ranges = g_flatRanges.data();
+    const size_t numOcc = g_flatRanges.size();
+
+    if (self->byte68) {
+        const float minX = bounds->minPt.x, minY = bounds->minPt.y, minZ = bounds->minPt.z;
+        const float maxX = bounds->maxPt.x, maxY = bounds->maxPt.y, maxZ = bounds->maxPt.z;
+        for (size_t o = 0; o < numOcc; ++o) {
+            const Plane3* p = planes + ranges[o].start;
+            const uint32_t pCount = ranges[o].count;
+            bool hidden = true;
+            for (uint32_t i = 0; i < pCount; ++i) {
+                const Plane3& pl = p[i];
+                const float dist = pl.normal.x * cx + pl.normal.y * cy + pl.normal.z * cz + pl.d;
+                if (dist > 0.0f) {
+                    hidden = false;
+                    break;
+                }
+                if (dist > negRadius) {
+                    // Test the AABB's p-vertex (most positive corner along plane normal) —
+                    // mathematically equivalent to testing all 8 corners in O(1)!
+                    const float px = (pl.normal.x >= 0.0f) ? maxX : minX;
+                    const float py = (pl.normal.y >= 0.0f) ? maxY : minY;
+                    const float pz = (pl.normal.z >= 0.0f) ? maxZ : minZ;
+                    if (px * pl.normal.x + py * pl.normal.y + pz * pl.normal.z + pl.d > 0.0f) {
+                        hidden = false;
+                        break;
+                    }
+                }
+            }
+            if (hidden) {
+                ++self->dword84;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    for (size_t o = 0; o < numOcc; ++o) {
+        const Plane3* p = planes + ranges[o].start;
+        const uint32_t pCount = ranges[o].count;
+        bool hidden = true;
+        for (uint32_t i = 0; i < pCount; ++i) {
+            const Plane3& pl = p[i];
+            const float dist = pl.normal.x * cx + pl.normal.y * cy + pl.normal.z * cz + pl.d;
+            if (dist > negRadius) {
+                hidden = false;
+                break;
+            }
+        }
+        if (hidden) {
+            ++self->dword84;
+            return true;
+        }
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// Patching helpers (strict verification before write)
+// ---------------------------------------------------------------------------
+
+bool patchRel32Call(uint8_t* base, uintptr_t callSiteRva, uintptr_t expectedTargetRva,
+                    void* replacement, const char* label, LogFn logFn) {
+    uint8_t* site = base + callSiteRva;
+    if (site[0] != 0xE8) {
+        logFn("skip %s @ +0x%X: opcode 0x%02X != 0xE8", label, static_cast<unsigned>(callSiteRva), site[0]);
+        return false;
+    }
+    int32_t origRel = 0;
+    std::memcpy(&origRel, site + 1, 4);
+    uint8_t* actualTarget = site + 5 + origRel;
+    uint8_t* expectedTarget = base + expectedTargetRva;
+    if (actualTarget != expectedTarget) {
+        logFn("skip %s @ +0x%X: target %p != expected %p", label, static_cast<unsigned>(callSiteRva),
+              actualTarget, expectedTarget);
+        return false;
+    }
+
+    DWORD oldProt = 0;
+    if (!VirtualProtect(site, 5, PAGE_EXECUTE_READWRITE, &oldProt)) {
+        logFn("skip %s @ +0x%X: VirtualProtect failed", label, static_cast<unsigned>(callSiteRva));
+        return false;
+    }
+    int32_t newRel = static_cast<int32_t>(reinterpret_cast<uintptr_t>(replacement) -
+                                          reinterpret_cast<uintptr_t>(site + 5));
+    std::memcpy(site + 1, &newRel, 4);
+    VirtualProtect(site, 5, oldProt, &oldProt);
+    FlushInstructionCache(GetCurrentProcess(), site, 5);
+    return true;
+}
+
+bool patchVtableSlot(uint8_t* base, uintptr_t vtableRva, int slotIdx, uintptr_t expectedFnRva,
+                     void* replacement, const char* label, LogFn logFn) {
+    void** vtbl = reinterpret_cast<void**>(base + vtableRva);
+    void* expectedFn = base + expectedFnRva;
+    if (vtbl[slotIdx] != expectedFn) {
+        logFn("skip vslot %s[%d]: actual %p != expected %p", label, slotIdx, vtbl[slotIdx], expectedFn);
+        return false;
+    }
+    DWORD oldProt = 0;
+    if (!VirtualProtect(&vtbl[slotIdx], sizeof(void*), PAGE_READWRITE, &oldProt)) {
+        logFn("skip vslot %s[%d]: VirtualProtect failed", label, slotIdx);
+        return false;
+    }
+    vtbl[slotIdx] = replacement;
+    VirtualProtect(&vtbl[slotIdx], sizeof(void*), oldProt, &oldProt);
+    return true;
+}
+
+} // namespace
+
+bool installObjectDrawerHooks(HMODULE rendMod, const Config& cfg, ThreadPool* pool, LogFn logFn) {
+    if (!rendMod || !cfg.optCullPrep) return false;
+
+    uint8_t* base = reinterpret_cast<uint8_t*>(rendMod);
+    g_visualTickPtr = base + proffsets::renddx9::kGlobal_ObjectDrawerVisualTick;
+    g_meshBoundsFinalize = reinterpret_cast<FnMeshBoundsFinalize>(
+        base + proffsets::renddx9::kFn_MeshBoundsFinalize);
+    g_pool = pool;
+    g_mtCullPrep = cfg.mtCullPrep;
+
+    // Pre-reserve scratch arenas to avoid first-frame spikes
+    g_sortScratch.reserve(4096);
+    g_flatPlanes.reserve(512);
+    g_flatRanges.reserve(64);
+    g_hiddenFlags.reserve(4096);
+
+    int ok = 0;
+    using namespace proffsets::renddx9;
+
+    ok += patchRel32Call(base, kCallSite_OD_UpdateVis_Sort, kFn_ObjectDrawer_Sort,
+                         reinterpret_cast<void*>(&hookObjectDrawerSort), "updateVis.sort", logFn);
+    ok += patchRel32Call(base, kCallSite_OD_Draw_Sort, kFn_ObjectDrawer_Sort,
+                         reinterpret_cast<void*>(&hookObjectDrawerSort), "draw.sort", logFn);
+
+    ok += patchRel32Call(base, kCallSite_OD_UpdateVis_BuildOcc, kFn_ObjectDrawer_BuildOccluders,
+                         reinterpret_cast<void*>(&hookBuildOccluders), "updateVis.buildOcc", logFn);
+
+    ok += patchRel32Call(base, kCallSite_OD_UpdateVis_Cull, kFn_ObjectDrawer_CullObjects,
+                         reinterpret_cast<void*>(&hookCullObjects), "updateVis.cull", logFn);
+    ok += patchRel32Call(base, kCallSite_OD_Draw_Cull, kFn_ObjectDrawer_CullObjects,
+                         reinterpret_cast<void*>(&hookCullObjects), "draw.cull", logFn);
+
+    ok += patchRel32Call(base, kCallSite_OD_UpdateVis_VisDist, kFn_ObjectDrawer_VisualDistUpd,
+                         reinterpret_cast<void*>(&hookVisualDistanceUpdate), "updateVis.visDist", logFn);
+    ok += patchRel32Call(base, kCallSite_OD_Draw_VisDist, kFn_ObjectDrawer_VisualDistUpd,
+                         reinterpret_cast<void*>(&hookVisualDistanceUpdate), "draw.visDist", logFn);
+
+    ok += patchVtableSlot(base, kVtable_ObjectDrawer, kSlot_ObjectDrawer_IsGeomOccluded,
+                          kFn_ObjectDrawer_IsGeomOccluded,
+                          reinterpret_cast<void*>(&hookIsGeometryOccluded), "OD::isGeomOcc", logFn);
+    ok += patchVtableSlot(base, kVtable_ObjectDrawer, kSlot_ObjectDrawer_IsBndsOccluded,
+                          kFn_ObjectDrawer_IsBndsOccluded,
+                          reinterpret_cast<void*>(&hookIsBoundsOccluded), "OD::isBndsOcc", logFn);
+
+    logFn("ObjectDrawer Phase 1A/2A hooks installed: %d/9 patches (mt_cull=%d)", ok, g_mtCullPrep ? 1 : 0);
+    return ok == 9;
+}
+
+void logObjectDrawerStats(LogFn logFn) {
+    if (!logFn || g_statCullCalls == 0) return;
+    logFn("ObjectDrawer stats: sortCalls=%llu sortObjs=%llu buildCalls=%llu occluders=%llu "
+          "cullCalls=%llu tested=%llu hidden=%llu mtDispatches=%llu",
+          static_cast<unsigned long long>(g_statSortCalls),
+          static_cast<unsigned long long>(g_statSortObjects),
+          static_cast<unsigned long long>(g_statBuildCalls),
+          static_cast<unsigned long long>(g_statOccludersBuilt),
+          static_cast<unsigned long long>(g_statCullCalls),
+          static_cast<unsigned long long>(g_statCullTested),
+          static_cast<unsigned long long>(g_statCullHidden),
+          static_cast<unsigned long long>(g_statMtCullDispatches));
+}
+
+} // namespace propti

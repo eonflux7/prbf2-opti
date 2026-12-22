@@ -14,6 +14,7 @@ SRCS=(
   /rt/common/config.cpp
   /rt/common/thread_pool.cpp
   /rt/pr_opti/src/dllmain.cpp
+  /rt/pr_opti/src/object_drawer_opt.cpp
 )
 OBJS=()
 newest_hdr=0
@@ -47,6 +48,22 @@ i686-w64-mingw32-g++ -shared -m32 \
 i686-w64-mingw32-strip --strip-unneeded /out/pr_opti.dll
 i686-w64-mingw32-objdump -p /out/pr_opti.dll | grep -E "DLL Name:|PrOpti_"
 ls -lh /out/pr_opti.dll
+
+# Build Phase 0 drop-in thread-safe Memory.dll
+MEM_OBJ="/out/obj/memory_dll.o"
+if [ ! -f "$MEM_OBJ" ] || [ /rt/memory_dll/memory_dll.cpp -nt "$MEM_OBJ" ]; then
+  i686-w64-mingw32-g++ -O2 -std=c++17 -Wall -Wextra -Wno-unused-parameter \
+    -D_WIN32_WINNT=0x0601 -DWIN32_LEAN_AND_MEAN -DNOMINMAX \
+    -c /rt/memory_dll/memory_dll.cpp -o "$MEM_OBJ"
+fi
+i686-w64-mingw32-g++ -shared -m32 \
+  -static -static-libgcc -static-libstdc++ \
+  "$MEM_OBJ" /rt/memory_dll/Memory.def \
+  -o /out/Memory.dll \
+  -lkernel32
+i686-w64-mingw32-strip --strip-unneeded /out/Memory.dll
+i686-w64-mingw32-objdump -p /out/Memory.dll | grep -E "DLL Name:|bf_malloc|bf_free|getSizeOfAllocation"
+ls -lh /out/Memory.dll
 '
 
 if command -v i686-w64-mingw32-g++ >/dev/null 2>&1; then

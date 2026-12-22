@@ -7,6 +7,7 @@
 
 #include "config.h"
 #include "frame_arena.h"
+#include "object_drawer_opt.h"
 #include "pr_offsets.h"
 #include "thread_pool.h"
 
@@ -87,6 +88,9 @@ void initOnce() {
     }
 
     // Hook modules (Phase 1A/2A ObjectDrawer, Phase 1B LightManager, Phase 2B/2C) attach here.
+    if (g_cfg.optCullPrep && rendMod) {
+        propti::installObjectDrawerHooks(rendMod, g_cfg, &g_pool, &logLine);
+    }
 }
 
 } // namespace
@@ -99,6 +103,7 @@ __declspec(dllexport) int WINAPI PrOpti_Init() {
 }
 
 __declspec(dllexport) void WINAPI PrOpti_Shutdown() {
+    propti::logObjectDrawerStats(&logLine);
     g_pool.stop();
 }
 
@@ -108,12 +113,15 @@ __declspec(dllexport) int WINAPI PrOpti_Version() {
 
 } // extern "C"
 
-BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID /*lpvReserved*/) {
+BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
     if (fdwReason == DLL_PROCESS_ATTACH) {
         g_self = hinstDLL;
         DisableThreadLibraryCalls(hinstDLL);
     } else if (fdwReason == DLL_PROCESS_DETACH) {
-        g_pool.stop();
+        propti::logObjectDrawerStats(&logLine);
+        if (lpvReserved == nullptr) {
+            g_pool.stop();
+        }
     }
     return TRUE;
 }
