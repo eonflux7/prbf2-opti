@@ -675,55 +675,27 @@ void enqueueWorkerSlice(uint32_t begin, uint32_t end, uint32_t workerIdx, void* 
 // Hooked ObjectDrawer::slot_0x18 (enqueue)
 // ---------------------------------------------------------------------------
 
-void __attribute__((thiscall)) hookObjectDrawerEnqueue(ObjectDrawerRaw* self, float time) {
-    if (!self || !self->updateVisibleHasRun || !self->byte0E) {
-        g_origEnqueue(self, time);
-        onEnqueueEndOverlapHook();
-        return;
-    }
-
-    const int64_t t0 = qpcNow();
-    ++g_statCalls;
-
-    void* rendererBase = g_rendererBasePtr ? *g_rendererBasePtr : nullptr;
-    uint8_t* renderer  = g_rendererPtr ? static_cast<uint8_t*>(*g_rendererPtr) : nullptr;
-    RenderEntryPoolRaw* pool = g_renderEntryPoolPtr ? *g_renderEntryPoolPtr : nullptr;
-    RenderQueueTableRaw* rqTable = g_renderQueuesPtr ? *g_renderQueuesPtr : nullptr;
-    uint8_t* smr = g_staticMeshRendererPtr ? *g_staticMeshRendererPtr : nullptr;
-    uint8_t* lightMgr = g_lightManagerPtr ? *g_lightManagerPtr : nullptr;
-
-    if (!rendererBase || !renderer || !pool || !rqTable || !smr || !lightMgr) {
-        g_origEnqueue(self, time);
-        onEnqueueEndOverlapHook();
-        return;
-    }
-
-    // Check expansion pack flag (Renderer +0xAC); PR:BF2 is always vanilla mode.
-    using FnGetBool = uint8_t (__attribute__((thiscall)) *)(void*);
-    if (reinterpret_cast<FnGetBool>(vtblOf(rendererBase)[0xAC / 4])(rendererBase)) {
-        g_origEnqueue(self, time);
-        onEnqueueEndOverlapHook();
-        return;
-    }
-
-    // Consume completion flags exactly as retail slot_0x18 does.
-    self->updateVisibleHasRun = 0;
-    self->byte0E = 0;
-
-    // 1. Snapshot frame-constant view/renderer/light parameters ONCE.
-    FrameSnapshot snap{};
+bool captureFrameSnapshot(FrameSnapshot& snap,
+                          void* rendererBase,
+                          uint8_t* renderer,
+                          RenderQueueTableRaw* rqTable,
+                          uint8_t* smr,
+                          uint8_t* lightMgr,
+                          bool& outNoDynamicLights) {
+    using FnGetBool   = uint8_t (__attribute__((thiscall)) *)(void*);
     using FnGetPtr    = void* (__attribute__((thiscall)) *)(void*);
     using FnGetFloat  = float (__attribute__((thiscall)) *)(void*);
     using FnGetUint   = uint32_t (__attribute__((thiscall)) *)(void*);
     using FnGetVec3   = const Vec3& (__attribute__((thiscall)) *)(void*);
     using FnGetQual   = int (__attribute__((thiscall)) *)(void*, int);
 
+    if (reinterpret_cast<FnGetBool>(vtblOf(rendererBase)[0xAC / 4])(rendererBase)) {
+        return false; // Expansion pack mode
+    }
+
     void* mainView = reinterpret_cast<FnGetPtr>(vtblOf(rendererBase)[0x48 / 4])(rendererBase);
     void* viewDup  = reinterpret_cast<FnGetPtr>(vtblOf(rendererBase)[0x50 / 4])(rendererBase);
-    if (!mainView || !viewDup) {
-        onEnqueueEndOverlapHook();
-        return;
-    }
+    if (!mainView || !viewDup) return false;
 
     snap.camMat    = *static_cast<const Mat4*>(reinterpret_cast<FnGetPtr>(vtblOf(mainView)[0x64 / 4])(mainView));
     snap.dupCamMat = *static_cast<const Mat4*>(reinterpret_cast<FnGetPtr>(vtblOf(viewDup)[0x64 / 4])(viewDup));
@@ -765,10 +737,8 @@ void __attribute__((thiscall)) hookObjectDrawerEnqueue(ObjectDrawerRaw* self, fl
         snap.skyLightDir = reinterpret_cast<FnGetVec3>(vtblOf(skyLight)[0x17C / 4])(skyLight);
     }
 
-    // Check WindManager affectors (so StaticMesh vegetation never races with ParticleMgr on m_affectorsInRange)
     void* windMgr = g_windManagerPtr ? *g_windManagerPtr : nullptr;
     if (windMgr) {
-        // VC7.1 std::set at WindManager +0x08 has _Mysize at +0x10 (+0x08 + 0x08).
         const uint32_t affectorCount = cfieldAt<uint32_t>(windMgr, 0x10);
         snap.hasLocalWindAffectors = (affectorCount != 0);
         const Vec3& gw = reinterpret_cast<FnGetVec3>(vtblOf(windMgr)[0x2C / 4])(windMgr);
@@ -776,10 +746,47 @@ void __attribute__((thiscall)) hookObjectDrawerEnqueue(ObjectDrawerRaw* self, fl
     }
 
     snap.transparencyQueue = rqTable->slots[1];
-
-    // Check if dynamic point lights exist this frame (LightManager::visibleLights at +0x1D0)
     const auto& visibleLights = cfieldAt<VC71Vector<void*>>(lightMgr, 0x1D0);
-    const bool noDynamicLights = visibleLights.empty();
+    outNoDynamicLights = visibleLights.empty();
+    return true;
+}
+
+void __attribute__((thiscall)) hookObjectDrawerEnqueue(ObjectDrawerRaw* self, float time) {
+    if (!self || !self->updateVisibleHasRun || !self->byte0E) {
+        g_origEnqueue(self, time);
+        onEnqueueEndOverlapHook();
+        return;
+    }
+
+    const int64_t t0 = qpcNow();
+    ++g_statCalls;
+
+    void* rendererBase = g_rendererBasePtr ? *g_rendererBasePtr : nullptr;
+    uint8_t* renderer  = g_rendererPtr ? static_cast<uint8_t*>(*g_rendererPtr) : nullptr;
+    RenderEntryPoolRaw* pool = g_renderEntryPoolPtr ? *g_renderEntryPoolPtr : nullptr;
+    RenderQueueTableRaw* rqTable = g_renderQueuesPtr ? *g_renderQueuesPtr : nullptr;
+    uint8_t* smr = g_staticMeshRendererPtr ? *g_staticMeshRendererPtr : nullptr;
+    uint8_t* lightMgr = g_lightManagerPtr ? *g_lightManagerPtr : nullptr;
+
+    if (!rendererBase || !renderer || !pool || !rqTable || !smr || !lightMgr) {
+        g_origEnqueue(self, time);
+        onEnqueueEndOverlapHook();
+        return;
+    }
+
+    FrameSnapshot snap{};
+    bool noDynamicLights = false;
+    if (!captureFrameSnapshot(snap, rendererBase, renderer, rqTable, smr, lightMgr, noDynamicLights)) {
+        g_origEnqueue(self, time);
+        onEnqueueEndOverlapHook();
+        return;
+    }
+
+    // Consume completion flags exactly as retail slot_0x18 does.
+    self->updateVisibleHasRun = 0;
+    self->byte0E = 0;
+
+    using FnGetBool = uint8_t (__attribute__((thiscall)) *)(void*);
     const bool skinnedEnabled = cfieldAt<uint8_t>(renderer, 0x6A3) != 0;
     const bool allowSkinnedPrePrep = (snap.frameOrdinal > 5) && skinnedEnabled;
 
@@ -1098,6 +1105,140 @@ bool installEnqueueHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Thr
               g_mtEnqueue ? 1 : 0, g_pool ? g_pool->workerCount() : 0u);
     }
     return ok;
+}
+
+bool enqueueStaticMeshBatch(void* const* geometries, uint32_t count, void* renderView) {
+    if (!geometries || count == 0) return true;
+    if (!g_rendBase || !g_poolAcquire || !g_renderQueueAdd || !g_findShaderBits || !g_vtableStaticMesh) {
+        return false;
+    }
+
+    void* rendererBase = g_rendererBasePtr ? *g_rendererBasePtr : nullptr;
+    uint8_t* renderer  = g_rendererPtr ? static_cast<uint8_t*>(*g_rendererPtr) : nullptr;
+    RenderEntryPoolRaw* pool = g_renderEntryPoolPtr ? *g_renderEntryPoolPtr : nullptr;
+    RenderQueueTableRaw* rqTable = g_renderQueuesPtr ? *g_renderQueuesPtr : nullptr;
+    uint8_t* smr = g_staticMeshRendererPtr ? *g_staticMeshRendererPtr : nullptr;
+    uint8_t* lightMgr = g_lightManagerPtr ? *g_lightManagerPtr : nullptr;
+    if (!rendererBase || !renderer || !pool || !rqTable || !smr || !lightMgr) {
+        return false;
+    }
+
+    FrameSnapshot snap{};
+    bool noDynamicLights = false;
+    if (!captureFrameSnapshot(snap, rendererBase, renderer, rqTable, smr, lightMgr, noDynamicLights)) {
+        return false;
+    }
+
+    using FnGetBool = uint8_t (__attribute__((thiscall)) *)(void*);
+
+    g_staticBatch.clear();
+    g_mainFallback.clear();
+    uint32_t maxStaticEntries = 0;
+
+    for (uint32_t i = 0; i < count; ++i) {
+        void* geom = geometries[i];
+        if (!geom) continue;
+        void* vptr = *reinterpret_cast<void**>(geom);
+        if (vptr == g_vtableStaticMesh) {
+            uint8_t* sm = static_cast<uint8_t*>(geom);
+            const uint8_t* tmpl = cfieldAt<const uint8_t*>(sm, 0x280);
+            const auto* matVec = cfieldAt<const VC71Vector<uint8_t>*>(sm, 0x310);
+
+            bool canFast = noDynamicLights && snap.smrEnabled && tmpl != nullptr &&
+                           cfieldAt<void*>(tmpl, 0x154) != nullptr &&
+                           cfieldAt<uint8_t>(tmpl, 0x29C) == 0 && // !isRoad
+                           cfieldAt<uint8_t>(tmpl, 0x2A4) == 0 && // !isWater
+                           (!cfieldAt<uint8_t>(tmpl, 0x29E) || !snap.hasLocalWindAffectors) &&
+                           cfieldAt<uint32_t>(sm, 0x308) == 0xBF800000u && // fov == -1.0f
+                           cfieldAt<uint8_t>(sm, 0x356) == 0 && // !materialOverride
+                           (cfieldAt<uintptr_t>(sm, 0x26C) != 0 || cfieldAt<uint8_t>(sm, 0x35A) != 0) &&
+                           cfieldAt<const Mat4*>(sm, 0x284) != nullptr &&
+                           matVec != nullptr && !matVec->empty() &&
+                           snap.qualityMasksFirst != nullptr;
+
+            if (canFast && !snap.allowOvergrowth) {
+                void* owner = cfieldAt<void*>(sm, 0x330);
+                if (owner && reinterpret_cast<FnGetBool>(vtblOf(owner)[0x12C / 4])(owner)) {
+                    canFast = false;
+                }
+            }
+
+            if (canFast) {
+                const uint32_t matCount = static_cast<uint32_t>(
+                    static_cast<size_t>(matVec->last - matVec->first) / kStaticMeshMaterialSize);
+                maxStaticEntries += matCount;
+                g_staticBatch.push_back(sm);
+            } else {
+                g_mainFallback.push_back(geom);
+            }
+        } else {
+            g_mainFallback.push_back(geom);
+        }
+    }
+
+    const uint32_t staticCount = static_cast<uint32_t>(g_staticBatch.size());
+    if (staticCount > 0) {
+        const uint32_t savedPoolNext = pool->next;
+        const uint32_t neededEntries = savedPoolNext + maxStaticEntries;
+        if (pool->entries.size() < neededEntries) {
+            while (pool->entries.size() < neededEntries) {
+                pool->next = static_cast<uint32_t>(pool->entries.size());
+                g_poolAcquire(pool);
+            }
+            pool->next = savedPoolNext;
+        }
+        snap.poolEntries = pool->entries.first;
+
+        const uint32_t numSlots = std::min<uint32_t>(kMaxWorkers, (g_pool ? g_pool->workerCount() : 0) + 1u);
+        for (uint32_t w = 0; w < numSlots; ++w) {
+            g_workerScratch[w].items.clear();
+            g_workerScratch[w].fallbackStatic.clear();
+            g_workerScratch[w].culledMaterials = 0;
+        }
+
+        EnqueueWorkCtx workCtx{};
+        workCtx.snap = &snap;
+        workCtx.staticMeshes = g_staticBatch.data();
+        workCtx.staticCount = staticCount;
+        workCtx.skinnedMeshes = nullptr;
+        workCtx.skinnedCount = 0;
+        workCtx.nextPoolSlot.store(savedPoolNext, std::memory_order_relaxed);
+
+        if (g_mtEnqueue && g_pool && g_pool->active() && staticCount >= 64) {
+            const uint32_t grain = std::max<uint32_t>(32u, staticCount / (numSlots * 4u));
+            g_pool->parallelFor(staticCount, grain, &enqueueWorkerSlice, &workCtx);
+        } else {
+            enqueueWorkerSlice(0, staticCount, 0, &workCtx);
+        }
+
+        pool->next = workCtx.nextPoolSlot.load(std::memory_order_relaxed);
+
+        uint32_t totalCulled = 0;
+        for (uint32_t w = 0; w < numSlots; ++w) {
+            totalCulled += g_workerScratch[w].culledMaterials;
+            const auto& items = g_workerScratch[w].items;
+            for (const PendingQueueItem& it : items) {
+                if (it.desiredLightMap) {
+                    swapD3DTextureMainThread(fieldAt<void*>(it.entry, 0x30), it.desiredLightMap);
+                }
+                if (it.queue) {
+                    g_renderQueueAdd(it.queue, it.entry);
+                }
+            }
+        }
+        fieldAt<uint32_t>(smr, 0x5C) += totalCulled;
+
+        for (uint32_t w = 0; w < numSlots; ++w) {
+            for (uint8_t* fb : g_workerScratch[w].fallbackStatic) {
+                reinterpret_cast<FnGeomDraw>(vtblOf(fb)[0x18 / 4])(fb, renderView, nullptr, 1);
+            }
+        }
+    }
+
+    for (void* geom : g_mainFallback) {
+        reinterpret_cast<FnGeomDraw>(vtblOf(geom)[0x18 / 4])(geom, renderView, nullptr, 1);
+    }
+    return true;
 }
 
 void logEnqueueStats(LogFn logFn) {

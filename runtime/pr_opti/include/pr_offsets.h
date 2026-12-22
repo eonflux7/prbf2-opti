@@ -318,7 +318,19 @@ constexpr int kSlot_DecalMgr_Update             = 0x30 / 4;
 constexpr int kSlot_Terrain_WorldBegin          = 0xB8 / 4;
 constexpr int kSlot_Terrain_WorldEnd            = 0xBC / 4;
 
-constexpr int kSlot_OverGrowth_Render           = 0x34 / 4;
+// Phase 2D OverGrowth RVAs (verified in retail RendDX9.dll)
+constexpr uintptr_t kVtable_OverGrowth                = 0x219500;
+constexpr int       kSlot_OverGrowth_Render           = 0x34 / 4;
+constexpr uintptr_t kFn_OverGrowth_Render             = 0x0CAD60;
+constexpr uintptr_t kFn_OverGrowth_Update             = 0x15F5E0;
+constexpr uintptr_t kFn_OverGrowth_BaseUpdateCells    = 0x15F2B0;
+constexpr uintptr_t kFn_OverGrowth_ResetPools         = 0x15EDE0;
+constexpr uintptr_t kFn_OverGrowth_AcquireGeometry    = 0x15F240;
+constexpr uintptr_t kFn_OverGrowth_SetDistanceFade    = 0x0C9080;
+constexpr uintptr_t kFn_LightMgr_AttachShadowReceiver = 0x161800;
+constexpr uintptr_t kFn_RendBase_IsMultisampleActive  = 0x00A580;
+constexpr uintptr_t kGlobal_ObjectDrawer              = 0x25A39C;
+constexpr uintptr_t kGlobal_OverGrowthDrawObjectInsts = 0x2390C0;
 
 // Load-time optimization RVAs (RendDX9.dll)
 constexpr uintptr_t kGlobal_FirstLevelShaderReload = 0x238248; // uint8_t, init 1 -> set 0 (L2a)

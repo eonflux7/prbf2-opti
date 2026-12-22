@@ -1216,6 +1216,61 @@ bool installObjectDrawerHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg
     return ok == 9;
 }
 
+bool objectDrawerHasOccluders() {
+    return !g_flatRanges.empty();
+}
+
+bool objectDrawerIsSphereBoxOccluded(const float worldMat[16], const float boxMin[3], const float boxMax[3], float radius) {
+    const size_t numOccluders = g_flatRanges.size();
+    if (numOccluders == 0) return false;
+
+    const Plane3* planes = g_flatPlanes.data();
+    const OccluderRange* ranges = g_flatRanges.data();
+    const float cx = worldMat[12];
+    const float cy = worldMat[13];
+    const float cz = worldMat[14];
+    const float negRadius = -radius;
+
+    Vec3 corners[8];
+    bool boxBuilt = false;
+
+    for (size_t o = 0; o < numOccluders; ++o) {
+        const Plane3* p = planes + ranges[o].start;
+        const uint32_t pCount = ranges[o].count;
+        bool hidden = true;
+
+        for (uint32_t i = 0; i < pCount; ++i) {
+            const Plane3& pl = p[i];
+            const float dist = pl.normal.x * cx + pl.normal.y * cy + pl.normal.z * cz + pl.d;
+            if (dist > 0.0f) {
+                hidden = false;
+                break;
+            }
+            if (dist > negRadius) {
+                if (!boxBuilt) {
+                    LocalBoundingBoxRaw lb{};
+                    lb.minPt = {boxMin[0], boxMin[1], boxMin[2]};
+                    lb.maxPt = {boxMax[0], boxMax[1], boxMax[2]};
+                    Mat4 m{};
+                    std::memcpy(m.m, worldMat, sizeof(m.m));
+                    buildTransformedCorners(lb, m, corners);
+                    boxBuilt = true;
+                }
+                for (uint32_t c = 0; c < 8; ++c) {
+                    if (corners[c].x * pl.normal.x + corners[c].y * pl.normal.y +
+                        corners[c].z * pl.normal.z + pl.d > 0.0f) {
+                        hidden = false;
+                        break;
+                    }
+                }
+                if (!hidden) break;
+            }
+        }
+        if (hidden) return true;
+    }
+    return false;
+}
+
 void logObjectDrawerStats(LogFn logFn) {
     if (!logFn || g_statCullCalls == 0) return;
     logFn("ObjectDrawer stats: sortCalls=%llu sortObjs=%llu buildCalls=%llu occluders=%llu "

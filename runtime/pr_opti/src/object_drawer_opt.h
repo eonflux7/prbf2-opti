@@ -14,6 +14,10 @@ using LogFn = void (*)(const char* fmt, ...);
 // Composes cleanly with bench/hook/src/cpu_profiler.cpp.
 bool installObjectDrawerHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, ThreadPool* pool, LogFn logFn);
 
+// Lock-free read-only occluder queries (safe from worker threads during OverGrowth::render).
+bool objectDrawerHasOccluders();
+bool objectDrawerIsSphereBoxOccluded(const float worldMat[16], const float boxMin[3], const float boxMax[3], float radius);
+
 // Log summary statistics at shutdown.
 void logObjectDrawerStats(LogFn logFn);
 

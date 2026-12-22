@@ -18,7 +18,7 @@ struct Config {
     bool mtCullPrep = true;      // Phase 2A: parallel occluder culling
     bool mtEnqueue = true;       // Phase 2B: parallel ObjectDrawer::enqueue + thread-local queue merge
     bool mtOverlap = true;       // Phase 2C: overlap ParticleMgr / BfSound asynchronously
-    bool mtOverGrowth = false;   // Phase 2D: parallel OverGrowth cell prep
+    bool mtOverGrowth = true;    // Phase 2D: parallel OverGrowth culling + StaticMesh enqueue
 
     // Load-time optimizations (100% client-side, zero gameplay/template-ID drift)
     bool optFastGameSpy = true;           // L1: bypass dead GameSpy availability check timeout (~32s)

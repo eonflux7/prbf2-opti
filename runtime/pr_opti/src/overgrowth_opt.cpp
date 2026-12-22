@@ -1,0 +1,724 @@
+#include "overgrowth_opt.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <vector>
+
+#include "enqueue_opt.h"
+#include "object_drawer_opt.h"
+#include "pr_offsets.h"
+
+namespace propti {
+
+namespace {
+
+// ---------------------------------------------------------------------------
+// Retail RendDX9.dll OverGrowth ABI structs (verified via disassembly 0x100CAD60)
+// ---------------------------------------------------------------------------
+
+template <typename T>
+struct VC71Vector {
+    uint32_t alval;
+    T* first;
+    T* last;
+    T* end;
+
+    size_t size() const {
+        return first ? static_cast<size_t>(last - first) : 0;
+    }
+    bool empty() const {
+        return !first || first == last;
+    }
+};
+static_assert(sizeof(VC71Vector<void*>) == 16, "VC7.1 std::vector is 16 bytes");
+
+struct Vec3 {
+    float x, y, z;
+};
+
+struct Plane3 {
+    Vec3 normal;
+    float d;
+};
+
+struct Mat4 {
+    float m[16];
+};
+
+struct LocalBoundingBoxRaw {
+    Vec3 minPt;              // +0x00
+    Vec3 maxPt;              // +0x0C
+    float radiusFromOrigin;  // +0x18
+    float pad1C;             // +0x1C
+    uint8_t derivedDirty;    // +0x20
+    uint8_t pad21[0x1B];     // +0x21..+0x3B
+};
+static_assert(sizeof(LocalBoundingBoxRaw) == 0x3C, "LocalBoundingBox is 0x3C bytes");
+
+struct FrustumRaw {
+    Plane3 planes[6];        // +0x000..+0x05F
+};
+
+struct OverGrowthInstanceRaw {
+    int32_t geometryIndex;   // +0x00
+    Mat4 transform;          // +0x04 (+0x34..+0x3C = translation)
+    float scale;             // +0x44
+    float cullRadius;        // +0x48
+    float radiusToSame;      // +0x4C
+    float radiusToOthers;    // +0x50
+    float shadow;            // +0x54
+    uint8_t generated;       // +0x58
+    uint8_t pad59[3];        // +0x59..+0x5B
+    float lodFadeState;      // +0x5C
+};
+static_assert(sizeof(OverGrowthInstanceRaw) == 0x60, "OverGrowthInstance is 0x60 bytes");
+
+struct OverGrowthPatchRaw {
+    Vec3 position;                                // +0x00
+    VC71Vector<OverGrowthInstanceRaw> instances;  // +0x0C (+0x10=_First, +0x14=_Last)
+    float coverage[16];                           // +0x1C
+    LocalBoundingBoxRaw bounds;                   // +0x5C..+0x97
+};
+static_assert(sizeof(OverGrowthPatchRaw) == 0x98, "OverGrowthPatch is 0x98 bytes");
+
+struct OverGrowthGeometryRecordRaw {
+    uint8_t name[28];        // +0x00 VC7.1 std::string
+    void* geometry;          // +0x1C
+    uint32_t vertexCounts[2];// +0x20
+    uint32_t indexCounts[2]; // +0x28
+    void* objectTemplate;    // +0x30
+    void* geometryTemplate;  // +0x34
+    uint32_t poolUsed;       // +0x38
+    VC71Vector<void*> pool;  // +0x3C
+    float distanceScale;     // +0x4C
+};
+static_assert(sizeof(OverGrowthGeometryRecordRaw) == 0x50, "OverGrowthGeometryRecord is 0x50 bytes");
+
+struct OverGrowthGeometryPairRaw {
+    OverGrowthGeometryRecordRaw lod;   // +0x00
+    OverGrowthGeometryRecordRaw full;  // +0x50
+};
+static_assert(sizeof(OverGrowthGeometryPairRaw) == 0xA0, "OverGrowthGeometryPair is 0xA0 bytes");
+
+struct OverGrowthCellRaw {
+    uint8_t pad00[0x5C];
+    int32_t cellX;           // +0x5C
+    int32_t cellZ;           // +0x60
+};
+
+struct OverGrowthRaw {
+    void* vptr;                                    // +0x00
+    Vec3 cameraPosition;                           // +0x04
+    int32_t gridSize;                              // +0x10
+    float cellSize;                                // +0x14
+    uint32_t randomSeed;                           // +0x18
+    uint8_t enabled;                               // +0x1C
+    uint8_t pad1D[7];                              // +0x1D..+0x23
+    float viewDistance;                            // +0x24
+    float viewDistanceScale;                       // +0x28
+    uint8_t pad2C[0x20];                           // +0x2C..+0x4B
+    VC71Vector<OverGrowthGeometryPairRaw> geometries; // +0x4C (+0x50=_First)
+    uint8_t pad5C[0x40];                           // +0x5C..+0x9B
+    uint32_t pathLen;                              // +0x9C (m_path._Mysize)
+    uint8_t padA0[0x24];                           // +0xA0..+0xC3
+    float closeDistance;                           // +0xC4
+    float closeDistPercentage;                     // +0xC8
+    float closeDistFade;                           // +0xCC
+    uint32_t padD0;                                // +0xD0
+    uint8_t drawNear;                              // +0xD4
+    uint8_t updateBeforeRender;                    // +0xD5
+    uint8_t padD6[2];                              // +0xD6..+0xD7
+    int32_t patchCountX;                           // +0xD8
+    int32_t patchCountZ;                           // +0xDC
+    OverGrowthPatchRaw* patches;                   // +0xE0
+    OverGrowthCellRaw** cells;                     // +0xE4
+    uint8_t padE8[0x10];                           // +0xE8..+0xF7
+    float lodTimer;                                // +0xF8
+};
+static_assert(offsetof(OverGrowthRaw, cameraPosition) == 0x04, "cameraPosition");
+static_assert(offsetof(OverGrowthRaw, gridSize) == 0x10, "gridSize");
+static_assert(offsetof(OverGrowthRaw, geometries) == 0x4C, "geometries");
+static_assert(offsetof(OverGrowthRaw, pathLen) == 0x9C, "pathLen");
+static_assert(offsetof(OverGrowthRaw, closeDistance) == 0xC4, "closeDistance");
+static_assert(offsetof(OverGrowthRaw, drawNear) == 0xD4, "drawNear");
+static_assert(offsetof(OverGrowthRaw, patches) == 0xE0, "patches");
+static_assert(offsetof(OverGrowthRaw, lodTimer) == 0xF8, "lodTimer");
+
+// ---------------------------------------------------------------------------
+// Function pointer types & globals
+// ---------------------------------------------------------------------------
+
+using FnOgRender          = void (__attribute__((thiscall)) *)(OverGrowthRaw*, void*, float);
+using FnOgUpdate          = void (__attribute__((thiscall)) *)(OverGrowthRaw*, void*);
+using FnOgResetPools      = void (__attribute__((thiscall)) *)(OverGrowthRaw*);
+using FnOgAcquireGeom     = void* (__attribute__((thiscall)) *)(OverGrowthGeometryRecordRaw*, OverGrowthInstanceRaw*);
+using FnOgSetDistFade     = void (__attribute__((thiscall)) *)(void*, float);
+using FnAttachShadowRecv  = void (__attribute__((thiscall)) *)(void*, void*);
+using FnIsMultisample     = uint8_t (__attribute__((thiscall)) *)(void*);
+using FnGeomDraw          = void (__attribute__((thiscall)) *)(void*, void*, void*, int);
+
+uint8_t* g_rendBase = nullptr;
+ThreadPool* g_pool = nullptr;
+bool g_mtOverGrowth = false;
+
+FnOgRender         g_origOgRender = nullptr;
+FnOgUpdate         g_ogUpdate = nullptr;
+FnOgUpdate         g_ogBaseUpdateCells = nullptr;
+FnOgResetPools     g_ogResetPools = nullptr;
+FnOgAcquireGeom    g_ogAcquireGeom = nullptr;
+FnOgSetDistFade    g_ogSetDistFade = nullptr;
+FnAttachShadowRecv g_attachShadowRecv = nullptr;
+FnIsMultisample    g_isMultisample = nullptr;
+
+void** g_rendererBasePtr = nullptr;
+void** g_lightManagerPtr = nullptr;
+uint8_t* g_drawObjInstsPtr = nullptr;
+
+// Telemetry
+int64_t g_qpcFreq = 1;
+uint64_t g_statCalls = 0;
+uint64_t g_statPatchesVisited = 0;
+uint64_t g_statInstsTested = 0;
+uint64_t g_statInstsVisible = 0;
+uint64_t g_statGeomsQueued = 0;
+uint64_t g_statShadowSkips = 0;
+uint64_t g_statShadowCalls = 0;
+uint64_t g_statParallelBatches = 0;
+int64_t g_ticksTotal = 0;
+int64_t g_ticksUpdateCells = 0;
+int64_t g_ticksCull = 0;
+int64_t g_ticksAcquire = 0;
+int64_t g_ticksEnqueue = 0;
+
+inline int64_t qpcNow() {
+    LARGE_INTEGER li;
+    QueryPerformanceCounter(&li);
+    return li.QuadPart;
+}
+
+inline void** vtblOf(const void* obj) {
+    return *reinterpret_cast<void** const*>(obj);
+}
+
+// ---------------------------------------------------------------------------
+// Exact math helpers (matching OpenBF2 OverGrowthRender.cpp / RendDX9)
+// ---------------------------------------------------------------------------
+
+inline float clampFloat(float v, float lo, float hi) {
+    if (v >= hi) v = hi;
+    if (!(v >= lo)) v = lo;
+    return v;
+}
+
+inline float minFloat(float a, float b) {
+    return (a < b) ? a : b;
+}
+
+inline float maxFloat(float a, float b) {
+    return (a < b) ? b : a;
+}
+
+inline bool boxIntersectsSphere(const LocalBoundingBoxRaw& b, const Vec3& p, float radius) {
+    float dist = 0.0f;
+    if (p.x < b.minPt.x) { const float t = p.x - b.minPt.x; dist = t * t; }
+    else if (p.x > b.maxPt.x) { const float t = p.x - b.maxPt.x; dist = t * t; }
+    if (p.y < b.minPt.y) { const float t = p.y - b.minPt.y; dist += t * t; }
+    else if (p.y > b.maxPt.y) { const float t = p.y - b.maxPt.y; dist += t * t; }
+    if (p.z < b.minPt.z) { const float t = p.z - b.minPt.z; dist += t * t; }
+    else if (p.z > b.maxPt.z) { const float t = p.z - b.maxPt.z; dist += t * t; }
+    return dist <= radius * radius;
+}
+
+inline bool frustumContainsSphere(const FrustumRaw& f, const Vec3& p, float radius, bool& fullyInside) {
+    const Plane3& p4 = f.planes[4];
+    const float d4 = p4.normal.z * p.z + p4.normal.y * p.y + p4.normal.x * p.x + p4.d;
+    if (d4 > radius) return false;
+    const Plane3& p5 = f.planes[5];
+    const float d5 = p5.normal.z * p.z + p5.normal.y * p.y + p5.normal.x * p.x + p5.d;
+    if (d5 > radius) return false;
+    const Plane3& p0 = f.planes[0];
+    const float d0 = p0.normal.z * p.z + p0.normal.y * p.y + p.x * p0.normal.x + p0.d;
+    if (d0 > radius) return false;
+    const Plane3& p1 = f.planes[1];
+    const float d1 = p1.normal.z * p.z + p1.normal.y * p.y + p.x * p1.normal.x + p1.d;
+    if (d1 > radius) return false;
+    const Plane3& p2 = f.planes[2];
+    const float d2 = p2.normal.z * p.z + p2.normal.y * p.y + p.x * p2.normal.x + p2.d;
+    if (d2 > radius) return false;
+    const Plane3& p3 = f.planes[3];
+    const float d3 = p.z * p3.normal.z + p.y * p3.normal.y + p.x * p3.normal.x + p3.d;
+    if (d3 > radius) return false;
+
+    const float sums[6] = {d0 + radius, d1 + radius, d4 + radius, d5 + radius, d2 + radius, d3 + radius};
+    uint32_t all = 0xFFFFFFFFu;
+    for (int i = 0; i < 6; ++i) {
+        uint32_t bits;
+        std::memcpy(&bits, &sums[i], sizeof(bits));
+        all &= bits;
+    }
+    fullyInside = (all & 0x80000000u) == 0x80000000u;
+    return true;
+}
+
+// Exact match to retail boxIntersectsFrustum(box, frustum, transform, mask = 5) (planes 0 and 2)
+inline bool boxIntersectsFrustumMask5(const LocalBoundingBoxRaw& b, const FrustumRaw& f, const Mat4& xform) {
+    const float* m = xform.m;
+    const Plane3& p0 = f.planes[0];
+    const Plane3& p2 = f.planes[2];
+    uint8_t shared = 0x05u;
+    for (uint32_t i = 0; i < 8; ++i) {
+        const float x = (i & 4u) ? b.maxPt.x : b.minPt.x;
+        const float y = (i & 2u) ? b.maxPt.y : b.minPt.y;
+        const float z = (i & 1u) ? b.maxPt.z : b.minPt.z;
+        const float wx = z * m[8] + y * m[4] + x * m[0] + m[12];
+        const float wy = z * m[9] + y * m[5] + x * m[1] + m[13];
+        const float wz = z * m[10] + y * m[6] + x * m[2] + m[14];
+        uint8_t code = 0;
+        if (p0.normal.z * wz + p0.normal.y * wy + p0.normal.x * wx + p0.d > 0.0f) code |= 0x01u;
+        if (p2.normal.z * wz + p2.normal.y * wy + p2.normal.x * wx + p2.d > 0.0f) code |= 0x04u;
+        shared &= code;
+        if (!shared) return true;
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// Per-frame scratch arenas (zero alloc after warmup)
+// ---------------------------------------------------------------------------
+
+struct TypeCullMeta {
+    float cullRadiusScale = 1.0f;
+    float extraDist = 0.0f;
+    float sqrtDistScale = 1.0f;
+    float radius = 0.0f;
+    LocalBoundingBoxRaw bounds{};
+    bool valid = false;
+};
+
+struct VisibleInst {
+    OverGrowthInstanceRaw* inst;
+    float ratio;
+};
+
+struct PatchSlice {
+    OverGrowthInstanceRaw* first;
+    uint32_t count;
+    uint32_t prefixStart;
+};
+
+constexpr uint32_t kMaxOgWorkers = 17u;
+
+std::vector<TypeCullMeta> g_typeMeta;
+std::vector<PatchSlice> g_patchSlices;
+std::vector<VisibleInst> g_workerVis[kMaxOgWorkers];
+std::vector<void*> g_queuedGeoms;
+
+struct OgCullCtx {
+    const PatchSlice* slices;
+    uint32_t sliceCount;
+    const TypeCullMeta* typeMeta;
+    uint32_t typeCount;
+    Vec3 camPos;
+    FrustumRaw frustum;
+    bool drawObjInsts;
+    bool hasOccluders;
+};
+
+void ogCullWorkerSlice(uint32_t begin, uint32_t end, uint32_t workerIdx, void* rawCtx) {
+    auto* ctx = static_cast<const OgCullCtx*>(rawCtx);
+    const uint32_t wIdx = (workerIdx < kMaxOgWorkers) ? workerIdx : 0u;
+    auto& out = g_workerVis[wIdx];
+
+    const PatchSlice* slices = ctx->slices;
+    const uint32_t sliceCount = ctx->sliceCount;
+    const TypeCullMeta* metas = ctx->typeMeta;
+    const uint32_t typeCount = ctx->typeCount;
+    const Vec3 camPos = ctx->camPos;
+    const FrustumRaw& frustum = ctx->frustum;
+    const bool drawObjInsts = ctx->drawObjInsts;
+    const bool hasOccluders = ctx->hasOccluders;
+
+    // Binary search first slice containing 'begin'
+    uint32_t s = 0;
+    uint32_t lo = 0, hi = sliceCount;
+    while (lo < hi) {
+        const uint32_t mid = (lo + hi) >> 1;
+        if (slices[mid].prefixStart + slices[mid].count <= begin) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    s = lo;
+
+    uint32_t idx = begin;
+    while (idx < end && s < sliceCount) {
+        const PatchSlice& sl = slices[s];
+        uint32_t localStart = idx - sl.prefixStart;
+        uint32_t localEnd = std::min<uint32_t>(sl.count, end - sl.prefixStart);
+        OverGrowthInstanceRaw* arr = sl.first;
+
+        for (uint32_t i = localStart; i < localEnd; ++i) {
+            OverGrowthInstanceRaw* inst = &arr[i];
+            if (!drawObjInsts && inst->generated) continue;
+
+            const uint32_t gIdx = static_cast<uint32_t>(inst->geometryIndex);
+            if (gIdx >= typeCount) continue;
+            const TypeCullMeta& tm = metas[gIdx];
+
+            const float drawRadius = tm.cullRadiusScale * inst->cullRadius + tm.extraDist;
+            const float dx = camPos.x - inst->transform.m[12];
+            const float dy = camPos.y - inst->transform.m[13];
+            const float dz = camPos.z - inst->transform.m[14];
+            const float distSq = dz * dz + dx * dx + dy * dy;
+            const float ratio = distSq / (drawRadius * drawRadius);
+            if (!(ratio < 1.0f)) continue;
+
+            if (tm.valid) {
+                const Vec3 pos{inst->transform.m[12], inst->transform.m[13], inst->transform.m[14]};
+                bool fullyInside = false;
+                if (!frustumContainsSphere(frustum, pos, tm.radius, fullyInside)) continue;
+                if (!fullyInside) {
+                    if (!boxIntersectsFrustumMask5(tm.bounds, frustum, inst->transform)) continue;
+                }
+                if (hasOccluders) {
+                    const float bmin[3] = {tm.bounds.minPt.x, tm.bounds.minPt.y, tm.bounds.minPt.z};
+                    const float bmax[3] = {tm.bounds.maxPt.x, tm.bounds.maxPt.y, tm.bounds.maxPt.z};
+                    if (objectDrawerIsSphereBoxOccluded(inst->transform.m, bmin, bmax, tm.radius)) continue;
+                }
+            }
+
+            out.push_back(VisibleInst{inst, ratio});
+        }
+
+        idx = sl.prefixStart + localEnd;
+        ++s;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hooked OverGrowth::render
+// ---------------------------------------------------------------------------
+
+void __attribute__((thiscall)) hookOverGrowthRender(OverGrowthRaw* self, void* view, float time) {
+    const int64_t t0 = qpcNow();
+    if (!self || self->pathLen == 0) return;
+
+    ++g_statCalls;
+
+    // 1. Run cell streaming / distant batched streams (exact retail behavior)
+    if (self->updateBeforeRender) {
+        g_ogUpdate(self, view);
+    } else {
+        g_ogBaseUpdateCells(self, view);
+    }
+    const int64_t tUpd = qpcNow();
+    g_ticksUpdateCells += (tUpd - t0);
+
+    if (!self->enabled || !self->patches || !self->drawNear || self->gridSize <= 0) {
+        g_ticksTotal += (tUpd - t0);
+        return;
+    }
+
+    g_ogResetPools(self);
+
+    using FnGetPtr   = const void* (__attribute__((thiscall)) *)(void*);
+    using FnGetFloat = float (__attribute__((thiscall)) *)(void*);
+
+    const FrustumRaw* frustum = static_cast<const FrustumRaw*>(
+        reinterpret_cast<FnGetPtr>(vtblOf(view)[0x74 / 4])(view));
+    if (!frustum) {
+        g_ticksTotal += (qpcNow() - t0);
+        return;
+    }
+
+    // 2. Collect in-range patches
+    const int gridSize = self->gridSize;
+    const int patchesX = self->patchCountX;
+    const int patchesZ = self->patchCountZ;
+    const int halfX = patchesX / 2;
+    const int halfZ = patchesZ / 2;
+    const float reach = (self->closeDistFade + 1.0f) * self->closeDistance;
+    const Vec3 camPos = self->cameraPosition;
+
+    g_patchSlices.clear();
+    uint32_t totalInsts = 0;
+
+    for (int row = 0; row < gridSize; ++row) {
+        for (int col = 0; col < gridSize; ++col) {
+            const OverGrowthCellRaw* cell = self->cells[col + row * gridSize];
+            const int x = halfX + cell->cellX;
+            const int z = halfZ + cell->cellZ;
+            if (x < 0 || z < 0 || x >= patchesX || z >= patchesZ) continue;
+
+            OverGrowthPatchRaw* patch = self->patches + (x + z * patchesX);
+            if (!boxIntersectsSphere(patch->bounds, camPos, reach)) continue;
+
+            const uint32_t cnt = static_cast<uint32_t>(patch->instances.size());
+            if (cnt == 0) continue;
+            g_patchSlices.push_back(PatchSlice{patch->instances.first, cnt, totalInsts});
+            totalInsts += cnt;
+        }
+    }
+
+    g_statPatchesVisited += g_patchSlices.size();
+    g_statInstsTested += totalInsts;
+
+    if (totalInsts == 0) {
+        g_ticksTotal += (qpcNow() - t0);
+        return;
+    }
+
+    // 3. Precompute per-geometry-type cull metadata ONCE per frame (~5-30 types)
+    const uint32_t typeCount = static_cast<uint32_t>(self->geometries.size());
+    g_typeMeta.resize(typeCount);
+    const float baseDist = self->viewDistanceScale * self->closeDistance;
+    OverGrowthGeometryPairRaw* types = self->geometries.first;
+
+    for (uint32_t t = 0; t < typeCount; ++t) {
+        OverGrowthGeometryPairRaw& pair = types[t];
+        TypeCullMeta& tm = g_typeMeta[t];
+        tm.cullRadiusScale = pair.full.objectTemplate
+            ? reinterpret_cast<FnGetFloat>(vtblOf(pair.full.objectTemplate)[0x70 / 4])(pair.full.objectTemplate)
+            : 1.0f;
+        tm.extraDist = baseDist * pair.full.distanceScale;
+        tm.sqrtDistScale = std::sqrt(pair.full.distanceScale);
+
+        void* refGeom = pair.full.geometry;
+        if (refGeom) {
+            // Finalizes lod0 bounds on main thread and returns exact lod0 bounding radius/box.
+            tm.radius = reinterpret_cast<FnGetFloat>(vtblOf(refGeom)[0x44 / 4])(refGeom);
+            const auto* lb = static_cast<const LocalBoundingBoxRaw*>(
+                reinterpret_cast<FnGetPtr>(vtblOf(refGeom)[0x40 / 4])(refGeom));
+            if (lb) {
+                tm.bounds = *lb;
+                tm.valid = true;
+            } else {
+                tm.valid = false;
+            }
+        } else {
+            tm.valid = false;
+        }
+    }
+
+    // 4. Parallel distance + frustum + occluder culling BEFORE acquireGeometry()!
+    const uint32_t numSlots = std::min<uint32_t>(kMaxOgWorkers, (g_pool ? g_pool->workerCount() : 0) + 1u);
+    for (uint32_t w = 0; w < numSlots; ++w) {
+        g_workerVis[w].clear();
+    }
+
+    OgCullCtx cullCtx{};
+    cullCtx.slices = g_patchSlices.data();
+    cullCtx.sliceCount = static_cast<uint32_t>(g_patchSlices.size());
+    cullCtx.typeMeta = g_typeMeta.data();
+    cullCtx.typeCount = typeCount;
+    cullCtx.camPos = camPos;
+    cullCtx.frustum = *frustum;
+    cullCtx.drawObjInsts = g_drawObjInstsPtr ? (*g_drawObjInstsPtr != 0) : true;
+    cullCtx.hasOccluders = objectDrawerHasOccluders();
+
+    if (g_mtOverGrowth && g_pool && g_pool->active() && totalInsts >= 256) {
+        const uint32_t grain = std::max<uint32_t>(64u, totalInsts / (numSlots * 4u));
+        g_pool->parallelFor(totalInsts, grain, &ogCullWorkerSlice, &cullCtx);
+    } else {
+        ogCullWorkerSlice(0, totalInsts, 0, &cullCtx);
+    }
+
+    const int64_t tCull = qpcNow();
+    g_ticksCull += (tCull - tUpd);
+
+    // 5. Hoist per-frame shadow & alpha-to-coverage flags ONCE
+    void* lightMgr = g_lightManagerPtr ? *g_lightManagerPtr : nullptr;
+    bool hasShadowRecords = false;
+    if (lightMgr) {
+        // LightManager::shadowRecords VC7.1 std::vector at +0x79C (_First=+0x7A0, _Last=+0x7A4)
+        auto* lm = static_cast<const uint8_t*>(lightMgr);
+        const void* first = *reinterpret_cast<void* const*>(lm + 0x7A0);
+        const void* last  = *reinterpret_cast<void* const*>(lm + 0x7A4);
+        hasShadowRecords = (first != last);
+    }
+
+    bool doubleAlphaA2C = false;
+    void* rendererBase = g_rendererBasePtr ? *g_rendererBasePtr : nullptr;
+    if (rendererBase && g_isMultisample) {
+        if (g_isMultisample(rendererBase) != 0 &&
+            static_cast<const uint8_t*>(rendererBase)[0x516] != 0) {
+            doubleAlphaA2C = true;
+        }
+    }
+
+    const float invCloseDistFade = (self->closeDistFade != 0.0f) ? (1.0f / self->closeDistFade) : 0.0f;
+    const float lodTimer = self->lodTimer;
+    const bool useLodTimer = (lodTimer > 0.0f);
+    const float lodRateDt = useLodTimer ? ((1.0f / lodTimer) * time) : 0.0f;
+
+    // 6. Main-thread pool acquisition, cross-fade state update, shadow attachment, and StaticMesh batching
+    g_queuedGeoms.clear();
+    uint64_t visCount = 0;
+
+    for (uint32_t w = 0; w < numSlots; ++w) {
+        const auto& vec = g_workerVis[w];
+        visCount += vec.size();
+        for (const VisibleInst& vi : vec) {
+            OverGrowthInstanceRaw* inst = vi.inst;
+            OverGrowthGeometryPairRaw* pair = types + inst->geometryIndex;
+            const TypeCullMeta& tm = g_typeMeta[inst->geometryIndex];
+
+            float fade = clampFloat(((1.0f - std::sqrt(vi.ratio)) * invCloseDistFade) * tm.sqrtDistScale,
+                                    0.0f, 1.0f);
+            if (useLodTimer) {
+                if (fade < 1.0f) {
+                    float& state = inst->lodFadeState;
+                    if (fade > 0.5f) {
+                        state = maxFloat(0.0f, minFloat(state - lodRateDt, 2.0f - (fade + fade)));
+                    } else {
+                        state = minFloat(1.0f, maxFloat(lodRateDt + state, 1.0f - (fade + fade)));
+                    }
+                } else {
+                    inst->lodFadeState = 0.0f;
+                }
+                fade = 1.0f - inst->lodFadeState;
+            }
+
+            void* fullGeom = nullptr;
+            if (fade > 0.0f || hasShadowRecords) {
+                fullGeom = g_ogAcquireGeom(&pair->full, inst);
+                if (hasShadowRecords) {
+                    g_attachShadowRecv(lightMgr, fullGeom);
+                    ++g_statShadowCalls;
+                } else {
+                    ++g_statShadowSkips;
+                }
+            } else {
+                ++g_statShadowSkips;
+            }
+
+            if (pair->lod.geometry && fade < 1.0f) {
+                float alpha = clampFloat((1.0f - fade) + (1.0f - fade), 0.0f, 1.0f);
+                if (doubleAlphaA2C) alpha += alpha;
+                void* lodGeom = g_ogAcquireGeom(&pair->lod, inst);
+                g_ogSetDistFade(lodGeom, alpha);
+                *reinterpret_cast<float*>(static_cast<uint8_t*>(lodGeom) + 0x25C) = inst->shadow;
+                g_queuedGeoms.push_back(lodGeom);
+            }
+
+            if (fade > 0.0f && fullGeom) {
+                float alpha = clampFloat(fade + fade, 0.0f, 1.0f);
+                if (doubleAlphaA2C) alpha += alpha;
+                g_ogSetDistFade(fullGeom, alpha);
+                *reinterpret_cast<float*>(static_cast<uint8_t*>(fullGeom) + 0x25C) = inst->shadow;
+                g_queuedGeoms.push_back(fullGeom);
+            }
+        }
+    }
+
+    g_statInstsVisible += visCount;
+    g_statGeomsQueued += g_queuedGeoms.size();
+
+    const int64_t tAcq = qpcNow();
+    g_ticksAcquire += (tAcq - tCull);
+
+    // 7. Submit all visible OverGrowth StaticMesh instances through parallel StaticMesh enqueue!
+    if (!g_queuedGeoms.empty()) {
+        if (enqueueStaticMeshBatch(g_queuedGeoms.data(), static_cast<uint32_t>(g_queuedGeoms.size()), view)) {
+            ++g_statParallelBatches;
+        } else {
+            for (void* geom : g_queuedGeoms) {
+                reinterpret_cast<FnGeomDraw>(vtblOf(geom)[0x18 / 4])(geom, view, nullptr, 1);
+            }
+        }
+    }
+
+    const int64_t tEnd = qpcNow();
+    g_ticksEnqueue += (tEnd - tAcq);
+    g_ticksTotal += (tEnd - t0);
+}
+
+bool patchVtableSlot(uint8_t* base, uintptr_t vtableRva, int slotIdx, uintptr_t expectedFnRva,
+                     void* replacement, void** outOrig, const char* label, LogFn logFn) {
+    void** vtbl = reinterpret_cast<void**>(base + vtableRva);
+    void* expectedFn = base + expectedFnRva;
+    if (vtbl[slotIdx] != expectedFn) {
+        logFn("skip vslot %s[%d]: actual %p != expected %p", label, slotIdx, vtbl[slotIdx], expectedFn);
+        return false;
+    }
+    DWORD oldProt = 0;
+    if (!VirtualProtect(&vtbl[slotIdx], sizeof(void*), PAGE_READWRITE, &oldProt)) {
+        logFn("skip vslot %s[%d]: VirtualProtect failed", label, slotIdx);
+        return false;
+    }
+    if (outOrig) *outOrig = vtbl[slotIdx];
+    vtbl[slotIdx] = replacement;
+    VirtualProtect(&vtbl[slotIdx], sizeof(void*), oldProt, &oldProt);
+    return true;
+}
+
+} // namespace
+
+bool installOverGrowthHooks(HMODULE rendMod, const Config& cfg, ThreadPool* pool, LogFn logFn) {
+    if (!rendMod || !cfg.mtOverGrowth) return false;
+
+    LARGE_INTEGER freq;
+    QueryPerformanceFrequency(&freq);
+    g_qpcFreq = (freq.QuadPart > 0) ? freq.QuadPart : 1;
+
+    g_rendBase = reinterpret_cast<uint8_t*>(rendMod);
+    g_pool = pool;
+    g_mtOverGrowth = cfg.mtOverGrowth;
+
+    using namespace proffsets::renddx9;
+    g_ogUpdate          = reinterpret_cast<FnOgUpdate>(g_rendBase + kFn_OverGrowth_Update);
+    g_ogBaseUpdateCells = reinterpret_cast<FnOgUpdate>(g_rendBase + kFn_OverGrowth_BaseUpdateCells);
+    g_ogResetPools      = reinterpret_cast<FnOgResetPools>(g_rendBase + kFn_OverGrowth_ResetPools);
+    g_ogAcquireGeom     = reinterpret_cast<FnOgAcquireGeom>(g_rendBase + kFn_OverGrowth_AcquireGeometry);
+    g_ogSetDistFade     = reinterpret_cast<FnOgSetDistFade>(g_rendBase + kFn_OverGrowth_SetDistanceFade);
+    g_attachShadowRecv  = reinterpret_cast<FnAttachShadowRecv>(g_rendBase + kFn_LightMgr_AttachShadowReceiver);
+    g_isMultisample     = reinterpret_cast<FnIsMultisample>(g_rendBase + kFn_RendBase_IsMultisampleActive);
+
+    g_rendererBasePtr = reinterpret_cast<void**>(g_rendBase + kGlobal_RendererBase);
+    g_lightManagerPtr = reinterpret_cast<void**>(g_rendBase + kGlobal_LightManager);
+    g_drawObjInstsPtr = g_rendBase + kGlobal_OverGrowthDrawObjectInsts;
+
+    g_typeMeta.reserve(64);
+    g_patchSlices.reserve(128);
+    g_queuedGeoms.reserve(4096);
+    for (uint32_t w = 0; w < kMaxOgWorkers; ++w) {
+        g_workerVis[w].reserve(1024);
+    }
+
+    void* orig = nullptr;
+    bool ok = patchVtableSlot(g_rendBase, kVtable_OverGrowth, kSlot_OverGrowth_Render,
+                              kFn_OverGrowth_Render, reinterpret_cast<void*>(&hookOverGrowthRender),
+                              &orig, "OverGrowth::render", logFn);
+    if (ok) {
+        g_origOgRender = reinterpret_cast<FnOgRender>(orig);
+        logFn("OverGrowth Phase 2D hook installed (mt=%d workers=%u)",
+              g_mtOverGrowth ? 1 : 0, g_pool ? g_pool->workerCount() : 0u);
+    }
+    return ok;
+}
+
+void logOverGrowthStats(LogFn logFn) {
+    if (!logFn || g_statCalls == 0) return;
+    const double toMs = 1000.0 / static_cast<double>(g_qpcFreq);
+    const double invCalls = 1.0 / static_cast<double>(g_statCalls);
+    logFn("OverGrowth QPC/f: calls=%llu total=%.3fms (cells=%.3f cull=%.3f acq=%.3f enq=%.3f) | "
+          "patches=%.1f tested=%.1f vis=%.1f geoms=%.1f shadow(skip=%llu call=%llu) parBatches=%llu",
+          static_cast<unsigned long long>(g_statCalls),
+          g_ticksTotal * toMs * invCalls,
+          g_ticksUpdateCells * toMs * invCalls,
+          g_ticksCull * toMs * invCalls,
+          g_ticksAcquire * toMs * invCalls,
+          g_ticksEnqueue * toMs * invCalls,
+          g_statPatchesVisited * invCalls,
+          g_statInstsTested * invCalls,
+          g_statInstsVisible * invCalls,
+          g_statGeomsQueued * invCalls,
+          static_cast<unsigned long long>(g_statShadowSkips),
+          static_cast<unsigned long long>(g_statShadowCalls),
+          static_cast<unsigned long long>(g_statParallelBatches));
+}
+
+} // namespace propti

@@ -21,6 +21,7 @@ SRCS=(
   /rt/pr_opti/src/light_mgr_opt.cpp
   /rt/pr_opti/src/load_opt.cpp
   /rt/pr_opti/src/object_drawer_opt.cpp
+  /rt/pr_opti/src/overgrowth_opt.cpp
   /rt/pr_opti/src/overlap_opt.cpp
   /rt/pr_opti/src/ra_shader_opt.cpp
   /rt/pr_opti/src/tex_prefetch_opt.cpp

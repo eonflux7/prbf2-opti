@@ -13,6 +13,11 @@ using LogFn = void (*)(const char* fmt, ...);
 // Returns true if patched successfully.
 bool installEnqueueHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, ThreadPool* pool, LogFn logFn);
 
+// Enqueue an external batch of StaticMesh* instances (e.g. from OverGrowth::render)
+// through the parallel StaticMesh fast-path. Returns true if handled, false if caller
+// should fall back to sequential geometry->draw(view, 0, 1).
+bool enqueueStaticMeshBatch(void* const* geometries, uint32_t count, void* renderView);
+
 // Emit Phase 2B telemetry summary to pr_opti.log.
 void logEnqueueStats(LogFn logFn);
 

@@ -268,7 +268,7 @@ struct DirectOp {
     int16_t psReg;        // -1 if not bound in PS
     uint16_t psCount;
     int16_t samplerStage; // -1 if not a texture
-    uint8_t dedupTag;     // 1=LightMapOffset (Vec4), 2=Transparency (FloatSplat/Vec4)
+    uint8_t dedupTag;     // 1=LightMapOffset, 2=Transparency, 3=OverGrowthAmbient, 4=PosUnpack, 5=NormalUnpack, 6=TexUnpack, 7=WindSpeed
     D3DXHANDLE fallbackHandle; // used only when kind == EffectFallback / Dedup*
     const char* debugName;     // borrowed bp.desc.Name for telemetry
 };
@@ -278,9 +278,10 @@ struct PassPlan {
     D3DXHANDLE technique = nullptr;
     bool canBypass = false;
     bool isStm = false;
-    std::vector<DirectOp> templateFallbackOps; // ID3DXEffect ops run during applyTemplate
+    std::vector<DirectOp> templateFallbackOps; // ID3DXEffect / Dedup ops run during applyTemplate
     std::vector<DirectOp> instanceFallbackOps; // ID3DXEffect / Dedup ops run during applyInstance
-    std::vector<DirectOp> directConstOps;      // Direct D3D9 float constant + LightMap tex ops run AFTER preDrawApply()
+    std::vector<DirectOp> directTemplateOps;   // Direct D3D9 template const/tex ops run AFTER preDrawApply() on material switch
+    std::vector<DirectOp> directConstOps;      // Direct D3D9 instance const/tex ops run AFTER preDrawApply()
 };
 
 struct CachedMaterialDip {
@@ -351,16 +352,25 @@ uint32_t g_directTexTouchedMask = 0;
 
 bool g_effectDirty = true;
 bool g_materialStateDirty = true;
+bool g_templateDirectDirty = true;
 bool g_inWalkNearBucket = false;
 CachedMaterialDip g_cachedMat{};
 
-// Direct constant dedup (cleared whenever g_stateMgrPreDraw runs)
+// Direct constant dedup (cleared whenever ID3DXEffect::CommitChanges runs or on begin/end)
 float g_lastLmOff[4] = {};
 bool g_lastLmOffValid = false;
 float g_lastOgAmb[4] = {};
 bool g_lastOgAmbValid = false;
 float g_lastTransp = 0.0f;
 bool g_lastTranspValid = false;
+float g_lastPosUnpack[4] = {};
+bool g_lastPosUnpackValid = false;
+float g_lastNormUnpack[2] = {};
+bool g_lastNormUnpackValid = false;
+float g_lastTexUnpack = 0.0f;
+bool g_lastTexUnpackValid = false;
+float g_lastWindSpeed = 0.0f;
+bool g_lastWindSpeedValid = false;
 uint8_t g_lastDirectLights[60] = {};
 bool g_lastDirectLightsValid = false;
 
@@ -392,7 +402,12 @@ inline void resetDirectCachesAfterPreDraw() {
     g_lastLmOffValid = false;
     g_lastOgAmbValid = false;
     g_lastTranspValid = false;
+    g_lastPosUnpackValid = false;
+    g_lastNormUnpackValid = false;
+    g_lastTexUnpackValid = false;
+    g_lastWindSpeedValid = false;
     g_lastDirectLightsValid = false;
+    g_templateDirectDirty = true;
 }
 
 inline void resetAllPassCaches() {
@@ -400,6 +415,7 @@ inline void resetAllPassCaches() {
     g_directTexTouchedMask = 0;
     g_effectDirty = true;
     g_materialStateDirty = true;
+    g_templateDirectDirty = true;
     g_lastLightsValid = false;
     g_lastLightsHandle = nullptr;
     g_lastBoolValid = false;
@@ -435,6 +451,8 @@ uint64_t g_statWalkNearGroups = 0;
 int64_t  g_ticksWalkNear = 0;
 uint64_t g_statWalkDefCalls = 0;
 uint64_t g_statWalkDefEntries = 0;
+uint64_t g_statWalkDefShaderSwitches = 0;
+uint64_t g_statWalkDefTmplSkipped = 0;
 int64_t  g_ticksWalkDef = 0;
 std::unordered_map<const char*, uint64_t> g_fallbackNameCounts;
 std::vector<std::string> g_compiledPlanSummary;
@@ -533,13 +551,28 @@ bool compileParamSet(RaShaderRaw* self,
                 // - Mat4 on all shaders (World, WorldViewProjection, etc.)
                 // - LightMapOffset (Vec4), Transparency (FloatSplat/Vec4), LightMap (Texture), Lights (Light[1])
                 //   on RaShaderSTM (verified preshader-free in retail RaShaderSTM.fx).
-                // - OverGrowthAmbient (Vec4), Transparency (FloatSplat/Vec4), Lights (Light[1])
+                // - OverGrowthAmbient (Vec4), Transparency (FloatSplat/Vec4), Lights (Light[1]), WindSpeed (Float)
                 //   on OverGrowth shaders (leaf/leafog/trunkog/trunkstmbase/trunkstmdetail).
-                if (isStmShader && isInstanceSet && kind == HolderKind::Texture && lname == "lightmap") {
-                    auto itSamp = psConsts.find("samplelightmap");
-                    if (itSamp != psConsts.end() && itSamp->second.regSet == 3 && itSamp->second.regIndex < 16) {
-                        op.samplerStage = static_cast<int16_t>(itSamp->second.regIndex);
-                        resolved = true;
+                // - Template textures (DiffuseMap/DetailMap/NormalMap/DirtMap/CrackMap/CrackNormalMap) and
+                //   unpack constants (PosUnpack/NormalUnpack/TexUnpack) on RaShaderSTM & OverGrowth shaders.
+                if ((isStmShader || isOgShader) && (kind == HolderKind::Texture || kind == HolderKind::EngineTexture)) {
+                    const char* sampName = nullptr;
+                    if (isInstanceSet && isStmShader && kind == HolderKind::Texture && lname == "lightmap") {
+                        sampName = "samplelightmap";
+                    } else if (!isInstanceSet) {
+                        if (lname == "diffusemap") sampName = "samplediffusemap";
+                        else if (lname == "detailmap") sampName = "sampledetailmap";
+                        else if (lname == "normalmap") sampName = "samplenormalmap";
+                        else if (lname == "dirtmap") sampName = "sampledirtmap";
+                        else if (lname == "crackmap") sampName = "samplecrackmap";
+                        else if (lname == "cracknormalmap") sampName = "samplecracknormalmap";
+                    }
+                    if (sampName) {
+                        auto itSamp = psConsts.find(sampName);
+                        if (itSamp != psConsts.end() && itSamp->second.regSet == 3 && itSamp->second.regIndex < 16) {
+                            op.samplerStage = static_cast<int16_t>(itSamp->second.regIndex);
+                            resolved = true;
+                        }
                     }
                 } else if ((isStmShader || isOgShader) && isInstanceSet && kind == HolderKind::LightRecordPtr && lname == "lights") {
                     // Verified in retail RaShaderSTM.fx & OverGrowth shaders:
@@ -578,8 +611,12 @@ bool compileParamSet(RaShaderRaw* self,
                     const bool isAllowlistedFloat =
                         (kind == HolderKind::Mat4) ||
                         (isStmShader && isInstanceSet && kind == HolderKind::Vec4 && lname == "lightmapoffset") ||
-                        (isOgShader  && isInstanceSet && kind == HolderKind::Vec4 && lname == "overgrowthambient") ||
-                        ((isStmShader || isOgShader) && isInstanceSet && (kind == HolderKind::FloatSplat || kind == HolderKind::Vec4) && lname == "transparency");
+                        (isOgShader  && isInstanceSet && kind == HolderKind::Vec4 && (lname == "overgrowthambient" || lname == "objectspacecampos")) ||
+                        ((isStmShader || isOgShader) && isInstanceSet && (kind == HolderKind::FloatSplat || kind == HolderKind::Vec4) && lname == "transparency") ||
+                        (isOgShader  && isInstanceSet && kind == HolderKind::Float && lname == "windspeed") ||
+                        ((isStmShader || isOgShader) && !isInstanceSet && kind == HolderKind::Vec4 && lname == "posunpack") ||
+                        ((isStmShader || isOgShader) && !isInstanceSet && kind == HolderKind::Vec2 && lname == "normalunpack") ||
+                        ((isStmShader || isOgShader) && !isInstanceSet && (kind == HolderKind::Float || kind == HolderKind::FloatSplat) && lname == "texunpack");
 
                     if (isAllowlistedFloat) {
                         bool okReg = true;
@@ -588,6 +625,15 @@ bool compileParamSet(RaShaderRaw* self,
                             if (c.regSet != 2 || !c.exclusive) return false;
                             if (kind == HolderKind::Mat4) {
                                 return (c.klass == 2 || c.klass == 3) && c.regCount <= 4;
+                            }
+                            if (kind == HolderKind::Vec2) {
+                                return c.klass == 1 && c.rows == 1 && c.cols == 2 && c.regCount == 1;
+                            }
+                            if (kind == HolderKind::Float) {
+                                return (c.klass == 0 || c.klass == 1) && c.rows == 1 && (c.cols == 1 || c.cols == 4) && c.regCount == 1;
+                            }
+                            if (kind == HolderKind::FloatSplat) {
+                                return (c.klass == 0 || c.klass == 1) && c.rows == 1 && (c.cols == 1 || c.cols == 4) && c.regCount == 1;
                             }
                             return (c.klass == 1 && c.rows == 1 && c.cols == 4 && c.regCount == 1);
                         };
@@ -619,6 +665,10 @@ bool compileParamSet(RaShaderRaw* self,
                             if (lname == "lightmapoffset") op.dedupTag = 1;
                             else if (lname == "transparency") op.dedupTag = 2;
                             else if (lname == "overgrowthambient") op.dedupTag = 3;
+                            else if (lname == "posunpack") op.dedupTag = 4;
+                            else if (lname == "normalunpack") op.dedupTag = 5;
+                            else if (lname == "texunpack") op.dedupTag = 6;
+                            else if (lname == "windspeed") op.dedupTag = 7;
                             resolved = true;
                         }
                     }
@@ -629,12 +679,12 @@ bool compileParamSet(RaShaderRaw* self,
                 ++directCount;
                 outDirectOps.push_back(op);
             } else {
-                // For instance params that stay on ID3DXEffect fallback, deduplicate unchanged
+                // For params that stay on ID3DXEffect fallback, deduplicate unchanged
                 // payloads (Lights 68B, AlphaTest Bool, Transparency FloatSplat, WindSpeed Float)
                 // so identical values skip ID3DXEffect::Set* AND avoid dirtying CommitChanges()!
                 if (isInstanceSet && kind == HolderKind::LightRecordPtr) {
                     op.kind = HolderKind::DedupLights68;
-                } else if (isInstanceSet && kind == HolderKind::Bool) {
+                } else if (kind == HolderKind::Bool) {
                     op.kind = HolderKind::DedupBool;
                 } else if (isInstanceSet && kind == HolderKind::FloatSplat) {
                     op.kind = HolderKind::DedupFloatSplat;
@@ -727,13 +777,14 @@ const PassPlan* getOrCompilePlan(RaShaderRaw* self, RenderQueueEntryRaw* entry) 
     if ((!vsConsts.empty() || !psConsts.empty()) && !vsHasPres && !psHasPres) {
         bool okT = compileParamSet(self, entry, self->templateParams, vsConsts, psConsts,
                                    isStmShader, isOgShader, false,
-                                   plan.directConstOps, plan.templateFallbackOps, directCnt, fallbackCnt);
+                                   plan.directTemplateOps, plan.templateFallbackOps, directCnt, fallbackCnt);
         bool okI = okT && compileParamSet(self, entry, self->instanceParams, vsConsts, psConsts,
                                           isStmShader, isOgShader, true,
                                           plan.directConstOps, plan.instanceFallbackOps, directCnt, fallbackCnt);
         if (okI && directCnt > 0) {
             plan.canBypass = true;
         } else {
+            plan.directTemplateOps.clear();
             plan.directConstOps.clear();
             plan.templateFallbackOps.clear();
             plan.instanceFallbackOps.clear();
@@ -838,6 +889,13 @@ void executeDirectOps(IDirect3DDevice9* dev,
                 }
                 std::memcpy(g_lastOgAmb, v, 16);
                 g_lastOgAmbValid = true;
+            } else if (op.dedupTag == 4) {
+                if (g_lastPosUnpackValid && std::memcmp(g_lastPosUnpack, v, 16) == 0) {
+                    ++g_statConstSkipped;
+                    break;
+                }
+                std::memcpy(g_lastPosUnpack, v, 16);
+                g_lastPosUnpackValid = true;
             }
             if (op.vsReg >= 0) {
                 dev->SetVertexShaderConstantF(static_cast<UINT>(op.vsReg), v, 1);
@@ -864,6 +922,14 @@ void executeDirectOps(IDirect3DDevice9* dev,
         }
         case HolderKind::Vec2: {
             const float* v = reinterpret_cast<const float*>(payload);
+            if (op.dedupTag == 5) {
+                if (g_lastNormUnpackValid && std::memcmp(g_lastNormUnpack, v, 8) == 0) {
+                    ++g_statConstSkipped;
+                    break;
+                }
+                std::memcpy(g_lastNormUnpack, v, 8);
+                g_lastNormUnpackValid = true;
+            }
             float tmp[4] = {v[0], v[1], 0.0f, 0.0f};
             if (op.vsReg >= 0) {
                 dev->SetVertexShaderConstantF(static_cast<UINT>(op.vsReg), tmp, 1);
@@ -885,6 +951,20 @@ void executeDirectOps(IDirect3DDevice9* dev,
                 }
                 g_lastTransp = f;
                 g_lastTranspValid = true;
+            } else if (op.dedupTag == 6) {
+                if (g_lastTexUnpackValid && g_lastTexUnpack == f) {
+                    ++g_statConstSkipped;
+                    break;
+                }
+                g_lastTexUnpack = f;
+                g_lastTexUnpackValid = true;
+            } else if (op.dedupTag == 7) {
+                if (g_lastWindSpeedValid && g_lastWindSpeed == f) {
+                    ++g_statConstSkipped;
+                    break;
+                }
+                g_lastWindSpeed = f;
+                g_lastWindSpeedValid = true;
             }
             float tmp[4] = {f, f, f, f};
             if (op.vsReg >= 0) {
@@ -1122,6 +1202,7 @@ void __attribute__((thiscall)) hookRaShaderApplyTemplate(RaShaderRaw* self, Rend
         g_activePlan = getOrCompilePlan(self, entry);
     }
     g_materialStateDirty = true;
+    g_templateDirectDirty = true;
     if (g_activePlan && g_activePlan->canBypass && g_activePlan->shader == self && entry) {
         ++g_statBypassTemplate;
         if (!g_activePlan->templateFallbackOps.empty()) {
@@ -1211,7 +1292,7 @@ void __attribute__((thiscall)) hookRaShaderDraw(RaShaderRaw* self, RenderQueueEn
     }
 
     // 1. Flush StateManager (+ ID3DXEffect::CommitChanges()) ONLY when needed!
-    //    Inside a drawWalkNear material bucket, after draw #1 flushes streams/template/effect,
+    //    Inside a same-material run, after draw #1 flushes streams/template/effect,
     //    draws #2..#N with !g_effectDirty && !g_materialStateDirty need NEITHER CommitChanges NOR preDrawApply!
     if (g_inWalkNearBucket && !g_effectDirty && !g_materialStateDirty) {
         ++g_statPreDrawSkipped;
@@ -1226,10 +1307,10 @@ void __attribute__((thiscall)) hookRaShaderDraw(RaShaderRaw* self, RenderQueueEn
             ++g_statCommitSkipped;
         } else {
             g_stateMgrPreDraw(*g_stateManagerPtr);
+            resetDirectCachesAfterPreDraw();
             ++g_statCommitRun;
         }
         g_materialStateDirty = false;
-        resetDirectCachesAfterPreDraw();
     } else {
         g_stateMgrPreDraw(*g_stateManagerPtr);
         g_effectDirty = false;
@@ -1238,7 +1319,15 @@ void __attribute__((thiscall)) hookRaShaderDraw(RaShaderRaw* self, RenderQueueEn
         ++g_statCommitRun;
     }
 
-    // 2. Upload direct VS/PS float constants + LightMap texture AFTER preDrawApply() so ID3DXEffect cannot overwrite them.
+    // 2. Upload direct template constants/textures on material switch (or after CommitChanges)
+    if (g_templateDirectDirty) {
+        if (!g_activePlan->directTemplateOps.empty()) {
+            executeDirectOps(self->device, self->effect, entry, g_activePlan->directTemplateOps);
+        }
+        g_templateDirectDirty = false;
+    }
+
+    // 3. Upload direct VS/PS instance float constants + LightMap texture AFTER preDrawApply()
     executeDirectOps(self->device, self->effect, entry, g_activePlan->directConstOps);
 
     // 3. Issue DrawIndexedPrimitive directly.
@@ -1403,14 +1492,199 @@ void __attribute__((thiscall)) hookRenderQueueDrawWalkNear(void* rawSelf) {
     g_ticksWalkNear += (qpcNowRa() - t0);
 }
 
+inline void applyTransparentPassStates(void* sm) {
+    // StateManager implements ID3DXEffectStateManager (COM __stdcall, slot +0x1C = SetRenderState)
+    using FnSetRS = HRESULT (__stdcall *)(void*, DWORD, DWORD);
+    void** vt = *reinterpret_cast<void***>(sm);
+    auto setRS = reinterpret_cast<FnSetRS>(vt[0x1C / 4]);
+    setRS(sm, 15, 1); // D3DRS_ALPHATESTENABLE = TRUE
+    setRS(sm, 24, 0); // D3DRS_ALPHAREF = 0
+    setRS(sm, 25, 5); // D3DRS_ALPHAFUNC = D3DCMP_GREATEREQUAL
+    setRS(sm, 27, 1); // D3DRS_ALPHABLENDENABLE = TRUE
+    setRS(sm, 19, 5); // D3DRS_SRCBLEND = D3DBLEND_SRCALPHA
+    setRS(sm, 20, 6); // D3DRS_DESTBLEND = D3DBLEND_INVSRCALPHA
+}
+
 void __attribute__((thiscall)) hookRenderQueueDrawWalkDefault(void* rawSelf) {
     auto* q = static_cast<uint8_t*>(rawSelf);
-    const uint32_t count = q ? static_cast<uint32_t>(reinterpret_cast<VC71Vector<RenderQueueEntryRaw*>*>(q + 0x278)->size()) : 0;
+    if (!q || !g_raBeginPass || !g_raEndPass || !g_stateManagerPtr || !*g_stateManagerPtr) {
+        g_origDrawWalkDefault(rawSelf);
+        return;
+    }
+
+    auto& vec = *reinterpret_cast<VC71Vector<RenderQueueEntryRaw*>*>(q + 0x278);
+    const uint32_t initialCount = static_cast<uint32_t>(vec.size());
+    if (initialCount == 0) return;
+
     const int64_t t0 = qpcNowRa();
-    g_origDrawWalkDefault(rawSelf);
-    g_ticksWalkDef += (qpcNowRa() - t0);
     ++g_statWalkDefCalls;
-    g_statWalkDefEntries += count;
+    g_statWalkDefEntries += initialCount;
+
+    const uint32_t sharedKey = *reinterpret_cast<const uint32_t*>(q + 0x2AC);
+    const bool transparentPass = (q[0x2A8] != 0);
+    void* const sm = *g_stateManagerPtr;
+
+    // For RSMTTransparency (transparentPass != 0, already sorted farther-first by retail flushWithArg),
+    // coalesce distant (>= 48m) cross-fading entries into 24m depth slabs grouped by (shader, material).
+    // Close objects (< 48m: glass/smoke/near foliage) stay in exact float-sorted back-to-front order!
+    if (transparentPass && initialCount >= 16) {
+        RenderQueueEntryRaw** items = vec.first;
+        auto entryDist = [](const RenderQueueEntryRaw* e) -> float {
+            const auto* op = static_cast<const uint8_t*>(e->objectParameters);
+            return op ? *reinterpret_cast<const float*>(op + 0x220) : 0.0f;
+        };
+        auto shaderRank = [](const RenderQueueEntryRaw* e) -> uint8_t {
+            const auto* sh = *reinterpret_cast<const RaShaderRaw* const*>(
+                reinterpret_cast<const uint8_t*>(e) + 0x138);
+            if (!sh) return 3;
+            const char* nm = sh->name.c_str();
+            if (!nm) return 3;
+            // Draw trunks (0) before leaves (1) before everything else (2) within each distant slab
+            if ((nm[0] == 't' || nm[0] == 'T') && (nm[1] == 'r' || nm[1] == 'R')) return 0;
+            if ((nm[0] == 'l' || nm[0] == 'L') && (nm[1] == 'e' || nm[1] == 'E')) return 1;
+            return 2;
+        };
+
+        uint32_t idx = 0;
+        while (idx < initialCount) {
+            const float d0 = entryDist(items[idx]);
+            if (d0 < 48.0f) break; // Reached close transparent objects; keep exact order for remainder
+            const int slab = static_cast<int>(d0 * (1.0f / 24.0f));
+            uint32_t end = idx + 1;
+            while (end < initialCount) {
+                const float de = entryDist(items[end]);
+                if (de < 48.0f || static_cast<int>(de * (1.0f / 24.0f)) != slab) break;
+                ++end;
+            }
+            if (end - idx >= 2) {
+                std::stable_sort(items + idx, items + end, [&](const RenderQueueEntryRaw* a, const RenderQueueEntryRaw* b) {
+                    const uint8_t ra = shaderRank(a);
+                    const uint8_t rb = shaderRank(b);
+                    if (ra != rb) return ra < rb;
+                    const auto sa = *reinterpret_cast<const uintptr_t*>(reinterpret_cast<const uint8_t*>(a) + 0x138);
+                    const auto sb = *reinterpret_cast<const uintptr_t*>(reinterpret_cast<const uint8_t*>(b) + 0x138);
+                    if (sa != sb) return sa < sb;
+                    return reinterpret_cast<uintptr_t>(a->material) < reinterpret_cast<uintptr_t>(b->material);
+                });
+            }
+            idx = end;
+        }
+    }
+
+    using FnApplyStreams = uint8_t (__attribute__((thiscall)) *)(void*, void*);
+
+    RaShaderRaw* shader = nullptr;
+    int begunPass = -1;
+    int activePass = -1;
+    uint32_t passCount = 0;
+    void* lastMaterial = nullptr;
+    void* lastMatParams = nullptr;
+    uint32_t lastKey = 0;
+    bool transparentStatesReady = false;
+
+    for (uint32_t i = 0; ; ++i) {
+        // Re-read size & pointer every iteration: a draw may append to this queue.
+        if (i >= static_cast<uint32_t>(vec.size())) break;
+        RenderQueueEntryRaw* e = vec.first[i];
+        bool shaderChanged = false;
+
+        auto* entryShader = *reinterpret_cast<RaShaderRaw**>(reinterpret_cast<uint8_t*>(e) + 0x138);
+        uint32_t& entryKey = *reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(e) + 0x13C);
+        if (sharedKey) entryKey = sharedKey;
+
+        if (!(shader == entryShader && lastKey == entryKey)) {
+            g_inWalkNearBucket = false;
+            g_cachedMat.material = nullptr;
+            if (shader) {
+                if (activePass != -1) {
+                    g_raEndPass(shader);
+                    activePass = -1;
+                }
+                if (begunPass != -1) {
+                    void** shVtbl = *reinterpret_cast<void***>(shader);
+                    reinterpret_cast<FnEnd>(shVtbl[0x0C / 4])(shader);
+                    begunPass = -1;
+                }
+            }
+            shader = entryShader;
+            lastKey = entryKey;
+            lastMaterial = nullptr;
+            lastMatParams = nullptr;
+            transparentStatesReady = false;
+            ++g_statWalkDefShaderSwitches;
+
+            *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(shader) + 0x154) = q + 0x10;
+            shaderChanged = true;
+            void** shVtbl = *reinterpret_cast<void***>(shader);
+            passCount = reinterpret_cast<FnBegin>(shVtbl[0x08 / 4])(shader, e);
+            if (passCount) begunPass = 0;
+        }
+
+        if (passCount) {
+            for (int pass = begunPass; pass < static_cast<int>(passCount); ++pass) {
+                if (activePass != pass) {
+                    if (activePass != -1) g_raEndPass(shader);
+                    g_raBeginPass(shader, static_cast<uint32_t>(pass));
+                    activePass = pass;
+                    transparentStatesReady = false;
+                    lastMaterial = nullptr;
+                    lastMatParams = nullptr;
+                }
+
+                bool draw = false;
+                bool sameMaterial = (!shaderChanged && lastMaterial == e->material);
+                if (sameMaterial) {
+                    draw = true;
+                } else {
+                    shaderChanged = false;
+                    lastMaterial = e->material;
+                    lastMatParams = nullptr;
+                    g_cachedMat.material = nullptr;
+                    void** matVtbl = *reinterpret_cast<void***>(e->material);
+                    draw = (reinterpret_cast<FnApplyStreams>(matVtbl[0x04 / 4])(e->material, shader) != 0);
+                    if (draw) {
+                        g_materialStateDirty = true;
+                    }
+                }
+
+                if (draw) {
+                    void** shVtbl = *reinterpret_cast<void***>(shader);
+                    if (sameMaterial && lastMatParams == e->materialParameters) {
+                        ++g_statWalkDefTmplSkipped;
+                    } else {
+                        lastMatParams = e->materialParameters;
+                        reinterpret_cast<FnApplyTemplate>(shVtbl[0x14 / 4])(shader, e);
+                    }
+                    reinterpret_cast<FnApplyInstance>(shVtbl[0x10 / 4])(shader, e);
+
+                    if (transparentPass) {
+                        if (!transparentStatesReady || g_effectDirty) {
+                            applyTransparentPassStates(sm);
+                            g_materialStateDirty = true;
+                            transparentStatesReady = true;
+                        }
+                    }
+
+                    g_inWalkNearBucket = (passCount == 1);
+                    reinterpret_cast<FnDraw>(shVtbl[0x18 / 4])(shader, e);
+                }
+            }
+            begunPass = 0;
+        }
+    }
+
+    g_inWalkNearBucket = false;
+    g_cachedMat.material = nullptr;
+
+    if (shader) {
+        if (activePass != -1) g_raEndPass(shader);
+        if (begunPass != -1) {
+            void** shVtbl = *reinterpret_cast<void***>(shader);
+            reinterpret_cast<FnEnd>(shVtbl[0x0C / 4])(shader);
+        }
+    }
+
+    g_ticksWalkDef += (qpcNowRa() - t0);
 }
 
 bool patchVtableSlot(uint8_t* base, uintptr_t vtableRva, int slotIdx, uintptr_t expectedFnRva,
@@ -1544,10 +1818,13 @@ void logRaShaderStats(LogFn logFn) {
               static_cast<double>(g_ticksWalkNear) * tickToMs);
     }
     if (g_statWalkDefCalls > 0) {
-        logFn("RenderQueue::drawWalkDefault stats: calls=%llu entries=%llu (avgEntries=%.1f totalMs=%.2f)",
+        logFn("RenderQueue::drawWalkDefault stats: calls=%llu entries=%llu switches=%llu tmplSkip=%llu (avgEntries=%.1f avgSw=%.1f totalMs=%.2f)",
               static_cast<unsigned long long>(g_statWalkDefCalls),
               static_cast<unsigned long long>(g_statWalkDefEntries),
+              static_cast<unsigned long long>(g_statWalkDefShaderSwitches),
+              static_cast<unsigned long long>(g_statWalkDefTmplSkipped),
               static_cast<double>(g_statWalkDefEntries) / static_cast<double>(g_statWalkDefCalls),
+              static_cast<double>(g_statWalkDefShaderSwitches) / static_cast<double>(g_statWalkDefCalls),
               static_cast<double>(g_ticksWalkDef) * tickToMs);
     }
     if (!g_compiledPlanSummary.empty()) {
