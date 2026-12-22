@@ -52,6 +52,9 @@ static const LoadScopeMeta kMeta[kLoadScopeCount] = {
     {"D3D9::CreateTexture",           false},
     {"D3D9::CreateVertexBuffer",      false},
     {"D3D9::CreateIndexBuffer",       false},
+    {"ResourceMgr::postLoadLevel",    true},
+    {"TextureMgr::sweep(postLoad)",   true},
+    {"BfSound::handleEvent",          true},
 };
 
 struct StackFrame {
@@ -324,6 +327,8 @@ void installLoadHooks() {
         if (patchDirectCall(rendBase, 0x02D45C, 0x042F10, kLoadRaLoadAllShadersInit)) ++count;
         if (patchDirectCall(rendBase, 0x0287FC, 0x042F10, kLoadRaLoadAllShadersReload)) ++count;
         if (patchDirectCall(rendBase, 0x02D476, 0x0191A0, kLoadTextureSweep)) ++count;
+        if (patchDirectCall(rendBase, 0x00E28F, 0x00DA60, kLoadResourcePostLoad)) ++count;
+        if (patchDirectCall(rendBase, 0x00DAEF, 0x0191A0, kLoadTextureSweepPostLoad)) ++count;
     }
 
     if (exeBase) {
@@ -370,6 +375,10 @@ void installLoadHooks() {
         // OldConsole (ds:0x978F14 = exeBase + 0x578F14), run = +0x24, runFullAccess = +0x28
         if (patchSingletonSlot(exeBase, 0x578F14, 0x24 / 4, kLoadConsoleRun)) ++count;
         if (patchSingletonSlot(exeBase, 0x578F14, 0x28 / 4, kLoadConsoleRunFull)) ++count;
+
+        // BfSound::handleEvent (IEventListener vtable at 0x93C000 = exeBase + 0x53C000, slot 0)
+        void** soundEvtVt = reinterpret_cast<void**>(exeBase + 0x53C000);
+        if (patchVtableSlot(soundEvtVt, 0, kLoadBfSoundHandleEvent)) ++count;
     }
 
     logLine("installed %d load-profiler hooks (exe=%p rend=%p)", count,

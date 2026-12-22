@@ -9,6 +9,7 @@
 #include "enqueue_opt.h"
 #include "frame_arena.h"
 #include "light_mgr_opt.h"
+#include "load_opt.h"
 #include "object_drawer_opt.h"
 #include "overlap_opt.h"
 #include "pr_offsets.h"
@@ -64,7 +65,7 @@ void initOnce() {
     HMODULE rendMod = GetModuleHandleA("RendDX9.dll");
     HMODULE memMod = GetModuleHandleA("Memory.dll");
 
-    logLine("loaded: enabled=%d cull=%d light_fast=%d rashader=%d mt_cull=%d mt_enq=%d mt_ovl=%d threads=%d",
+    logLine("loaded: enabled=%d cull=%d light_fast=%d rashader=%d mt_cull=%d mt_enq=%d mt_ovl=%d l1_gsi=%d threads=%d",
             g_cfg.enabled ? 1 : 0,
             g_cfg.optCullPrep ? 1 : 0,
             g_cfg.optLightFast ? 1 : 0,
@@ -72,6 +73,7 @@ void initOnce() {
             g_cfg.mtCullPrep ? 1 : 0,
             g_cfg.mtEnqueue ? 1 : 0,
             g_cfg.mtOverlap ? 1 : 0,
+            g_cfg.optFastGameSpy ? 1 : 0,
             g_cfg.workerThreads);
     logLine("modules: exe=%p RendDX9=%p Memory=%p", exeMod, rendMod, memMod);
 
@@ -79,6 +81,9 @@ void initOnce() {
         logLine("disabled by config; standing down");
         return;
     }
+
+    // Load-time optimizations (install early, before SwiffHost::init / level load)
+    propti::installLoadOptHooks(exeMod, rendMod, g_cfg, &logLine);
 
     if (g_cfg.mtCullPrep || g_cfg.mtEnqueue || g_cfg.mtOverlap || g_cfg.mtOverGrowth) {
         int workers = g_cfg.workerThreads;
@@ -123,6 +128,7 @@ __declspec(dllexport) int WINAPI PrOpti_Init() {
 }
 
 __declspec(dllexport) void WINAPI PrOpti_Shutdown() {
+    propti::logLoadOptStats(&logLine);
     propti::logObjectDrawerStats(&logLine);
     propti::logEnqueueStats(&logLine);
     propti::logOverlapStats(&logLine);
@@ -143,6 +149,7 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
         g_self = hinstDLL;
         DisableThreadLibraryCalls(hinstDLL);
     } else if (fdwReason == DLL_PROCESS_DETACH) {
+        propti::logLoadOptStats(&logLine);
         propti::logObjectDrawerStats(&logLine);
         propti::logEnqueueStats(&logLine);
         propti::logOverlapStats(&logLine);

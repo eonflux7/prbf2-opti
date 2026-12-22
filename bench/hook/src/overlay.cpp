@@ -227,12 +227,12 @@ void Overlay::render(IDirect3DDevice9* realDev) {
             bool postLoadIdle = (autoJoinSawLoad_ && lf.uniqueTextures <= 16 && lf.fps > 900.0);
             if (postVerifyStall || postLoadIdle) {
                 autoJoinLoadReady_ = true;
-                autoJoinReadyAtMs_ = GetTickCount() + 350;
+                autoJoinReadyAtMs_ = GetTickCount() + 50;
                 lastAutoJoinMs_ = autoJoinReadyAtMs_;
             }
         } else if (hwnd_) {
             DWORD now = GetTickCount();
-            DWORD interval = (autoJoinPhase_ == 0) ? 450 : 120;
+            DWORD interval = (autoJoinPhase_ == 0) ? 80 : 60;
             if (now >= autoJoinReadyAtMs_ && now - lastAutoJoinMs_ >= interval) {
                 lastAutoJoinMs_ = now;
                 RECT rc{};

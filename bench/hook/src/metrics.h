@@ -224,6 +224,8 @@ public:
     void onPrePresent(IDirect3DDevice9* realDev, IDirect3DSurface9* backBuffer);
     // Called right after Present to measure full wall-clock frametime & commit history
     bool onPostPresent(IDirect3DDevice9* realDev); // returns true if maxFrames reached (should exit)
+    // Called by L3 FastForward when Renderer::render is bypassed for a skipped tick
+    void onFastForwardSkippedFrame();
 
     // Recording controls
     void startRecording();

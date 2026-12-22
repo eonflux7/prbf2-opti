@@ -44,6 +44,7 @@ void applyKeyValue(Config& cfg, const std::string& rawKey, const std::string& ra
     else if (k == "mt_enqueue" || k == "2b") cfg.mtEnqueue = parseBool(v);
     else if (k == "mt_overlap" || k == "2c") cfg.mtOverlap = parseBool(v);
     else if (k == "mt_overgrowth" || k == "2d") cfg.mtOverGrowth = parseBool(v);
+    else if (k == "fast_gamespy_check" || k == "gamespy_fast" || k == "l1") cfg.optFastGameSpy = parseBool(v);
     else if (k == "threads" || k == "workers") {
         int n = std::atoi(v.c_str());
         cfg.workerThreads = std::clamp(n, 0, 16);

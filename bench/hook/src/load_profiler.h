@@ -39,6 +39,9 @@ enum LoadScopeId : int {
     kLoadD3DCreateTex,
     kLoadD3DCreateVB,
     kLoadD3DCreateIB,
+    kLoadResourcePostLoad,
+    kLoadTextureSweepPostLoad,
+    kLoadBfSoundHandleEvent,
     kLoadScopeCount
 };
 

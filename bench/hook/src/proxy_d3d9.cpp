@@ -134,7 +134,7 @@ HRESULT ProxyDirect3DDevice9::runPresentHook(
     if (metrics_.isFastForwarding()) {
         // Fast-forward mode: skip GPU submission & most Presents to advance demo ticks at CPU speed.
         HRESULT hr = D3D_OK;
-        if ((metrics_.skipRenderRemaining() % 300) == 0) {
+        if ((metrics_.skipRenderRemaining() % 500) == 0) {
             hr = realChain
                 ? realChain->Present(src, dst, wnd, dirty, flags)
                 : dev_->Present(src, dst, wnd, dirty);

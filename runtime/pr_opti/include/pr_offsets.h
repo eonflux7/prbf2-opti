@@ -99,6 +99,12 @@ constexpr int kSlot_PhysicsNodeMgr_Update       = 0x20 / 4;
 constexpr int kSlot_BF2Sound_UpdateDemo         = 0x14 / 4;
 constexpr int kSlot_BF2Sound_UpdateLive         = 0x18 / 4;
 
+// Load-time optimization RVAs (PRBF2.exe)
+constexpr uintptr_t kFn_GSIStartAvailableCheck  = 0x1A07C0; // 0x005A07C0 (__fastcall void(const char*))
+constexpr uintptr_t kGlobal_GSIAvailSock        = 0x5EBD10; // 0x009EBD10 (SOCKET, 0xFFFFFFFF = INVALID_SOCKET)
+constexpr uintptr_t kGlobal_GSIAvailResult      = 0x5EBD70; // 0x009EBD70 (GSIACResult, 1 = GSIACAvailable)
+constexpr uintptr_t kGlobal_GSIAvailGameName    = 0x5EBD78; // 0x009EBD78 (char[64])
+
 } // namespace exe
 
 // ---------------------------------------------------------------------------
@@ -125,6 +131,9 @@ constexpr uintptr_t kCallSite_HudRender         = 0x031170;
 constexpr uintptr_t kFn_HudRender               = 0x029500;
 
 // Global singleton pointer RVAs
+constexpr uintptr_t kVtable_Renderer            = 0x1E0478;
+constexpr uintptr_t kFn_Renderer_Render         = 0x0300C0; // slot 6 (+0x18): __thiscall void(double dt, int arg2)
+constexpr int       kSlot_Renderer_Render       = 0x18 / 4;
 constexpr uintptr_t kGlobal_RendererBase        = 0x23B970;
 constexpr uintptr_t kGlobal_Renderer            = 0x23D098;
 constexpr uintptr_t kRenderer_ObjectDrawerOff   = 0x5C0;

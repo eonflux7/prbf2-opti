@@ -1,4 +1,5 @@
 #include "metrics.h"
+#include "fast_forward.h"
 #include "load_profiler.h"
 
 #include <windows.h>
@@ -661,7 +662,9 @@ bool MetricsTracker::onPostPresent(IDirect3DDevice9* /*realDev*/) {
                 cur_.frameIndex, cur_.drawCalls, cur_.triangles, cur_.fps);
             std::fclose(fp);
         }
-        if (cfg_.cpuProfile && skipRenderRemaining_ == 0) {
+        if (recording_ && skipRenderRemaining_ > 0) {
+            FastForward::activate(this);
+        } else if (cfg_.cpuProfile && skipRenderRemaining_ == 0) {
             cpuProf_.ensureHooksInstalled();
             if (recording_ && warmupRemaining_ == 0) {
                 cpuProf_.setSamplingActive(true);
@@ -695,6 +698,7 @@ bool MetricsTracker::onPostPresent(IDirect3DDevice9* /*realDev*/) {
             cpuProf_.onFrameEnd(false);
             skipRenderRemaining_--;
             if (skipRenderRemaining_ == 0) {
+                FastForward::deactivate();
                 std::string logPath = cfg_.outDir + "\\prbench.log";
                 if (std::FILE* fp = std::fopen(logPath.c_str(), "ab")) {
                     std::fprintf(fp, "[prbench] fast-forward done at frame=%d t=%.1fs -> warmup=%d\n",
@@ -769,6 +773,42 @@ bool MetricsTracker::onPostPresent(IDirect3DDevice9* /*realDev*/) {
     return shouldExit;
 }
 
+void MetricsTracker::onFastForwardSkippedFrame() {
+    if (!recording_ || !scene3dActive_ || skipRenderRemaining_ <= 0) return;
+    int fidx = totalFrames_++;
+    skipRenderRemaining_--;
+
+    if ((fidx % 2400) == 0 || skipRenderRemaining_ == 0) {
+        LARGE_INTEGER now;
+        QueryPerformanceCounter(&now);
+        double elapsedSec = static_cast<double>(now.QuadPart - startQpc_) / static_cast<double>(qpcFreq_);
+        std::string logPath = cfg_.outDir + "\\prbench.log";
+        if (std::FILE* fp = std::fopen(logPath.c_str(), "ab")) {
+            if (skipRenderRemaining_ == 0) {
+                std::fprintf(fp, "[prbench] fast-forward done at frame=%d t=%.1fs -> warmup=%d (L3 skipped=%d)\n",
+                    fidx, elapsedSec, warmupRemaining_, FastForward::skippedRenderCount());
+            } else {
+                std::fprintf(fp, "[prbench] frame=%d t=%.1fs [L3-FF] ff=%d\n",
+                    fidx, elapsedSec, skipRenderRemaining_);
+            }
+            std::fclose(fp);
+        }
+        if (skipRenderRemaining_ == 0) {
+            lastPresentQpc_ = now.QuadPart;
+        }
+    }
+
+    if (skipRenderRemaining_ == 0) {
+        FastForward::deactivate();
+        if (cfg_.cpuProfile) {
+            cpuProf_.ensureHooksInstalled();
+            if (warmupRemaining_ == 0) {
+                cpuProf_.setSamplingActive(true);
+            }
+        }
+    }
+}
+
 bool MetricsTracker::shouldAutoScreenshotThisFrame() const {
     if (!recording_ || !scene3dActive_ || warmupRemaining_ > 0) return false;
     int nextRecIdx = static_cast<int>(recorded_.size()) + 1;
@@ -795,6 +835,7 @@ void MetricsTracker::startRecording() {
 }
 
 void MetricsTracker::stopAndFlush() {
+    FastForward::deactivate();
     recording_ = false;
     cpuProf_.setSamplingActive(false);
     if (flushed_ || recorded_.empty()) return;

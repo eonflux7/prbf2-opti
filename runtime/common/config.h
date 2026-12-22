@@ -20,6 +20,9 @@ struct Config {
     bool mtOverlap = true;       // Phase 2C: overlap ParticleMgr / BfSound asynchronously
     bool mtOverGrowth = false;   // Phase 2D: parallel OverGrowth cell prep
 
+    // Load-time optimizations (100% client-side, zero gameplay/template-ID drift)
+    bool optFastGameSpy = true;  // L1: bypass dead GameSpy availability check timeout (saves ~32s)
+
     int workerThreads = 4;       // 0 = auto (clamped physical/logical cores, max 6)
 };
 
