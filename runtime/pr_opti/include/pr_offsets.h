@@ -108,6 +108,7 @@ constexpr uintptr_t kGlobal_FileManager         = 0x5FFCA8; // 0x009FFCA8
 constexpr uintptr_t kVtable_FileManager         = 0x510950; // 0x00910950
 constexpr uintptr_t kFileMgr_ArchivesOff        = 0x08;     // VC7.1 std::map (+0x0C _Myhead, +0x10 _Mysize)
 constexpr uintptr_t kFileMgr_LastFromArchiveOff = 0x6C;     // bool m_isLastFileOpenedFromArchive
+constexpr uintptr_t kZipArchive_FilenameOff     = 0x0C;     // VC7.1 std::string m_filename (disk path)
 constexpr uintptr_t kZipArchive_PathOff         = 0x28;     // VC7.1 std::string m_path
 constexpr uintptr_t kZipArchive_EntriesOff      = 0x60;     // VC7.1 std::map (+0x64 _Myhead, +0x68 _Mysize)
 
@@ -133,6 +134,15 @@ constexpr uintptr_t kConsoleLevel_ExecutingOff  = 0x8C;
 constexpr uintptr_t kConsoleLevel_IfOpenOff     = 0x8E;
 constexpr uintptr_t kConsoleLevel_ReturningOff  = 0x90;
 
+// L8 BFMeme::NameTreeContainer & Ref2System RVAs (PRBF2.exe)
+constexpr uintptr_t kFn_MemeOpNew               = 0x337D60; // 0x00737D60 (__cdecl void*(size_t))
+constexpr uintptr_t kVtable_NameTreeContainer   = 0x549850; // 0x00949850
+constexpr uintptr_t kVtable_NameTreeRoot        = 0x5498B0; // 0x009498B0
+constexpr uintptr_t kVtable_NameTreeObjEntry    = 0x54ECE0; // 0x0094ECE0
+constexpr uintptr_t kVtableSlot_Ref2_Close      = 0x535454; // 0x00935454 (Ref2System::close)
+constexpr uintptr_t kVtableSlot_Ref2_LoadTex    = 0x53549C; // 0x0093549C (Ref2System::loadTexture)
+constexpr uintptr_t kVtableSlot_Ref2_ReleaseTex = 0x5354A0; // 0x009354A0 (Ref2System::releaseTexture)
+
 } // namespace exe
 
 // ---------------------------------------------------------------------------
@@ -157,6 +167,11 @@ constexpr uintptr_t kFn_PostProdFinish          = 0x051AB0;
 
 constexpr uintptr_t kCallSite_HudRender         = 0x031170;
 constexpr uintptr_t kFn_HudRender               = 0x029500;
+
+// L7 TextureManager::sweep(postLoad) RVAs (RendDX9.dll)
+constexpr uintptr_t kCallSite_TexSweepPostLoad  = 0x00DAEF; // inside ResourceManager::postLoadLevel
+constexpr uintptr_t kTexMgr_TexturesOff         = 0x10;     // VC7.1 std::map<string, EngineTexture*>
+constexpr uintptr_t kTexMgr_FileSuffixOff       = 0xBC;     // VC7.1 std::string m_fileSuffix
 
 // Global singleton pointer RVAs
 constexpr uintptr_t kVtable_Renderer            = 0x1E0478;

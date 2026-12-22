@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "pr_offsets.h"
+#include "tex_prefetch_opt.h"
 
 namespace propti {
 
@@ -79,7 +80,13 @@ bool g_csInit = false;
 bool g_installed = false;
 bool g_indexDirty = true;
 
-std::unordered_map<std::string, void*> g_archiveIndex;
+struct ArcIndexEntry {
+    void* arc = nullptr;
+    uint16_t mountLen = 0;
+};
+
+void* g_fileMgr = nullptr;
+std::unordered_map<std::string, ArcIndexEntry> g_archiveIndex;
 std::unordered_set<std::string> g_looseMissCache;
 
 std::atomic<uint64_t> g_rebuilds{0};
@@ -261,7 +268,7 @@ void rebuildIndexLocked(void* fileMgr) {
                     fullPath.push_back(static_cast<char>(c));
                 }
                 // First mounted archive wins (matching FileManager linear scan order)
-                g_archiveIndex.emplace(fullPath, arc);
+                g_archiveIndex.emplace(fullPath, ArcIndexEntry{arc, static_cast<uint16_t>(normMount.size())});
             });
         }
     });
@@ -297,6 +304,14 @@ void* __fastcall hookOpen(void* self, void* /*edx*/, const Vc71String* name, int
         return g_origOpen(self, name, mode, access, a6);
     }
 
+    if (canArc) {
+        if (void* prefetched = tryTakePrefetchedTextureStream(norm)) {
+            *reinterpret_cast<uint8_t*>(reinterpret_cast<uint8_t*>(self) + proffsets::exe::kFileMgr_LastFromArchiveOff) = 1;
+            g_openArcHits.fetch_add(1, std::memory_order_relaxed);
+            return prefetched;
+        }
+    }
+
     void* winnerArc = nullptr;
     bool negHit = false;
     EnterCriticalSection(&g_cs);
@@ -306,7 +321,7 @@ void* __fastcall hookOpen(void* self, void* /*edx*/, const Vc71String* name, int
     if (canArc) {
         auto it = g_archiveIndex.find(norm);
         if (it != g_archiveIndex.end()) {
-            winnerArc = it->second;
+            winnerArc = it->second.arc;
         }
     }
     if (!winnerArc && g_looseMissCache.find(norm) != g_looseMissCache.end()) {
@@ -459,6 +474,7 @@ void installFileIndexHooks(HMODULE exeMod, const Config& cfg, FileIndexLogFn log
         if (logFn) logFn("L5 fast_archive_index: FileManager singleton not ready");
         return;
     }
+    g_fileMgr = *fmGlobal;
     void** vt = *reinterpret_cast<void***>(*fmGlobal);
 
     int ok = 0;
@@ -477,6 +493,31 @@ void installFileIndexHooks(HMODULE exeMod, const Config& cfg, FileIndexLogFn log
 
     g_installed = (ok >= 2);
     if (logFn) logFn("L5 fast_archive_index installed: %d/12 FileManager vtable slots (fm=%p vt=%p)", ok, *fmGlobal, vt);
+}
+
+bool lookupArchiveEntry(const std::string& normPath, std::string& outZipDiskPath, std::string& outEntryName) {
+    if (!g_installed || !g_fileMgr || normPath.empty()) return false;
+
+    void* arc = nullptr;
+    uint16_t mountLen = 0;
+    EnterCriticalSection(&g_cs);
+    if (g_indexDirty) {
+        rebuildIndexLocked(g_fileMgr);
+    }
+    auto it = g_archiveIndex.find(normPath);
+    if (it != g_archiveIndex.end()) {
+        arc = it->second.arc;
+        mountLen = it->second.mountLen;
+    }
+    LeaveCriticalSection(&g_cs);
+
+    if (!arc || !isReadable(arc, proffsets::exe::kZipArchive_FilenameOff + sizeof(Vc71String))) return false;
+    const auto* fnStr = reinterpret_cast<const Vc71String*>(
+        reinterpret_cast<const uint8_t*>(arc) + proffsets::exe::kZipArchive_FilenameOff);
+    if (!readVc71String(fnStr, outZipDiskPath) || outZipDiskPath.empty()) return false;
+    if (mountLen > normPath.size()) return false;
+    outEntryName.assign(normPath.data() + mountLen, normPath.size() - mountLen);
+    return !outEntryName.empty();
 }
 
 void logFileIndexStats(FileIndexLogFn logFn) {

@@ -247,7 +247,7 @@ Candidate Tier 3 passes (especially clean in OpenBF2's native C++ codebase):
 
 ---
 
-## 8. Measured Results (Implemented: Milestones A, B, C)
+## 8. Measured Results (Implemented: Milestones A, B, C, D)
 
 ### A. Full Load Time (`omaha_beach`, 30-frame `--load-profile`)
 
@@ -257,17 +257,23 @@ Candidate Tier 3 passes (especially clean in OpenBF2's native C++ codebase):
 | **Milestone A** (`L1`, `L3`, `L4`) | **47.42 s** | **-32.58 s** | **-40.7%** | `GSIStartAvailableCheck` bypassed 8× 4 s timeouts |
 | **Milestone B** (`L2a/b/c`, `L5`) | **40.98 s** | **-6.44 s** | **-48.8%** | Shaders `3,513 -> 655` (-81.4%); `postLoadLevel` `11.19 s -> 6.94 s`; `FileManager::open` `2,272 ms -> 381 ms` (42,627 O(1) archive hits) |
 | **Milestone C** (`L6`, `LoadGameLogic::isDone` auto-ready) | **33.22 s** | **-7.76 s** | **-58.5% (2.4× faster)** | `OldConsole::run` `21.65 s -> 13.54 s` (-8.11 s); `loadAllConFiles` `12.16 s -> 5.85 s` (>2×); direct auto-ready skips mouse clicks (215 ms transition) |
+| **Milestone D** (`L8` HUD O(1) + `L7` parallel DDS prefetch) | **25.97 s** | **-7.25 s** | **-67.5% (3.1× faster)** | `HudManager::init` **`5,815.5 ms -> 238.1 ms` (24.4× faster)**; black screen (`frame=0_Present`) `12.97 s -> 7.50 s` (-5.47 s); `TextureMgr::sweep(postLoad)` **`4,060.9 ms -> 1,193.3 ms` (3.4× faster)** |
 
 ### B. 100-Player Battle Hotzone Benchmark (`omaha_beach`, `skip=19,650`, `warmup=150`, `max_frames=300`)
 
-| Metric | Baseline | Milestone A (`L1+L3+L4`) | Milestone C (`L1+L2+L3+L4+L5+L6` + direct auto-ready) |
+| Metric | Baseline | Milestone A (`L1+L3+L4`) | Milestone C+D (`L1–L8` + direct auto-ready) |
 |---|---:|---:|---:|
 | Fast-Forward (`19,650` frames) | 162.5 s | 45.6 s (3.6×) | ~45 s (19,610 renders skipped) |
-| **Total Wall Time** | **~300 s** | **~100 s** | **84 s (3.6× faster)** |
-| Parity (DCs / Tris / Unique Tex / VRAM) | 4,219 / 754.5K / 462 / 965.3+527.2 MB | Exact match | Exact match (85.5 FPS avg, 4,219 DCs, 754.5K tris, 462 tex, 965.3+527.2 MB) |
+| **Total Wall Time** | **~300 s** | **~100 s** | **~76 s (~4.0× faster)** |
+| Parity (DCs / Tris / Unique Tex / VRAM) | 4,219 / 754.5K / 462 / 965.3+527.2 MB | Exact match | Exact match (Tex 965.3 MB / Geom 527.2 MB) |
 
-### C. Notes & Deferred Items
-- **Cross-map verification:** `burning_sands_battle_gpm_cq_128` loaded cleanly in **37.42 s** (192.2 FPS, direct auto-ready, exit code 0).
-- **L7 (Parallel DDS ZIP prefetch):** Deferred for now — retail `client.zip` stores DDS files deflated (`381/381` on `omaha_beach`, `61.4 MB -> 160.6 MB`, accounting for `TextureMgr::sweep(postLoad)`'s 4.07 s), and `localhost/prbench-mingw:latest` has no `zlib.h`/`libz.a`; can be added later by bundling `miniz` or calling `PRBF2.exe`'s static `zlib` if ~2.5 s more is desired.
-- **Remaining `OldConsole::run` (~13.5 s):** ~5.8 s is inside `HudManager::init`'s `hudBuilder.*::execute()` C++ bodies (node creation + HUD textures/fonts), not script parsing.
+### C. Remaining Startup Breakdown (`25.97 s` total wall time)
+- `pre_d3d9` (Proton/Wine startup): **2.38 s**
+- `CreateDevice` + `Renderer::initialize` (initial shaders): **3.39 s**
+- `GameClient::load` pre-`GameLogic::load` (`CEPreLoad` + shaders): **1.62 s**
+- `GameLogic::beginLoadStats` (SwiffPlayer Flash loading screen init): **2.09 s**
+- `GameLogic::loadAllConFiles` + `loadInitFile` (remaining `.con` template execution): **7.29 s**
+- `BfSound::handleEvent` (audio load): **1.13 s**
+- `ResourceMgr::postLoadLevel` (mesh buffers + `TextureMgr::sweep` 1.19 s): **4.11 s**
+- Remaining `GameClient::load` self + 3D transition: **~3.96 s**
 

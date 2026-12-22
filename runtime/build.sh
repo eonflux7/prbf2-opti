@@ -9,7 +9,7 @@ mkdir -p "$OUT_DIR"
 COMPILE_CMD='
 set -euo pipefail
 mkdir -p /out/obj
-CXXFLAGS="-O2 -std=c++17 -Wall -Wextra -Wno-unused-parameter -D_WIN32_WINNT=0x0601 -DWIN32_LEAN_AND_MEAN -DNOMINMAX -I/rt/common -I/rt/pr_opti/include -I/rt/pr_opti/src"
+CXXFLAGS="-O2 -std=c++17 -Wall -Wextra -Wno-unused-parameter -D_WIN32_WINNT=0x0601 -DWIN32_LEAN_AND_MEAN -DNOMINMAX -I/rt/common -I/rt/pr_opti/include -I/rt/pr_opti/src -I/rt/pr_opti/third_party/zlib"
 SRCS=(
   /rt/common/config.cpp
   /rt/common/thread_pool.cpp
@@ -17,11 +17,21 @@ SRCS=(
   /rt/pr_opti/src/console_opt.cpp
   /rt/pr_opti/src/enqueue_opt.cpp
   /rt/pr_opti/src/file_index_opt.cpp
+  /rt/pr_opti/src/hud_opt.cpp
   /rt/pr_opti/src/light_mgr_opt.cpp
   /rt/pr_opti/src/load_opt.cpp
   /rt/pr_opti/src/object_drawer_opt.cpp
   /rt/pr_opti/src/overlap_opt.cpp
   /rt/pr_opti/src/ra_shader_opt.cpp
+  /rt/pr_opti/src/tex_prefetch_opt.cpp
+)
+ZLIB_SRCS=(
+  /rt/pr_opti/third_party/zlib/adler32.c
+  /rt/pr_opti/third_party/zlib/crc32.c
+  /rt/pr_opti/third_party/zlib/inffast.c
+  /rt/pr_opti/third_party/zlib/inflate.c
+  /rt/pr_opti/third_party/zlib/inftrees.c
+  /rt/pr_opti/third_party/zlib/zutil.c
 )
 OBJS=()
 newest_hdr=0
@@ -43,6 +53,14 @@ for s in "${SRCS[@]}"; do
   fi
   if [ "$need" -eq 1 ]; then
     i686-w64-mingw32-g++ $CXXFLAGS -c "$s" -o "$obj" &
+  fi
+done
+for s in "${ZLIB_SRCS[@]}"; do
+  base="$(basename "$s" .c)"
+  obj="/out/obj/zlib_${base}.o"
+  OBJS+=("$obj")
+  if [ ! -f "$obj" ] || [ "$s" -nt "$obj" ]; then
+    i686-w64-mingw32-gcc -O2 -w -I/rt/pr_opti/third_party/zlib -c "$s" -o "$obj" &
   fi
 done
 wait

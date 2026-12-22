@@ -50,6 +50,8 @@ void applyKeyValue(Config& cfg, const std::string& rawKey, const std::string& ra
     else if (k == "deferred_shaders" || k == "l2c") cfg.optDeferredShaders = parseBool(v);
     else if (k == "fast_archive_index" || k == "l5") cfg.optFastArchiveIndex = parseBool(v);
     else if (k == "fast_console" || k == "l6") cfg.optFastConsole = parseBool(v);
+    else if (k == "tex_prefetch" || k == "l7") cfg.optTexPrefetch = parseBool(v);
+    else if (k == "fast_hud_init" || k == "l8") cfg.optFastHudInit = parseBool(v);
     else if (k == "threads" || k == "workers") {
         int n = std::atoi(v.c_str());
         cfg.workerThreads = std::clamp(n, 0, 16);

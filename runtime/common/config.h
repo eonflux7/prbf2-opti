@@ -27,6 +27,8 @@ struct Config {
     bool optDeferredShaders = true;       // L2c: enable GSDeferredShaderPermutation lazy shader build
     bool optFastArchiveIndex = true;      // L5: unified O(1) archive hash index + negative loose-file cache
     bool optFastConsole = true;           // L6: zero-alloc OldConsole::executeLine + O(1) ConsoleObjects cache
+    bool optTexPrefetch = true;           // L7: parallel ZIP DDS inflate prefetch during TextureMgr::sweep(postLoad)
+    bool optFastHudInit = true;           // L8: O(1) BFMeme::NameTreeContainer + Ref2System::loadTexture cache
 
     int workerThreads = 4;       // 0 = auto (clamped physical/logical cores, max 6)
 };
