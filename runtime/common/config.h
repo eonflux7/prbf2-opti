@@ -12,7 +12,7 @@ struct Config {
     bool optCullPrep = true;     // Phase 1A: O(N) occluder compaction, key-cached sort, flat plane arena
     bool optLightFast = true;    // Phase 1B: skip gatherLightsForGeometry when visibleLights empty
     bool optStaticInv = false;   // Phase 1B: cached static inverse transform
-    bool optRaShader = false;    // Phase 1C: direct D3D9 constant binding bypassing ID3DXEffect
+    bool optRaShader = true;     // Phase 1C: direct D3D9 constant binding bypassing ID3DXEffect
 
     // Tier 2 (Targeted worker-thread parallelization; requires thread-safe Memory.dll)
     bool mtCullPrep = false;     // Phase 2A: parallel occluder culling

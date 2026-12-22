@@ -7,8 +7,10 @@
 
 #include "config.h"
 #include "frame_arena.h"
+#include "light_mgr_opt.h"
 #include "object_drawer_opt.h"
 #include "pr_offsets.h"
+#include "ra_shader_opt.h"
 #include "thread_pool.h"
 
 namespace {
@@ -60,10 +62,11 @@ void initOnce() {
     HMODULE rendMod = GetModuleHandleA("RendDX9.dll");
     HMODULE memMod = GetModuleHandleA("Memory.dll");
 
-    logLine("loaded: enabled=%d cull=%d light_fast=%d mt_cull=%d mt_enq=%d mt_ovl=%d threads=%d",
+    logLine("loaded: enabled=%d cull=%d light_fast=%d rashader=%d mt_cull=%d mt_enq=%d mt_ovl=%d threads=%d",
             g_cfg.enabled ? 1 : 0,
             g_cfg.optCullPrep ? 1 : 0,
             g_cfg.optLightFast ? 1 : 0,
+            g_cfg.optRaShader ? 1 : 0,
             g_cfg.mtCullPrep ? 1 : 0,
             g_cfg.mtEnqueue ? 1 : 0,
             g_cfg.mtOverlap ? 1 : 0,
@@ -87,9 +90,17 @@ void initOnce() {
         logLine("worker pool started: %u workers", g_pool.workerCount());
     }
 
-    // Hook modules (Phase 1A/2A ObjectDrawer, Phase 1B LightManager, Phase 2B/2C) attach here.
-    if (g_cfg.optCullPrep && rendMod) {
-        propti::installObjectDrawerHooks(rendMod, g_cfg, &g_pool, &logLine);
+    // Hook modules (Phase 1A/2A ObjectDrawer, Phase 1B LightManager, Phase 1C RaShader) attach here.
+    if (rendMod) {
+        if (g_cfg.optCullPrep) {
+            propti::installObjectDrawerHooks(rendMod, g_cfg, &g_pool, &logLine);
+        }
+        if (g_cfg.optLightFast) {
+            propti::initLightManagerOpt(rendMod, g_cfg, &logLine);
+        }
+        if (g_cfg.optRaShader) {
+            propti::installRaShaderHooks(rendMod, g_cfg, &logLine);
+        }
     }
 }
 
@@ -104,6 +115,8 @@ __declspec(dllexport) int WINAPI PrOpti_Init() {
 
 __declspec(dllexport) void WINAPI PrOpti_Shutdown() {
     propti::logObjectDrawerStats(&logLine);
+    propti::logLightManagerStats(&logLine);
+    propti::logRaShaderStats(&logLine);
     g_pool.stop();
 }
 
@@ -119,6 +132,8 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
         DisableThreadLibraryCalls(hinstDLL);
     } else if (fdwReason == DLL_PROCESS_DETACH) {
         propti::logObjectDrawerStats(&logLine);
+        propti::logLightManagerStats(&logLine);
+        propti::logRaShaderStats(&logLine);
         if (lpvReserved == nullptr) {
             g_pool.stop();
         }

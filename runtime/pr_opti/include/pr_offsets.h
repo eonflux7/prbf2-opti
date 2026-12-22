@@ -148,6 +148,39 @@ constexpr int kSlot_ObjectDrawer_Enqueue        = 0x18 / 4;
 constexpr int kSlot_ObjectDrawer_IsGeomOccluded = 0x38 / 4;
 constexpr int kSlot_ObjectDrawer_IsBndsOccluded = 0x3C / 4;
 
+// RaShader vtable, globals & holder vtables (verified in retail RendDX9.dll)
+constexpr uintptr_t kVtable_RaShader            = 0x1E2958;
+constexpr uintptr_t kGlobal_RaShaderConstants   = 0x23DDBC;
+constexpr uintptr_t kGlobal_StateManager        = 0x23B984;
+constexpr uintptr_t kFn_StateManagerPreDraw     = 0x026CB0;
+
+constexpr uintptr_t kFn_RaShader_Begin          = 0x04BC00; // slot 2 (+0x08)
+constexpr uintptr_t kFn_RaShader_End            = 0x04B690; // slot 3 (+0x0C)
+constexpr uintptr_t kFn_RaShader_ApplyInstance  = 0x04BB30; // slot 4 (+0x10)
+constexpr uintptr_t kFn_RaShader_ApplyTemplate  = 0x04BA70; // slot 5 (+0x14)
+constexpr uintptr_t kFn_RaShader_Draw           = 0x04B720; // slot 6 (+0x18)
+
+constexpr int kSlot_RaShader_Begin              = 0x08 / 4;
+constexpr int kSlot_RaShader_End                = 0x0C / 4;
+constexpr int kSlot_RaShader_ApplyInstance      = 0x10 / 4;
+constexpr int kSlot_RaShader_ApplyTemplate      = 0x14 / 4;
+constexpr int kSlot_RaShader_Draw               = 0x18 / 4;
+
+// RaParam* holder vtables (verified in retail RendDX9.dll .rdata)
+constexpr uintptr_t kVtable_RaParam_Vec4          = 0x1E1480;
+constexpr uintptr_t kVtable_RaParam_Texture       = 0x1E1488;
+constexpr uintptr_t kVtable_RaParam_Float         = 0x1E148C;
+constexpr uintptr_t kVtable_RaParam_Vec3          = 0x1E1494;
+constexpr uintptr_t kVtable_RaParam_Vec2          = 0x1E149C;
+constexpr uintptr_t kVtable_RaParam_Int           = 0x1E14A8;
+constexpr uintptr_t kVtable_RaParam_EngineTexture = 0x1E14BC;
+constexpr uintptr_t kVtable_RaParam_Bool          = 0x1E1E78;
+constexpr uintptr_t kVtable_RaParam_FloatSplat    = 0x1E1E80;
+constexpr uintptr_t kVtable_RaParam_Mat4          = 0x1E1E94;
+
+// LightManager vtable slots
+constexpr int kSlot_LightMgr_GatherForGeometry  = 0x20 / 4;
+
 constexpr int kSlot_Undergrowth_Render          = 0x20 / 4;
 constexpr int kSlot_Undergrowth_Update          = 0x24 / 4;
 
