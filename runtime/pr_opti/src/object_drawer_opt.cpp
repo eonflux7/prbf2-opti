@@ -209,6 +209,8 @@ struct SortEntry {
 using FnMeshBoundsFinalize = void (__attribute__((thiscall)) *)(LocalBoundingBoxRaw*);
 
 uint8_t* g_visualTickPtr = nullptr;
+void* g_vtableSoldier = nullptr;
+void* g_vtableSkinnedMesh = nullptr;
 FnMeshBoundsFinalize g_meshBoundsFinalize = nullptr;
 ThreadPool* g_pool = nullptr;
 bool g_mtCullPrep = false;
@@ -218,7 +220,21 @@ std::vector<Plane3> g_flatPlanes;
 std::vector<OccluderRange> g_flatRanges;
 std::vector<uint8_t> g_hiddenFlags;
 
-// Telemetry counters
+struct SoldierAnimCacheSlot {
+    void* ptr = nullptr;
+    uint32_t lastFrame = 0;
+    float accumDt = 0.0f;
+};
+constexpr uint32_t kSoldierAnimCacheMask = 511u;
+SoldierAnimCacheSlot g_soldierAnimCache[kSoldierAnimCacheMask + 1u];
+uint32_t g_visFrameCounter = 0;
+uint64_t g_statVisSoldiersRun = 0;
+uint64_t g_statVisSoldiersSkipped = 0;
+
+// Telemetry counters & QPC breakdown
+int64_t g_qpcFreq = 1;
+uint64_t g_statUpdateVisCalls = 0;
+uint64_t g_statDrawCalls = 0;
 uint64_t g_statSortCalls = 0;
 uint64_t g_statSortObjects = 0;
 uint64_t g_statBuildCalls = 0;
@@ -227,6 +243,40 @@ uint64_t g_statCullCalls = 0;
 uint64_t g_statCullTested = 0;
 uint64_t g_statCullHidden = 0;
 uint64_t g_statMtCullDispatches = 0;
+uint64_t g_statVisOthersMain = 0;
+
+int64_t g_ticksUpdateVis = 0;
+int64_t g_ticksDraw = 0;
+int64_t g_ticksSort = 0;
+int64_t g_ticksBuildOcc = 0;
+int64_t g_ticksCull = 0;
+int64_t g_ticksVisDist = 0;
+
+inline int64_t qpcNow() {
+    LARGE_INTEGER li;
+    QueryPerformanceCounter(&li);
+    return li.QuadPart;
+}
+
+using FnODFloat = void (__attribute__((thiscall)) *)(ObjectDrawerRaw*, float);
+
+FnODFloat g_origUpdateVisible = nullptr;
+FnODFloat g_origDraw = nullptr;
+
+void __attribute__((thiscall)) hookObjectDrawerUpdateVisible(ObjectDrawerRaw* self, float time) {
+    ++g_visFrameCounter;
+    const int64_t t0 = qpcNow();
+    g_origUpdateVisible(self, time);
+    g_ticksUpdateVis += (qpcNow() - t0);
+    ++g_statUpdateVisCalls;
+}
+
+void __attribute__((thiscall)) hookObjectDrawerDraw(ObjectDrawerRaw* self, float time) {
+    const int64_t t0 = qpcNow();
+    g_origDraw(self, time);
+    g_ticksDraw += (qpcNow() - t0);
+    ++g_statDrawCalls;
+}
 
 // ---------------------------------------------------------------------------
 // 1. Key-cached sort (eliminates O(N log N) virtual calls in std::sort)
@@ -234,6 +284,7 @@ uint64_t g_statMtCullDispatches = 0;
 
 void __attribute__((thiscall)) hookObjectDrawerSort(int /*count*/, void** first, void** last, uint32_t /*comp*/) {
     if (!first || !last || last <= first) return;
+    const int64_t t0 = qpcNow();
     const size_t n = static_cast<size_t>(last - first);
     ++g_statSortCalls;
     g_statSortObjects += n;
@@ -255,6 +306,7 @@ void __attribute__((thiscall)) hookObjectDrawerSort(int /*count*/, void** first,
     for (size_t i = 0; i < n; ++i) {
         first[i] = entries[i].obj;
     }
+    g_ticksSort += (qpcNow() - t0);
 }
 
 // ---------------------------------------------------------------------------
@@ -276,11 +328,15 @@ inline void normalizeNormal(Vec3& n) {
 }
 
 void __attribute__((thiscall)) hookBuildOccluders(ObjectDrawerRaw* self, VC71Vector<void*>* objects) {
+    const int64_t t0 = qpcNow();
     ++g_statBuildCalls;
     g_flatPlanes.clear();
     g_flatRanges.clear();
 
-    if (!self || !self->renderView || !objects || objects->empty()) return;
+    if (!self || !self->renderView || !objects || objects->empty()) {
+        g_ticksBuildOcc += (qpcNow() - t0);
+        return;
+    }
 
     const Mat4* viewMat = viewGetMatrixPtr(self->renderView);
     if (!viewMat) return;
@@ -389,6 +445,7 @@ void __attribute__((thiscall)) hookBuildOccluders(ObjectDrawerRaw* self, VC71Vec
     }
 
     g_statOccludersBuilt += g_flatRanges.size();
+    g_ticksBuildOcc += (qpcNow() - t0);
 }
 
 // ---------------------------------------------------------------------------
@@ -483,11 +540,15 @@ void cullSliceWorker(uint32_t begin, uint32_t end, uint32_t /*workerIdx*/, void*
 }
 
 void __attribute__((thiscall)) hookCullObjects(ObjectDrawerRaw* self, VC71Vector<void*>* set) {
+    const int64_t t0 = qpcNow();
     ++g_statCullCalls;
     if (!self || !set || set->empty()) return;
 
     const size_t numOcc = g_flatRanges.size();
-    if (numOcc == 0) return; // Fast O(1) exit when no occluders exist this frame
+    if (numOcc == 0) {
+        g_ticksCull += (qpcNow() - t0);
+        return; // Fast O(1) exit when no occluders exist this frame
+    }
 
     void** first = set->first;
     const size_t count = set->size();
@@ -528,21 +589,42 @@ void __attribute__((thiscall)) hookCullObjects(ObjectDrawerRaw* self, VC71Vector
     g_statCullHidden += (count - write);
     set->last = first + write;
     self->dword7C += hiddenWithGeom;
+    g_ticksCull += (qpcNow() - t0);
 }
 
 // ---------------------------------------------------------------------------
-// 4. Visual distance update (hoisted view->getViewMatrixPtr() out of loop)
+// 4. Visual distance update + Distance-adaptive 3P Soldier animation rate
 // ---------------------------------------------------------------------------
+// BF2 .baf skeletal animations are authored at 24 FPS, yet retail evaluates full
+// 75-bone animation + slerp + hierarchy transforms every frame even for soldiers
+// 100-300m away (burning 1.3-2.0 ms/frame). This client-side visual throttle keeps
+// close soldiers (<45m), 1P, ragdolls, and vehicle passengers at full frame rate,
+// while updating distant 3P infantry at 1/2 (>=45m), 1/3 (>=90m), or 1/4 (>=150m)
+// frames with accumulated dt and pointer-staggered cadence.
+
+inline bool isThrottleable3pSoldier(void* obj) {
+    if (!g_vtableSoldier || *reinterpret_cast<void**>(obj) != g_vtableSoldier) return false;
+    const auto* b = static_cast<const uint8_t*>(obj);
+    // Verified PRBF2.exe Soldier offsets:
+    // +0x208 m_usedVehicleWeak, +0x20C m_refBlock1D8, +0x254 m_ragDoll, +0x2B8 m_characterMode (1 == 3P)
+    if (*reinterpret_cast<const uint32_t*>(b + 0x2B8) != 1u) return false;
+    if (*reinterpret_cast<void* const*>(b + 0x254) != nullptr) return false;
+    if (*reinterpret_cast<void* const*>(b + 0x208) != nullptr) return false;
+    if (*reinterpret_cast<void* const*>(b + 0x20C) != nullptr) return false;
+    return true;
+}
 
 void __attribute__((thiscall)) hookVisualDistanceUpdate(ObjectDrawerRaw* self, VC71Vector<void*>* set, float time) {
     if (!self || !set || !g_visualTickPtr) return;
     if (self->byte0C && *g_visualTickPtr != 1) return;
+    const int64_t t0 = qpcNow();
 
     if (!set->empty() && self->renderView) {
         const Mat4* viewMat = viewGetMatrixPtr(self->renderView);
         const float camX = viewMat->m[12];
         const float camY = viewMat->m[13];
         const float camZ = viewMat->m[14];
+        const uint32_t frame = g_visFrameCounter;
 
         void** cur = set->first;
         void** end = set->last;
@@ -554,12 +636,44 @@ void __attribute__((thiscall)) hookVisualDistanceUpdate(ObjectDrawerRaw* self, V
             const float dx = camX - objMat.m[12];
             const float dy = camY - objMat.m[13];
             const float dz = camZ - objMat.m[14];
-            const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
-            objectHandleVisualUpdate(obj, time, dist);
+            const float distSq = dx * dx + dy * dy + dz * dz;
+            const float dist = std::sqrt(distSq);
+
+            if (distSq >= (45.0f * 45.0f) && isThrottleable3pSoldier(obj)) {
+                const uint32_t stride = (distSq >= (150.0f * 150.0f)) ? 4u
+                                      : (distSq >= (90.0f * 90.0f))   ? 3u
+                                                                      : 2u;
+                const uintptr_t h = (reinterpret_cast<uintptr_t>(obj) * 2654435761u) >> 16;
+                SoldierAnimCacheSlot& slot = g_soldierAnimCache[h & kSoldierAnimCacheMask];
+                if (slot.ptr != obj || frame < slot.lastFrame) {
+                    slot.ptr = obj;
+                    slot.lastFrame = frame;
+                    slot.accumDt = 0.0f;
+                    ++g_statVisSoldiersRun;
+                    objectHandleVisualUpdate(obj, time, dist);
+                } else {
+                    const uint32_t age = frame - slot.lastFrame;
+                    const uint32_t phase = static_cast<uint32_t>((reinterpret_cast<uintptr_t>(obj) >> 6) % stride);
+                    if (age >= stride || (age >= stride - 1u && (frame % stride) == phase)) {
+                        const float effDt = slot.accumDt + time;
+                        slot.lastFrame = frame;
+                        slot.accumDt = 0.0f;
+                        ++g_statVisSoldiersRun;
+                        objectHandleVisualUpdate(obj, effDt, dist);
+                    } else {
+                        slot.accumDt += time;
+                        ++g_statVisSoldiersSkipped;
+                    }
+                }
+            } else {
+                ++g_statVisOthersMain;
+                objectHandleVisualUpdate(obj, time, dist);
+            }
         }
     }
 
     *g_visualTickPtr = self->byte0C ? 0u : 1u;
+    g_ticksVisDist += (qpcNow() - t0);
 }
 
 // ---------------------------------------------------------------------------
@@ -743,7 +857,7 @@ bool patchRel32Call(uint8_t* base, uintptr_t callSiteRva, uintptr_t expectedTarg
 }
 
 bool patchVtableSlot(uint8_t* base, uintptr_t vtableRva, int slotIdx, uintptr_t expectedFnRva,
-                     void* replacement, const char* label, LogFn logFn) {
+                     void* replacement, void** outOrig, const char* label, LogFn logFn) {
     void** vtbl = reinterpret_cast<void**>(base + vtableRva);
     void* expectedFn = base + expectedFnRva;
     if (vtbl[slotIdx] != expectedFn) {
@@ -755,6 +869,7 @@ bool patchVtableSlot(uint8_t* base, uintptr_t vtableRva, int slotIdx, uintptr_t 
         logFn("skip vslot %s[%d]: VirtualProtect failed", label, slotIdx);
         return false;
     }
+    if (outOrig) *outOrig = vtbl[slotIdx];
     vtbl[slotIdx] = replacement;
     VirtualProtect(&vtbl[slotIdx], sizeof(void*), oldProt, &oldProt);
     return true;
@@ -762,11 +877,17 @@ bool patchVtableSlot(uint8_t* base, uintptr_t vtableRva, int slotIdx, uintptr_t 
 
 } // namespace
 
-bool installObjectDrawerHooks(HMODULE rendMod, const Config& cfg, ThreadPool* pool, LogFn logFn) {
+bool installObjectDrawerHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, ThreadPool* pool, LogFn logFn) {
     if (!rendMod || !cfg.optCullPrep) return false;
+
+    LARGE_INTEGER freq;
+    QueryPerformanceFrequency(&freq);
+    g_qpcFreq = (freq.QuadPart > 0) ? freq.QuadPart : 1;
 
     uint8_t* base = reinterpret_cast<uint8_t*>(rendMod);
     g_visualTickPtr = base + proffsets::renddx9::kGlobal_ObjectDrawerVisualTick;
+    g_vtableSoldier = exeMod ? (reinterpret_cast<uint8_t*>(exeMod) + proffsets::exe::kVtable_Soldier) : nullptr;
+    g_vtableSkinnedMesh = base + proffsets::renddx9::kVtable_SkinnedMesh;
     g_meshBoundsFinalize = reinterpret_cast<FnMeshBoundsFinalize>(
         base + proffsets::renddx9::kFn_MeshBoundsFinalize);
     g_pool = pool;
@@ -801,12 +922,29 @@ bool installObjectDrawerHooks(HMODULE rendMod, const Config& cfg, ThreadPool* po
 
     ok += patchVtableSlot(base, kVtable_ObjectDrawer, kSlot_ObjectDrawer_IsGeomOccluded,
                           kFn_ObjectDrawer_IsGeomOccluded,
-                          reinterpret_cast<void*>(&hookIsGeometryOccluded), "OD::isGeomOcc", logFn);
+                          reinterpret_cast<void*>(&hookIsGeometryOccluded), nullptr, "OD::isGeomOcc", logFn);
     ok += patchVtableSlot(base, kVtable_ObjectDrawer, kSlot_ObjectDrawer_IsBndsOccluded,
                           kFn_ObjectDrawer_IsBndsOccluded,
-                          reinterpret_cast<void*>(&hookIsBoundsOccluded), "OD::isBndsOcc", logFn);
+                          reinterpret_cast<void*>(&hookIsBoundsOccluded), nullptr, "OD::isBndsOcc", logFn);
 
-    logFn("ObjectDrawer Phase 1A/2A hooks installed: %d/9 patches (mt_cull=%d)", ok, g_mtCullPrep ? 1 : 0);
+    // QPC wrappers on updateVisible (+0x14), draw (+0x10), and draw.drawObj loop
+    void* origVis = nullptr;
+    if (patchVtableSlot(base, kVtable_ObjectDrawer, kSlot_ObjectDrawer_UpdateVisible,
+                        kFn_ObjectDrawer_UpdateVisible,
+                        reinterpret_cast<void*>(&hookObjectDrawerUpdateVisible), &origVis,
+                        "OD::updateVisible", logFn)) {
+        g_origUpdateVisible = reinterpret_cast<FnODFloat>(origVis);
+    }
+    void* origDraw = nullptr;
+    if (patchVtableSlot(base, kVtable_ObjectDrawer, kSlot_ObjectDrawer_Draw,
+                        kFn_ObjectDrawer_Draw,
+                        reinterpret_cast<void*>(&hookObjectDrawerDraw), &origDraw,
+                        "OD::draw", logFn)) {
+        g_origDraw = reinterpret_cast<FnODFloat>(origDraw);
+    }
+
+    logFn("ObjectDrawer Phase 1A/2A hooks installed: %d/9 patches (mt_cull=%d soldierVtbl=%p)",
+          ok, g_mtCullPrep ? 1 : 0, g_vtableSoldier);
     return ok == 9;
 }
 
@@ -822,6 +960,21 @@ void logObjectDrawerStats(LogFn logFn) {
           static_cast<unsigned long long>(g_statCullTested),
           static_cast<unsigned long long>(g_statCullHidden),
           static_cast<unsigned long long>(g_statMtCullDispatches));
+    if (g_statUpdateVisCalls > 0) {
+        const double toMs = 1000.0 / static_cast<double>(g_qpcFreq);
+        const double inv = 1.0 / static_cast<double>(g_statUpdateVisCalls);
+        logFn("ObjectDrawer QPC/f: updateVis=%.3fms draw=%.3fms (total=%.3fms) | sort=%.3f buildOcc=%.3f cull=%.3f visDist=%.3f (soldiersRun=%.1f skip=%.1f others=%.1f)",
+              g_ticksUpdateVis * toMs * inv,
+              g_ticksDraw * toMs * inv,
+              (g_ticksUpdateVis + g_ticksDraw) * toMs * inv,
+              g_ticksSort * toMs * inv,
+              g_ticksBuildOcc * toMs * inv,
+              g_ticksCull * toMs * inv,
+              g_ticksVisDist * toMs * inv,
+              g_statVisSoldiersRun * inv,
+              g_statVisSoldiersSkipped * inv,
+              g_statVisOthersMain * inv);
+    }
 }
 
 } // namespace propti

@@ -96,7 +96,7 @@ void initOnce() {
     // Phase 2B parallel enqueue, Phase 2C async overlap) attach here.
     if (rendMod) {
         if (g_cfg.optCullPrep) {
-            propti::installObjectDrawerHooks(rendMod, g_cfg, &g_pool, &logLine);
+            propti::installObjectDrawerHooks(exeMod, rendMod, g_cfg, &g_pool, &logLine);
         }
         if (g_cfg.optLightFast) {
             propti::initLightManagerOpt(rendMod, g_cfg, &logLine);

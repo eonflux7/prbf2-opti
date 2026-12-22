@@ -91,6 +91,9 @@ struct CtabConstant {
     uint16_t regIndex;
     uint16_t regCount;
     uint16_t klass;      // 0=SCALAR, 1=VECTOR, 2=MATRIX_ROWS, 3=MATRIX_COLUMNS, 4=OBJECT, 5=STRUCT
+    uint16_t rows;
+    uint16_t cols;
+    bool exclusive;      // true iff no other CTAB constant overlaps [regIndex, regIndex + regCount)
 };
 
 std::string lowerAscii(const char* s) {
@@ -144,12 +147,33 @@ void parseShaderCtab(const DWORD* bytecode,
                             while (len < maxLen && namePtr[len] != '\0') ++len;
                             if (len == 0 || len == maxLen) continue;
 
-                            uint16_t klass = 0;
+                            uint16_t klass = 0, rows = 0, cols = 0;
                             if (typeOff + 16 <= ctabLen) {
                                 std::memcpy(&klass, ctab + typeOff, 2);
+                                std::memcpy(&rows, ctab + typeOff + 4, 2);
+                                std::memcpy(&cols, ctab + typeOff + 6, 2);
                             }
                             std::string key = lowerAscii(namePtr);
-                            outMap[key] = CtabConstant{regSet, regIdx, regCnt, klass};
+                            outMap[key] = CtabConstant{regSet, regIdx, regCnt, klass, rows, cols, true};
+                        }
+                        // Mark register exclusivity across FLOAT4 registers (regSet == 2)
+                        uint16_t regUse[256] = {};
+                        for (const auto& kv : outMap) {
+                            if (kv.second.regSet != 2) continue;
+                            for (uint16_t r = 0; r < kv.second.regCount; ++r) {
+                                uint32_t idx = static_cast<uint32_t>(kv.second.regIndex) + r;
+                                if (idx < 256) ++regUse[idx];
+                            }
+                        }
+                        for (auto& kv : outMap) {
+                            if (kv.second.regSet != 2) continue;
+                            for (uint16_t r = 0; r < kv.second.regCount; ++r) {
+                                uint32_t idx = static_cast<uint32_t>(kv.second.regIndex) + r;
+                                if (idx >= 256 || regUse[idx] != 1) {
+                                    kv.second.exclusive = false;
+                                    break;
+                                }
+                            }
                         }
                     }
                 }
@@ -192,6 +216,7 @@ struct DirectOp {
     uint16_t psCount;
     int16_t samplerStage; // -1 if not a texture
     D3DXHANDLE fallbackHandle; // used only when kind == EffectFallback
+    const char* debugName;     // borrowed bp.desc.Name for telemetry
 };
 
 struct PassPlan {
@@ -212,12 +237,19 @@ using FnEnd              = void (__attribute__((thiscall)) *)(RaShaderRaw*);
 using FnApplyInstance    = void (__attribute__((thiscall)) *)(RaShaderRaw*, RenderQueueEntryRaw*);
 using FnApplyTemplate    = void (__attribute__((thiscall)) *)(RaShaderRaw*, RenderQueueEntryRaw*);
 using FnDraw             = void (__attribute__((thiscall)) *)(RaShaderRaw*, RenderQueueEntryRaw*);
+using FnBeginPass        = void (__attribute__((thiscall)) *)(RaShaderRaw*, uint32_t);
+using FnEndPass          = void (__attribute__((thiscall)) *)(RaShaderRaw*);
 using FnStateMgrPreDraw  = void (__attribute__((thiscall)) *)(void*);
+using FnDrawWalkNear     = void (__attribute__((thiscall)) *)(void*);
 
 uint8_t* g_rendBase = nullptr;
 void** g_raShaderConstantsPtr = nullptr;
 void** g_stateManagerPtr = nullptr;
+void** g_effectManagerPtr = nullptr;
 FnStateMgrPreDraw g_stateMgrPreDraw = nullptr;
+FnBeginPass g_raBeginPass = nullptr;
+FnEndPass g_raEndPass = nullptr;
+FnDrawWalkNear g_origDrawWalkNear = nullptr;
 LogFn g_raLogFn = nullptr;
 
 FnBegin g_origBegin = nullptr;
@@ -243,9 +275,10 @@ const PassPlan* g_activePlan = nullptr;
 RaShaderRaw* g_pendingShader = nullptr;
 D3DXHANDLE g_pendingTech = nullptr;
 
-// Per-pass texture redundancy cache (reset on begin/end)
+// Per-pass texture redundancy cache & effect dirty tracking (reset on begin/end)
 IDirect3DBaseTexture9* g_lastTex[16] = {};
 bool g_lastTexValid[16] = {};
+bool g_effectDirty = true;
 
 // Telemetry
 uint64_t g_statPlansCompiled = 0;
@@ -260,6 +293,12 @@ uint64_t g_statTexWrites = 0;
 uint64_t g_statTexSkipped = 0;
 uint64_t g_statEffectFallbackOps = 0;
 uint64_t g_statDeadParamsSkipped = 0;
+uint64_t g_statCommitSkipped = 0;
+uint64_t g_statCommitRun = 0;
+uint64_t g_statWalkNearCalls = 0;
+uint64_t g_statWalkNearEntries = 0;
+uint64_t g_statWalkNearGroups = 0;
+std::unordered_map<const char*, uint64_t> g_fallbackNameCounts;
 
 inline HolderKind classifyHolderVtbl(void* vt) {
     if (vt == g_vtVec4) return HolderKind::Vec4;
@@ -340,46 +379,55 @@ bool compileParamSet(RaShaderRaw* self,
             op.psReg = -1;
             op.samplerStage = -1;
             op.fallbackHandle = bp.handle;
+            op.debugName = rawName;
 
             bool resolved = false;
             if (kind != HolderKind::Unknown && rawName && rawName[0]) {
                 std::string lname = lowerAscii(rawName);
 
-                if (kind != HolderKind::Mat4) {
-                    // Bypass Mat4 uniforms directly to IDirect3DDevice9 (100% pixel-identical;
-                    // avoids FX2.0 effect-level expressions on scalar/unpack/texture parameters).
+                const bool isDirectFloatKind = (kind == HolderKind::Mat4);
+
+                if (!isDirectFloatKind) {
+                    // Keep non-Mat4 uniforms on ID3DXEffect (FX2.0 effect-level preshaders live
+                    // outside the D3D9 VS/PS bytecode, so Mat4-only guarantees 100% pixel parity).
                     resolved = false;
                 } else {
                     bool okReg = true;
                     bool foundAny = false;
                     auto itVs = vsConsts.find(lname);
                     if (itVs != vsConsts.end()) {
-                        if (itVs->second.regSet != 2) {
+                        const auto& c = itVs->second;
+                        if (c.regSet != 2 || !c.exclusive) {
+                            okReg = false;
+                        } else if (kind == HolderKind::Vec4 && !(c.klass == 1 && c.rows == 1 && c.cols == 4 && c.regCount == 1)) {
+                            okReg = false;
+                        } else if (kind == HolderKind::Mat4 && !((c.klass == 2 || c.klass == 3) && c.regCount <= 4)) {
                             okReg = false;
                         } else {
-                            op.vsReg = static_cast<int16_t>(itVs->second.regIndex);
-                            op.vsCount = itVs->second.regCount;
-                            op.vsTranspose = (itVs->second.klass == 3) ? 1u : 0u;
+                            op.vsReg = static_cast<int16_t>(c.regIndex);
+                            op.vsCount = c.regCount;
+                            op.vsTranspose = (c.klass == 3) ? 1u : 0u;
                             foundAny = true;
                         }
                     }
                     auto itPs = psConsts.find(lname);
                     if (okReg && itPs != psConsts.end()) {
-                        if (itPs->second.regSet != 2) {
+                        const auto& c = itPs->second;
+                        if (c.regSet != 2 || !c.exclusive) {
+                            okReg = false;
+                        } else if (kind == HolderKind::Vec4 && !(c.klass == 1 && c.rows == 1 && c.cols == 4 && c.regCount == 1)) {
+                            okReg = false;
+                        } else if (kind == HolderKind::Mat4 && !((c.klass == 2 || c.klass == 3) && c.regCount <= 4)) {
                             okReg = false;
                         } else {
-                            op.psReg = static_cast<int16_t>(itPs->second.regIndex);
-                            op.psCount = itPs->second.regCount;
-                            op.psTranspose = (itPs->second.klass == 3) ? 1u : 0u;
+                            op.psReg = static_cast<int16_t>(c.regIndex);
+                            op.psCount = c.regCount;
+                            op.psTranspose = (c.klass == 3) ? 1u : 0u;
                             foundAny = true;
                         }
                     }
                     if (okReg && foundAny) {
-                        if (kind == HolderKind::Mat4) {
-                            resolved = (op.vsCount <= 4 && op.psCount <= 4);
-                        } else {
-                            resolved = (op.vsCount <= 1 && op.psCount <= 1);
-                        }
+                        resolved = true;
                     }
                 }
             }
@@ -630,7 +678,9 @@ void executeDirectOps(IDirect3DDevice9* dev,
             using ApplyFn = int (__attribute__((thiscall)) *)(void*, void*, D3DXHANDLE);
             void** vt = *reinterpret_cast<void***>(holder);
             reinterpret_cast<ApplyFn>(vt[0])(holder, effect, op.fallbackHandle);
+            g_effectDirty = true;
             ++g_statEffectFallbackOps;
+            if (op.debugName) ++g_fallbackNameCounts[op.debugName];
             break;
         }
         default:
@@ -648,6 +698,7 @@ uint32_t __attribute__((thiscall)) hookRaShaderBegin(RaShaderRaw* self, RenderQu
     g_activePlan = nullptr;
     g_pendingShader = nullptr;
     g_pendingTech = nullptr;
+    g_effectDirty = true;
     std::memset(g_lastTexValid, 0, sizeof(g_lastTexValid));
 
     uint32_t passes = g_origBegin(self, entry);
@@ -670,6 +721,7 @@ void __attribute__((thiscall)) hookRaShaderEnd(RaShaderRaw* self) {
     g_activePlan = nullptr;
     g_pendingShader = nullptr;
     g_pendingTech = nullptr;
+    g_effectDirty = true;
     std::memset(g_lastTexValid, 0, sizeof(g_lastTexValid));
     g_origEnd(self);
 }
@@ -729,8 +781,24 @@ void __attribute__((thiscall)) hookRaShaderDraw(RaShaderRaw* self, RenderQueueEn
     const int primitiveCount = reinterpret_cast<IntSlotFn>(slots[0x10 / 4])(material);
     if (!primitiveCount) return;
 
-    // 1. Flush StateManager + ID3DXEffect::CommitChanges() for any fallback textures/render states FIRST.
-    g_stateMgrPreDraw(*g_stateManagerPtr);
+    // 1. Flush StateManager (+ ID3DXEffect::CommitChanges() ONLY when fallback effect state is dirty).
+    if (!g_effectDirty && g_effectManagerPtr && *g_effectManagerPtr) {
+        auto* effMgr = static_cast<uint8_t*>(*g_effectManagerPtr);
+        void*& activeEff = *reinterpret_cast<void**>(effMgr + 0xA0);
+        if (activeEff == self->effect) {
+            activeEff = nullptr;
+            g_stateMgrPreDraw(*g_stateManagerPtr);
+            activeEff = self->effect;
+            ++g_statCommitSkipped;
+        } else {
+            g_stateMgrPreDraw(*g_stateManagerPtr);
+            ++g_statCommitRun;
+        }
+    } else {
+        g_stateMgrPreDraw(*g_stateManagerPtr);
+        g_effectDirty = false;
+        ++g_statCommitRun;
+    }
 
     // 2. Upload direct VS/PS float constants AFTER CommitChanges() so ID3DXEffect cannot overwrite them.
     executeDirectOps(self->device, self->effect, entry, g_activePlan->directConstOps);
@@ -745,6 +813,150 @@ void __attribute__((thiscall)) hookRaShaderDraw(RaShaderRaw* self, RenderQueueEn
     self->device->DrawIndexedPrimitive(static_cast<D3DPRIMITIVETYPE>(type), baseVertex,
                                        static_cast<UINT>(minIndex), static_cast<UINT>(numVertices),
                                        static_cast<UINT>(startIndex), static_cast<UINT>(primitiveCount));
+}
+
+// ---------------------------------------------------------------------------
+// O(N) RenderQueue::drawWalkNear replacement (replaces retail O(N^2) material scan)
+// ---------------------------------------------------------------------------
+
+struct MatBucket {
+    void* material;
+    uint32_t head;
+    uint32_t tail;
+};
+
+struct MatHashSlot {
+    void* material;
+    uint32_t bucketIdx;
+    uint32_t gen;
+};
+
+constexpr uint32_t kWalkNearHashMask = 4095u;
+MatHashSlot g_walkNearHash[kWalkNearHashMask + 1u];
+uint32_t g_walkNearGen = 0;
+std::vector<MatBucket> g_walkNearBuckets;
+std::vector<uint32_t> g_walkNearNext;
+
+void __attribute__((thiscall)) hookRenderQueueDrawWalkNear(void* rawSelf) {
+    auto* q = static_cast<uint8_t*>(rawSelf);
+    if (!q || q[0x288] == 0) return; // !enabled
+
+    auto& vec = *reinterpret_cast<VC71Vector<RenderQueueEntryRaw*>*>(q + 0x278);
+    const uint32_t count = static_cast<uint32_t>(vec.size());
+    if (count == 0) return;
+
+    // Small queues (<= 8 entries): retail scan is <= 36 comparisons; skip hash setup.
+    if (count <= 8 || !g_raBeginPass || !g_raEndPass) {
+        g_origDrawWalkNear(rawSelf);
+        return;
+    }
+
+    ++g_statWalkNearCalls;
+    g_statWalkNearEntries += count;
+
+    RenderQueueEntryRaw** items = vec.first;
+    auto* shader = *reinterpret_cast<RaShaderRaw**>(reinterpret_cast<uint8_t*>(items[0]) + 0x138);
+    if (!shader) {
+        g_origDrawWalkNear(rawSelf);
+        return;
+    }
+
+    // Build O(N) material buckets preserving exact first-seen material order & per-material entry order.
+    if (++g_walkNearGen == 0) {
+        std::memset(g_walkNearHash, 0, sizeof(g_walkNearHash));
+        g_walkNearGen = 1;
+    }
+    const uint32_t gen = g_walkNearGen;
+    g_walkNearBuckets.clear();
+    g_walkNearNext.assign(count, 0xFFFFFFFFu);
+
+    bool overflow = false;
+    for (uint32_t i = 0; i < count; ++i) {
+        RenderQueueEntryRaw* e = items[i];
+        if (!e) continue;
+        void* mat = e->material;
+        uint32_t slot = static_cast<uint32_t>((reinterpret_cast<uintptr_t>(mat) * 2654435761u) >> 20) & kWalkNearHashMask;
+        uint32_t probed = 0;
+        for (;;) {
+            MatHashSlot& hs = g_walkNearHash[slot];
+            if (hs.gen != gen) {
+                const uint32_t bIdx = static_cast<uint32_t>(g_walkNearBuckets.size());
+                hs.gen = gen;
+                hs.material = mat;
+                hs.bucketIdx = bIdx;
+                g_walkNearBuckets.push_back(MatBucket{mat, i, i});
+                break;
+            }
+            if (hs.material == mat) {
+                MatBucket& b = g_walkNearBuckets[hs.bucketIdx];
+                g_walkNearNext[b.tail] = i;
+                b.tail = i;
+                break;
+            }
+            slot = (slot + 1u) & kWalkNearHashMask;
+            if (++probed > 256u) {
+                overflow = true;
+                break;
+            }
+        }
+        if (overflow) break;
+    }
+
+    if (overflow) {
+        g_origDrawWalkNear(rawSelf);
+        return;
+    }
+
+    // Store queue profiler at shader + 0x154 and begin pass 0 (exact match to 0x1003BD56..0x1003BD7F)
+    *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(shader) + 0x154) = q + 0x10;
+    void** shVtbl = *reinterpret_cast<void***>(shader);
+    if (!reinterpret_cast<FnBegin>(shVtbl[0x08 / 4])(shader, items[0])) {
+        return;
+    }
+    g_raBeginPass(shader, 0);
+
+    using FnApplyStreams = uint8_t (__attribute__((thiscall)) *)(void*, void*);
+    const uint32_t numBuckets = static_cast<uint32_t>(g_walkNearBuckets.size());
+    g_statWalkNearGroups += numBuckets;
+
+    bool needRetailFallback = false;
+    for (uint32_t b = 0; b < numBuckets; ++b) {
+        const MatBucket& bucket = g_walkNearBuckets[b];
+        void* mat = bucket.material;
+        void** matVtbl = *reinterpret_cast<void***>(mat);
+        const bool applied = reinterpret_cast<FnApplyStreams>(matVtbl[0x04 / 4])(mat, shader) != 0;
+        if (!applied) {
+            // Ultra-rare stream-bind failure: end pass and let retail drawWalkNear handle remaining un-zeroed entries.
+            needRetailFallback = true;
+            break;
+        }
+        RenderQueueEntryRaw* firstEntry = items[bucket.head];
+        shVtbl = *reinterpret_cast<void***>(shader);
+        reinterpret_cast<FnApplyTemplate>(shVtbl[0x14 / 4])(shader, firstEntry);
+
+        uint32_t idx = bucket.head;
+        while (idx != 0xFFFFFFFFu) {
+            RenderQueueEntryRaw* e = items[idx];
+            items[idx] = nullptr;
+            reinterpret_cast<FnApplyInstance>(shVtbl[0x10 / 4])(shader, e);
+            reinterpret_cast<FnDraw>(shVtbl[0x18 / 4])(shader, e);
+            idx = g_walkNearNext[idx];
+        }
+    }
+
+    g_raEndPass(shader);
+    shVtbl = *reinterpret_cast<void***>(shader);
+    reinterpret_cast<FnEnd>(shVtbl[0x0C / 4])(shader);
+
+    if (needRetailFallback) {
+        // Compact non-null remaining entries to front and invoke retail drawWalkNear
+        uint32_t w = 0;
+        for (uint32_t i = 0; i < count; ++i) {
+            if (items[i]) items[w++] = items[i];
+        }
+        vec.last = vec.first + w;
+        if (w > 0) g_origDrawWalkNear(rawSelf);
+    }
 }
 
 bool patchVtableSlot(uint8_t* base, uintptr_t vtableRva, int slotIdx, uintptr_t expectedFnRva,
@@ -776,7 +988,12 @@ bool installRaShaderHooks(HMODULE rendMod, const Config& cfg, LogFn logFn) {
     g_raLogFn = logFn;
     g_raShaderConstantsPtr = reinterpret_cast<void**>(base + proffsets::renddx9::kGlobal_RaShaderConstants);
     g_stateManagerPtr = reinterpret_cast<void**>(base + proffsets::renddx9::kGlobal_StateManager);
+    g_effectManagerPtr = reinterpret_cast<void**>(base + proffsets::renddx9::kGlobal_EffectManager);
     g_stateMgrPreDraw = reinterpret_cast<FnStateMgrPreDraw>(base + proffsets::renddx9::kFn_StateManagerPreDraw);
+    g_raBeginPass = reinterpret_cast<FnBeginPass>(base + proffsets::renddx9::kFn_RaShader_BeginPass);
+    g_raEndPass = reinterpret_cast<FnEndPass>(base + proffsets::renddx9::kFn_RaShader_EndPass);
+    g_walkNearBuckets.reserve(512);
+    g_walkNearNext.reserve(4096);
 
     using namespace proffsets::renddx9;
     g_vtVec4          = base + kVtable_RaParam_Vec4;
@@ -814,7 +1031,16 @@ bool installRaShaderHooks(HMODULE rendMod, const Config& cfg, LogFn logFn) {
     g_origApplyTemplate = reinterpret_cast<FnApplyTemplate>(origTmpl);
     g_origDraw = reinterpret_cast<FnDraw>(origDraw);
 
-    logFn("RaShader Phase 1C hooks installed: %d/5 vtable slots", ok);
+    void* origWalkNear = nullptr;
+    bool okWalk = patchVtableSlot(base, kVtable_RenderQueue, kSlot_RenderQueue_DrawWalkNear,
+                                  kFn_RenderQueue_DrawWalkNear,
+                                  reinterpret_cast<void*>(&hookRenderQueueDrawWalkNear),
+                                  &origWalkNear, "RenderQueue::drawWalkNear", logFn);
+    if (okWalk) {
+        g_origDrawWalkNear = reinterpret_cast<FnDrawWalkNear>(origWalkNear);
+    }
+
+    logFn("RaShader Phase 1C/1D hooks installed: %d/5 vtable slots, walkNear=%d", ok, okWalk ? 1 : 0);
     return ok == 5;
 }
 
@@ -822,7 +1048,7 @@ void logRaShaderStats(LogFn logFn) {
     if (!logFn || g_statPlansCompiled == 0) return;
     logFn("RaShader stats: plans=%llu (bypass=%llu fallback=%llu) "
           "tmplBypass=%llu instBypass=%llu constWrites=%llu texWrites=%llu texSkipped=%llu "
-          "effectFallbackOps=%llu deadSkipped=%llu",
+          "effectFallbackOps=%llu deadSkipped=%llu commitSkip=%llu commitRun=%llu",
           static_cast<unsigned long long>(g_statPlansCompiled),
           static_cast<unsigned long long>(g_statPlansBypassed),
           static_cast<unsigned long long>(g_statPlansFallback),
@@ -832,7 +1058,31 @@ void logRaShaderStats(LogFn logFn) {
           static_cast<unsigned long long>(g_statTexWrites),
           static_cast<unsigned long long>(g_statTexSkipped),
           static_cast<unsigned long long>(g_statEffectFallbackOps),
-          static_cast<unsigned long long>(g_statDeadParamsSkipped));
+          static_cast<unsigned long long>(g_statDeadParamsSkipped),
+          static_cast<unsigned long long>(g_statCommitSkipped),
+          static_cast<unsigned long long>(g_statCommitRun));
+    if (g_statWalkNearCalls > 0) {
+        logFn("RenderQueue::drawWalkNear stats: calls=%llu entries=%llu groups=%llu (avgEntries=%.1f avgGroups=%.1f)",
+              static_cast<unsigned long long>(g_statWalkNearCalls),
+              static_cast<unsigned long long>(g_statWalkNearEntries),
+              static_cast<unsigned long long>(g_statWalkNearGroups),
+              static_cast<double>(g_statWalkNearEntries) / static_cast<double>(g_statWalkNearCalls),
+              static_cast<double>(g_statWalkNearGroups) / static_cast<double>(g_statWalkNearCalls));
+    }
+    if (!g_fallbackNameCounts.empty()) {
+        std::vector<std::pair<uint64_t, const char*>> top;
+        top.reserve(g_fallbackNameCounts.size());
+        for (const auto& kv : g_fallbackNameCounts) top.push_back({kv.second, kv.first});
+        std::sort(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        std::string line = "RaShader top fallback params:";
+        const size_t lim = std::min<size_t>(top.size(), 10);
+        for (size_t i = 0; i < lim; ++i) {
+            char buf[96];
+            std::snprintf(buf, sizeof(buf), " %s=%llu", top[i].second, static_cast<unsigned long long>(top[i].first));
+            line += buf;
+        }
+        logFn("%s", line.c_str());
+    }
 }
 
 } // namespace propti

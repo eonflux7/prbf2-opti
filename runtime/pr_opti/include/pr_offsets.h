@@ -69,8 +69,9 @@ constexpr uintptr_t kGlobal_ObjectManager       = 0x608F58; // 0x00A08F58
 constexpr uintptr_t kGlobal_WindManager         = 0x608F60; // 0x00A08F60
 constexpr uintptr_t kGlobal_BF2Sound            = 0x623DC0; // 0x00A23DC0
 
-// BfSound vtable & update functions (verified in retail PRBF2.exe)
+// BfSound & Soldier vtables (verified in retail PRBF2.exe)
 constexpr uintptr_t kVtable_BF2Sound            = 0x53C028; // 0x0093C028
+constexpr uintptr_t kVtable_Soldier             = 0x4E80F8; // 0x008E80F8
 constexpr uintptr_t kFn_BF2Sound_UpdateDemo     = 0x3DEAE0; // 0x007DEAE0 (slot 5, +0x14, 4-arg)
 constexpr uintptr_t kFn_BF2Sound_UpdateLive     = 0x3DE9A0; // 0x007DE9A0 (slot 6, +0x18, 1-arg)
 
@@ -137,6 +138,8 @@ constexpr uintptr_t kGlobal_ShaderComboFlags        = 0x23A9D0;
 constexpr uintptr_t kGlobal_StaticMeshQualityMasks  = 0x25B8A8;
 
 constexpr uintptr_t kFn_RenderQueue_Add             = 0x03BEC0;
+constexpr uintptr_t kFn_RenderQueue_DrawWalkNear    = 0x03BD10; // slot 5 (+0x14)
+constexpr int       kSlot_RenderQueue_DrawWalkNear  = 0x14 / 4;
 constexpr uintptr_t kFn_Mat4_FullInvert             = 0x078960;
 constexpr uintptr_t kFn_RenderEntryPool_Acquire     = 0x0D1960;
 constexpr uintptr_t kFn_StaticMesh_FindShaderBits   = 0x117250;
@@ -186,18 +189,25 @@ constexpr uintptr_t kCallSite_OD_Draw_Cull          = 0x0F9513;
 constexpr uintptr_t kCallSite_OD_Draw_VisDist       = 0x0F9535;
 
 // Vtable slot indices
-constexpr int kSlot_ObjectDrawer_UpdateVisible  = 0x10 / 4;
-constexpr int kSlot_ObjectDrawer_DrawPrep       = 0x14 / 4;
+constexpr int kSlot_ObjectDrawer_Draw           = 0x10 / 4;
+constexpr int kSlot_ObjectDrawer_UpdateVisible  = 0x14 / 4;
 constexpr int kSlot_ObjectDrawer_Enqueue        = 0x18 / 4;
 constexpr int kSlot_ObjectDrawer_IsGeomOccluded = 0x38 / 4;
 constexpr int kSlot_ObjectDrawer_IsBndsOccluded = 0x3C / 4;
 
+constexpr uintptr_t kFn_ObjectDrawer_DrawObject = 0x0F8070;
+constexpr uintptr_t kCallSite_OD_Draw_DrawObj   = 0x0F9497;
+
 // RaShader vtable, globals & holder vtables (verified in retail RendDX9.dll)
 constexpr uintptr_t kVtable_RaShader            = 0x1E2958;
+constexpr uintptr_t kGlobal_ObjectManager       = 0x244AD8;
+constexpr uintptr_t kGlobal_EffectManager       = 0x23B97C;
 constexpr uintptr_t kGlobal_RaShaderConstants   = 0x23DDBC;
 constexpr uintptr_t kGlobal_StateManager        = 0x23B984;
 constexpr uintptr_t kFn_StateManagerPreDraw     = 0x026CB0;
 
+constexpr uintptr_t kFn_RaShader_BeginPass      = 0x04B6D0;
+constexpr uintptr_t kFn_RaShader_EndPass        = 0x04B700;
 constexpr uintptr_t kFn_RaShader_Begin          = 0x04BC00; // slot 2 (+0x08)
 constexpr uintptr_t kFn_RaShader_End            = 0x04B690; // slot 3 (+0x0C)
 constexpr uintptr_t kFn_RaShader_ApplyInstance  = 0x04BB30; // slot 4 (+0x10)
