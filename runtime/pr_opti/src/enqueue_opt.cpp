@@ -157,6 +157,13 @@ VC71Vector<uint32_t>* g_staticMeshQualityMasks = nullptr;
 // Per-frame snapshot & worker scratch buffers (zero alloc after warmup)
 // ---------------------------------------------------------------------------
 
+struct WindAffectorSphere {
+    float x, y, z;
+    float radiusSq;
+};
+
+constexpr uint32_t kMaxWindAffectors = 32u;
+
 struct FrameSnapshot {
     Mat4 camMat;
     Mat4 dupCamMat;
@@ -189,11 +196,41 @@ struct FrameSnapshot {
     Vec3 staticSkyColor{0.5f, 0.5f, 0.5f};
 
     float globalWindSpeed = 0.0f;
-    bool hasLocalWindAffectors = false;
+    uint32_t activeWindAffectorCount = 0;
+    bool tooManyWindAffectors = false;
+    WindAffectorSphere windAffectors[kMaxWindAffectors]{};
 
     void* transparencyQueue = nullptr;
     uint8_t** poolEntries = nullptr;
 };
+
+struct VC71SetNode {
+    VC71SetNode* left;    // +0x00
+    VC71SetNode* parent;  // +0x04
+    VC71SetNode* right;   // +0x08
+    void* value;          // +0x0C
+    uint8_t color;        // +0x10
+    uint8_t isNil;        // +0x11
+};
+
+inline bool pointInsideActiveWindAffector(const FrameSnapshot& snap, const Mat4* transform) {
+    if (snap.tooManyWindAffectors) return true;
+    const uint32_t n = snap.activeWindAffectorCount;
+    if (n == 0 || !transform) return false;
+    const float px = transform->m[12];
+    const float py = transform->m[13];
+    const float pz = transform->m[14];
+    for (uint32_t i = 0; i < n; ++i) {
+        const WindAffectorSphere& a = snap.windAffectors[i];
+        const float dx = a.x - px;
+        const float dy = a.y - py;
+        const float dz = a.z - pz;
+        if (dx * dx + dy * dy + dz * dz < a.radiusSq) {
+            return true;
+        }
+    }
+    return false;
+}
 
 struct PendingQueueItem {
     void* queue;
@@ -239,6 +276,11 @@ uint64_t g_statSkinnedCount = 0;
 uint64_t g_statOtherCount = 0;
 uint64_t g_statHeightProbesRun = 0;
 uint64_t g_statHeightProbesSkipped = 0;
+uint64_t g_statExtFast = 0;
+uint64_t g_statExtFallback = 0;
+uint64_t g_statExtFbWind = 0;
+uint64_t g_statExtFbLm = 0;
+uint64_t g_statExtFbLod = 0;
 
 // ---------------------------------------------------------------------------
 // Spatial-temporal height-probe cache for SkinnedMesh & BundledMesh
@@ -739,10 +781,51 @@ bool captureFrameSnapshot(FrameSnapshot& snap,
 
     void* windMgr = g_windManagerPtr ? *g_windManagerPtr : nullptr;
     if (windMgr) {
-        const uint32_t affectorCount = cfieldAt<uint32_t>(windMgr, 0x10);
-        snap.hasLocalWindAffectors = (affectorCount != 0);
         const Vec3& gw = reinterpret_cast<FnGetVec3>(vtblOf(windMgr)[0x2C / 4])(windMgr);
         snap.globalWindSpeed = std::sqrt(gw.x * gw.x + gw.y * gw.y + gw.z * gw.z);
+
+        // Snapshot active WindAffector spheres from WindManager::m_windAffectors (VC7.1 std::set at +0x08).
+        const uint32_t affectorCount = cfieldAt<uint32_t>(windMgr, 0x10);
+        if (affectorCount > 0) {
+            const auto* head = cfieldAt<const VC71SetNode*>(windMgr, 0x0C);
+            if (!head || affectorCount > 256) {
+                snap.tooManyWindAffectors = true;
+            } else {
+                const VC71SetNode* cur = head->left; // begin()
+                uint32_t visited = 0;
+                while (cur && cur != head && !cur->isNil && visited < affectorCount) {
+                    ++visited;
+                    void* aff = cur->value;
+                    if (aff) {
+                        // IWindAffector slots: +0x3C getIsActive, +0x44 getBoundingRadius, +0x48 getAbsolutePosition
+                        if (reinterpret_cast<FnGetBool>(vtblOf(aff)[0x3C / 4])(aff) != 0) {
+                            if (snap.activeWindAffectorCount >= kMaxWindAffectors) {
+                                snap.tooManyWindAffectors = true;
+                                break;
+                            }
+                            const float r = reinterpret_cast<FnGetFloat>(vtblOf(aff)[0x44 / 4])(aff);
+                            const Vec3& pos = reinterpret_cast<FnGetVec3>(vtblOf(aff)[0x48 / 4])(aff);
+                            if (r > 0.0f) {
+                                snap.windAffectors[snap.activeWindAffectorCount++] =
+                                    WindAffectorSphere{pos.x, pos.y, pos.z, r * r};
+                            }
+                        }
+                    }
+                    // Standard RB-tree in-order successor
+                    if (cur->right && !cur->right->isNil) {
+                        cur = cur->right;
+                        while (cur->left && !cur->left->isNil) cur = cur->left;
+                    } else {
+                        const VC71SetNode* p = cur->parent;
+                        while (p && !p->isNil && cur == p->right) {
+                            cur = p;
+                            p = p->parent;
+                        }
+                        cur = p;
+                    }
+                }
+            }
+        }
     }
 
     snap.transparencyQueue = rqTable->slots[1];
@@ -818,15 +901,19 @@ void __attribute__((thiscall)) hookObjectDrawerEnqueue(ObjectDrawerRaw* self, fl
                     const uint8_t* tmpl = cfieldAt<const uint8_t*>(sm, 0x280);
                     const auto* matVec = cfieldAt<const VC71Vector<uint8_t>*>(sm, 0x310);
 
+                    const Mat4* smTransform = cfieldAt<const Mat4*>(sm, 0x284);
+                    const bool isVeg = (tmpl != nullptr && cfieldAt<uint8_t>(tmpl, 0x29E) != 0);
+                    const bool windOk = (!isVeg || !pointInsideActiveWindAffector(snap, smTransform));
+
                     bool canFast = noDynamicLights && snap.smrEnabled && tmpl != nullptr &&
                                    cfieldAt<void*>(tmpl, 0x154) != nullptr &&
                                    cfieldAt<uint8_t>(tmpl, 0x29C) == 0 && // !isRoad
                                    cfieldAt<uint8_t>(tmpl, 0x2A4) == 0 && // !isWater
-                                   (!cfieldAt<uint8_t>(tmpl, 0x29E) || !snap.hasLocalWindAffectors) &&
+                                   windOk &&
                                    cfieldAt<uint32_t>(sm, 0x308) == 0xBF800000u && // fov == -1.0f
                                    cfieldAt<uint8_t>(sm, 0x356) == 0 && // !materialOverride
-                                   (cfieldAt<uintptr_t>(sm, 0x26C) != 0 || cfieldAt<uint8_t>(sm, 0x35A) != 0) &&
-                                   cfieldAt<const Mat4*>(sm, 0x284) != nullptr &&
+                                   (cfieldAt<uintptr_t>(sm, 0x26C) != 0 || cfieldAt<uint8_t>(sm, 0x35A) != 0 || isVeg) &&
+                                   smTransform != nullptr &&
                                    matVec != nullptr && !matVec->empty() &&
                                    snap.qualityMasksFirst != nullptr;
 
@@ -1144,15 +1231,20 @@ bool enqueueStaticMeshBatch(void* const* geometries, uint32_t count, void* rende
             const uint8_t* tmpl = cfieldAt<const uint8_t*>(sm, 0x280);
             const auto* matVec = cfieldAt<const VC71Vector<uint8_t>*>(sm, 0x310);
 
+            const Mat4* smTransform = cfieldAt<const Mat4*>(sm, 0x284);
+            const bool isVeg = (tmpl != nullptr && cfieldAt<uint8_t>(tmpl, 0x29E) != 0);
+            const bool lmOk = (cfieldAt<uintptr_t>(sm, 0x26C) != 0 || cfieldAt<uint8_t>(sm, 0x35A) != 0 || isVeg);
+            const bool windOk = (!isVeg || !pointInsideActiveWindAffector(snap, smTransform));
+
             bool canFast = noDynamicLights && snap.smrEnabled && tmpl != nullptr &&
                            cfieldAt<void*>(tmpl, 0x154) != nullptr &&
                            cfieldAt<uint8_t>(tmpl, 0x29C) == 0 && // !isRoad
                            cfieldAt<uint8_t>(tmpl, 0x2A4) == 0 && // !isWater
-                           (!cfieldAt<uint8_t>(tmpl, 0x29E) || !snap.hasLocalWindAffectors) &&
+                           windOk &&
                            cfieldAt<uint32_t>(sm, 0x308) == 0xBF800000u && // fov == -1.0f
                            cfieldAt<uint8_t>(sm, 0x356) == 0 && // !materialOverride
-                           (cfieldAt<uintptr_t>(sm, 0x26C) != 0 || cfieldAt<uint8_t>(sm, 0x35A) != 0) &&
-                           cfieldAt<const Mat4*>(sm, 0x284) != nullptr &&
+                           lmOk &&
+                           smTransform != nullptr &&
                            matVec != nullptr && !matVec->empty() &&
                            snap.qualityMasksFirst != nullptr;
 
@@ -1169,6 +1261,8 @@ bool enqueueStaticMeshBatch(void* const* geometries, uint32_t count, void* rende
                 maxStaticEntries += matCount;
                 g_staticBatch.push_back(sm);
             } else {
+                if (!windOk) ++g_statExtFbWind;
+                else if (!lmOk) ++g_statExtFbLm;
                 g_mainFallback.push_back(geom);
             }
         } else {
@@ -1228,13 +1322,16 @@ bool enqueueStaticMeshBatch(void* const* geometries, uint32_t count, void* rende
         }
         fieldAt<uint32_t>(smr, 0x5C) += totalCulled;
 
+        g_statExtFast += staticCount;
         for (uint32_t w = 0; w < numSlots; ++w) {
             for (uint8_t* fb : g_workerScratch[w].fallbackStatic) {
                 reinterpret_cast<FnGeomDraw>(vtblOf(fb)[0x18 / 4])(fb, renderView, nullptr, 1);
+                ++g_statExtFbLod;
             }
         }
     }
 
+    g_statExtFallback += g_mainFallback.size();
     for (void* geom : g_mainFallback) {
         reinterpret_cast<FnGeomDraw>(vtblOf(geom)[0x18 / 4])(geom, renderView, nullptr, 1);
     }
@@ -1265,6 +1362,14 @@ void logEnqueueStats(LogFn logFn) {
           g_statOtherCount * invCalls,
           g_statHeightProbesRun * invCalls,
           g_statHeightProbesSkipped * invCalls);
+    if (g_statExtFast + g_statExtFallback > 0) {
+        logFn("enqueue extBatch: fast=%llu fb=%llu (wind=%llu lm=%llu lod=%llu)",
+              static_cast<unsigned long long>(g_statExtFast),
+              static_cast<unsigned long long>(g_statExtFallback),
+              static_cast<unsigned long long>(g_statExtFbWind),
+              static_cast<unsigned long long>(g_statExtFbLm),
+              static_cast<unsigned long long>(g_statExtFbLod));
+    }
 }
 
 } // namespace propti
