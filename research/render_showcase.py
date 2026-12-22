@@ -210,6 +210,8 @@ def resample_to_video_fps(track: TelemetryTrack, n_vid_frames: int, vid_fps: flo
     run_p01 = np.empty(n_vid_frames, dtype=np.float64)
 
     csum_fms = np.cumsum(track.frame_ms)
+    # RTSS-style 4 Hz (250 ms) numeric readout cadence so top counters stay crisp & readable
+    hold_frames = max(1, int(round(vid_fps / 4.0)))
     smooth_src_win = max(4, int(round(0.25 * vid_fps * ratio)))
 
     for i in range(n_vid_frames):
@@ -223,24 +225,31 @@ def resample_to_video_fps(track: TelemetryTrack, n_vid_frames: int, vid_fps: flo
         dc_60[i] = float(np.mean(track.draw_calls[s0:s1]))
         tri_60[i] = float(np.mean(track.triangles[s0:s1]))
 
-        w0 = max(0, s1 - smooth_src_win)
-        m_fms = float(np.mean(track.frame_ms[w0:s1]))
-        disp_fms[i] = m_fms
-        disp_fps[i] = 1000.0 / max(0.05, m_fms)
-        disp_cpu[i] = float(np.mean(track.cpu_ms[w0:s1]))
-        disp_gpu[i] = float(np.mean(track.gpu_ms[w0:s1]))
-        disp_dc[i] = float(np.mean(track.draw_calls[w0:s1]))
-        disp_tri[i] = float(np.mean(track.triangles[w0:s1]))
+        if i == 0 or (i % hold_frames) == 0 or i == n_vid_frames - 1:
+            w0 = max(0, s1 - smooth_src_win)
+            m_fms = float(np.mean(track.frame_ms[w0:s1]))
+            disp_fms[i] = m_fms
+            disp_fps[i] = 1000.0 / max(0.05, m_fms)
+            disp_cpu[i] = float(np.mean(track.cpu_ms[w0:s1]))
+            disp_gpu[i] = float(np.mean(track.gpu_ms[w0:s1]))
+            disp_dc[i] = float(np.mean(track.draw_calls[w0:s1]))
+            disp_tri[i] = float(np.mean(track.triangles[w0:s1]))
 
-        end_idx = max(1, s1)
-        run_avg[i] = 1000.0 / (csum_fms[end_idx - 1] / end_idx)
-        if i == 0 or (i % 4) == 0 or i == n_vid_frames - 1:
+            end_idx = max(1, s1)
+            run_avg[i] = 1000.0 / (csum_fms[end_idx - 1] / end_idx)
             sl = track.frame_ms[:end_idx]
             p99 = float(np.percentile(sl, 99.0))
             p999 = float(np.percentile(sl, 99.9))
             run_p1[i] = 1000.0 / max(0.05, p99)
             run_p01[i] = 1000.0 / max(0.05, p999)
         else:
+            disp_fms[i] = disp_fms[i - 1]
+            disp_fps[i] = disp_fps[i - 1]
+            disp_cpu[i] = disp_cpu[i - 1]
+            disp_gpu[i] = disp_gpu[i - 1]
+            disp_dc[i] = disp_dc[i - 1]
+            disp_tri[i] = disp_tri[i - 1]
+            run_avg[i] = run_avg[i - 1]
             run_p1[i] = run_p1[i - 1]
             run_p01[i] = run_p01[i - 1]
 
@@ -529,7 +538,6 @@ def _draw_flat_plot(
 
     step = pw / float(win_frames - 1)
     x_start = px0 + (win_frames - n_pts) * step
-    stride = 2 if n_pts > 240 else 1
 
     ctx.save()
     ctx.rectangle(px0, py_top - 2, pw + 4, ph + 4)
@@ -537,15 +545,11 @@ def _draw_flat_plot(
 
     for _name, arr, col, _live_txt, is_dashed in series_list:
         seg = arr[i0 : frame_idx + 1]
-        pts: list[tuple[float, float]] = []
-        for k in range(0, n_pts, stride):
-            px = x_start + k * step
-            py = py_bot - min(1.0, max(0.0, seg[k] / vmax)) * ph
-            pts.append((px, py))
-        last_x = x_start + (n_pts - 1) * step
-        last_y = py_bot - min(1.0, max(0.0, seg[-1] / vmax)) * ph
-        if pts[-1][0] != last_x:
-            pts.append((last_x, last_y))
+        pts: list[tuple[float, float]] = [
+            (x_start + k * step, py_bot - min(1.0, max(0.0, seg[k] / vmax)) * ph)
+            for k in range(n_pts)
+        ]
+        last_x, last_y = pts[-1]
 
         # Very subtle flat translucent tint (pure RTSS style: crisp line is the star)
         if not is_dashed:
