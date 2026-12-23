@@ -541,6 +541,8 @@ constexpr uintptr_t kPatch_VideoOpt_DynOptCrash    = 0x00FAA4; // 0x1000FAA4 (Un
 constexpr uintptr_t kFn_Terrain_UpdateWaterConst   = 0x0DC1AC; // 0x100DC1AC (frac(GlobalTime / waterAnimSpeed))
 constexpr uintptr_t kPatch_Terrain_DrawWaterCell   = 0x0DCCA1; // 0x100DCCA1 (256-cell water ring guard)
 constexpr uintptr_t kFn_RenderView_SetAdjustedFov  = 0x1C2B80; // 0x101C2B80 (Hor+ FOV clamp)
+constexpr uintptr_t kFn_RenderView_GetInvView      = 0x1C2E80; // 0x101C2E80 (RenderView::getInverseViewMatrixPtr)
+constexpr uintptr_t kFn_RenderView_GetViewProj     = 0x1C2EE0; // 0x101C2EE0 (RenderView::getViewProjectionMatrixPtr)
 constexpr uintptr_t kGlobal_RenderView_Zoom        = 0x267D08; // 0x10267D08 (cached base FOV)
 
 } // namespace renddx9

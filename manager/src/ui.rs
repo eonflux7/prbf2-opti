@@ -1203,6 +1203,9 @@ impl ManagerApp {
             changed |= ui
                 .checkbox(&mut self.qol_cfg.fix_first_spawn_kit, "First-spawn kit selection desync fix (fix_first_spawn_kit)")
                 .changed();
+            changed |= ui
+                .checkbox(&mut self.qol_cfg.fix_large_map_jitter, "8km map border visual wobble fix — double-precision camera-relative WVP (fix_large_map_jitter)")
+                .changed();
         });
 
         ui.add_space(8.0);

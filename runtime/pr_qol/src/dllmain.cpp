@@ -11,6 +11,7 @@
 #include "frame_pacer.h"
 #include "input_qol.h"
 #include "net_qol.h"
+#include "precision_qol.h"
 #include "qol_config.h"
 #include "window_hook.h"
 
@@ -114,8 +115,9 @@ void initOnce() {
         prqol::installFramePacer(exeBase, g_cfg, &logLine);
     }
 
-    // Phase 4: Verified retail PR bugfix pack
+    // Phase 4: Verified retail PR bugfix pack & 8km large-map precision fix
     prqol::installBugfixQol(exeBase, rendBase, g_cfg, &logLine);
+    prqol::installPrecisionQol(rendBase, g_cfg, &logLine);
 
     // Phase 5: Alt-Tab & opt-in ergonomics
     prqol::installErgonomicsQol(exeBase, rendBase, g_cfg, &logLine);
@@ -128,6 +130,7 @@ void shutdownOnce() {
     prqol::logNetQolStats(&logLine);
     prqol::logFramePacerStats(&logLine);
     prqol::logBugfixQolStats(&logLine);
+    prqol::logPrecisionQolStats(&logLine);
     prqol::logErgonomicsQolStats(&logLine);
     prqol::shutdownErgonomicsQol();
     prqol::shutdownFramePacer();

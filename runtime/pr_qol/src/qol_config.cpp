@@ -72,6 +72,7 @@ void applyKeyValue(QolConfig& cfg, const std::string& rawKey, const std::string&
     else if (k == "fix_ground_fx_mat") cfg.fixGroundFxMat = parseBool(v);
     else if (k == "fix_logo_url") cfg.fixLogoUrl = parseBool(v);
     else if (k == "fix_first_spawn_kit") cfg.fixFirstSpawnKit = parseBool(v);
+    else if (k == "fix_large_map_jitter") cfg.fixLargeMapJitter = parseBool(v);
     else if (k == "flash_on_load") cfg.flashOnLoad = parseBool(v);
     else if (k == "unfocused_volume") {
         cfg.unfocusedVolume = std::clamp(parseFloat(v, cfg.unfocusedVolume), 0.0f, 1.0f);

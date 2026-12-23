@@ -33,6 +33,7 @@ struct QolConfig {
     bool fixGroundFxMat = true;
     bool fixLogoUrl = true;
     bool fixFirstSpawnKit = true;
+    bool fixLargeMapJitter = true; // double-precision camera-relative WorldViewProj for 4km/8km borders
 
     // Phase 5: Alt-Tab & opt-in ergonomics
     bool flashOnLoad = true;

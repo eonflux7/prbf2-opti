@@ -32,6 +32,7 @@ pub struct PrQolConfig {
     pub fix_ground_fx_mat: bool,
     pub fix_logo_url: bool,
     pub fix_first_spawn_kit: bool,
+    pub fix_large_map_jitter: bool,
 
     // Phase 5: Alt-Tab & opt-in ergonomics
     pub flash_on_load: bool,
@@ -79,6 +80,7 @@ impl PrQolConfig {
             fix_ground_fx_mat: true,
             fix_logo_url: true,
             fix_first_spawn_kit: true,
+            fix_large_map_jitter: true,
             flash_on_load: true,
             unfocused_volume: 1.0,
             ultrawide_fov: false,
@@ -178,6 +180,7 @@ impl PrQolConfig {
                 "fix_ground_fx_mat" => cfg.fix_ground_fx_mat = parse_bool(v),
                 "fix_logo_url" => cfg.fix_logo_url = parse_bool(v),
                 "fix_first_spawn_kit" => cfg.fix_first_spawn_kit = parse_bool(v),
+                "fix_large_map_jitter" => cfg.fix_large_map_jitter = parse_bool(v),
                 "flash_on_load" => cfg.flash_on_load = parse_bool(v),
                 "unfocused_volume" => {
                     if let Ok(f) = v.parse::<f32>() {
@@ -236,7 +239,8 @@ impl PrQolConfig {
         out.push_str(&format!("fix_water_ring_guard = {}\n", b(self.fix_water_ring_guard)));
         out.push_str(&format!("fix_ground_fx_mat = {}\n", b(self.fix_ground_fx_mat)));
         out.push_str(&format!("fix_logo_url = {}\n", b(self.fix_logo_url)));
-        out.push_str(&format!("fix_first_spawn_kit = {}\n\n", b(self.fix_first_spawn_kit)));
+        out.push_str(&format!("fix_first_spawn_kit = {}\n", b(self.fix_first_spawn_kit)));
+        out.push_str(&format!("fix_large_map_jitter = {}\n\n", b(self.fix_large_map_jitter)));
 
         out.push_str("; Phase 5: Alt-Tab & opt-in ergonomics\n");
         out.push_str(&format!("flash_on_load = {}\n", b(self.flash_on_load)));

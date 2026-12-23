@@ -132,6 +132,7 @@ QOL_SRCS=(
   /rt/pr_qol/src/net_qol.cpp
   /rt/pr_qol/src/frame_pacer.cpp
   /rt/pr_qol/src/bugfixes_qol.cpp
+  /rt/pr_qol/src/precision_qol.cpp
   /rt/pr_qol/src/ergonomics_qol.cpp
 )
 QOL_OBJS=()
