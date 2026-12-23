@@ -7,8 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::config_ini::PrOptiConfig;
 use crate::constants::{
     BACKUP_DIR_NAME, DLL_D3D9, DLL_D3D9_CHAIN, DLL_MEMORY, DLL_PR_OPTI, DLL_PR_QOL, INI_FILE_NAME,
-    KNOWN_GAME_VERSIONS, LOG_FILE_NAME, MANAGED_DLLS, MEMORY_BACKUP_NAME, OPTIONAL_DLLS,
-    QOL_INI_FILE_NAME, QOL_LOG_FILE_NAME, STATE_FILE_NAME,
+    KNOWN_GAME_VERSIONS, LOG_FILE_NAME, MEMORY_BACKUP_NAME, QOL_INI_FILE_NAME, QOL_LOG_FILE_NAME,
+    STATE_FILE_NAME,
 };
 use crate::qol_ini::PrQolConfig;
 use crate::detect::{
@@ -17,19 +17,69 @@ use crate::detect::{
 use crate::hash::sha256_file;
 use crate::manifest::{compare_versions, ReleaseManifest};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InstallComponents {
+    pub opti: bool,
+    pub qol: bool,
+}
+
+impl InstallComponents {
+    pub const BOTH: Self = Self { opti: true, qol: true };
+    pub const OPTI_ONLY: Self = Self { opti: true, qol: false };
+    pub const QOL_ONLY: Self = Self { opti: false, qol: true };
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ComponentHealth {
+    NotInstalled,
+    UpToDate { version: String },
+    UpdateAvailable { installed: String, available: String },
+    ModifiedExternally { version: String, details: String },
+    Unmanaged { details: String },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InstalledState {
     pub schema_version: u32,
     pub version: String,
+    #[serde(default)]
+    pub opti_version: Option<String>,
+    #[serde(default)]
+    pub qol_version: Option<String>,
     pub installed_at_unix: u64,
     pub source_desc: String,
-    /// SHA-256 of each managed DLL we installed (`pr_opti.dll`, `Memory.dll`, `d3d9.dll`).
+    /// SHA-256 of each managed DLL we installed (`d3d9.dll`, plus `pr_opti.dll`/`Memory.dll` and/or `pr_qol.dll`).
     pub installed_hashes: BTreeMap<String, String>,
     /// Original stock `Memory.dll` SHA-256 stored in `.pr_opti_backup/Memory.dll.stock`.
     pub memory_backup_sha256: Option<String>,
     /// True if we renamed a pre-existing third-party `d3d9.dll` to `d3d9_chain.dll`.
     pub chained_existing_d3d9: bool,
     pub chained_d3d9_sha256: Option<String>,
+}
+
+impl InstalledState {
+    pub fn effective_opti_version(&self) -> Option<&str> {
+        if let Some(v) = &self.opti_version {
+            return Some(v.as_str());
+        }
+        // Backwards compatibility with v1 states that only recorded `version`
+        if self.installed_hashes.contains_key(DLL_PR_OPTI) {
+            Some(self.version.as_str())
+        } else {
+            None
+        }
+    }
+
+    pub fn effective_qol_version(&self) -> Option<&str> {
+        if let Some(v) = &self.qol_version {
+            return Some(v.as_str());
+        }
+        if self.installed_hashes.contains_key(DLL_PR_QOL) {
+            Some(self.version.as_str())
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,11 +97,14 @@ pub struct InstallReport {
     pub check: GameBinaryCheck,
     pub state: Option<InstalledState>,
     pub health: InstallHealth,
+    pub opti_health: ComponentHealth,
+    pub qol_health: ComponentHealth,
 }
 
 #[derive(Debug, Clone)]
 pub struct StagedPayload {
     pub version: String,
+    pub qol_version: Option<String>,
     pub source_desc: String,
     pub dll_bytes: BTreeMap<String, Vec<u8>>,
     pub dll_hashes: BTreeMap<String, String>,
@@ -83,96 +136,166 @@ pub fn inspect_install(game_dir: &Path, latest_manifest: Option<&ReleaseManifest
             check,
             state: None,
             health: InstallHealth::InvalidDirectory,
+            opti_health: ComponentHealth::NotInstalled,
+            qol_health: ComponentHealth::NotInstalled,
         };
     }
 
     let state = load_state(game_dir);
 
-    let health = match &state {
-        None => {
-            if check.pr_opti_dll_sha256.is_some() {
-                InstallHealth::UnmanagedFilesPresent {
-                    details: "pr_opti.dll is present without manager state (manual install). Click Install/Repair to bring under management.".to_string(),
-                }
-            } else {
-                InstallHealth::NotInstalled
-            }
-        }
-        Some(st) => {
-            let mut drift = Vec::new();
-            for name in MANAGED_DLLS.iter().chain(OPTIONAL_DLLS.iter()).copied() {
-                let current_hash = match name {
-                    DLL_PR_OPTI => check.pr_opti_dll_sha256.as_deref(),
-                    DLL_PR_QOL => check.pr_qol_dll_sha256.as_deref(),
-                    DLL_MEMORY => check.memory_dll_sha256.as_deref(),
-                    DLL_D3D9 => check.d3d9_dll_sha256.as_deref(),
-                    _ => None,
-                };
-                let expected = st.installed_hashes.get(name).map(String::as_str);
-                match (current_hash, expected) {
-                    (None, Some(_)) => drift.push(format!("{} is missing", name)),
-                    (Some(cur), Some(exp)) if !cur.eq_ignore_ascii_case(exp) => {
-                        drift.push(format!("{} was modified externally", name));
+    let inspect_component = |installed_ver: Option<&str>,
+                             avail_ver: Option<&str>,
+                             dlls: &[&str],
+                             unmanaged_present: bool,
+                             unmanaged_name: &str|
+     -> ComponentHealth {
+        match (state.as_ref(), installed_ver) {
+            (Some(st), Some(ver)) => {
+                let mut drift = Vec::new();
+                for &name in dlls {
+                    let current_hash = match name {
+                        DLL_PR_OPTI => check.pr_opti_dll_sha256.as_deref(),
+                        DLL_PR_QOL => check.pr_qol_dll_sha256.as_deref(),
+                        DLL_MEMORY => check.memory_dll_sha256.as_deref(),
+                        DLL_D3D9 => check.d3d9_dll_sha256.as_deref(),
+                        _ => None,
+                    };
+                    let expected = st.installed_hashes.get(name).map(String::as_str);
+                    match (current_hash, expected) {
+                        (None, Some(_)) => drift.push(format!("{} is missing", name)),
+                        (Some(cur), Some(exp)) if !cur.eq_ignore_ascii_case(exp) => {
+                            drift.push(format!("{} was modified externally", name));
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
-            }
-
-            if !drift.is_empty() {
-                InstallHealth::ModifiedExternally {
-                    version: st.version.clone(),
-                    details: drift.join("; "),
-                }
-            } else if let Some(m) = latest_manifest {
-                // Compare semver; for local builds (0.0.0-*), compare actual DLL hashes!
-                let hashes_differ = MANAGED_DLLS
-                    .iter()
-                    .chain(OPTIONAL_DLLS.iter())
-                    .any(|name| {
+                if !drift.is_empty() {
+                    ComponentHealth::ModifiedExternally {
+                        version: ver.to_string(),
+                        details: drift.join("; "),
+                    }
+                } else if let (Some(m), Some(av)) = (latest_manifest, avail_ver) {
+                    let hashes_differ = dlls.iter().any(|name| {
                         match (
                             m.runtime.files.get(*name).map(String::as_str),
                             st.installed_hashes.get(*name).map(String::as_str),
                         ) {
                             (Some(avail), Some(inst)) => !avail.eq_ignore_ascii_case(inst),
-                            (Some(_), None) => true,
                             _ => false,
                         }
                     });
-
-                let version_newer =
-                    compare_versions(&m.version, &st.version) == std::cmp::Ordering::Greater;
-
-                if version_newer || hashes_differ {
-                    InstallHealth::UpdateAvailable {
-                        installed: st.version.clone(),
-                        available: m.version.clone(),
+                    let version_newer =
+                        compare_versions(av, ver) == std::cmp::Ordering::Greater;
+                    if version_newer || hashes_differ {
+                        ComponentHealth::UpdateAvailable {
+                            installed: ver.to_string(),
+                            available: av.to_string(),
+                        }
+                    } else {
+                        ComponentHealth::UpToDate {
+                            version: ver.to_string(),
+                        }
                     }
                 } else {
-                    InstallHealth::InstalledUpToDate {
-                        version: st.version.clone(),
+                    ComponentHealth::UpToDate {
+                        version: ver.to_string(),
                     }
                 }
-            } else {
-                InstallHealth::InstalledUpToDate {
-                    version: st.version.clone(),
+            }
+            _ => {
+                if unmanaged_present {
+                    ComponentHealth::Unmanaged {
+                        details: format!(
+                            "{} is present without manager state (manual install).",
+                            unmanaged_name
+                        ),
+                    }
+                } else {
+                    ComponentHealth::NotInstalled
                 }
             }
         }
+    };
+
+    let opti_health = inspect_component(
+        state.as_ref().and_then(|s| s.effective_opti_version()),
+        latest_manifest.map(|m| m.version.as_str()),
+        &[DLL_PR_OPTI, DLL_MEMORY, DLL_D3D9],
+        check.pr_opti_dll_sha256.is_some(),
+        DLL_PR_OPTI,
+    );
+    let qol_health = inspect_component(
+        state.as_ref().and_then(|s| s.effective_qol_version()),
+        latest_manifest.and_then(|m| m.effective_qol_version()),
+        &[DLL_PR_QOL, DLL_D3D9],
+        check.pr_qol_dll_sha256.is_some(),
+        DLL_PR_QOL,
+    );
+
+    let health = match (&opti_health, &qol_health) {
+        (ComponentHealth::ModifiedExternally { version, details }, _)
+        | (_, ComponentHealth::ModifiedExternally { version, details }) => {
+            InstallHealth::ModifiedExternally {
+                version: version.clone(),
+                details: details.clone(),
+            }
+        }
+        (ComponentHealth::UpdateAvailable { installed, available }, _)
+        | (_, ComponentHealth::UpdateAvailable { installed, available }) => {
+            InstallHealth::UpdateAvailable {
+                installed: installed.clone(),
+                available: available.clone(),
+            }
+        }
+        (ComponentHealth::Unmanaged { details }, ComponentHealth::NotInstalled)
+        | (ComponentHealth::NotInstalled, ComponentHealth::Unmanaged { details })
+        | (ComponentHealth::Unmanaged { details }, ComponentHealth::Unmanaged { .. }) => {
+            InstallHealth::UnmanagedFilesPresent {
+                details: details.clone(),
+            }
+        }
+        (ComponentHealth::UpToDate { version }, _)
+        | (_, ComponentHealth::UpToDate { version }) => InstallHealth::InstalledUpToDate {
+            version: version.clone(),
+        },
+        _ => InstallHealth::NotInstalled,
     };
 
     InstallReport {
         check,
         state,
         health,
+        opti_health,
+        qol_health,
     }
 }
 
+#[allow(dead_code)]
 pub fn install_payload(
     game_dir: &Path,
     payload: &StagedPayload,
     manifest_targets: &[crate::manifest::CompatibleTarget],
     allow_unverified_game: bool,
 ) -> Result<Vec<String>, String> {
+    install_components(
+        game_dir,
+        payload,
+        InstallComponents::BOTH,
+        manifest_targets,
+        allow_unverified_game,
+    )
+}
+
+pub fn install_components(
+    game_dir: &Path,
+    payload: &StagedPayload,
+    components: InstallComponents,
+    manifest_targets: &[crate::manifest::CompatibleTarget],
+    allow_unverified_game: bool,
+) -> Result<Vec<String>, String> {
+    if !components.opti && !components.qol {
+        return Err("No components selected to install.".to_string());
+    }
     let mut log = Vec::new();
     let check = inspect_game_dir(game_dir, manifest_targets);
     if !check.valid_dir {
@@ -191,103 +314,116 @@ pub fn install_payload(
         return Err("PRBF2.exe appears to be running. Close the game before installing or updating.".to_string());
     }
 
-    for name in MANAGED_DLLS {
-        if !payload.dll_bytes.contains_key(name) {
-            return Err(format!("Staged payload is missing {}", name));
+    if !payload.dll_bytes.contains_key(DLL_D3D9) {
+        return Err(format!("Staged payload is missing {}", DLL_D3D9));
+    }
+    if components.opti {
+        for name in [DLL_PR_OPTI, DLL_MEMORY] {
+            if !payload.dll_bytes.contains_key(name) {
+                return Err(format!("Staged payload is missing {}", name));
+            }
         }
+    }
+    if components.qol && !payload.dll_bytes.contains_key(DLL_PR_QOL) {
+        return Err(format!("Staged payload is missing {}", DLL_PR_QOL));
     }
 
     let prev_state = load_state(game_dir);
-    let backup_dir = game_dir.join(BACKUP_DIR_NAME);
-    fs::create_dir_all(&backup_dir)
-        .map_err(|e| format!("Failed to create {}: {}", backup_dir.display(), e))?;
-
-    // 1. Safely back up stock Memory.dll (never overwrite an existing valid stock backup,
-    //    and never back up an older manual build of our own Memory.dll as stock).
-    let mem_backup_path = backup_dir.join(MEMORY_BACKUP_NAME);
     let mut memory_backup_sha256 = prev_state
         .as_ref()
         .and_then(|s| s.memory_backup_sha256.clone());
 
-    let is_known_stock_hash = |h: &str| {
-        KNOWN_GAME_VERSIONS
-            .iter()
-            .any(|v| v.stock_memory_dll_sha256.eq_ignore_ascii_case(h))
-    };
+    // 1. Only touch Memory.dll backup when installing PR Opti (PR QoL alone never touches stock Memory.dll!)
+    if components.opti {
+        let backup_dir = game_dir.join(BACKUP_DIR_NAME);
+        fs::create_dir_all(&backup_dir)
+            .map_err(|e| format!("Failed to create {}: {}", backup_dir.display(), e))?;
+        let mem_backup_path = backup_dir.join(MEMORY_BACKUP_NAME);
 
-    if !mem_backup_path.is_file() {
-        let mut backed_up = false;
+        let is_known_stock_hash = |h: &str| {
+            KNOWN_GAME_VERSIONS
+                .iter()
+                .any(|v| v.stock_memory_dll_sha256.eq_ignore_ascii_case(h))
+        };
 
-        // If adopting an existing manual install where user already saved Memory.dll.bak/orig, prefer that verified stock backup!
-        if !check.is_stock_memory_dll {
-            for manual_bak in ["Memory.dll.bak", "Memory.dll.orig", "Memory.dll.stock", "Memory.dll.vanilla"] {
-                if let Some(bak_path) = find_file_ci(game_dir, manual_bak) {
-                    if let Ok(bak_hash) = sha256_file(&bak_path) {
-                        if is_known_stock_hash(&bak_hash) {
-                            fs::copy(&bak_path, &mem_backup_path).map_err(|e| {
-                                format!(
-                                    "Failed copying manual stock backup {} to {}: {}",
-                                    bak_path.display(),
-                                    mem_backup_path.display(),
-                                    e
-                                )
-                            })?;
-                            memory_backup_sha256 = Some(bak_hash);
-                            backed_up = true;
-                            log.push(format!(
-                                "Adopted verified stock backup {} -> {}/{}",
-                                manual_bak, BACKUP_DIR_NAME, MEMORY_BACKUP_NAME
-                            ));
-                            break;
+        if !mem_backup_path.is_file() {
+            let mut backed_up = false;
+
+            if !check.is_stock_memory_dll {
+                for manual_bak in [
+                    "Memory.dll.bak",
+                    "Memory.dll.orig",
+                    "Memory.dll.stock",
+                    "Memory.dll.vanilla",
+                ] {
+                    if let Some(bak_path) = find_file_ci(game_dir, manual_bak) {
+                        if let Ok(bak_hash) = sha256_file(&bak_path) {
+                            if is_known_stock_hash(&bak_hash) {
+                                fs::copy(&bak_path, &mem_backup_path).map_err(|e| {
+                                    format!(
+                                        "Failed copying manual stock backup {} to {}: {}",
+                                        bak_path.display(),
+                                        mem_backup_path.display(),
+                                        e
+                                    )
+                                })?;
+                                memory_backup_sha256 = Some(bak_hash);
+                                backed_up = true;
+                                log.push(format!(
+                                    "Adopted verified stock backup {} -> {}/{}",
+                                    manual_bak, BACKUP_DIR_NAME, MEMORY_BACKUP_NAME
+                                ));
+                                break;
+                            }
                         }
                     }
                 }
             }
-        }
 
-        if !backed_up {
-            if let Some(current_mem_path) = find_file_ci(game_dir, DLL_MEMORY) {
-                let cur_hash = sha256_file(&current_mem_path)
-                    .map_err(|e| format!("Failed hashing {}: {}", current_mem_path.display(), e))?;
-                let already_ours = prev_state
-                    .as_ref()
-                    .and_then(|s| s.installed_hashes.get(DLL_MEMORY))
-                    .is_some_and(|h| h.eq_ignore_ascii_case(&cur_hash))
-                    || payload
-                        .dll_hashes
-                        .get(DLL_MEMORY)
-                        .is_some_and(|h| h.eq_ignore_ascii_case(&cur_hash));
-                let manual_opti_already_present =
-                    prev_state.is_none() && check.pr_opti_dll_sha256.is_some() && !is_known_stock_hash(&cur_hash);
+            if !backed_up {
+                if let Some(current_mem_path) = find_file_ci(game_dir, DLL_MEMORY) {
+                    let cur_hash = sha256_file(&current_mem_path)
+                        .map_err(|e| format!("Failed hashing {}: {}", current_mem_path.display(), e))?;
+                    let already_ours = prev_state
+                        .as_ref()
+                        .and_then(|s| s.installed_hashes.get(DLL_MEMORY))
+                        .is_some_and(|h| h.eq_ignore_ascii_case(&cur_hash))
+                        || payload
+                            .dll_hashes
+                            .get(DLL_MEMORY)
+                            .is_some_and(|h| h.eq_ignore_ascii_case(&cur_hash));
+                    let manual_opti_already_present = prev_state.is_none()
+                        && check.pr_opti_dll_sha256.is_some()
+                        && !is_known_stock_hash(&cur_hash);
 
-                if !already_ours && !manual_opti_already_present {
-                    fs::copy(&current_mem_path, &mem_backup_path).map_err(|e| {
-                        format!(
-                            "Failed to back up {} to {}: {}",
-                            current_mem_path.display(),
-                            mem_backup_path.display(),
-                            e
-                        )
-                    })?;
-                    memory_backup_sha256 = Some(cur_hash);
-                    log.push(format!(
-                        "Backed up original Memory.dll -> {}/{}",
-                        BACKUP_DIR_NAME, MEMORY_BACKUP_NAME
-                    ));
-                } else if manual_opti_already_present {
-                    log.push(
-                        "Warning: adopting manual install without a verified stock Memory.dll backup (existing Memory.dll was not overwritten into backup)."
-                            .to_string(),
-                    );
+                    if !already_ours && !manual_opti_already_present {
+                        fs::copy(&current_mem_path, &mem_backup_path).map_err(|e| {
+                            format!(
+                                "Failed to back up {} to {}: {}",
+                                current_mem_path.display(),
+                                mem_backup_path.display(),
+                                e
+                            )
+                        })?;
+                        memory_backup_sha256 = Some(cur_hash);
+                        log.push(format!(
+                            "Backed up original Memory.dll -> {}/{}",
+                            BACKUP_DIR_NAME, MEMORY_BACKUP_NAME
+                        ));
+                    } else if manual_opti_already_present {
+                        log.push(
+                            "Warning: adopting manual install without a verified stock Memory.dll backup (existing Memory.dll was not overwritten into backup)."
+                                .to_string(),
+                        );
+                    }
                 }
             }
+        } else if memory_backup_sha256.is_none() {
+            memory_backup_sha256 = sha256_file(&mem_backup_path).ok();
         }
-    } else if memory_backup_sha256.is_none() {
-        memory_backup_sha256 = sha256_file(&mem_backup_path).ok();
     }
 
     // 2. Handle pre-existing third-party d3d9.dll (e.g., DXVK / ReShade) via d3d9_chain.dll.
-    //    Never chain an older build of our own PR Opti d3d9.dll loader to itself!
     let mut chained_existing_d3d9 = prev_state
         .as_ref()
         .map(|s| s.chained_existing_d3d9)
@@ -334,30 +470,43 @@ pub fn install_payload(
         }
     }
 
-    // 3. Atomically write all managed DLLs (+ optional pr_qol.dll if present in payload).
-    for name in MANAGED_DLLS {
+    // 3. Atomically write selected DLLs (+ shared d3d9.dll loader) and merge hashes with previous state.
+    let mut installed_hashes = prev_state
+        .as_ref()
+        .map(|s| s.installed_hashes.clone())
+        .unwrap_or_default();
+
+    let mut write_dll = |name: &str| -> Result<(), String> {
         let bytes = payload.dll_bytes.get(name).unwrap();
         let target = game_dir.join(name);
         write_atomic(&target, bytes)?;
-        log.push(format!("Installed {} ({} bytes)", name, bytes.len()));
-    }
-    for name in OPTIONAL_DLLS {
-        if let Some(bytes) = payload.dll_bytes.get(name) {
-            let target = game_dir.join(name);
-            write_atomic(&target, bytes)?;
-            log.push(format!("Installed {} ({} bytes)", name, bytes.len()));
+        if let Some(h) = payload.dll_hashes.get(name) {
+            installed_hashes.insert(name.to_string(), h.clone());
         }
+        log.push(format!("Installed {} ({} bytes)", name, bytes.len()));
+        Ok(())
+    };
+
+    write_dll(DLL_D3D9)?;
+    if components.opti {
+        write_dll(DLL_PR_OPTI)?;
+        write_dll(DLL_MEMORY)?;
+    }
+    if components.qol {
+        write_dll(DLL_PR_QOL)?;
     }
 
-    // 4. Create default pr_opti.ini (and pr_qol.ini if pr_qol.dll was installed) only if missing.
-    let ini_path = game_dir.join(INI_FILE_NAME);
-    if !ini_path.is_file() {
-        PrOptiConfig::recommended().save_to_file(&ini_path)?;
-        log.push(format!("Created default {}", INI_FILE_NAME));
-    } else {
-        log.push(format!("Preserved existing {}", INI_FILE_NAME));
+    // 4. Create default .ini files for installed components only if missing (never clobber user settings).
+    if components.opti {
+        let ini_path = game_dir.join(INI_FILE_NAME);
+        if !ini_path.is_file() {
+            PrOptiConfig::recommended().save_to_file(&ini_path)?;
+            log.push(format!("Created default {}", INI_FILE_NAME));
+        } else {
+            log.push(format!("Preserved existing {}", INI_FILE_NAME));
+        }
     }
-    if payload.dll_bytes.contains_key(DLL_PR_QOL) {
+    if components.qol {
         let qol_ini_path = game_dir.join(QOL_INI_FILE_NAME);
         if !qol_ini_path.is_file() {
             PrQolConfig::recommended().save_to_file(&qol_ini_path)?;
@@ -367,118 +516,213 @@ pub fn install_payload(
         }
     }
 
-    // 5. Persist manager state.
+    // 5. Persist merged per-component manager state.
+    let opti_version = if components.opti {
+        Some(payload.version.clone())
+    } else {
+        prev_state
+            .as_ref()
+            .and_then(|s| s.effective_opti_version().map(str::to_string))
+    };
+    let qol_version = if components.qol {
+        Some(
+            payload
+                .qol_version
+                .clone()
+                .unwrap_or_else(|| payload.version.clone()),
+        )
+    } else {
+        prev_state
+            .as_ref()
+            .and_then(|s| s.effective_qol_version().map(str::to_string))
+    };
+    let summary_ver = opti_version
+        .clone()
+        .or_else(|| qol_version.clone())
+        .unwrap_or_else(|| payload.version.clone());
+
     let now_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let new_state = InstalledState {
-        schema_version: 1,
-        version: payload.version.clone(),
+        schema_version: 2,
+        version: summary_ver,
+        opti_version: opti_version.clone(),
+        qol_version: qol_version.clone(),
         installed_at_unix: now_unix,
         source_desc: payload.source_desc.clone(),
-        installed_hashes: payload.dll_hashes.clone(),
+        installed_hashes,
         memory_backup_sha256,
         chained_existing_d3d9,
         chained_d3d9_sha256,
     };
     save_state(game_dir, &new_state)?;
-    log.push(format!("Install complete: v{}", payload.version));
+
+    let mut summary = Vec::new();
+    if components.opti {
+        summary.push(format!("PR Opti v{}", payload.version));
+    }
+    if components.qol {
+        summary.push(format!(
+            "PR QoL v{}",
+            qol_version.as_deref().unwrap_or(&payload.version)
+        ));
+    }
+    log.push(format!("Install complete: {}", summary.join(" + ")));
 
     Ok(log)
 }
 
 pub fn uninstall_runtime(game_dir: &Path, purge_config_and_log: bool) -> Result<Vec<String>, String> {
+    uninstall_components(game_dir, InstallComponents::BOTH, purge_config_and_log)
+}
+
+pub fn uninstall_components(
+    game_dir: &Path,
+    components: InstallComponents,
+    purge_config_and_log: bool,
+) -> Result<Vec<String>, String> {
     if !game_dir.is_dir() {
         return Err(format!("Directory does not exist: {}", game_dir.display()));
     }
     if is_prbf2_running(game_dir) {
         return Err("PRBF2.exe appears to be running. Close the game before uninstalling.".to_string());
     }
+    if !components.opti && !components.qol {
+        return Err("No components selected to uninstall.".to_string());
+    }
 
     let mut log = Vec::new();
-    let state = load_state(game_dir);
+    let mut state = load_state(game_dir);
 
-    // 1. Remove pr_opti.dll and optional pr_qol.dll
-    for dll_name in [DLL_PR_OPTI, DLL_PR_QOL] {
-        if let Some(p) = find_file_ci(game_dir, dll_name) {
+    // 1. Uninstall PR Opti (pr_opti.dll + restore stock Memory.dll)
+    if components.opti {
+        if let Some(p) = find_file_ci(game_dir, DLL_PR_OPTI) {
             fs::remove_file(&p).map_err(|e| format!("Failed removing {}: {}", p.display(), e))?;
-            log.push(format!("Removed {}", dll_name));
+            log.push(format!("Removed {}", DLL_PR_OPTI));
         }
-    }
 
-    // 2. Remove our d3d9.dll and restore chained d3d9_chain.dll if present.
-    if let Some(d3d9_path) = find_file_ci(game_dir, DLL_D3D9) {
-        let should_remove = match &state {
-            Some(st) => {
-                let cur = sha256_file(&d3d9_path).ok();
-                st.installed_hashes
-                    .get(DLL_D3D9)
-                    .zip(cur.as_deref())
-                    .is_some_and(|(exp, c)| exp.eq_ignore_ascii_case(c))
+        let backup_dir = game_dir.join(BACKUP_DIR_NAME);
+        let mem_backup_path = backup_dir.join(MEMORY_BACKUP_NAME);
+        if mem_backup_path.is_file() {
+            if let Some(expected_hash) =
+                state.as_ref().and_then(|s| s.memory_backup_sha256.as_deref())
+            {
+                let actual = sha256_file(&mem_backup_path)
+                    .map_err(|e| format!("Failed hashing backup Memory.dll: {}", e))?;
+                if !actual.eq_ignore_ascii_case(expected_hash) {
+                    return Err(
+                        "Backup Memory.dll checksum mismatch; refusing to overwrite Memory.dll."
+                            .to_string(),
+                    );
+                }
             }
-            None => true,
-        };
-        if should_remove {
-            fs::remove_file(&d3d9_path)
-                .map_err(|e| format!("Failed removing {}: {}", d3d9_path.display(), e))?;
-            log.push(format!("Removed {}", DLL_D3D9));
-        } else {
-            log.push("Kept d3d9.dll (does not match managed loader hash)".to_string());
+            let target_mem = game_dir.join(DLL_MEMORY);
+            let bytes = fs::read(&mem_backup_path)
+                .map_err(|e| format!("Failed reading backup Memory.dll: {}", e))?;
+            write_atomic(&target_mem, &bytes)?;
+            let _ = fs::remove_file(&mem_backup_path);
+            let _ = fs::remove_dir(&backup_dir);
+            log.push("Restored stock Memory.dll from backup".to_string());
+        } else if state.as_ref().and_then(|s| s.effective_opti_version()).is_some() {
+            log.push("Warning: no stock Memory.dll backup found; left Memory.dll untouched".to_string());
         }
-    }
 
-    if state.as_ref().is_some_and(|s| s.chained_existing_d3d9) {
-        if let Some(chain_path) = find_file_ci(game_dir, DLL_D3D9_CHAIN) {
-            let target = game_dir.join(DLL_D3D9);
-            if !target.exists() {
-                fs::rename(&chain_path, &target)
-                    .map_err(|e| format!("Failed restoring {}: {}", DLL_D3D9_CHAIN, e))?;
-                log.push(format!("Restored {} -> {}", DLL_D3D9_CHAIN, DLL_D3D9));
-            }
-        }
-    }
-
-    // 3. Restore original stock Memory.dll from backup.
-    let backup_dir = game_dir.join(BACKUP_DIR_NAME);
-    let mem_backup_path = backup_dir.join(MEMORY_BACKUP_NAME);
-    if mem_backup_path.is_file() {
-        if let Some(expected_hash) = state.as_ref().and_then(|s| s.memory_backup_sha256.as_deref()) {
-            let actual = sha256_file(&mem_backup_path)
-                .map_err(|e| format!("Failed hashing backup Memory.dll: {}", e))?;
-            if !actual.eq_ignore_ascii_case(expected_hash) {
-                return Err(
-                    "Backup Memory.dll checksum mismatch; refusing to overwrite Memory.dll."
-                        .to_string(),
-                );
-            }
-        }
-        let target_mem = game_dir.join(DLL_MEMORY);
-        let bytes = fs::read(&mem_backup_path)
-            .map_err(|e| format!("Failed reading backup Memory.dll: {}", e))?;
-        write_atomic(&target_mem, &bytes)?;
-        let _ = fs::remove_file(&mem_backup_path);
-        let _ = fs::remove_dir(&backup_dir);
-        log.push("Restored stock Memory.dll from backup".to_string());
-    } else {
-        log.push("Warning: no stock Memory.dll backup found; left Memory.dll untouched".to_string());
-    }
-
-    // 4. Optional purge of pr_opti.ini/log and pr_qol.ini/log.
-    if purge_config_and_log {
-        for name in [INI_FILE_NAME, LOG_FILE_NAME, QOL_INI_FILE_NAME, QOL_LOG_FILE_NAME] {
-            if let Some(p) = find_file_ci(game_dir, name) {
-                if fs::remove_file(&p).is_ok() {
-                    log.push(format!("Removed {}", name));
+        if purge_config_and_log {
+            for name in [INI_FILE_NAME, LOG_FILE_NAME] {
+                if let Some(p) = find_file_ci(game_dir, name) {
+                    if fs::remove_file(&p).is_ok() {
+                        log.push(format!("Removed {}", name));
+                    }
                 }
             }
         }
+
+        if let Some(st) = state.as_mut() {
+            st.opti_version = None;
+            st.installed_hashes.remove(DLL_PR_OPTI);
+            st.installed_hashes.remove(DLL_MEMORY);
+            st.memory_backup_sha256 = None;
+        }
     }
 
-    // 5. Remove state file.
-    let state_path = game_dir.join(STATE_FILE_NAME);
-    if state_path.is_file() {
-        let _ = fs::remove_file(&state_path);
+    // 2. Uninstall PR QoL (pr_qol.dll)
+    if components.qol {
+        if let Some(p) = find_file_ci(game_dir, DLL_PR_QOL) {
+            fs::remove_file(&p).map_err(|e| format!("Failed removing {}: {}", p.display(), e))?;
+            log.push(format!("Removed {}", DLL_PR_QOL));
+        }
+
+        if purge_config_and_log {
+            for name in [QOL_INI_FILE_NAME, QOL_LOG_FILE_NAME] {
+                if let Some(p) = find_file_ci(game_dir, name) {
+                    if fs::remove_file(&p).is_ok() {
+                        log.push(format!("Removed {}", name));
+                    }
+                }
+            }
+        }
+
+        if let Some(st) = state.as_mut() {
+            st.qol_version = None;
+            st.installed_hashes.remove(DLL_PR_QOL);
+        }
+    }
+
+    // 3. Check whether any component still needs the shared d3d9.dll loader
+    let opti_still_present = find_file_ci(game_dir, DLL_PR_OPTI).is_some();
+    let qol_still_present = find_file_ci(game_dir, DLL_PR_QOL).is_some();
+    let any_remaining = opti_still_present || qol_still_present;
+
+    if !any_remaining {
+        if let Some(d3d9_path) = find_file_ci(game_dir, DLL_D3D9) {
+            let should_remove = match &state {
+                Some(st) => {
+                    let cur = sha256_file(&d3d9_path).ok();
+                    st.installed_hashes
+                        .get(DLL_D3D9)
+                        .zip(cur.as_deref())
+                        .is_some_and(|(exp, c)| exp.eq_ignore_ascii_case(c))
+                        || is_propti_d3d9_loader_file(&d3d9_path)
+                }
+                None => is_propti_d3d9_loader_file(&d3d9_path),
+            };
+            if should_remove {
+                fs::remove_file(&d3d9_path)
+                    .map_err(|e| format!("Failed removing {}: {}", d3d9_path.display(), e))?;
+                log.push(format!("Removed {}", DLL_D3D9));
+            } else {
+                log.push("Kept d3d9.dll (does not match managed loader hash)".to_string());
+            }
+        }
+
+        if state.as_ref().is_some_and(|s| s.chained_existing_d3d9) {
+            if let Some(chain_path) = find_file_ci(game_dir, DLL_D3D9_CHAIN) {
+                let target = game_dir.join(DLL_D3D9);
+                if !target.exists() {
+                    fs::rename(&chain_path, &target)
+                        .map_err(|e| format!("Failed restoring {}: {}", DLL_D3D9_CHAIN, e))?;
+                    log.push(format!("Restored {} -> {}", DLL_D3D9_CHAIN, DLL_D3D9));
+                }
+            }
+        }
+
+        let state_path = game_dir.join(STATE_FILE_NAME);
+        if state_path.is_file() {
+            let _ = fs::remove_file(&state_path);
+        }
+    } else if let Some(mut st) = state {
+        st.version = st
+            .opti_version
+            .clone()
+            .or_else(|| st.qol_version.clone())
+            .unwrap_or_default();
+        save_state(game_dir, &st)?;
+        log.push(format!(
+            "Kept shared {} for remaining component(s)",
+            DLL_D3D9
+        ));
     }
 
     log.push("Uninstall complete".to_string());
@@ -545,13 +789,14 @@ mod tests {
 
         let payload = StagedPayload {
             version: "0.1.0".to_string(),
+            qol_version: None,
             source_desc: "test".to_string(),
             dll_bytes,
             dll_hashes,
         };
 
-        // Install (allow_unverified_game=true since fake binaries)
-        let log = install_payload(&dir, &payload, &[], true).unwrap();
+        // Install PR Opti only (since qol_version is None)
+        let log = install_components(&dir, &payload, InstallComponents::OPTI_ONLY, &[], true).unwrap();
         assert!(!log.is_empty());
         assert_eq!(fs::read(dir.join("d3d9_chain.dll")).unwrap(), b"reshade-d3d9-bytes");
         assert_eq!(fs::read(dir.join("d3d9.dll")).unwrap(), b"loader-d3d9-v1");
@@ -568,7 +813,7 @@ mod tests {
         payload_v2
             .dll_hashes
             .insert(DLL_PR_OPTI.to_string(), sha256_bytes(b"opti-v2"));
-        install_payload(&dir, &payload_v2, &[], true).unwrap();
+        install_components(&dir, &payload_v2, InstallComponents::OPTI_ONLY, &[], true).unwrap();
         assert_eq!(fs::read_to_string(dir.join("pr_opti.ini")).unwrap(), "threads=2\n");
         assert_eq!(fs::read(dir.join("pr_opti.dll")).unwrap(), b"opti-v2");
 
@@ -579,6 +824,69 @@ mod tests {
         assert!(!dir.join("d3d9_chain.dll").exists());
         assert!(!dir.join("pr_opti.dll").exists());
         assert!(!dir.join("pr_opti.ini").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn independent_qol_and_opti_install_and_uninstall() {
+        let dir = make_temp_dir("independent_qol_opti");
+        fs::write(dir.join("PRBF2.exe"), b"fake-exe").unwrap();
+        fs::write(dir.join("RendDX9.dll"), b"fake-rend").unwrap();
+        fs::write(dir.join("Memory.dll"), b"stock-memory-bytes").unwrap();
+
+        let mut dll_bytes = BTreeMap::new();
+        let mut dll_hashes = BTreeMap::new();
+        for (name, content) in [
+            (DLL_PR_OPTI, b"opti-v1".as_slice()),
+            (DLL_PR_QOL, b"qol-v010".as_slice()),
+            (DLL_MEMORY, b"new-memory-v1".as_slice()),
+            (DLL_D3D9, b"loader-d3d9-PR_OPTI_REAL_D3D9".as_slice()),
+        ] {
+            dll_bytes.insert(name.to_string(), content.to_vec());
+            dll_hashes.insert(name.to_string(), sha256_bytes(content));
+        }
+
+        let payload = StagedPayload {
+            version: "1.0.0a".to_string(),
+            qol_version: Some("0.1.0".to_string()),
+            source_desc: "test".to_string(),
+            dll_bytes,
+            dll_hashes,
+        };
+
+        // 1. Install PR QoL ONLY -> must NOT touch stock Memory.dll or create pr_opti.dll!
+        install_components(&dir, &payload, InstallComponents::QOL_ONLY, &[], true).unwrap();
+        assert!(dir.join("pr_qol.dll").is_file());
+        assert!(dir.join("pr_qol.ini").is_file());
+        assert!(dir.join("d3d9.dll").is_file());
+        assert!(!dir.join("pr_opti.dll").exists());
+        assert_eq!(fs::read(dir.join("Memory.dll")).unwrap(), b"stock-memory-bytes");
+        let st1 = load_state(&dir).unwrap();
+        assert_eq!(st1.effective_opti_version(), None);
+        assert_eq!(st1.effective_qol_version(), Some("0.1.0"));
+
+        // 2. Add PR Opti on top -> both tracked with independent versions
+        install_components(&dir, &payload, InstallComponents::OPTI_ONLY, &[], true).unwrap();
+        assert!(dir.join("pr_opti.dll").is_file());
+        assert!(dir.join("pr_qol.dll").is_file());
+        assert_eq!(fs::read(dir.join("Memory.dll")).unwrap(), b"new-memory-v1");
+        let st2 = load_state(&dir).unwrap();
+        assert_eq!(st2.effective_opti_version(), Some("1.0.0a"));
+        assert_eq!(st2.effective_qol_version(), Some("0.1.0"));
+
+        // 3. Uninstall PR Opti ONLY -> restores stock Memory.dll, keeps d3d9.dll + pr_qol.dll!
+        uninstall_components(&dir, InstallComponents::OPTI_ONLY, true).unwrap();
+        assert!(!dir.join("pr_opti.dll").exists());
+        assert_eq!(fs::read(dir.join("Memory.dll")).unwrap(), b"stock-memory-bytes");
+        assert!(dir.join("d3d9.dll").is_file());
+        assert!(dir.join("pr_qol.dll").is_file());
+
+        // 4. Uninstall PR QoL -> removes pr_qol.dll AND shared d3d9.dll + state!
+        uninstall_components(&dir, InstallComponents::QOL_ONLY, true).unwrap();
+        assert!(!dir.join("pr_qol.dll").exists());
+        assert!(!dir.join("d3d9.dll").exists());
+        assert!(load_state(&dir).is_none());
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -605,12 +913,13 @@ mod tests {
 
         let payload = StagedPayload {
             version: "0.1.0".to_string(),
+            qol_version: None,
             source_desc: "test".to_string(),
             dll_bytes,
             dll_hashes,
         };
 
-        install_payload(&dir, &payload, &[], true).unwrap();
+        install_components(&dir, &payload, InstallComponents::OPTI_ONLY, &[], true).unwrap();
         // Must NOT chain our own older d3d9.dll loader to d3d9_chain.dll!
         assert!(!dir.join("d3d9_chain.dll").exists());
         assert_eq!(fs::read(dir.join("d3d9.dll")).unwrap(), b"new-loader-PR_OPTI_REAL_D3D9");

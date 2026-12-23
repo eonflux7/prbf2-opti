@@ -44,7 +44,11 @@ pub struct ManagerReleases {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReleaseManifest {
     pub schema_version: u32,
+    /// PR Opti runtime version (e.g. `1.0.0a`).
     pub version: String,
+    /// Independent PR QoL runtime version (e.g. `0.1.0`). Empty in legacy manifests.
+    #[serde(default)]
+    pub qol_version: String,
     #[serde(default)]
     pub released_at: String,
     #[serde(default)]
@@ -92,16 +96,22 @@ impl ReleaseManifest {
             }
         }
 
-        // Optional version.txt next to built DLLs, otherwise mark as local dev build.
+        // Optional version.txt (PR Opti) and qol_version.txt (PR QoL) next to built DLLs.
         let version = fs::read_to_string(dir.join("version.txt"))
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "0.0.0-local".to_string());
+        let qol_version = fs::read_to_string(dir.join("qol_version.txt"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "0.1.0-local".to_string());
 
         Ok(Self {
             schema_version: 1,
             version,
+            qol_version,
             released_at: "local build".to_string(),
             notes: format!("Local DLLs from {}", dir.display()),
             compatible_targets: default_compatible_targets(),
@@ -187,7 +197,8 @@ impl ReleaseManifest {
 
         Ok(Self {
             schema_version: 1,
-            version,
+            version: version.clone(),
+            qol_version: version,
             released_at: "local zip".to_string(),
             notes: format!("Local ZIP bundle: {}", zip_path.display()),
             compatible_targets: default_compatible_targets(),
@@ -198,6 +209,17 @@ impl ReleaseManifest {
             },
             manager: None,
         })
+    }
+
+    pub fn effective_qol_version(&self) -> Option<&str> {
+        if !self.runtime.files.contains_key(crate::constants::DLL_PR_QOL) {
+            return None;
+        }
+        if !self.qol_version.trim().is_empty() {
+            Some(self.qol_version.trim())
+        } else {
+            Some(self.version.trim())
+        }
     }
 
     pub fn current_platform_manager_binary(&self) -> Option<&ManagerBinaryInfo> {

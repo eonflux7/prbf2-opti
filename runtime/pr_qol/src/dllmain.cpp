@@ -64,12 +64,12 @@ void initOnce() {
     HMODULE rendMod = GetModuleHandleA("RendDX9.dll");
     HMODULE rhooksMod = GetModuleHandleA("rhooks.dll");
 
-#ifndef PR_OPTI_VERSION_STR
-#define PR_OPTI_VERSION_STR "1.0.0a"
+#ifndef PR_QOL_VERSION_STR
+#define PR_QOL_VERSION_STR "0.1.0"
 #endif
 
     logLine("loaded: version=%s enabled=%d raw_input=%d kbd_fix=%d net_interp=%d(lan=%d,interp=%d,extrap=%d) pacer=%d(%d/%d/%d) flash=%d duck=%.2f uw_fov=%d zoom_sens=%d",
-            PR_OPTI_VERSION_STR,
+            PR_QOL_VERSION_STR,
             g_cfg.enabled ? 1 : 0,
             g_cfg.rawInput ? 1 : 0,
             g_cfg.kbdOverflowFix ? 1 : 0,

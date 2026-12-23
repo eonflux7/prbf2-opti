@@ -11,7 +11,13 @@ if [ -f "$RUNTIME_DIR/VERSION" ]; then
   RUNTIME_VERSION="$(tr -d '[:space:]' < "$RUNTIME_DIR/VERSION")"
 fi
 printf '%s\n' "$RUNTIME_VERSION" > "$OUT_DIR/version.txt"
-echo "==> Building PR Opti runtime DLLs v${RUNTIME_VERSION}"
+
+QOL_VERSION="0.1.0"
+if [ -f "$RUNTIME_DIR/pr_qol/VERSION" ]; then
+  QOL_VERSION="$(tr -d '[:space:]' < "$RUNTIME_DIR/pr_qol/VERSION")"
+fi
+printf '%s\n' "$QOL_VERSION" > "$OUT_DIR/qol_version.txt"
+echo "==> Building PR Opti v${RUNTIME_VERSION} + PR QoL v${QOL_VERSION} runtime DLLs"
 
 COMPILE_CMD='
 set -euo pipefail
@@ -123,7 +129,7 @@ i686-w64-mingw32-objdump -p /out/d3d9.dll | grep -E "DLL Name:|Direct3DCreate9"
 ls -lh /out/d3d9.dll
 
 # Build sibling pr_qol.dll (client-side QoL & verified retail PR bugfixes)
-QOL_CXXFLAGS="-O2 -msse2 -mfpmath=sse -std=c++17 -Wall -Wextra -Wno-unused-parameter -D_WIN32_WINNT=0x0601 -DWIN32_LEAN_AND_MEAN -DNOMINMAX -DPR_OPTI_VERSION_STR=\"__RUNTIME_VERSION__\" -I/rt/pr_opti/include -I/rt/pr_qol/src"
+QOL_CXXFLAGS="-O2 -msse2 -mfpmath=sse -std=c++17 -Wall -Wextra -Wno-unused-parameter -D_WIN32_WINNT=0x0601 -DWIN32_LEAN_AND_MEAN -DNOMINMAX -DPR_QOL_VERSION_STR=\"__QOL_VERSION__\" -I/rt/pr_opti/include -I/rt/pr_qol/src"
 QOL_SRCS=(
   /rt/pr_qol/src/dllmain.cpp
   /rt/pr_qol/src/qol_config.cpp
@@ -137,7 +143,7 @@ QOL_SRCS=(
 )
 QOL_OBJS=()
 qol_newest_hdr=0
-for h in /rt/VERSION /rt/pr_opti/include/*.h /rt/pr_qol/src/*.h; do
+for h in /rt/pr_qol/VERSION /rt/pr_opti/include/*.h /rt/pr_qol/src/*.h; do
   [ -f "$h" ] || continue
   hm="$(stat -c %Y "$h")"
   if [ "$hm" -gt "$qol_newest_hdr" ]; then qol_newest_hdr="$hm"; fi
@@ -174,6 +180,7 @@ ls -lh /out/pr_qol.dll
 '
 
 COMPILE_CMD="${COMPILE_CMD//__RUNTIME_VERSION__/$RUNTIME_VERSION}"
+COMPILE_CMD="${COMPILE_CMD//__QOL_VERSION__/$QOL_VERSION}"
 
 if command -v i686-w64-mingw32-g++ >/dev/null 2>&1; then
   CMD="${COMPILE_CMD//\/rt/$RUNTIME_DIR}"

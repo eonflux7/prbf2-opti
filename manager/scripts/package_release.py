@@ -42,7 +42,8 @@ def read_cargo_manager_version(cargo_toml: Path) -> str:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Build release zip + manifest.json for PR Opti Manager")
-    ap.add_argument("--version", default="", help="Runtime version without leading v (default: read runtime/VERSION)")
+    ap.add_argument("--version", default="", help="PR Opti runtime version without leading v (default: read runtime/VERSION)")
+    ap.add_argument("--qol-version", default="", help="PR QoL runtime version without leading v (default: read runtime/pr_qol/VERSION)")
     ap.add_argument("--manager-version", default="", help="Manager version without leading v (default: read manager/Cargo.toml)")
     ap.add_argument("--repo", default="prbf2-opti/prbf2-opti", help="GitHub owner/repo slug")
     ap.add_argument("--runtime-dir", default="runtime/build", help="Directory containing built DLLs")
@@ -62,6 +63,13 @@ def main() -> int:
         raise SystemExit("Missing --version and no runtime/VERSION or runtime/build/version.txt found")
 
     version = raw_version.lstrip("vV")
+    raw_qol_version = args.qol_version.strip()
+    if not raw_qol_version:
+        for candidate in (Path(args.runtime_dir) / "qol_version.txt", Path("runtime/pr_qol/VERSION")):
+            if candidate.is_file():
+                raw_qol_version = candidate.read_text(encoding="utf-8").strip()
+                break
+    qol_version = (raw_qol_version or "0.1.0").lstrip("vV")
     manager_version = (
         args.manager_version.strip() or read_cargo_manager_version(Path("manager/Cargo.toml")) or version
     ).lstrip("vV")
@@ -111,6 +119,7 @@ def main() -> int:
     manifest = {
         "schema_version": 1,
         "version": version,
+        "qol_version": qol_version,
         "released_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d"),
         "notes": args.notes or f"PR:BF2 runtime optimization bundle {tag}.",
         "compatible_targets": DEFAULT_COMPATIBLE_TARGETS,

@@ -12,7 +12,8 @@ use crate::qol_ini::{PrQolConfig, QolPreset};
 use crate::detect::discover_pr_installs;
 use crate::hash::short_hash;
 use crate::installer::{
-    inspect_install, install_payload, uninstall_runtime, InstallHealth, InstallReport,
+    inspect_install, install_components, uninstall_components, ComponentHealth, InstallComponents,
+    InstallReport,
 };
 use crate::manifest::{compare_versions, ManagerBinaryInfo, ReleaseManifest, UpdateSource};
 use crate::settings::{AppPreferences, SourceKind};
@@ -260,7 +261,7 @@ impl ManagerApp {
         });
     }
 
-    fn trigger_install(&mut self) {
+    fn trigger_install(&mut self, components: InstallComponents) {
         if self.busy.is_some() {
             return;
         }
@@ -275,7 +276,13 @@ impl ManagerApp {
         let allow_unverified = self.prefs.allow_unverified_game;
         let cached_manifest = self.manifest.clone();
 
-        self.busy = Some("Downloading & installing runtime DLLs...".to_string());
+        let label = match (components.opti, components.qol) {
+            (true, true) => "Installing PR Opti + PR QoL...",
+            (true, false) => "Installing PR Opti...",
+            (false, true) => "Installing PR QoL...",
+            (false, false) => return,
+        };
+        self.busy = Some(label.to_string());
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let res = (|| -> Result<Vec<String>, String> {
@@ -284,9 +291,10 @@ impl ManagerApp {
                     None => fetch_manifest(&source)?,
                 };
                 let payload = stage_payload(&source, &manifest)?;
-                install_payload(
+                install_components(
                     &game_dir,
                     &payload,
+                    components,
                     &manifest.compatible_targets,
                     allow_unverified,
                 )
@@ -295,16 +303,22 @@ impl ManagerApp {
         });
     }
 
-    fn trigger_uninstall(&mut self) {
+    fn trigger_uninstall(&mut self, components: InstallComponents) {
         if self.busy.is_some() {
             return;
         }
         let game_dir = self.game_dir_path();
         let purge = self.purge_config_on_uninstall;
-        self.busy = Some("Uninstalling & restoring stock Memory.dll...".to_string());
+        let label = match (components.opti, components.qol) {
+            (true, true) => "Uninstalling PR Opti + PR QoL & restoring stock files...",
+            (true, false) => "Uninstalling PR Opti & restoring stock Memory.dll...",
+            (false, true) => "Uninstalling PR QoL...",
+            (false, false) => return,
+        };
+        self.busy = Some(label.to_string());
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let res = uninstall_runtime(&game_dir, purge);
+            let res = uninstall_components(&game_dir, components, purge);
             let _ = tx.send(WorkerMsg::UninstallFinished(res));
         });
     }
@@ -609,97 +623,197 @@ impl ManagerApp {
             });
             ui.add_space(6.0);
 
-            let (status_text, status_color, primary_label) = match self.report.as_ref().map(|r| &r.health) {
-                None | Some(InstallHealth::InvalidDirectory) => (
-                    "Select a valid Project Reality: BF2 directory containing PRBF2.exe and RendDX9.dll.".to_string(),
-                    Color32::from_rgb(225, 140, 110),
-                    "Install Runtime DLLs",
-                ),
-                Some(InstallHealth::NotInstalled) => (
-                    "Not installed (vanilla PR:BF2).".to_string(),
-                    Color32::from_rgb(190, 200, 215),
-                    "Install Runtime DLLs",
-                ),
-                Some(InstallHealth::InstalledUpToDate { version }) => (
-                    format!("Installed & up to date (v{}).", version),
-                    Color32::from_rgb(100, 210, 140),
-                    "Reinstall / Repair",
-                ),
-                Some(InstallHealth::UpdateAvailable { installed, available }) => (
-                    format!("Update available: v{} -> v{}", installed, available),
-                    Color32::from_rgb(120, 195, 255),
-                    "Update Runtime DLLs",
-                ),
-                Some(InstallHealth::ModifiedExternally { version, details }) => (
-                    format!("Installed v{}, but modified externally: {}", version, details),
-                    Color32::from_rgb(240, 180, 75),
-                    "Repair Installation",
-                ),
-                Some(InstallHealth::UnmanagedFilesPresent { details }) => (
-                    details.clone(),
-                    Color32::from_rgb(240, 180, 75),
-                    "Adopt & Reinstall",
-                ),
-            };
+            let valid_dir = self.report.as_ref().is_some_and(|r| r.check.valid_dir);
+            let can_act = self.busy.is_none() && valid_dir;
+            let qol_available = self
+                .manifest
+                .as_ref()
+                .map(|m| m.effective_qol_version().is_some())
+                .unwrap_or(true);
 
-            ui.label(RichText::new(status_text).color(status_color));
-
-            if let Some(rep) = &self.report {
-                if rep.check.d3d9_chain_present {
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new("Chaining active: existing third-party d3d9.dll -> d3d9_chain.dll")
-                            .size(12.0)
-                            .color(Color32::from_rgb(145, 185, 230)),
-                    );
-                } else if rep.state.is_none()
-                    && rep.check.d3d9_dll_sha256.is_some()
-                    && !rep.check.d3d9_is_propti_loader
-                {
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new("Detected an existing third-party d3d9.dll (e.g. DXVK/ReShade). On install, it will be preserved as d3d9_chain.dll and chained automatically.")
-                            .size(12.0)
-                            .color(Color32::from_rgb(235, 195, 110)),
-                    );
-                }
-            }
-
-            ui.add_space(10.0);
-            let can_install = self.busy.is_none()
-                && self.report.as_ref().is_some_and(|r| r.check.valid_dir);
-            let is_installed = self
+            let opti_health = self
                 .report
                 .as_ref()
-                .is_some_and(|r| r.state.is_some() || r.check.pr_opti_dll_sha256.is_some());
+                .map(|r| r.opti_health.clone())
+                .unwrap_or(ComponentHealth::NotInstalled);
+            let qol_health = self
+                .report
+                .as_ref()
+                .map(|r| r.qol_health.clone())
+                .unwrap_or(ComponentHealth::NotInstalled);
 
-            ui.horizontal(|ui| {
-                let primary_btn = egui::Button::new(
-                    RichText::new(primary_label).strong().color(Color32::WHITE),
-                )
-                .fill(Color32::from_rgb(46, 118, 200))
-                .min_size(Vec2::new(165.0, 32.0));
-
-                if ui.add_enabled(can_install, primary_btn).clicked() {
-                    self.trigger_install();
+            let format_comp = |h: &ComponentHealth| -> (String, Color32, &'static str, bool) {
+                match h {
+                    ComponentHealth::NotInstalled => (
+                        "Not installed".to_string(),
+                        Color32::from_rgb(175, 185, 200),
+                        "Install",
+                        false,
+                    ),
+                    ComponentHealth::UpToDate { version } => (
+                        format!("Installed v{} (up to date)", version),
+                        Color32::from_rgb(100, 210, 140),
+                        "Reinstall",
+                        true,
+                    ),
+                    ComponentHealth::UpdateAvailable { installed, available } => (
+                        format!("v{} -> v{} available", installed, available),
+                        Color32::from_rgb(120, 195, 255),
+                        "Update",
+                        true,
+                    ),
+                    ComponentHealth::ModifiedExternally { version, details } => (
+                        format!("v{} modified ({})", version, details),
+                        Color32::from_rgb(240, 180, 75),
+                        "Repair",
+                        true,
+                    ),
+                    ComponentHealth::Unmanaged { details } => (
+                        details.clone(),
+                        Color32::from_rgb(240, 180, 75),
+                        "Adopt",
+                        true,
+                    ),
                 }
+            };
+
+            if !valid_dir {
+                ui.label(
+                    RichText::new(
+                        "Select a valid Project Reality: BF2 directory containing PRBF2.exe and RendDX9.dll.",
+                    )
+                    .color(Color32::from_rgb(225, 140, 110)),
+                );
+            } else {
+                // Component 1: PR Opti
+                let (opti_txt, opti_col, opti_btn, opti_installed) = format_comp(&opti_health);
+                card_frame(Color32::from_rgb(27, 32, 39)).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new("PR Opti (Performance)")
+                                    .size(13.5)
+                                    .strong()
+                                    .color(Color32::from_rgb(230, 236, 245)),
+                            );
+                            ui.label(
+                                RichText::new("pr_opti.dll + thread-safe Memory.dll — CPU/render & load-time optimizations")
+                                    .size(11.5)
+                                    .color(Color32::from_rgb(145, 156, 172)),
+                            );
+                            ui.label(RichText::new(opti_txt).size(12.0).color(opti_col));
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add_enabled(can_act && opti_installed, egui::Button::new("Uninstall"))
+                                .clicked()
+                            {
+                                self.trigger_uninstall(InstallComponents::OPTI_ONLY);
+                            }
+                            let btn = egui::Button::new(
+                                RichText::new(opti_btn).strong().color(Color32::WHITE),
+                            )
+                            .fill(Color32::from_rgb(46, 118, 200));
+                            if ui.add_enabled(can_act, btn).clicked() {
+                                self.trigger_install(InstallComponents::OPTI_ONLY);
+                            }
+                        });
+                    });
+                });
 
                 ui.add_space(6.0);
-                let uninstall_btn = egui::Button::new("Uninstall / Restore Stock")
-                    .min_size(Vec2::new(165.0, 32.0));
-                if ui
-                    .add_enabled(self.busy.is_none() && is_installed, uninstall_btn)
-                    .clicked()
-                {
-                    self.trigger_uninstall();
-                }
-            });
 
-            ui.add_space(6.0);
-            ui.checkbox(
-                &mut self.purge_config_on_uninstall,
-                "Also delete pr_opti.ini/log and pr_qol.ini/log on uninstall",
-            );
+                // Component 2: PR QoL
+                let (qol_txt, qol_col, qol_btn, qol_installed) = format_comp(&qol_health);
+                card_frame(Color32::from_rgb(27, 32, 39)).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new("PR QoL (Quality of Life & Retail Bugfixes)")
+                                    .size(13.5)
+                                    .strong()
+                                    .color(Color32::from_rgb(230, 236, 245)),
+                            );
+                            ui.label(
+                                RichText::new("pr_qol.dll — Raw Input, net interp fix, frame pacer, 8km wobble & retail fixes (leaves Memory.dll untouched)")
+                                    .size(11.5)
+                                    .color(Color32::from_rgb(145, 156, 172)),
+                            );
+                            ui.label(RichText::new(qol_txt).size(12.0).color(qol_col));
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add_enabled(can_act && qol_installed, egui::Button::new("Uninstall"))
+                                .clicked()
+                            {
+                                self.trigger_uninstall(InstallComponents::QOL_ONLY);
+                            }
+                            let btn = egui::Button::new(
+                                RichText::new(qol_btn).strong().color(Color32::WHITE),
+                            )
+                            .fill(Color32::from_rgb(56, 138, 112));
+                            if ui.add_enabled(can_act && qol_available, btn).clicked() {
+                                self.trigger_install(InstallComponents::QOL_ONLY);
+                            }
+                        });
+                    });
+                });
+
+                if let Some(rep) = &self.report {
+                    if rep.check.d3d9_chain_present {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("Chaining active: existing third-party d3d9.dll -> d3d9_chain.dll")
+                                .size(12.0)
+                                .color(Color32::from_rgb(145, 185, 230)),
+                        );
+                    } else if rep.state.is_none()
+                        && rep.check.d3d9_dll_sha256.is_some()
+                        && !rep.check.d3d9_is_propti_loader
+                    {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("Detected an existing third-party d3d9.dll (e.g. DXVK/ReShade). On install, it will be preserved as d3d9_chain.dll and chained automatically.")
+                                .size(12.0)
+                                .color(Color32::from_rgb(235, 195, 110)),
+                        );
+                    }
+                }
+
+                ui.add_space(8.0);
+                let any_installed = opti_installed || qol_installed;
+                ui.horizontal(|ui| {
+                    let both_btn = egui::Button::new(
+                        RichText::new("Install / Update Both")
+                            .strong()
+                            .color(Color32::WHITE),
+                    )
+                    .fill(Color32::from_rgb(46, 118, 200))
+                    .min_size(Vec2::new(155.0, 30.0));
+                    if ui
+                        .add_enabled(can_act && qol_available, both_btn)
+                        .clicked()
+                    {
+                        self.trigger_install(InstallComponents::BOTH);
+                    }
+
+                    ui.add_space(6.0);
+                    let uninstall_all_btn = egui::Button::new("Uninstall All / Restore Stock")
+                        .min_size(Vec2::new(175.0, 30.0));
+                    if ui
+                        .add_enabled(can_act && any_installed, uninstall_all_btn)
+                        .clicked()
+                    {
+                        self.trigger_uninstall(InstallComponents::BOTH);
+                    }
+                });
+
+                ui.add_space(6.0);
+                ui.checkbox(
+                    &mut self.purge_config_on_uninstall,
+                    "Also delete .ini and .log files for uninstalled component(s)",
+                );
+            }
         });
 
         ui.add_space(10.0);
@@ -834,8 +948,13 @@ impl ManagerApp {
                 ui.add_space(6.0);
                 ui.separator();
                 ui.horizontal(|ui| {
+                    let avail_text = if let Some(qv) = m.effective_qol_version() {
+                        format!("Available: PR Opti v{}  |  PR QoL v{}", m.version, qv)
+                    } else {
+                        format!("Available: PR Opti v{}", m.version)
+                    };
                     ui.label(
-                        RichText::new(format!("Available: v{}", m.version))
+                        RichText::new(avail_text)
                             .strong()
                             .color(Color32::from_rgb(130, 210, 150)),
                     );

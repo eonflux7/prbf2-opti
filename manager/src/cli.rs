@@ -3,7 +3,9 @@ use std::path::PathBuf;
 use crate::constants::{APP_NAME, APP_VERSION, DEFAULT_GITHUB_REPO};
 use crate::detect::discover_pr_installs;
 use crate::hash::short_hash;
-use crate::installer::{inspect_install, install_payload, uninstall_runtime, InstallHealth};
+use crate::installer::{
+    inspect_install, install_components, uninstall_components, InstallComponents, InstallHealth,
+};
 use crate::manifest::{compare_versions, UpdateSource};
 use crate::updater::{fetch_manifest, self_update_manager, stage_payload};
 
@@ -42,6 +44,8 @@ pub fn maybe_run_cli(args: &[String]) -> CliOutcome {
     let mut bundle_arg: Option<PathBuf> = None;
     let mut allow_unverified = false;
     let mut purge_config = false;
+    let mut opti_only = false;
+    let mut qol_only = false;
 
     let mut i = 2;
     while i < args.len() {
@@ -78,6 +82,8 @@ pub fn maybe_run_cli(args: &[String]) -> CliOutcome {
             }
             "--allow-unverified" | "--force" => allow_unverified = true,
             "--purge-config" => purge_config = true,
+            "--opti-only" => opti_only = true,
+            "--qol-only" => qol_only = true,
             other => {
                 eprintln!("Unknown flag '{}'", other);
                 return CliOutcome::Exit(2);
@@ -113,7 +119,10 @@ pub fn maybe_run_cli(args: &[String]) -> CliOutcome {
     if cmd == "check-update" {
         match fetch_manifest(&source) {
             Ok(m) => {
-                println!("Latest runtime version: v{}", m.version);
+                println!("Latest PR Opti version: v{}", m.version);
+                if let Some(qv) = m.effective_qol_version() {
+                    println!("Latest PR QoL version:  v{}", qv);
+                }
                 if let Some(bin) = m.current_platform_manager_binary() {
                     println!(
                         "Latest manager version: v{} (current: v{})",
@@ -194,7 +203,9 @@ pub fn maybe_run_cli(args: &[String]) -> CliOutcome {
             if let Some(h) = &report.check.renddx9_sha256 {
                 println!("  RendDX9.dll sha256: {}", short_hash(h));
             }
-            println!("Status: {:?}", report.health);
+            println!("PR Opti: {:?}", report.opti_health);
+            println!("PR QoL:  {:?}", report.qol_health);
+            println!("Overall: {:?}", report.health);
             match report.health {
                 InstallHealth::InvalidDirectory => CliOutcome::Exit(1),
                 _ => CliOutcome::Exit(0),
@@ -215,9 +226,20 @@ pub fn maybe_run_cli(args: &[String]) -> CliOutcome {
                     return CliOutcome::Exit(1);
                 }
             };
-            match install_payload(
+            let components = if opti_only && !qol_only {
+                InstallComponents::OPTI_ONLY
+            } else if qol_only && !opti_only {
+                InstallComponents::QOL_ONLY
+            } else {
+                InstallComponents {
+                    opti: true,
+                    qol: payload.dll_bytes.contains_key(crate::constants::DLL_PR_QOL),
+                }
+            };
+            match install_components(
                 &game_dir,
                 &payload,
+                components,
                 &manifest.compatible_targets,
                 allow_unverified,
             ) {
@@ -233,18 +255,27 @@ pub fn maybe_run_cli(args: &[String]) -> CliOutcome {
                 }
             }
         }
-        "uninstall" => match uninstall_runtime(&game_dir, purge_config) {
-            Ok(lines) => {
-                for line in lines {
-                    println!("{}", line);
+        "uninstall" => {
+            let components = if opti_only && !qol_only {
+                InstallComponents::OPTI_ONLY
+            } else if qol_only && !opti_only {
+                InstallComponents::QOL_ONLY
+            } else {
+                InstallComponents::BOTH
+            };
+            match uninstall_components(&game_dir, components, purge_config) {
+                Ok(lines) => {
+                    for line in lines {
+                        println!("{}", line);
+                    }
+                    CliOutcome::Exit(0)
                 }
-                CliOutcome::Exit(0)
+                Err(e) => {
+                    eprintln!("Uninstall failed: {}", e);
+                    CliOutcome::Exit(1)
+                }
             }
-            Err(e) => {
-                eprintln!("Uninstall failed: {}", e);
-                CliOutcome::Exit(1)
-            }
-        },
+        }
         _ => CliOutcome::Exit(2),
     }
 }
@@ -268,8 +299,10 @@ OPTIONS:
   --manifest-url <url>    Custom manifest.json URL (http/https/file)
   --local-dir <dir>       Install from local built DLL directory (e.g. runtime/build)
   --bundle <zip>          Install from a local pr-opti-runtime-*.zip bundle
+  --opti-only             Install/update/uninstall PR Opti (pr_opti.dll + Memory.dll) only
+  --qol-only              Install/update/uninstall PR QoL (pr_qol.dll) only
   --allow-unverified      Allow installing onto unverified PRBF2.exe / RendDX9.dll
-  --purge-config          (uninstall) Also remove pr_opti.ini and pr_opti.log
+  --purge-config          (uninstall) Also remove .ini and .log files for uninstalled component(s)
   -h, --help              Show this help message
   -V, --version           Print version",
         name = APP_NAME,

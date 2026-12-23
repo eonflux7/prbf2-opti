@@ -79,6 +79,7 @@ pub fn stage_payload(source: &UpdateSource, manifest: &ReleaseManifest) -> Resul
             }
             Ok(StagedPayload {
                 version: manifest.version.clone(),
+                qol_version: manifest.effective_qol_version().map(str::to_string),
                 source_desc: format!("local:{}", dir.display()),
                 dll_bytes,
                 dll_hashes,
@@ -214,6 +215,7 @@ fn extract_and_verify_zip(
 
     Ok(StagedPayload {
         version: manifest.version.clone(),
+        qol_version: manifest.effective_qol_version().map(str::to_string),
         source_desc,
         dll_bytes,
         dll_hashes,
