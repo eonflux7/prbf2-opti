@@ -169,7 +169,7 @@ class TestMilestone1Passes(unittest.TestCase):
                 )
                 zf.writestr(
                     "overgrowth/overgrowth.con",
-                    "Overgrowth.viewDistance 650\r\nOvergrowth.closeDistPercentage 0.5\r\n",
+                    "Overgrowth.viewDistance 650\r\nOvergrowth.closeDistPercentage 0.8\r\n",
                 )
                 zf.writestr("ai/ai.ai", "aiSettings.setViewDistance 600\r\n")
                 zf.writestr(
@@ -233,6 +233,7 @@ class TestMilestone1Passes(unittest.TestCase):
                 self.assertIn("ObjectDrawer.collectPlanesDistance 90", init_txt)
                 og_txt = zf.read("overgrowth/overgrowth.con").decode("latin-1")
                 self.assertIn("Overgrowth.viewDistance 500", og_txt)
+                self.assertIn("Overgrowth.closeDistPercentage 0.5", og_txt)
                 so_txt = zf.read("staticobjects.con").decode("latin-1")
                 self.assertIn("Object.isOvergrowth 1", so_txt)
 
@@ -240,7 +241,7 @@ class TestMilestone1Passes(unittest.TestCase):
                 self.assertIn("roads/keep_compiled.mesh", zf.namelist())
                 self.assertNotIn("roads/orphan_compiled.mesh", zf.namelist())
                 ug_txt = zf.read("undergrowth.cfg").decode("latin-1")
-                self.assertIn("ViewDistance 85", ug_txt)
+                self.assertIn("ViewDistance 150", ug_txt)
 
             vrep = verify_staging(cfg)
             self.assertEqual(vrep.status, "ok")

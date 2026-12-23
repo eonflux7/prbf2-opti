@@ -236,9 +236,10 @@ def _patch_overgrowth_con(
         if args:
             try:
                 cur_pct = float(args[0])
-                max_pct = 0.30
                 if og_vd and og_vd > 0:
-                    max_pct = min(max_pct, max_og_close_dist / og_vd)
+                    max_pct = min(1.0, max_og_close_dist / og_vd)
+                else:
+                    max_pct = 0.50
                 max_pct = round(max(0.05, max_pct), 3)
                 if cur_pct > max_pct + 1e-4:
                     doc.lines[idx].raw = f"Overgrowth.closeDistPercentage {_format_num(max_pct)}"
@@ -349,14 +350,14 @@ def add_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--max-ug-vd",
         type=float,
-        default=85.0,
-        help="Maximum Undergrowth ViewDistance in meters (default: 85).",
+        default=150.0,
+        help="Maximum Undergrowth ViewDistance in meters (default: 150).",
     )
     parser.add_argument(
         "--max-og-close-dist",
         type=float,
-        default=160.0,
-        help="Maximum Overgrowth close-tier distance in meters (default: 160).",
+        default=250.0,
+        help="Maximum Overgrowth close-tier distance in meters (default: 250).",
     )
     parser.add_argument(
         "--adopt-overgrowth",
@@ -367,8 +368,8 @@ def add_args(parser: argparse.ArgumentParser) -> None:
 
 
 def run(cfg: RunConfig) -> PassReport:
-    max_ug_vd = float(cfg.extra.get("max_ug_vd", 85.0))
-    max_og_close_dist = float(cfg.extra.get("max_og_close_dist", 160.0))
+    max_ug_vd = float(cfg.extra.get("max_ug_vd", 150.0))
+    max_og_close_dist = float(cfg.extra.get("max_og_close_dist", 250.0))
     adopt_overgrowth = bool(cfg.extra.get("adopt_overgrowth", False))
     target_maps = cfg.resolve_maps()
 
