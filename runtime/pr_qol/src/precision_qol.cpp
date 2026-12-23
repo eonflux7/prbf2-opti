@@ -42,6 +42,19 @@ std::atomic<uint64_t> g_wvpCamRelHits{0};
 std::atomic<uint64_t> g_wvCamRelHits{0};
 std::atomic<uint64_t> g_bmCamRelBatches{0};
 std::atomic<uint64_t> g_bmCamRelDraws{0};
+std::atomic<uint64_t> g_1pWeaponUnquantHits{0};
+
+// Unquantized 1P weapon object-space bone cache captured from Soldier::updateAnimationSystems
+// right before float32 world-space multiplication (0x0061F8DE) quantizes them to 0.49mm at +/-4km.
+constexpr uint32_t kMax1pWeaponBones = 16;
+struct Weapon1pLocalCache {
+    std::atomic<uint32_t> seq{0};
+    void* objParams = nullptr; // BundledMesh + 0x34 (RaObjectParameters*)
+    uint32_t boneCount = 0;
+    Mat4f soldierTransform{};
+    Mat4f localBones[kMax1pWeaponBones]{};
+};
+Weapon1pLocalCache g_1pWeaponCache;
 
 // ---------------------------------------------------------------------------
 // RaShader BundledMesh camera-relative precision state (main render thread)
@@ -449,15 +462,76 @@ struct ScopedBmInstanceShift {
             uint32_t count = *reinterpret_cast<uint32_t*>(objParams + 0x1A8);
             if (origBonePtrs != 0 && count > 0 && count <= kMaxBmBones) {
                 const auto** srcPtrs = reinterpret_cast<const Mat4f**>(origBonePtrs);
-                for (uint32_t i = 0; i < count; ++i) {
-                    if (srcPtrs[i]) {
-                        shiftedBones[i] = *srcPtrs[i];
-                        shiftedBones[i].m[12] = static_cast<float>(static_cast<double>(srcPtrs[i]->m[12]) - camPos[0]);
-                        shiftedBones[i].m[13] = static_cast<float>(static_cast<double>(srcPtrs[i]->m[13]) - camPos[1]);
-                        shiftedBones[i].m[14] = static_cast<float>(static_cast<double>(srcPtrs[i]->m[14]) - camPos[2]);
-                        shiftedBonePtrs[i] = &shiftedBones[i];
-                    } else {
-                        shiftedBonePtrs[i] = nullptr;
+
+                // Fast check: if this BundledMesh is the local 1P weapon captured before
+                // Soldier::updateAnimationSystems multiplied its object-space bones by
+                // soldierTransform in float32, compute localBone[i] * (soldierTransform - camPos)
+                // in 64-bit double — eliminating the 0.49mm positional snapping at +/-4096m!
+                bool usedUnquant1p = false;
+                uint32_t wSeq1 = g_1pWeaponCache.seq.load(std::memory_order_acquire);
+                if ((wSeq1 & 1u) == 0 && g_1pWeaponCache.objParams == objParams &&
+                    g_1pWeaponCache.boneCount > 0 && srcPtrs[0] != nullptr) {
+                    Mat4f cacheSoldier = g_1pWeaponCache.soldierTransform;
+                    uint32_t cacheCount = g_1pWeaponCache.boneCount;
+                    Mat4f cacheLocal[kMax1pWeaponBones];
+                    const uint32_t copyN = cacheCount < kMax1pWeaponBones ? cacheCount : kMax1pWeaponBones;
+                    std::memcpy(cacheLocal, g_1pWeaponCache.localBones, copyN * sizeof(Mat4f));
+                    uint32_t wSeq2 = g_1pWeaponCache.seq.load(std::memory_order_acquire);
+
+                    if (wSeq1 == wSeq2) {
+                        Mat4d soldierCamRelD{};
+                        mat4fToD(cacheSoldier, soldierCamRelD);
+                        soldierCamRelD.m[12] -= camPos[0];
+                        soldierCamRelD.m[13] -= camPos[1];
+                        soldierCamRelD.m[14] -= camPos[2];
+
+                        Mat4d local0D{}, camRel0D{};
+                        mat4fToD(cacheLocal[0], local0D);
+                        mulMat4d(local0D, soldierCamRelD, camRel0D);
+
+                        // Sanity check: unquantized part 0 must match quantized world part 0 within 5cm
+                        const double qx = static_cast<double>(srcPtrs[0]->m[12]) - camPos[0];
+                        const double qy = static_cast<double>(srcPtrs[0]->m[13]) - camPos[1];
+                        const double qz = static_cast<double>(srcPtrs[0]->m[14]) - camPos[2];
+                        if (std::fabs(camRel0D.m[12] - qx) < 0.05 &&
+                            std::fabs(camRel0D.m[13] - qy) < 0.05 &&
+                            std::fabs(camRel0D.m[14] - qz) < 0.05) {
+                            mat4dToF(camRel0D, shiftedBones[0]);
+                            shiftedBonePtrs[0] = &shiftedBones[0];
+                            for (uint32_t i = 1; i < count; ++i) {
+                                if (i < copyN) {
+                                    Mat4d locD{}, crD{};
+                                    mat4fToD(cacheLocal[i], locD);
+                                    mulMat4d(locD, soldierCamRelD, crD);
+                                    mat4dToF(crD, shiftedBones[i]);
+                                    shiftedBonePtrs[i] = &shiftedBones[i];
+                                } else if (srcPtrs[i]) {
+                                    shiftedBones[i] = *srcPtrs[i];
+                                    shiftedBones[i].m[12] = static_cast<float>(static_cast<double>(srcPtrs[i]->m[12]) - camPos[0]);
+                                    shiftedBones[i].m[13] = static_cast<float>(static_cast<double>(srcPtrs[i]->m[13]) - camPos[1]);
+                                    shiftedBones[i].m[14] = static_cast<float>(static_cast<double>(srcPtrs[i]->m[14]) - camPos[2]);
+                                    shiftedBonePtrs[i] = &shiftedBones[i];
+                                } else {
+                                    shiftedBonePtrs[i] = nullptr;
+                                }
+                            }
+                            usedUnquant1p = true;
+                            g_1pWeaponUnquantHits.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    }
+                }
+
+                if (!usedUnquant1p) {
+                    for (uint32_t i = 0; i < count; ++i) {
+                        if (srcPtrs[i]) {
+                            shiftedBones[i] = *srcPtrs[i];
+                            shiftedBones[i].m[12] = static_cast<float>(static_cast<double>(srcPtrs[i]->m[12]) - camPos[0]);
+                            shiftedBones[i].m[13] = static_cast<float>(static_cast<double>(srcPtrs[i]->m[13]) - camPos[1]);
+                            shiftedBones[i].m[14] = static_cast<float>(static_cast<double>(srcPtrs[i]->m[14]) - camPos[2]);
+                            shiftedBonePtrs[i] = &shiftedBones[i];
+                        } else {
+                            shiftedBonePtrs[i] = nullptr;
+                        }
                     }
                 }
                 *reinterpret_cast<uintptr_t*>(objParams + 0x1A4) = reinterpret_cast<uintptr_t>(shiftedBonePtrs);
@@ -616,9 +690,82 @@ bool installBundledMeshCamRelHooks(uintptr_t rendBase) {
     return ok;
 }
 
+void __stdcall capture1pWeaponBones(void* skeleton, const Mat4f* soldierTransform, void* weaponGeometry) {
+    if (!skeleton || !soldierTransform || !weaponGeometry) return;
+    auto* skelBytes = static_cast<uint8_t*>(skeleton);
+    const auto* transforms = *reinterpret_cast<const Mat4f* const*>(skelBytes + 0x10);
+    const uint32_t totalBones = *reinterpret_cast<const uint32_t*>(skelBytes + 0x14);
+    if (!transforms || totalBones <= 54u) return;
+
+    uint32_t count = totalBones - 54u;
+    if (count > kMax1pWeaponBones) count = kMax1pWeaponBones;
+
+    uint32_t s = g_1pWeaponCache.seq.load(std::memory_order_relaxed);
+    g_1pWeaponCache.seq.store(s + 1, std::memory_order_release);
+    g_1pWeaponCache.objParams = static_cast<uint8_t*>(weaponGeometry) + 0x34; // BundledMesh::m_parameters
+    g_1pWeaponCache.boneCount = count;
+    g_1pWeaponCache.soldierTransform = *soldierTransform;
+    std::memcpy(g_1pWeaponCache.localBones, transforms + 54, count * sizeof(Mat4f));
+    g_1pWeaponCache.seq.store(s + 2, std::memory_order_release);
+}
+
+bool install1pWeaponBoneCaptureHook(uintptr_t exeBase) {
+    if (!exeBase) return false;
+    // 0x0061F8DE: 8B 86 B8 02 00 00 (mov eax, [esi+0x2B8])
+    static const uint8_t kExpected[6] = {0x8B, 0x86, 0xB8, 0x02, 0x00, 0x00};
+    uint8_t* site = reinterpret_cast<uint8_t*>(exeBase + proffsets::exe::kPatch_Soldier_1pWeaponBones);
+    if (!verifyBytes(site, kExpected, sizeof(kExpected))) {
+        return false;
+    }
+
+    uint8_t* stub = static_cast<uint8_t*>(
+        VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    if (!stub) return false;
+
+    uint8_t code[31];
+    // 0x00: mov eax, [esi+0x2B8]
+    std::memcpy(code + 0x00, kExpected, 6);
+    // 0x06: test eax, eax
+    code[0x06] = 0x85;
+    code[0x07] = 0xC0;
+    // 0x08: jnz +16 (to 0x1A)
+    code[0x08] = 0x75;
+    code[0x09] = 0x10;
+    // 0x0A: pushad; pushfd; push ebx; push [ebp-8]; push [ebp-4]
+    code[0x0A] = 0x60;
+    code[0x0B] = 0x9C;
+    code[0x0C] = 0x53;
+    code[0x0D] = 0xFF; code[0x0E] = 0x75; code[0x0F] = 0xF8;
+    code[0x10] = 0xFF; code[0x11] = 0x75; code[0x12] = 0xFC;
+    // 0x13: call capture1pWeaponBones (__stdcall)
+    code[0x13] = 0xE8;
+    int32_t callRel = static_cast<int32_t>(
+        reinterpret_cast<uintptr_t>(&capture1pWeaponBones) -
+        (reinterpret_cast<uintptr_t>(stub) + 0x18));
+    std::memcpy(code + 0x14, &callRel, 4);
+    // 0x18: popfd; popad
+    code[0x18] = 0x9D;
+    code[0x19] = 0x61;
+    // 0x1A: jmp site + 6
+    code[0x1A] = 0xE9;
+    int32_t jmpRel = static_cast<int32_t>(
+        (reinterpret_cast<uintptr_t>(site) + 6) -
+        (reinterpret_cast<uintptr_t>(stub) + 0x1F));
+    std::memcpy(code + 0x1B, &jmpRel, 4);
+
+    std::memcpy(stub, code, sizeof(code));
+    FlushInstructionCache(GetCurrentProcess(), stub, sizeof(code));
+
+    if (!patchJump(site, stub, 6)) {
+        VirtualFree(stub, 0, MEM_RELEASE);
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
-void installPrecisionQol(uintptr_t rendBase, const QolConfig& cfg, LogFn logFn) {
+void installPrecisionQol(uintptr_t exeBase, uintptr_t rendBase, const QolConfig& cfg, LogFn logFn) {
     if (!rendBase || !cfg.fixLargeMapJitter) return;
 
     // 1. RenderView::getInverseViewMatrixPtr (0x101C2E80): 56 8B F1 F6 86 24 04 00 00 01
@@ -646,20 +793,22 @@ void installPrecisionQol(uintptr_t rendBase, const QolConfig& cfg, LogFn logFn) 
     bool ok2 = patchJump(fnViewProj, reinterpret_cast<const void*>(&hookGetViewProjectionMatrixPtr), 5);
     bool ok3 = patchJump(fnMat4Mult, reinterpret_cast<const void*>(&hookMat4Mult), 6);
     bool ok4 = installBundledMeshCamRelHooks(rendBase);
+    bool ok5 = install1pWeaponBoneCaptureHook(exeBase);
 
     if (logFn) {
-        logFn("fix_large_map_jitter: installed camera-relative double-precision WVP (invView=%d viewProj=%d mat4Mult=%d bundledMesh=%d)",
-              ok1 ? 1 : 0, ok2 ? 1 : 0, ok3 ? 1 : 0, ok4 ? 1 : 0);
+        logFn("fix_large_map_jitter: installed camera-relative double-precision WVP (invView=%d viewProj=%d mat4Mult=%d bundledMesh=%d weapon1p=%d)",
+              ok1 ? 1 : 0, ok2 ? 1 : 0, ok3 ? 1 : 0, ok4 ? 1 : 0, ok5 ? 1 : 0);
     }
 }
 
 void logPrecisionQolStats(LogFn logFn) {
     if (!logFn) return;
-    logFn("precision_stats: cam_rel_wvp=%llu cam_rel_wv=%llu bm_batches=%llu bm_draws=%llu",
+    logFn("precision_stats: cam_rel_wvp=%llu cam_rel_wv=%llu bm_batches=%llu bm_draws=%llu weapon1p_unquant=%llu",
           static_cast<unsigned long long>(g_wvpCamRelHits.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(g_wvCamRelHits.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(g_bmCamRelBatches.load(std::memory_order_relaxed)),
-          static_cast<unsigned long long>(g_bmCamRelDraws.load(std::memory_order_relaxed)));
+          static_cast<unsigned long long>(g_bmCamRelDraws.load(std::memory_order_relaxed)),
+          static_cast<unsigned long long>(g_1pWeaponUnquantHits.load(std::memory_order_relaxed)));
 }
 
 } // namespace prqol

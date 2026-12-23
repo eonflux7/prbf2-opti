@@ -117,7 +117,7 @@ void initOnce() {
 
     // Phase 4: Verified retail PR bugfix pack & 8km large-map precision fix
     prqol::installBugfixQol(exeBase, rendBase, g_cfg, &logLine);
-    prqol::installPrecisionQol(rendBase, g_cfg, &logLine);
+    prqol::installPrecisionQol(exeBase, rendBase, g_cfg, &logLine);
 
     // Phase 5: Alt-Tab & opt-in ergonomics
     prqol::installErgonomicsQol(exeBase, rendBase, g_cfg, &logLine);

@@ -7,7 +7,7 @@
 
 namespace prqol {
 
-void installPrecisionQol(uintptr_t rendBase, const QolConfig& cfg, LogFn logFn);
+void installPrecisionQol(uintptr_t exeBase, uintptr_t rendBase, const QolConfig& cfg, LogFn logFn);
 void logPrecisionQolStats(LogFn logFn);
 
 } // namespace prqol

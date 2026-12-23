@@ -276,6 +276,7 @@ constexpr uintptr_t kFn_GetSystemMemoryMB          = 0x0B0B80; // 0x004B0B80 (Gl
 constexpr uintptr_t kPatch_GroundEffect_HitMat     = 0x246D18; // 0x00646D18 (push 0 -> hit material)
 constexpr uintptr_t kFn_ServerLogo_ParseUrl        = 0x0C3550; // 0x004C3550
 constexpr uintptr_t kFn_HudMgr_SetDone             = 0x34F180; // 0x0074F180
+constexpr uintptr_t kPatch_Soldier_1pWeaponBones   = 0x21F8DE; // 0x0061F8DE (Soldier::updateAnimationSystems 1P weapon bone loop)
 
 } // namespace exe
 
