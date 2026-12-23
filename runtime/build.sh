@@ -97,6 +97,23 @@ i686-w64-mingw32-g++ -shared -m32 \
 i686-w64-mingw32-strip --strip-unneeded /out/Memory.dll
 i686-w64-mingw32-objdump -p /out/Memory.dll | grep -E "DLL Name:|bf_malloc|bf_free|getSizeOfAllocation"
 ls -lh /out/Memory.dll
+
+# Build standalone zero-overhead d3d9.dll loader shim (auto-loads sibling pr_opti.dll in PRBF2.exe)
+LOADER_OBJ="/out/obj/d3d9_loader.o"
+if [ ! -f "$LOADER_OBJ" ] || [ /rt/loader/d3d9_loader.cpp -nt "$LOADER_OBJ" ]; then
+  i686-w64-mingw32-g++ -O2 -std=c++17 -Wall -Wextra -Wno-unused-parameter \
+    -D_WIN32_WINNT=0x0601 -DWIN32_LEAN_AND_MEAN -DNOMINMAX \
+    -c /rt/loader/d3d9_loader.cpp -o "$LOADER_OBJ"
+fi
+i686-w64-mingw32-g++ -shared -m32 \
+  -static -static-libgcc -static-libstdc++ \
+  -Wl,--enable-stdcall-fixup -Wl,--kill-at \
+  "$LOADER_OBJ" /rt/loader/d3d9.def \
+  -o /out/d3d9.dll \
+  -lkernel32
+i686-w64-mingw32-strip --strip-unneeded /out/d3d9.dll
+i686-w64-mingw32-objdump -p /out/d3d9.dll | grep -E "DLL Name:|Direct3DCreate9"
+ls -lh /out/d3d9.dll
 '
 
 if command -v i686-w64-mingw32-g++ >/dev/null 2>&1; then
