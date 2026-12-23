@@ -1588,6 +1588,232 @@ void __attribute__((thiscall)) hookSoldierUpdateAnimSystems(void* soldier, float
     }
 }
 
+// ---------------------------------------------------------------------------
+// 7. Wave 4A: Zero-alloc RagDollTemplate::updateInstances + distance throttle
+// ---------------------------------------------------------------------------
+// Retail 0x007EB560 allocates a std::map<float, RagDoll*> on the heap every
+// frame, runs 2x sqrtf per ragdoll, and updates all ~30 client cosmetic corpses
+// (including off-screen/distant sleeping & settling bodies) at full rate.
+
+struct VC71RagNode {
+    VC71RagNode* left;    // +0x00
+    VC71RagNode* parent;  // +0x04
+    VC71RagNode* right;   // +0x08
+    uint8_t* rag;         // +0x0C
+    uint8_t val;          // +0x10
+    uint8_t pad11[3];     // +0x11
+    uint8_t color;        // +0x14
+    uint8_t isNil;        // +0x15
+    uint8_t pad16[2];     // +0x16
+};
+static_assert(offsetof(VC71RagNode, rag) == 0x0C, "VC71RagNode::rag offset");
+static_assert(offsetof(VC71RagNode, isNil) == 0x15, "VC71RagNode::isNil offset");
+
+struct RagSortEntry {
+    float key;
+    float distSq;
+    float dot;
+    uint8_t* rag;
+};
+
+struct RagThrottleSlot {
+    uint8_t* rag = nullptr;
+    uint32_t lastFrame = 0;
+    uint32_t seenFrame = 0;
+    float accumDt = 0.0f;
+};
+constexpr uint32_t kRagThrottleSets = 64u;
+constexpr uint32_t kRagThrottleWays = 2u;
+RagThrottleSlot g_ragThrottleCache[kRagThrottleSets * kRagThrottleWays];
+
+inline RagThrottleSlot& lookupRagThrottleSlot(uint8_t* rag, uint32_t frame) {
+    const uint32_t setIdx = (static_cast<uint32_t>(reinterpret_cast<uintptr_t>(rag) * 2654435761u) >> 26) & (kRagThrottleSets - 1u);
+    RagThrottleSlot* base = &g_ragThrottleCache[setIdx * kRagThrottleWays];
+    if (base[0].rag == rag) return base[0];
+    if (base[1].rag == rag) return base[1];
+    if (base[0].rag == nullptr) return base[0];
+    if (base[1].rag == nullptr) return base[1];
+    return ((frame - base[0].seenFrame) >= (frame - base[1].seenFrame)) ? base[0] : base[1];
+}
+
+using FnRagDollUpdate    = const Vec3& (__attribute__((thiscall)) *)(void*, float);
+using FnRagDollApplySkel = void (__attribute__((thiscall)) *)(void*);
+
+FnRagDollUpdate    g_fnRagDollUpdate = nullptr;
+FnRagDollApplySkel g_fnRagDollApplySkel = nullptr;
+float**            g_ragClientMaxMsPtr = nullptr;
+float**            g_ragDtPtr = nullptr;
+std::vector<RagSortEntry> g_ragSortBuf;
+uint32_t g_ragFrameCounter = 0;
+
+uint64_t g_statRagCalls = 0;
+uint64_t g_statRagRunAwake = 0;
+uint64_t g_statRagRunSleep = 0;
+uint64_t g_statRagSkipAwake = 0;
+uint64_t g_statRagSkipSleep = 0;
+
+void __attribute__((thiscall)) hookRagDollUpdateInstances(void* self, uint32_t sortFromViewerRaw,
+                                                          const Vec3* viewerPos, const Vec3* viewerDir,
+                                                          float dt) {
+    if (!self || !g_fnRagDollUpdate) return;
+    ++g_statRagCalls;
+    const uint32_t frame = ++g_ragFrameCounter;
+    const bool sortFromViewer = (sortFromViewerRaw & 0xFFu) != 0;
+
+    auto* tmplBytes = static_cast<uint8_t*>(self);
+    VC71RagNode* head = *reinterpret_cast<VC71RagNode**>(tmplBytes + 0xCC);
+    if (!head) return;
+    VC71RagNode* cur = head->left;
+    if (!cur || cur == head) return;
+
+    g_ragSortBuf.clear();
+
+    const float vx = viewerPos ? viewerPos->x : 0.0f;
+    const float vy = viewerPos ? viewerPos->y : 0.0f;
+    const float vz = viewerPos ? viewerPos->z : 0.0f;
+    const float dxDir = viewerDir ? viewerDir->x : 0.0f;
+    const float dyDir = viewerDir ? viewerDir->y : 0.0f;
+    const float dzDir = viewerDir ? viewerDir->z : 1.0f;
+
+    uint32_t guard = 0;
+    while (cur && cur != head && !cur->isNil && guard < 4096u) {
+        ++guard;
+        uint8_t* rag = cur->rag;
+        if (rag) {
+            if (sortFromViewer) {
+                const float rx = *reinterpret_cast<const float*>(rag + 0x20) - vx;
+                const float ry = *reinterpret_cast<const float*>(rag + 0x24) - vy;
+                const float rz = *reinterpret_cast<const float*>(rag + 0x28) - vz;
+                const float distSq = rx * rx + ry * ry + rz * rz;
+                const float dist = std::sqrt(distSq);
+                float dot = 1.0f;
+                if (dist > 1.1920929e-7f) {
+                    dot = (rx * dxDir + ry * dyDir + rz * dzDir) / dist;
+                }
+                const float key = (dot < 0.0f) ? (dist * 3.0f) : dist;
+                g_ragSortBuf.push_back(RagSortEntry{key, distSq, dot, rag});
+            } else {
+                g_ragSortBuf.push_back(RagSortEntry{static_cast<float>(guard), 0.0f, 1.0f, rag});
+            }
+        }
+        // Standard VC7.1 RB-tree in-order successor
+        if (cur->right && !cur->right->isNil) {
+            cur = cur->right;
+            while (cur->left && !cur->left->isNil) cur = cur->left;
+        } else {
+            VC71RagNode* p = cur->parent;
+            while (p && !p->isNil && cur == p->right) {
+                cur = p;
+                p = p->parent;
+            }
+            cur = p;
+        }
+    }
+
+    if (g_ragSortBuf.empty()) return;
+
+    if (sortFromViewer && g_ragSortBuf.size() > 1) {
+        std::sort(g_ragSortBuf.begin(), g_ragSortBuf.end(),
+                  [](const RagSortEntry& a, const RagSortEntry& b) { return a.key < b.key; });
+    }
+
+    const int64_t tStart = frameQpcNow();
+    const double ticksToMs = 1000.0 / static_cast<double>(g_skelQpcFreq);
+    const float maxClientMs = (g_ragClientMaxMsPtr && *g_ragClientMaxMsPtr) ? **g_ragClientMaxMsPtr : 1.0f;
+    int awakeSeen = 0;
+
+    for (const RagSortEntry& e : g_ragSortBuf) {
+        uint8_t* rag = e.rag;
+        *reinterpret_cast<int32_t*>(rag + 0x58) = 0; // m_updateMode = 0
+        if (rag[0x60] != 0) continue;                // m_exited
+
+        if (!sortFromViewer) {
+            g_fnRagDollUpdate(rag, dt);
+            if (g_fnRagDollApplySkel) g_fnRagDollApplySkel(rag);
+            continue;
+        }
+
+        const bool awake = (rag[0x1D] != 0);
+        uint32_t stride = 1u;
+        const bool behind = (e.dot < -0.2f);
+        bool useFastMode2 = false;
+        if (e.distSq >= 200.0f * 200.0f) {
+            stride = awake ? 5u : 30u;
+            useFastMode2 = true;
+        } else if (e.distSq >= 110.0f * 110.0f || (behind && e.distSq >= 20.0f * 20.0f)) {
+            stride = awake ? 3u : 12u;
+            useFastMode2 = true;
+        } else if (e.distSq >= 45.0f * 45.0f) {
+            stride = awake ? 2u : 6u;
+            useFastMode2 = true;
+        }
+
+        float effDt = dt;
+        if (stride <= 1u) {
+            RagThrottleSlot& slot = lookupRagThrottleSlot(rag, frame);
+            if (slot.rag == rag && slot.accumDt > 0.0f) {
+                effDt += slot.accumDt;
+                slot.accumDt = 0.0f;
+            }
+            slot.rag = rag;
+            slot.lastFrame = frame;
+            slot.seenFrame = frame;
+        } else {
+            RagThrottleSlot& slot = lookupRagThrottleSlot(rag, frame);
+            slot.seenFrame = frame;
+            if (slot.rag != rag || frame < slot.lastFrame) {
+                slot.rag = rag;
+                slot.lastFrame = frame;
+                slot.accumDt = 0.0f;
+            } else {
+                const uint32_t age = frame - slot.lastFrame;
+                const uint32_t phase = static_cast<uint32_t>((reinterpret_cast<uintptr_t>(rag) >> 6) % stride);
+                if (age >= stride || (age >= stride - 1u && (frame % stride) == phase)) {
+                    effDt = slot.accumDt + dt;
+                    slot.lastFrame = frame;
+                    slot.accumDt = 0.0f;
+                } else {
+                    slot.accumDt += dt;
+                    if (awake) ++g_statRagSkipAwake;
+                    else ++g_statRagSkipSleep;
+                    continue;
+                }
+            }
+        }
+
+        if (awake) {
+            if (effDt > 0.05f) effDt = 0.05f;
+            // When throttled, cap m_stepAccumulator (+0x4C) so RagDoll::update executes at most
+            // 1 physics substep per wakeup while still draining m_sleepTimer at 100% real time.
+            if (stride > 1u) {
+                const float baseStep = (g_ragDtPtr && *g_ragDtPtr && **g_ragDtPtr > 0.001f) ? (**g_ragDtPtr * 1.5f) : 0.025f;
+                float& acc = *reinterpret_cast<float*>(rag + 0x4C);
+                if (acc + effDt >= 1.95f * baseStep) {
+                    const float target = baseStep * 1.05f - effDt;
+                    acc = (target > 0.0f) ? target : 0.0f;
+                }
+            }
+            ++g_statRagRunAwake;
+        } else {
+            if (effDt > 0.5f) effDt = 0.5f;
+            ++g_statRagRunSleep;
+        }
+
+        if (useFastMode2) {
+            *reinterpret_cast<int32_t*>(rag + 0x58) = 2; // BF2 built-in fast collision LOD (skips capsule-vs-mesh)
+        } else if (awakeSeen > 2) {
+            *reinterpret_cast<int32_t*>(rag + 0x58) = 1;
+        }
+        const float elapsedMs = static_cast<float>(static_cast<double>(frameQpcNow() - tStart) * ticksToMs);
+        if (elapsedMs > maxClientMs && rag[0x61] != 0) {
+            *reinterpret_cast<int32_t*>(rag + 0x58) = 2;
+        }
+        if (awake) ++awakeSeen;
+
+        g_fnRagDollUpdate(rag, effDt);
+    }
+}
+
 } // namespace
 
 bool installFrameOptHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, LogFn logFn) {
@@ -1690,9 +1916,39 @@ bool installFrameOptHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Lo
                                     "Soldier::updateAnimSystems",
                                     logFn);
 
-    logFn("frame_opt hooks installed: %d/2 (gasClouds + geomStreamTick), interpObj=%d/4, skelExec=%d/1, spritePrep=%d/2, soldAnim=%d/1",
-          ok, okInterp, okSkel, okSprite, okSoldAnim);
-    return (ok + okInterp + okSkel + okSprite + okSoldAnim) > 0;
+    // Wave 4A: Zero-alloc RagDollTemplate::updateInstances + distance/visibility LOD & throttle.
+    // Detour directly at function entry (0x007EB560) with a 5-byte JMP so external call-site
+    // profilers (bench/hook at 0x0040D2AE) continue to compose cleanly.
+    g_fnRagDollUpdate    = reinterpret_cast<FnRagDollUpdate>(exeBase + proffsets::exe::kFn_RagDoll_Update);
+    g_fnRagDollApplySkel = reinterpret_cast<FnRagDollApplySkel>(exeBase + proffsets::exe::kFn_RagDoll_ApplyOnSkeleton);
+    g_ragClientMaxMsPtr  = reinterpret_cast<float**>(exeBase + proffsets::exe::kGlobal_RagDollClientMaxMs);
+    g_ragDtPtr           = reinterpret_cast<float**>(exeBase + proffsets::exe::kGlobal_RagDollDt);
+    g_ragSortBuf.reserve(64);
+    int okRag = 0;
+    {
+        uint8_t* fnSite = exeBase + proffsets::exe::kFn_RagDollTmpl_UpdInstances;
+        if (fnSite[0] == 0x55 && fnSite[1] == 0x8B && fnSite[2] == 0xEC &&
+            fnSite[3] == 0x83 && fnSite[4] == 0xEC && fnSite[5] == 0x40) {
+            DWORD oldProt = 0;
+            if (VirtualProtect(fnSite, 6, PAGE_EXECUTE_READWRITE, &oldProt)) {
+                int32_t rel = static_cast<int32_t>(
+                    reinterpret_cast<uintptr_t>(&hookRagDollUpdateInstances) -
+                    reinterpret_cast<uintptr_t>(fnSite + 5));
+                fnSite[0] = 0xE9;
+                std::memcpy(fnSite + 1, &rel, 4);
+                fnSite[5] = 0x90;
+                VirtualProtect(fnSite, 6, oldProt, &oldProt);
+                FlushInstructionCache(GetCurrentProcess(), fnSite, 6);
+                okRag = 1;
+            }
+        } else if (logFn) {
+            logFn("skip RagDollTmpl::updateInstances prologue mismatch");
+        }
+    }
+
+    logFn("frame_opt hooks installed: %d/2 (gasClouds + geomStreamTick), interpObj=%d/4, skelExec=%d/1, spritePrep=%d/2, soldAnim=%d/1, ragUpd=%d/1",
+          ok, okInterp, okSkel, okSprite, okSoldAnim, okRag);
+    return (ok + okInterp + okSkel + okSprite + okSoldAnim + okRag) > 0;
 }
 
 void logFrameOptStats(LogFn logFn) {
@@ -1719,14 +1975,19 @@ void logFrameOptStats(LogFn logFn) {
           static_cast<unsigned long long>(g_statSkelNlerp),
           static_cast<unsigned long long>(g_statSkelFullSlerp));
     const double spriteTotalMs = static_cast<double>(g_ticksSpritePrep) * 1000.0 / static_cast<double>(g_skelQpcFreq);
-    logFn("frame_opt wave3 stats: spritePrep(calls=%llu totalMs=%.1f visEmits=%llu particles=%llu) soldAnim(run=%llu skip=%llu ragSkip=%llu)",
+    logFn("frame_opt wave3/4 stats: spritePrep(calls=%llu totalMs=%.1f visEmits=%llu particles=%llu) soldAnim(run=%llu skip=%llu ragSkip=%llu) ragDoll(calls=%llu runA=%llu runS=%llu skipA=%llu skipS=%llu)",
           static_cast<unsigned long long>(g_statSpritePrepCalls),
           spriteTotalMs,
           static_cast<unsigned long long>(g_statSpriteEmittersVis),
           static_cast<unsigned long long>(g_statSpriteParticles),
           static_cast<unsigned long long>(g_statSoldAnimRun),
           static_cast<unsigned long long>(g_statSoldAnimSkip),
-          static_cast<unsigned long long>(g_statSoldAnimRagSkip));
+          static_cast<unsigned long long>(g_statSoldAnimRagSkip),
+          static_cast<unsigned long long>(g_statRagCalls),
+          static_cast<unsigned long long>(g_statRagRunAwake),
+          static_cast<unsigned long long>(g_statRagRunSleep),
+          static_cast<unsigned long long>(g_statRagSkipAwake),
+          static_cast<unsigned long long>(g_statRagSkipSleep));
 }
 
 } // namespace propti

@@ -212,6 +212,14 @@ constexpr uintptr_t kVtableSlot_Ref2_Close      = 0x535454; // 0x00935454 (Ref2S
 constexpr uintptr_t kVtableSlot_Ref2_LoadTex    = 0x53549C; // 0x0093549C (Ref2System::loadTexture)
 constexpr uintptr_t kVtableSlot_Ref2_ReleaseTex = 0x5354A0; // 0x009354A0 (Ref2System::releaseTexture)
 
+// Wave 4A: RagDollTemplate::updateInstances (client cosmetic ragdoll sort & throttle)
+constexpr uintptr_t kCallSite_RagDoll_UpdInstances = 0x00D2AE; // 0x0040D2AE
+constexpr uintptr_t kFn_RagDollTmpl_UpdInstances   = 0x3EB560; // 0x007EB560
+constexpr uintptr_t kFn_RagDoll_Update             = 0x3EB1D0; // 0x007EB1D0
+constexpr uintptr_t kFn_RagDoll_ApplyOnSkeleton    = 0x3EA390; // 0x007EA390
+constexpr uintptr_t kGlobal_RagDollClientMaxMs     = 0x626198; // 0x00A26198 (float**)
+constexpr uintptr_t kGlobal_RagDollDt              = 0x626148; // 0x00A26148 (float**)
+
 } // namespace exe
 
 // ---------------------------------------------------------------------------
@@ -305,6 +313,14 @@ constexpr uintptr_t kVtable_ParticleManager     = 0x219978;
 constexpr uintptr_t kGlobal_ShaderComboFlags         = 0x23A9D0;
 constexpr uintptr_t kGlobal_StaticMeshQualityMasks   = 0x25B8A8;
 constexpr uintptr_t kGlobal_SkinnedMeshQualityMasks  = 0x25B580;
+constexpr uintptr_t kGlobal_BmStateMgr               = 0x2597F4;
+constexpr uintptr_t kGlobal_BmQualityMasksFirst      = 0x259AFC;
+constexpr uintptr_t kGlobal_BmEnvTexOwner            = 0x267A34;
+constexpr uintptr_t kFn_Bm_UpdateHeight              = 0x104740;
+constexpr uintptr_t kFn_Bm_AnimIndex                 = 0x104EB0;
+constexpr uintptr_t kFn_Bm_UpdateLod                 = 0x1050C0;
+constexpr uintptr_t kFn_BmTmpl_GetShader             = 0x0E9130;
+constexpr uintptr_t kFn_Rend_ZeroMat                 = 0x079980;
 constexpr uintptr_t kGlobal_PlayerManager            = 0x244AE0;
 
 constexpr uintptr_t kFn_RenderQueue_Add             = 0x03BEC0;
@@ -431,6 +447,8 @@ constexpr int kSlot_Undergrowth_Update          = 0x24 / 4;
 
 constexpr int kSlot_LightMgr_Update             = 0x10 / 4;
 constexpr int kSlot_LightMgr_ShadowMaps         = 0x19C / 4;
+constexpr int kSlot_LightMgr_SampleShadow       = 0x2C4 / 4;
+constexpr int kSlot_LightMgr_SampleShadowIO     = 0x2C8 / 4;
 
 constexpr int kSlot_ParticleMgr_Update          = 0x28 / 4;
 constexpr int kSlot_ParticleMgr_Draw            = 0x2C / 4;

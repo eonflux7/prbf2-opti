@@ -1424,8 +1424,8 @@ inline bool fastSetCullFade(void* obj, void* geom, const Vec3& pos, float scaled
     if (distSq > outer * outer || distSq > 1.2f * threshold) {
         const float cur = *reinterpret_cast<const float*>(gb + 0x2C);
         if (*reinterpret_cast<void**>(geom) == g_vtableStaticMesh) {
-            if (cur != 0.0f) *reinterpret_cast<float*>(gb + 0x2C) = 0.0f;
-            if (*reinterpret_cast<const float*>(gb + 0x1E8) != 0.0f) {
+            if (cur != 0.0f) {
+                *reinterpret_cast<float*>(gb + 0x2C) = 0.0f;
                 *reinterpret_cast<float*>(gb + 0x1E8) = 0.0f;
             }
         } else {
@@ -1438,8 +1438,8 @@ inline bool fastSetCullFade(void* obj, void* geom, const Vec3& pos, float scaled
     if (!(distSq > inner)) {
         const float cur = *reinterpret_cast<const float*>(gb + 0x2C);
         if (*reinterpret_cast<void**>(geom) == g_vtableStaticMesh) {
-            if (cur != 1.0f) *reinterpret_cast<float*>(gb + 0x2C) = 1.0f;
-            if (*reinterpret_cast<const float*>(gb + 0x1E8) != baseOp) {
+            if (cur != 1.0f) {
+                *reinterpret_cast<float*>(gb + 0x2C) = 1.0f;
                 *reinterpret_cast<float*>(gb + 0x1E8) = baseOp;
             }
         } else {
