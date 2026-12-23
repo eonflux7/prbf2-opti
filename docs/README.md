@@ -3,6 +3,7 @@
 Documentation is organized by lifecycle across three areas:
 
 ## Active Plans (`docs/plans/`)
+- [pr_qol_plan.md](plans/pr_qol_plan.md) — **Client-side QoL & retail bugfix DLL plan (`pr_qol.dll`)** (Raw Input, keyboard overflow fix, `setConnectionType` net-interp clobber fix, hybrid frame pacer, verified unpatched retail PR bugfix pack, and `rhooks.dll` coexistence audit).
 - [load_time_optimization_plan.md](plans/load_time_optimization_plan.md) — **Load-time & benchmark iteration optimization plan** (measured 80 s retail load + 165–225 s battle fast-forward profiles, Tier 1–3 roadmap targeting ~18–25 s game load and ~5× faster battle benchmark iteration).
 - [openbf2_cpu_optimization_plan.md](plans/openbf2_cpu_optimization_plan.md) — **Active runtime CPU optimization & targeted multithreading plan** (Tier 1 single-threaded algorithmic fixes + Tier 2 worker-thread culling/enqueue/overlap, backed by live retail `PRBF2.exe` + `RendDX9.dll` per-subsystem CPU profiles and OpenBF2 source audit).
 - [next_wave_optimization_plan.md](plans/next_wave_optimization_plan.md) — **Offline Wave A–C optimization roadmap & native C++ (`meshoptimizer` + `rgbcx`) accelerator** (UV4-baked HLODs, `.collisionmesh` merging, terrain pruning, decorative destructible conversion).
