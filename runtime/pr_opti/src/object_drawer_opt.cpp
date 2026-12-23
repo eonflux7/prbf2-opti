@@ -304,6 +304,7 @@ void* g_vtableBundledMesh = nullptr;
 void* g_vtableSkinnedMesh = nullptr;
 void* g_vtableBinTreeCuller = nullptr;
 void* g_vtableFlagPredicator = nullptr;
+void* g_vtableExeFlagPredicator = nullptr;
 uint32_t g_cidPcoTemplate = 0;
 uint32_t g_cidSoldierTemplate = 0;
 FnMeshBoundsFinalize g_meshBoundsFinalize = nullptr;
@@ -332,8 +333,11 @@ bool g_mtCullPrep = false;
 
 int64_t g_ticksGridCuller = 0;
 int64_t g_ticksGridPar = 0;
+int64_t g_ticksGridRootOnly = 0;
 uint64_t g_statGridParDispatches = 0;
 uint64_t g_statGridFusedCalls = 0;
+uint64_t g_statGridRootMobileCalls = 0;
+uint64_t g_statGridRootFullCalls = 0;
 uint64_t g_statGridFallbackCalls = 0;
 
 std::vector<SortEntry> g_sortScratch;
@@ -372,9 +376,35 @@ inline SoldierAnimCacheSlot& lookupSoldierAnimSlot(void* obj, uint32_t frame) {
     }
     return base[victim];
 }
+struct RagDollVisCacheSlot {
+    void* soldier = nullptr;
+    void* ragDoll = nullptr;
+    void* geom = nullptr;
+    uint32_t charMode = 0;
+    float posX = 0.0f;
+    float posY = 0.0f;
+    float posZ = 0.0f;
+    uint32_t seenFrame = 0;
+    uint8_t appliedAsleep = 0;
+};
+constexpr uint32_t kRagDollCacheSets = 128u;
+constexpr uint32_t kRagDollCacheWays = 2u;
+RagDollVisCacheSlot g_ragDollVisCache[kRagDollCacheSets * kRagDollCacheWays];
+
+inline RagDollVisCacheSlot& lookupRagDollVisSlot(void* obj, uint32_t frame) {
+    const uint32_t setIdx = (static_cast<uint32_t>(reinterpret_cast<uintptr_t>(obj) * 2654435761u) >> 25) & (kRagDollCacheSets - 1u);
+    RagDollVisCacheSlot* base = &g_ragDollVisCache[setIdx * kRagDollCacheWays];
+    if (base[0].soldier == obj) return base[0];
+    if (base[1].soldier == obj) return base[1];
+    if (base[0].soldier == nullptr) return base[0];
+    if (base[1].soldier == nullptr) return base[1];
+    return ((frame - base[0].seenFrame) >= (frame - base[1].seenFrame)) ? base[0] : base[1];
+}
+
 uint32_t g_visFrameCounter = 0;
 uint64_t g_statVisSoldiersRun = 0;
 uint64_t g_statVisSoldiersSkipped = 0;
+uint64_t g_statVisRagSkipped = 0;
 uint64_t g_statVisSoldiersClose = 0;
 uint64_t g_statVisSoldiersOther = 0;
 uint64_t g_statVisSoldOthMode = 0;
@@ -913,6 +943,49 @@ void __attribute__((thiscall)) hookVisualDistanceUpdate(ObjectDrawerRaw* self, V
                     }
                 }
             } else {
+                // Sleeping ragdoll fast-skip: once a ragdoll has settled (m_awake == 0) and applied
+                // its final pose to the skeleton, its particles and skeleton bone matrices never change
+                // until wakeUp() sets m_awake = 1 (verified PRBF2.exe: RagDoll +0x1D m_awake, +0x20 m_position).
+                if (isSoldier) {
+                    const auto* sb = static_cast<const uint8_t*>(obj);
+                    const auto* ragDoll = *reinterpret_cast<const uint8_t* const*>(sb + 0x254);
+                    if (ragDoll) {
+                        const uint8_t awake = ragDoll[0x1D];
+                        const float rx = *reinterpret_cast<const float*>(ragDoll + 0x20);
+                        const float ry = *reinterpret_cast<const float*>(ragDoll + 0x24);
+                        const float rz = *reinterpret_cast<const float*>(ragDoll + 0x28);
+                        void* const geom = objectGeometry(obj);
+                        const uint32_t charMode = *reinterpret_cast<const uint32_t*>(sb + 0x2B8);
+                        RagDollVisCacheSlot& rslot = lookupRagDollVisSlot(obj, frame);
+                        rslot.seenFrame = frame;
+                        if (awake == 0 &&
+                            rslot.appliedAsleep != 0 &&
+                            rslot.soldier == obj &&
+                            rslot.ragDoll == ragDoll &&
+                            rslot.geom == geom &&
+                            rslot.charMode == charMode &&
+                            rslot.posX == rx && rslot.posY == ry && rslot.posZ == rz) {
+                            ++g_statVisRagSkipped;
+                            continue;
+                        }
+                        const int64_t ts0 = qpcNow();
+                        objectHandleVisualUpdate(obj, time, dist);
+                        const int64_t dt = qpcNow() - ts0;
+                        rslot.soldier = obj;
+                        rslot.ragDoll = const_cast<uint8_t*>(ragDoll);
+                        rslot.geom = geom;
+                        rslot.charMode = charMode;
+                        rslot.posX = rx;
+                        rslot.posY = ry;
+                        rslot.posZ = rz;
+                        rslot.appliedAsleep = (awake == 0) ? 1u : 0u;
+                        ++g_statVisOthersMain;
+                        ++g_statVisSoldiersOther;
+                        g_ticksVisSoldOther += dt;
+                        ++g_statVisSoldOthRag;
+                        continue;
+                    }
+                }
                 ++g_statVisOthersMain;
                 const int64_t ts0 = qpcNow();
                 objectHandleVisualUpdate(obj, time, dist);
@@ -1383,10 +1456,69 @@ void fusedGridWorkerSlice(uint32_t begin, uint32_t end, uint32_t workerIdx, void
     }
 }
 
+void traverseBinTreeRootOnly(BinTreeNodeRaw* root, const Plane3* planes,
+                             void* predicator, bool predIsFlag, uint32_t predMask,
+                             bool frustumTestEachObject, std::vector<void*>& out,
+                             uint32_t& partialCount) {
+    if (!root) return;
+    struct StackItem {
+        BinTreeNodeRaw* node;
+        bool inside;
+    };
+    StackItem stack[128];
+    int sp = 0;
+    stack[sp++] = StackItem{root, false};
+
+    using FnPred = bool (__attribute__((thiscall)) *)(void*, void*);
+
+    while (sp > 0) {
+        const StackItem cur = stack[--sp];
+        BinTreeNodeRaw* n = cur.node;
+        bool inside = cur.inside;
+
+        if (!inside) {
+            if (!frustumTestNodeFast(planes, n->position, n->radius, inside)) {
+                continue;
+            }
+        }
+
+        if (n->left) {
+            if (sp + 2 <= 128) {
+                stack[sp++] = StackItem{n->right, inside};
+                stack[sp++] = StackItem{n->left, inside};
+            } else {
+                traverseBinTreeRootOnly(n->left, planes, predicator, predIsFlag, predMask,
+                                        frustumTestEachObject, out, partialCount);
+                traverseBinTreeRootOnly(n->right, planes, predicator, predIsFlag, predMask,
+                                        frustumTestEachObject, out, partialCount);
+            }
+        } else {
+            void* obj = n->object;
+            if (!obj) continue;
+            if (predicator) {
+                if (predIsFlag) {
+                    if ((objectFlags(obj) & predMask) != predMask) continue;
+                } else if (!reinterpret_cast<FnPred>(vtblOf(predicator)[0])(predicator, obj)) {
+                    continue;
+                }
+            }
+            if (!inside) {
+                ++partialCount;
+                if (frustumTestEachObject) {
+                    const float visRad = objectVisualBoundingRadius(obj);
+                    const Vec3& pos = objectAbsolutePosition(obj);
+                    if (!frustumInsideSphereFast(planes, pos, visRad)) continue;
+                }
+            }
+            out.push_back(obj);
+        }
+    }
+}
+
 void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const void* frustum,
                                VC71Vector<void*>* out, void* predicator,
                                uint32_t frustumTestEachObject, float unused, float fadeStep) {
-    // Only accelerate when our thread pool & exe helpers are available and predicator isn't the rare no-cull flag.
+    // Only accelerate when our thread pool & exe helpers are available.
     if (!self || !frustum || !out || !g_mtCullPrep || !g_pool || !g_pool->active() ||
         !g_ptrVecResize || !g_exeRendererPtr || !*g_exeRendererPtr) {
         ++g_statGridFallbackCalls;
@@ -1395,27 +1527,20 @@ void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const voi
         return;
     }
 
-    // Check predicator no-distance-cull flag (0x01000000); defer that rare path to retail.
+    // Identify ObjectFlagPredicator (both RendDX9.dll and PRBF2.exe vtables) and predicate flags.
     bool predIsFlag = false;
     uint32_t predMask = 0;
+    uint32_t predFlags = 0;
     if (predicator) {
-        if (g_vtableFlagPredicator && *reinterpret_cast<void**>(predicator) == g_vtableFlagPredicator) {
+        void* const pvt = *reinterpret_cast<void**>(predicator);
+        if ((g_vtableFlagPredicator && pvt == g_vtableFlagPredicator) ||
+            (g_vtableExeFlagPredicator && pvt == g_vtableExeFlagPredicator)) {
             predIsFlag = true;
             predMask = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(predicator) + 0x04);
-            if ((predMask & 0x01000000u) != 0) {
-                ++g_statGridFallbackCalls;
-                if (collision) g_origGetFromGrid(self, frustum, out, predicator, frustumTestEachObject, unused, fadeStep);
-                else g_origGetNoCollFromGrid(self, frustum, out, predicator, frustumTestEachObject, unused, fadeStep);
-                return;
-            }
+            predFlags = predMask;
         } else {
             using FnPredFlags = uint32_t (__attribute__((thiscall)) *)(void*);
-            if ((reinterpret_cast<FnPredFlags>(vtblOf(predicator)[0x04 / 4])(predicator) & 0x01000000u) != 0) {
-                ++g_statGridFallbackCalls;
-                if (collision) g_origGetFromGrid(self, frustum, out, predicator, frustumTestEachObject, unused, fadeStep);
-                else g_origGetNoCollFromGrid(self, frustum, out, predicator, frustumTestEachObject, unused, fadeStep);
-                return;
-            }
+            predFlags = reinterpret_cast<FnPredFlags>(vtblOf(predicator)[0x04 / 4])(predicator);
         }
     }
 
@@ -1430,10 +1555,68 @@ void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const voi
         return;
     }
 
+    const Plane3* planes = reinterpret_cast<const Plane3*>(frustum);
+
+    // Fast root-only no-distance-cull path (predFlags & 0x01000000: BF2FrameInterpolator, shadows, etc.).
+    if ((predFlags & 0x01000000u) != 0) {
+        const int64_t tr0 = qpcNow();
+        const bool testEach = (frustumTestEachObject & 0xFFu) != 0;
+        // ObjectManager::addObjectToCuller NEVER puts OFHasMobilePhysics (bit 3 = 0x8) objects into
+        // BinTreeCuller (cullerA) — they always go into QuadTreeCuller (cullerB). Skipping cullerA
+        // eliminates walking thousands of static buildings on BF2FrameInterpolator's twice-per-frame queries.
+        const bool skipBinTree = predIsFlag && ((predMask & 0x00000008u) != 0);
+        if (skipBinTree) ++g_statGridRootMobileCalls;
+        else ++g_statGridRootFullCalls;
+
+        std::vector<void*>& tmpOut = g_gridVecOut[0];
+        tmpOut.clear();
+        uint32_t partialCount = 0;
+
+        if (!skipBinTree && cullerA) {
+            BinTreeNodeRaw* root = *reinterpret_cast<BinTreeNodeRaw**>(static_cast<uint8_t*>(cullerA) + 0x08);
+            traverseBinTreeRootOnly(root, planes, predicator, predIsFlag, predMask, testEach, tmpOut, partialCount);
+        }
+
+        if (cullerB) {
+            self->rendAllVisibleObjects.last = self->rendAllVisibleObjects.first;
+            self->rendVisibleObjects.last = self->rendVisibleObjects.first;
+            reinterpret_cast<FnCullerGetObjects>(vtblOf(cullerB)[0x34 / 4])(
+                cullerB, frustum, &self->rendVisibleObjects, &self->rendAllVisibleObjects, predicator);
+            for (void** p = self->rendVisibleObjects.first; p != self->rendVisibleObjects.last; ++p) {
+                tmpOut.push_back(*p);
+            }
+            const size_t qPart = self->rendAllVisibleObjects.size();
+            partialCount += static_cast<uint32_t>(qPart);
+            for (void** p = self->rendAllVisibleObjects.first; p != self->rendAllVisibleObjects.last; ++p) {
+                void* obj = *p;
+                if (testEach) {
+                    const float visRad = objectVisualBoundingRadius(obj);
+                    const Vec3& pos = objectAbsolutePosition(obj);
+                    if (!frustumInsideSphereFast(planes, pos, visRad)) continue;
+                }
+                tmpOut.push_back(obj);
+            }
+        }
+
+        if (g_rendWhollyVisCount) *g_rendWhollyVisCount += partialCount;
+
+        const uint32_t totalOut = static_cast<uint32_t>(tmpOut.size());
+        const size_t outCap = out->first ? static_cast<size_t>(out->end - out->first) : 0u;
+        if (totalOut > outCap) {
+            g_ptrVecResize(out, totalOut, nullptr);
+        } else {
+            out->last = out->first + totalOut;
+        }
+        if (totalOut > 0) {
+            std::memcpy(out->first, tmpOut.data(), totalOut * sizeof(void*));
+        }
+
+        g_ticksGridRootOnly += (qpcNow() - tr0);
+        return;
+    }
+
     const int64_t t0 = qpcNow();
     ++g_statGridFusedCalls;
-
-    const Plane3* planes = reinterpret_cast<const Plane3*>(frustum);
 
     // 1. Breadth-first split top levels of BinTreeCuller into ~24 balanced subtrees on main thread (<3 us).
     g_btTasks.clear();
@@ -1645,6 +1828,7 @@ bool installObjectDrawerHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg
     g_vtableBundledMesh = base + proffsets::renddx9::kVtable_BundledMesh;
     g_vtableSkinnedMesh = base + proffsets::renddx9::kVtable_SkinnedMesh;
     g_vtableFlagPredicator = base + proffsets::renddx9::kVtable_FlagPredicator;
+    g_vtableExeFlagPredicator = exeMod ? (reinterpret_cast<uint8_t*>(exeMod) + proffsets::exe::kVtable_ExeFlagPredicator) : nullptr;
     g_vtableBinTreeCuller = exeMod ? (reinterpret_cast<uint8_t*>(exeMod) + proffsets::exe::kVtable_BinTreeCuller) : nullptr;
     if (exeMod) {
         uint8_t* exeBase = reinterpret_cast<uint8_t*>(exeMod);
@@ -1818,13 +2002,16 @@ void logObjectDrawerStats(LogFn logFn) {
     if (g_statUpdateVisCalls > 0) {
         const double toMs = 1000.0 / static_cast<double>(g_qpcFreq);
         const double inv = 1.0 / static_cast<double>(g_statUpdateVisCalls);
-        logFn("ObjectDrawer QPC/f: updateVis=%.3fms draw=%.3fms (total=%.3fms) | gridSplit=%.3f gridFused=%.3f (fused=%llu fb=%llu par=%llu) sort=%.3f buildOcc=%.3f cull=%.3f visDist=%.3f (sFar=%.3f/%.1f skip=%.1f sClose=%.3f/%.1f sOth=%.3f/%.1f[m=%.1f,r=%.1f,v=%.1f] nonS=%.3f/%.1f)",
+        logFn("ObjectDrawer QPC/f: updateVis=%.3fms draw=%.3fms (total=%.3fms) | gridSplit=%.3f gridFused=%.3f rootOnly=%.3f (fused=%llu rootMob=%llu rootFull=%llu fb=%llu par=%llu) sort=%.3f buildOcc=%.3f cull=%.3f visDist=%.3f (sFar=%.3f/%.1f skip=%.1f sClose=%.3f/%.1f sOth=%.3f/%.1f[m=%.1f,r=%.1f,rSkip=%.1f,v=%.1f] nonS=%.3f/%.1f)",
               g_ticksUpdateVis * toMs * inv,
               g_ticksDraw * toMs * inv,
               (g_ticksUpdateVis + g_ticksDraw) * toMs * inv,
               g_ticksGridCuller * toMs * inv,
               g_ticksGridPar * toMs * inv,
+              g_ticksGridRootOnly * toMs * inv,
               static_cast<unsigned long long>(g_statGridFusedCalls),
+              static_cast<unsigned long long>(g_statGridRootMobileCalls),
+              static_cast<unsigned long long>(g_statGridRootFullCalls),
               static_cast<unsigned long long>(g_statGridFallbackCalls),
               static_cast<unsigned long long>(g_statGridParDispatches),
               g_ticksSort * toMs * inv,
@@ -1840,6 +2027,7 @@ void logObjectDrawerStats(LogFn logFn) {
               g_statVisSoldiersOther * inv,
               g_statVisSoldOthMode * inv,
               g_statVisSoldOthRag * inv,
+              g_statVisRagSkipped * inv,
               g_statVisSoldOthVeh * inv,
               g_ticksVisNonSold * toMs * inv,
               g_statVisNonSoldiers * inv);

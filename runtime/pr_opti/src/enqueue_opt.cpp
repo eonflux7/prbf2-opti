@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <emmintrin.h>
 #include <vector>
 
 #include "overlap_opt.h"
@@ -281,11 +282,48 @@ struct PendingQueueItem {
 };
 
 constexpr uint32_t kMaxWorkers = 17; // main thread (0) + up to 16 workers
+constexpr uint32_t kPoolChunkSize = 32u;
+constexpr uint32_t kShaderCacheMask = 63u;
+
+struct ShaderLookupEntry {
+    uint32_t key = 0xFFFFFFFFu;
+    void* shader = nullptr;
+};
 
 struct alignas(64) WorkerScratch {
     std::vector<PendingQueueItem> items;
     std::vector<uint8_t*> fallbackStatic;
     uint32_t culledMaterials = 0;
+    uint32_t poolCur = 0;
+    uint32_t poolEnd = 0;
+    ShaderLookupEntry staticShaderCache[kShaderCacheMask + 1u];
+    ShaderLookupEntry skinnedShaderCache[kShaderCacheMask + 1u];
+
+    inline uint32_t claimPoolSlot(std::atomic<uint32_t>& nextPoolSlot) {
+        if (poolCur == poolEnd) {
+            poolCur = nextPoolSlot.fetch_add(kPoolChunkSize, std::memory_order_relaxed);
+            poolEnd = poolCur + kPoolChunkSize;
+        }
+        return poolCur++;
+    }
+
+    inline void* lookupStaticShader(uint32_t key) {
+        ShaderLookupEntry& e = staticShaderCache[((key ^ (key >> 16) ^ (key >> 7)) * 2654435761u >> 26) & kShaderCacheMask];
+        if (e.key == key) return e.shader;
+        void* s = g_findShaderBits(key);
+        e.key = key;
+        e.shader = s;
+        return s;
+    }
+
+    inline void* lookupSkinnedShader(uint32_t key) {
+        ShaderLookupEntry& e = skinnedShaderCache[(key * 2654435761u >> 26) & kShaderCacheMask];
+        if (e.key == key) return e.shader;
+        void* s = g_skinnedFindShaderBits(key);
+        e.key = key;
+        e.shader = s;
+        return s;
+    }
 };
 
 struct SkinnedWorkItem {
@@ -466,16 +504,25 @@ inline const T& cfieldAt(const void* base, uintptr_t off) {
 }
 
 inline void mat4FullMult(float out[16], const float a[16], const float b[16]) {
+    const __m128 b0 = _mm_loadu_ps(&b[0]);
+    const __m128 b1 = _mm_loadu_ps(&b[4]);
+    const __m128 b2 = _mm_loadu_ps(&b[8]);
+    const __m128 b3 = _mm_loadu_ps(&b[12]);
     for (int r = 0; r < 4; ++r) {
-        const float a0 = a[r * 4 + 0];
-        const float a1 = a[r * 4 + 1];
-        const float a2 = a[r * 4 + 2];
-        const float a3 = a[r * 4 + 3];
-        out[r * 4 + 0] = a0 * b[0] + a1 * b[4] + a2 * b[8]  + a3 * b[12];
-        out[r * 4 + 1] = a0 * b[1] + a1 * b[5] + a2 * b[9]  + a3 * b[13];
-        out[r * 4 + 2] = a0 * b[2] + a1 * b[6] + a2 * b[10] + a3 * b[14];
-        out[r * 4 + 3] = a0 * b[3] + a1 * b[7] + a2 * b[11] + a3 * b[15];
+        const float* ar = &a[r * 4];
+        __m128 res = _mm_mul_ps(_mm_set1_ps(ar[0]), b0);
+        res = _mm_add_ps(res, _mm_mul_ps(_mm_set1_ps(ar[1]), b1));
+        res = _mm_add_ps(res, _mm_mul_ps(_mm_set1_ps(ar[2]), b2));
+        res = _mm_add_ps(res, _mm_mul_ps(_mm_set1_ps(ar[3]), b3));
+        _mm_storeu_ps(&out[r * 4], res);
     }
+}
+
+inline uint32_t fastStaticMatCount(size_t byteSpan) {
+    if (byteSpan == kStaticMeshMaterialSize) return 1u;
+    if (byteSpan == kStaticMeshMaterialSize * 2u) return 2u;
+    if (byteSpan == kStaticMeshMaterialSize * 3u) return 3u;
+    return static_cast<uint32_t>(byteSpan / kStaticMeshMaterialSize);
 }
 
 // O(1) exact OBB-vs-frustum test equivalent to BoxCorners(bounds, world).outside(frustum).
@@ -653,7 +700,7 @@ void processStaticMeshOnWorker(uint8_t* sm, const FrameSnapshot& snap, WorkerScr
     }
 
     const size_t byteSpan = static_cast<size_t>(matVec->last - matVec->first);
-    const uint32_t matCount = static_cast<uint32_t>(byteSpan / kStaticMeshMaterialSize);
+    const uint32_t matCount = fastStaticMatCount(byteSpan);
 
     const bool transparent = transparency < 1.0f;
     const bool isVegetation = cfieldAt<uint8_t>(tmpl, 0x29E) != 0;
@@ -663,12 +710,9 @@ void processStaticMeshOnWorker(uint8_t* sm, const FrameSnapshot& snap, WorkerScr
     const bool canUseLightmap = !noLightmap && tmplFinished && snap.qualityUsesLightmaps &&
                                 lightmapTex != nullptr &&
                                 static_cast<int32_t>(curLod) <= snap.smrMaxLightmapLod;
-    const uint32_t smFlags = cfieldAt<uint32_t>(sm, 0x24); // wait: let's read flags via slot +0xC4? No, let's check!
-    (void)smFlags;
 
-    // Fetch StaticMesh flags via vtable +0xC4 (const inline getter returning m_dword324)
-    using FnGetFlags = uint32_t (__attribute__((thiscall)) *)(const void*);
-    const uint32_t geomFlags = reinterpret_cast<FnGetFlags>(vtblOf(sm)[0xC4 / 4])(sm);
+    // StaticMesh::getFlags (+0xC4, verified RendDX9.dll 0x10104130) reads m_dword32C directly.
+    const uint32_t geomFlags = cfieldAt<uint32_t>(sm, 0x32C);
     const bool clearBit8 = (geomFlags & 1u) != 0;
 
     for (uint32_t i = 0; i < matCount; ++i) {
@@ -683,8 +727,8 @@ void processStaticMeshOnWorker(uint8_t* sm, const FrameSnapshot& snap, WorkerScr
             }
         }
 
-        // Claim pre-constructed entry from g_renderEntryPool
-        const uint32_t slot = nextPoolSlot.fetch_add(1, std::memory_order_relaxed);
+        // Claim pre-constructed entry from worker-local chunk of g_renderEntryPool
+        const uint32_t slot = scratch.claimPoolSlot(nextPoolSlot);
         uint8_t* entry = snap.poolEntries[slot];
         fieldAt<uint32_t>(entry, 0x114) = 0; // lighting.tail10C
         fieldAt<uint32_t>(entry, 0x13C) = 0; // techniqueKey
@@ -711,13 +755,13 @@ void processStaticMeshOnWorker(uint8_t* sm, const FrameSnapshot& snap, WorkerScr
 
         void* shader = nullptr;
         if (!isVegetation) {
-            shader = g_findShaderBits(qualityMask & bits);
+            shader = scratch.lookupStaticShader(qualityMask & bits);
         } else if (cfieldAt<uint8_t>(mat, 0x1EC) != 0) {
             const float f = cfieldAt<float>(sm, 0x25C);
             sun->color[0] = (f * snap.treeSunColor.x) * f;
             sun->color[1] = (f * snap.treeSunColor.y) * f;
             sun->color[2] = (f * snap.treeSunColor.z) * f;
-            shader = g_findShaderBits(qualityMask & (casterThisFrame ? 0xF0000200u : 0xF0000000u));
+            shader = scratch.lookupStaticShader(qualityMask & (casterThisFrame ? 0xF0000200u : 0xF0000000u));
 
             float* ogAmb = reinterpret_cast<float*>(entry + 0x58);
             ogAmb[0] = f * snap.treeAmbientColor.x;
@@ -729,7 +773,7 @@ void processStaticMeshOnWorker(uint8_t* sm, const FrameSnapshot& snap, WorkerScr
         } else {
             uint32_t key = casterThisFrame ? 0x200u : 0u;
             key |= (bits & 4u) ? 0xF9000000u : 0xFA000000u;
-            shader = g_findShaderBits(qualityMask & key);
+            shader = scratch.lookupStaticShader(qualityMask & key);
 
             const float f = cfieldAt<float>(sm, 0x25C);
             const float f2 = f * f;
@@ -913,10 +957,10 @@ void processSkinnedMeshFullOnWorker(const SkinnedWorkItem& job, const FrameSnaps
         uint32_t bits = qualityMask & mask;
         if ((bits & 0x1Bu) == 0u) bits |= 1u;
 
-        void* shader = g_skinnedFindShaderBits(bits);
+        void* shader = scratch.lookupSkinnedShader(bits);
         if (!shader) continue;
 
-        const uint32_t slot = nextPoolSlot.fetch_add(1, std::memory_order_relaxed);
+        const uint32_t slot = scratch.claimPoolSlot(nextPoolSlot);
         uint8_t* entry = snap.poolEntries[slot];
         fieldAt<uint32_t>(entry, 0x114) = 0;
         fieldAt<uint32_t>(entry, 0x13C) = 0;
@@ -1191,8 +1235,10 @@ void __attribute__((thiscall)) hookObjectDrawerEnqueue(ObjectDrawerRaw* self, fl
 
             void* geom = cfieldAt<void*>(obj, 0x38);
             while (geom) {
-                void* nextGeom = reinterpret_cast<FnGeomNext>(vtblOf(geom)[0xCC / 4])(geom);
                 void* vptr = *reinterpret_cast<void**>(geom);
+                // Verified RendDX9.dll +0xCC getNextGeometry: StaticMesh/SkinnedMesh return nullptr
+                // (0x100EDC70); BundledMesh reads +0x2B8 (0x101077C0).
+                void* nextGeom = nullptr;
 
                 if (vptr == g_vtableStaticMesh) {
                     uint8_t* sm = static_cast<uint8_t*>(geom);
@@ -1223,8 +1269,8 @@ void __attribute__((thiscall)) hookObjectDrawerEnqueue(ObjectDrawerRaw* self, fl
                     }
 
                     if (canFast) {
-                        const uint32_t matCount = static_cast<uint32_t>(
-                            static_cast<size_t>(matVec->last - matVec->first) / kStaticMeshMaterialSize);
+                        const uint32_t matCount = fastStaticMatCount(
+                            static_cast<size_t>(matVec->last - matVec->first));
                         maxPooledEntries += matCount;
                         g_staticBatch.push_back(sm);
                     } else {
@@ -1295,9 +1341,11 @@ void __attribute__((thiscall)) hookObjectDrawerEnqueue(ObjectDrawerRaw* self, fl
                         g_mainFallbackKind.push_back(3);
                     }
                 } else if (vptr == g_vtableBundledMesh) {
+                    nextGeom = cfieldAt<void*>(geom, 0x2B8);
                     g_mainFallback.push_back(geom);
                     g_mainFallbackKind.push_back(2);
                 } else {
+                    nextGeom = reinterpret_cast<FnGeomNext>(vtblOf(geom)[0xCC / 4])(geom);
                     g_mainFallback.push_back(geom);
                     g_mainFallbackKind.push_back(0);
                 }
@@ -1313,9 +1361,10 @@ void __attribute__((thiscall)) hookObjectDrawerEnqueue(ObjectDrawerRaw* self, fl
     const int64_t tClassify = qpcNow();
     g_ticksClassify += (tClassify - t0);
 
-    // 3. Pre-grow g_renderEntryPool on main thread (0 iterations after level warmup)
+    // 3. Pre-grow g_renderEntryPool on main thread (including per-worker chunk headroom; 0 allocs after warmup)
+    const uint32_t numSlots = std::min<uint32_t>(kMaxWorkers, (g_pool ? g_pool->workerCount() : 0) + 1u);
     const uint32_t savedPoolNext = pool->next;
-    const uint32_t neededEntries = savedPoolNext + maxPooledEntries;
+    const uint32_t neededEntries = savedPoolNext + maxPooledEntries + numSlots * kPoolChunkSize;
     if (pool->entries.size() < neededEntries) {
         while (pool->entries.size() < neededEntries) {
             pool->next = static_cast<uint32_t>(pool->entries.size());
@@ -1330,11 +1379,12 @@ void __attribute__((thiscall)) hookObjectDrawerEnqueue(ObjectDrawerRaw* self, fl
     const uint32_t skinnedCount = static_cast<uint32_t>(g_skinnedBatch.size());
     const uint32_t totalJobs = staticCount + skinnedCount;
 
-    const uint32_t numSlots = std::min<uint32_t>(kMaxWorkers, (g_pool ? g_pool->workerCount() : 0) + 1u);
     for (uint32_t w = 0; w < numSlots; ++w) {
         g_workerScratch[w].items.clear();
         g_workerScratch[w].fallbackStatic.clear();
         g_workerScratch[w].culledMaterials = 0;
+        g_workerScratch[w].poolCur = 0;
+        g_workerScratch[w].poolEnd = 0;
     }
 
     EnqueueWorkCtx workCtx{};
@@ -1609,8 +1659,8 @@ bool enqueueStaticMeshBatch(void* const* geometries, uint32_t count, void* rende
             }
 
             if (canFast) {
-                const uint32_t matCount = static_cast<uint32_t>(
-                    static_cast<size_t>(matVec->last - matVec->first) / kStaticMeshMaterialSize);
+                const uint32_t matCount = fastStaticMatCount(
+                    static_cast<size_t>(matVec->last - matVec->first));
                 maxStaticEntries += matCount;
                 g_staticBatch.push_back(sm);
             } else {
@@ -1625,8 +1675,9 @@ bool enqueueStaticMeshBatch(void* const* geometries, uint32_t count, void* rende
 
     const uint32_t staticCount = static_cast<uint32_t>(g_staticBatch.size());
     if (staticCount > 0) {
+        const uint32_t numSlots = std::min<uint32_t>(kMaxWorkers, (g_pool ? g_pool->workerCount() : 0) + 1u);
         const uint32_t savedPoolNext = pool->next;
-        const uint32_t neededEntries = savedPoolNext + maxStaticEntries;
+        const uint32_t neededEntries = savedPoolNext + maxStaticEntries + numSlots * kPoolChunkSize;
         if (pool->entries.size() < neededEntries) {
             while (pool->entries.size() < neededEntries) {
                 pool->next = static_cast<uint32_t>(pool->entries.size());
@@ -1636,11 +1687,12 @@ bool enqueueStaticMeshBatch(void* const* geometries, uint32_t count, void* rende
         }
         snap.poolEntries = pool->entries.first;
 
-        const uint32_t numSlots = std::min<uint32_t>(kMaxWorkers, (g_pool ? g_pool->workerCount() : 0) + 1u);
         for (uint32_t w = 0; w < numSlots; ++w) {
             g_workerScratch[w].items.clear();
             g_workerScratch[w].fallbackStatic.clear();
             g_workerScratch[w].culledMaterials = 0;
+            g_workerScratch[w].poolCur = 0;
+            g_workerScratch[w].poolEnd = 0;
         }
 
         EnqueueWorkCtx workCtx{};

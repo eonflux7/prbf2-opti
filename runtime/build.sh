@@ -9,7 +9,7 @@ mkdir -p "$OUT_DIR"
 COMPILE_CMD='
 set -euo pipefail
 mkdir -p /out/obj
-CXXFLAGS="-O2 -std=c++17 -Wall -Wextra -Wno-unused-parameter -D_WIN32_WINNT=0x0601 -DWIN32_LEAN_AND_MEAN -DNOMINMAX -I/rt/common -I/rt/pr_opti/include -I/rt/pr_opti/src -I/rt/pr_opti/third_party/zlib"
+CXXFLAGS="-O2 -msse2 -mfpmath=sse -std=c++17 -Wall -Wextra -Wno-unused-parameter -D_WIN32_WINNT=0x0601 -DWIN32_LEAN_AND_MEAN -DNOMINMAX -I/rt/common -I/rt/pr_opti/include -I/rt/pr_opti/src -I/rt/pr_opti/third_party/zlib"
 SRCS=(
   /rt/common/config.cpp
   /rt/common/thread_pool.cpp
@@ -42,6 +42,7 @@ for h in /rt/common/*.h /rt/pr_opti/include/*.h /rt/pr_opti/src/*.h; do
   hm="$(stat -c %Y "$h")"
   if [ "$hm" -gt "$newest_hdr" ]; then newest_hdr="$hm"; fi
 done
+PIDS=()
 for s in "${SRCS[@]}"; do
   base="$(basename "$s" .cpp)"
   obj="/out/obj/${base}.o"
@@ -55,6 +56,7 @@ for s in "${SRCS[@]}"; do
   fi
   if [ "$need" -eq 1 ]; then
     i686-w64-mingw32-g++ $CXXFLAGS -c "$s" -o "$obj" &
+    PIDS+=($!)
   fi
 done
 for s in "${ZLIB_SRCS[@]}"; do
@@ -62,10 +64,13 @@ for s in "${ZLIB_SRCS[@]}"; do
   obj="/out/obj/zlib_${base}.o"
   OBJS+=("$obj")
   if [ ! -f "$obj" ] || [ "$s" -nt "$obj" ]; then
-    i686-w64-mingw32-gcc -O2 -w -I/rt/pr_opti/third_party/zlib -c "$s" -o "$obj" &
+    i686-w64-mingw32-gcc -O2 -msse2 -mfpmath=sse -w -I/rt/pr_opti/third_party/zlib -c "$s" -o "$obj" &
+    PIDS+=($!)
   fi
 done
-wait
+for pid in "${PIDS[@]}"; do
+  wait "$pid"
+done
 i686-w64-mingw32-g++ -shared -m32 \
   -static -static-libgcc -static-libstdc++ \
   -Wl,--enable-stdcall-fixup -Wl,--kill-at \
