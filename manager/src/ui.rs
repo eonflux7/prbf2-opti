@@ -656,12 +656,14 @@ impl ManagerApp {
                         "Reinstall",
                         true,
                     ),
-                    ComponentHealth::UpdateAvailable { installed, available } => (
-                        format!("v{} -> v{} available", installed, available),
-                        Color32::from_rgb(120, 195, 255),
-                        "Update",
-                        true,
-                    ),
+                    ComponentHealth::UpdateAvailable { installed, available } => {
+                        let text = if installed == available {
+                            format!("Installed v{} (newer build available)", installed)
+                        } else {
+                            format!("v{} -> v{} available", installed, available)
+                        };
+                        (text, Color32::from_rgb(120, 195, 255), "Update", true)
+                    }
                     ComponentHealth::ModifiedExternally { version, details } => (
                         format!("v{} modified ({})", version, details),
                         Color32::from_rgb(240, 180, 75),
