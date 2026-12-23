@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use crate::constants::{github_latest_manifest_url, APP_NAME, APP_VERSION, MANAGED_DLLS};
+use crate::constants::{
+    github_latest_manifest_url, APP_NAME, APP_VERSION, MANAGED_DLLS, OPTIONAL_DLLS,
+};
 use crate::hash::sha256_bytes;
 use crate::installer::StagedPayload;
 use crate::manifest::{ManagerBinaryInfo, ReleaseManifest, UpdateSource};
@@ -64,6 +66,16 @@ pub fn stage_payload(source: &UpdateSource, manifest: &ReleaseManifest) -> Resul
                 let hash = sha256_bytes(&data);
                 dll_bytes.insert(name.to_string(), data);
                 dll_hashes.insert(name.to_string(), hash);
+            }
+            for name in OPTIONAL_DLLS {
+                let p = dir.join(name);
+                if p.is_file() {
+                    let data = fs::read(&p)
+                        .map_err(|e| format!("Failed reading {}: {}", p.display(), e))?;
+                    let hash = sha256_bytes(&data);
+                    dll_bytes.insert(name.to_string(), data);
+                    dll_hashes.insert(name.to_string(), hash);
+                }
             }
             Ok(StagedPayload {
                 version: manifest.version.clone(),
@@ -164,6 +176,40 @@ fn extract_and_verify_zip(
 
         dll_bytes.insert(name.to_string(), buf);
         dll_hashes.insert(name.to_string(), actual_hash);
+    }
+
+    for name in OPTIONAL_DLLS {
+        let mut extracted = None;
+        for i in 0..archive.len() {
+            let mut entry = archive
+                .by_index(i)
+                .map_err(|e| format!("ZIP entry error: {}", e))?;
+            let entry_name = Path::new(entry.name())
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            if entry_name.eq_ignore_ascii_case(name) {
+                let mut buf = Vec::new();
+                entry
+                    .read_to_end(&mut buf)
+                    .map_err(|e| format!("Failed extracting {}: {}", name, e))?;
+                extracted = Some(buf);
+                break;
+            }
+        }
+        if let Some(buf) = extracted {
+            let actual_hash = sha256_bytes(&buf);
+            if let Some(expected_hash) = manifest.runtime.files.get(name) {
+                if !expected_hash.is_empty() && !actual_hash.eq_ignore_ascii_case(expected_hash) {
+                    return Err(format!(
+                        "{} SHA-256 mismatch! expected {}, got {}",
+                        name, expected_hash, actual_hash
+                    ));
+                }
+            }
+            dll_bytes.insert(name.to_string(), buf);
+            dll_hashes.insert(name.to_string(), actual_hash);
+        }
     }
 
     Ok(StagedPayload {

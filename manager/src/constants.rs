@@ -11,13 +11,17 @@ pub const BACKUP_DIR_NAME: &str = ".pr_opti_backup";
 pub const MEMORY_BACKUP_NAME: &str = "Memory.dll.stock";
 
 pub const DLL_PR_OPTI: &str = "pr_opti.dll";
+pub const DLL_PR_QOL: &str = "pr_qol.dll";
 pub const DLL_MEMORY: &str = "Memory.dll";
 pub const DLL_D3D9: &str = "d3d9.dll";
 pub const DLL_D3D9_CHAIN: &str = "d3d9_chain.dll";
 pub const INI_FILE_NAME: &str = "pr_opti.ini";
 pub const LOG_FILE_NAME: &str = "pr_opti.log";
+pub const QOL_INI_FILE_NAME: &str = "pr_qol.ini";
+pub const QOL_LOG_FILE_NAME: &str = "pr_qol.log";
 
 pub const MANAGED_DLLS: [&str; 3] = [DLL_PR_OPTI, DLL_MEMORY, DLL_D3D9];
+pub const OPTIONAL_DLLS: [&str; 1] = [DLL_PR_QOL];
 
 /// Verified retail binary SHA-256 hashes for Project Reality: BF2 v1.9.0.1.
 pub struct KnownGameVersion {

@@ -1,0 +1,300 @@
+use std::fs;
+use std::path::Path;
+
+/// 1:1 mirror of `prqol::QolConfig` in `runtime/pr_qol/src/qol_config.h` and `qol_config.cpp`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PrQolConfig {
+    pub enabled: bool,
+    pub log: bool,
+
+    // Phase 1: Input modernization
+    pub raw_input: bool,
+    pub kbd_overflow_fix: bool,
+
+    // Phase 2: Network compensation clobber fix
+    pub net_interp_fix: bool,
+    pub force_lan_rate: bool,
+    pub interp_ms: i32, // 0 = keep Usersettings.con, else 50..=200
+    pub extrap_ms: i32, // 50..=1200
+
+    // Phase 3: Hybrid frame pacer
+    pub frame_pacer: bool,
+    pub fps_cap_game: i32,      // 0 = engine lockFPS
+    pub fps_cap_menu: i32,      // default 60
+    pub fps_cap_unfocused: i32, // default 30
+
+    // Phase 4: Verified retail PR bugfixes
+    pub fix_minimap_laa: bool,
+    pub fix_audio_ram: bool,
+    pub fix_video_fallback: bool,
+    pub fix_water_snap: bool,
+    pub fix_water_ring_guard: bool,
+    pub fix_ground_fx_mat: bool,
+    pub fix_logo_url: bool,
+    pub fix_first_spawn_kit: bool,
+
+    // Phase 5: Alt-Tab & opt-in ergonomics
+    pub flash_on_load: bool,
+    pub unfocused_volume: f32, // 0.0..=1.0
+    pub ultrawide_fov: bool,
+    pub zoom_sens_scale: bool,
+
+    /// Extra unrecognized `key=value` lines preserved on round-trip save.
+    pub extra_lines: Vec<String>,
+}
+
+impl Default for PrQolConfig {
+    fn default() -> Self {
+        Self::recommended()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QolPreset {
+    Recommended,
+    BugfixesOnly,
+    Disabled,
+}
+
+impl PrQolConfig {
+    pub fn recommended() -> Self {
+        Self {
+            enabled: true,
+            log: true,
+            raw_input: true,
+            kbd_overflow_fix: true,
+            net_interp_fix: true,
+            force_lan_rate: true,
+            interp_ms: 100,
+            extrap_ms: 200,
+            frame_pacer: true,
+            fps_cap_game: 0,
+            fps_cap_menu: 60,
+            fps_cap_unfocused: 30,
+            fix_minimap_laa: true,
+            fix_audio_ram: true,
+            fix_video_fallback: true,
+            fix_water_snap: true,
+            fix_water_ring_guard: true,
+            fix_ground_fx_mat: true,
+            fix_logo_url: true,
+            fix_first_spawn_kit: true,
+            flash_on_load: true,
+            unfocused_volume: 1.0,
+            ultrawide_fov: false,
+            zoom_sens_scale: false,
+            extra_lines: Vec::new(),
+        }
+    }
+
+    pub fn bugfixes_only() -> Self {
+        let mut c = Self::recommended();
+        c.raw_input = false;
+        c.net_interp_fix = false;
+        c.frame_pacer = false;
+        c.flash_on_load = false;
+        c.unfocused_volume = 1.0;
+        c.ultrawide_fov = false;
+        c.zoom_sens_scale = false;
+        c
+    }
+
+    pub fn disabled() -> Self {
+        let mut c = Self::recommended();
+        c.enabled = false;
+        c
+    }
+
+    pub fn apply_preset(&mut self, preset: QolPreset) {
+        let extra = std::mem::take(&mut self.extra_lines);
+        *self = match preset {
+            QolPreset::Recommended => Self::recommended(),
+            QolPreset::BugfixesOnly => Self::bugfixes_only(),
+            QolPreset::Disabled => Self::disabled(),
+        };
+        self.extra_lines = extra;
+    }
+
+    pub fn load_from_file(path: &Path) -> Result<Self, String> {
+        let content = fs::read_to_string(path)
+            .map_err(|e| format!("Failed to read {}: {}", path.display(), e))?;
+        Ok(Self::parse(&content))
+    }
+
+    pub fn parse(content: &str) -> Self {
+        let mut cfg = Self::recommended();
+        for raw_line in content.lines() {
+            let line = raw_line
+                .split([';', '#'])
+                .next()
+                .unwrap_or("")
+                .trim();
+            if line.is_empty() || line.starts_with('[') {
+                continue;
+            }
+            let Some((raw_k, raw_v)) = line.split_once('=') else {
+                continue;
+            };
+            let k = raw_k.trim().to_ascii_lowercase();
+            let v = raw_v.trim();
+            match k.as_str() {
+                "enabled" => cfg.enabled = parse_bool(v),
+                "log" => cfg.log = parse_bool(v),
+                "raw_input" => cfg.raw_input = parse_bool(v),
+                "kbd_overflow_fix" => cfg.kbd_overflow_fix = parse_bool(v),
+                "net_interp_fix" => cfg.net_interp_fix = parse_bool(v),
+                "force_lan_rate" => cfg.force_lan_rate = parse_bool(v),
+                "interp_ms" => {
+                    if let Ok(n) = v.parse::<i32>() {
+                        cfg.interp_ms = if n == 0 { 0 } else { n.clamp(50, 200) };
+                    }
+                }
+                "extrap_ms" => {
+                    if let Ok(n) = v.parse::<i32>() {
+                        cfg.extrap_ms = n.clamp(50, 1200);
+                    }
+                }
+                "frame_pacer" => cfg.frame_pacer = parse_bool(v),
+                "fps_cap_game" => {
+                    if let Ok(n) = v.parse::<i32>() {
+                        cfg.fps_cap_game = n.clamp(0, 500);
+                    }
+                }
+                "fps_cap_menu" => {
+                    if let Ok(n) = v.parse::<i32>() {
+                        cfg.fps_cap_menu = n.clamp(0, 500);
+                    }
+                }
+                "fps_cap_unfocused" => {
+                    if let Ok(n) = v.parse::<i32>() {
+                        cfg.fps_cap_unfocused = n.clamp(0, 500);
+                    }
+                }
+                "fix_minimap_laa" => cfg.fix_minimap_laa = parse_bool(v),
+                "fix_audio_ram" => cfg.fix_audio_ram = parse_bool(v),
+                "fix_video_fallback" => cfg.fix_video_fallback = parse_bool(v),
+                "fix_water_snap" => cfg.fix_water_snap = parse_bool(v),
+                "fix_water_ring_guard" => cfg.fix_water_ring_guard = parse_bool(v),
+                "fix_ground_fx_mat" => cfg.fix_ground_fx_mat = parse_bool(v),
+                "fix_logo_url" => cfg.fix_logo_url = parse_bool(v),
+                "fix_first_spawn_kit" => cfg.fix_first_spawn_kit = parse_bool(v),
+                "flash_on_load" => cfg.flash_on_load = parse_bool(v),
+                "unfocused_volume" => {
+                    if let Ok(f) = v.parse::<f32>() {
+                        cfg.unfocused_volume = f.clamp(0.0, 1.0);
+                    }
+                }
+                "ultrawide_fov" => cfg.ultrawide_fov = parse_bool(v),
+                "zoom_sens_scale" => cfg.zoom_sens_scale = parse_bool(v),
+                _ => {
+                    cfg.extra_lines.push(line.to_string());
+                }
+            }
+        }
+        cfg
+    }
+
+    pub fn serialize(&self) -> String {
+        let b = |v: bool| if v { 1 } else { 0 };
+        let interp = if self.interp_ms == 0 {
+            0
+        } else {
+            self.interp_ms.clamp(50, 200)
+        };
+        let extrap = self.extrap_ms.clamp(50, 1200);
+        let mut out = String::new();
+        out.push_str("[pr_qol]\n");
+        out.push_str("# PR:BF2 Client QoL & Retail Bugfix Configuration (managed by PR Opti Manager)\n");
+        out.push_str("# Changes take effect on next game launch. PR_QOL_FLAGS env var overrides this file.\n\n");
+        out.push_str(&format!("enabled = {}\n", b(self.enabled)));
+        out.push_str(&format!("log = {}\n\n", b(self.log)));
+
+        out.push_str("; Phase 1: Input modernization\n");
+        out.push_str(&format!("raw_input = {}\n", b(self.raw_input)));
+        out.push_str(&format!("kbd_overflow_fix = {}\n\n", b(self.kbd_overflow_fix)));
+
+        out.push_str("; Phase 2: Network compensation clobber fix (client & server stay matched)\n");
+        out.push_str(&format!("net_interp_fix = {}\n", b(self.net_interp_fix)));
+        out.push_str(&format!("force_lan_rate = {}\n", b(self.force_lan_rate)));
+        out.push_str(&format!("interp_ms = {}\n", interp));
+        out.push_str(&format!("extrap_ms = {}\n\n", extrap));
+
+        out.push_str("; Phase 3: Hybrid frame pacer\n");
+        out.push_str(&format!("frame_pacer = {}\n", b(self.frame_pacer)));
+        out.push_str(&format!("fps_cap_game = {}\n", self.fps_cap_game.clamp(0, 500)));
+        out.push_str(&format!("fps_cap_menu = {}\n", self.fps_cap_menu.clamp(0, 500)));
+        out.push_str(&format!(
+            "fps_cap_unfocused = {}\n\n",
+            self.fps_cap_unfocused.clamp(0, 500)
+        ));
+
+        out.push_str("; Phase 4: Verified retail PR bugfixes\n");
+        out.push_str(&format!("fix_minimap_laa = {}\n", b(self.fix_minimap_laa)));
+        out.push_str(&format!("fix_audio_ram = {}\n", b(self.fix_audio_ram)));
+        out.push_str(&format!("fix_video_fallback = {}\n", b(self.fix_video_fallback)));
+        out.push_str(&format!("fix_water_snap = {}\n", b(self.fix_water_snap)));
+        out.push_str(&format!("fix_water_ring_guard = {}\n", b(self.fix_water_ring_guard)));
+        out.push_str(&format!("fix_ground_fx_mat = {}\n", b(self.fix_ground_fx_mat)));
+        out.push_str(&format!("fix_logo_url = {}\n", b(self.fix_logo_url)));
+        out.push_str(&format!("fix_first_spawn_kit = {}\n\n", b(self.fix_first_spawn_kit)));
+
+        out.push_str("; Phase 5: Alt-Tab & opt-in ergonomics\n");
+        out.push_str(&format!("flash_on_load = {}\n", b(self.flash_on_load)));
+        out.push_str(&format!(
+            "unfocused_volume = {:.2}\n",
+            self.unfocused_volume.clamp(0.0, 1.0)
+        ));
+        out.push_str(&format!("ultrawide_fov = {}\n", b(self.ultrawide_fov)));
+        out.push_str(&format!("zoom_sens_scale = {}\n", b(self.zoom_sens_scale)));
+
+        if !self.extra_lines.is_empty() {
+            out.push_str("\n; Custom / preserved keys\n");
+            for line in &self.extra_lines {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+        out
+    }
+
+    pub fn save_to_file(&self, path: &Path) -> Result<(), String> {
+        let tmp = path.with_extension("ini.tmp");
+        fs::write(&tmp, self.serialize())
+            .map_err(|e| format!("Failed to write {}: {}", tmp.display(), e))?;
+        fs::rename(&tmp, path)
+            .map_err(|e| format!("Failed to replace {}: {}", path.display(), e))?;
+        Ok(())
+    }
+}
+
+fn parse_bool(v: &str) -> bool {
+    matches!(
+        v.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qol_round_trip_preserves_values_and_extras() {
+        let mut cfg = PrQolConfig::bugfixes_only();
+        cfg.interp_ms = 75;
+        cfg.unfocused_volume = 0.25;
+        cfg.ultrawide_fov = true;
+        cfg.extra_lines.push("custom_qol=99".to_string());
+        let text = cfg.serialize();
+        let parsed = PrQolConfig::parse(&text);
+        assert_eq!(parsed, cfg);
+    }
+
+    #[test]
+    fn qol_clamps_interp_and_volume() {
+        let parsed = PrQolConfig::parse("interp_ms = 10\nextrap_ms = 5000\nunfocused_volume = 2.5\n");
+        assert_eq!(parsed.interp_ms, 50);
+        assert_eq!(parsed.extrap_ms, 1200);
+        assert!((parsed.unfocused_volume - 1.0).abs() < 1e-6);
+    }
+}

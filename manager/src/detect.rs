@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::constants::{
-    DLL_D3D9, DLL_D3D9_CHAIN, DLL_MEMORY, DLL_PR_OPTI, KNOWN_GAME_VERSIONS,
+    DLL_D3D9, DLL_D3D9_CHAIN, DLL_MEMORY, DLL_PR_OPTI, DLL_PR_QOL, KNOWN_GAME_VERSIONS,
 };
 use crate::hash::sha256_file;
 use crate::manifest::CompatibleTarget;
@@ -15,6 +15,7 @@ pub struct GameBinaryCheck {
     pub renddx9_sha256: Option<String>,
     pub memory_dll_sha256: Option<String>,
     pub pr_opti_dll_sha256: Option<String>,
+    pub pr_qol_dll_sha256: Option<String>,
     pub d3d9_dll_sha256: Option<String>,
     pub d3d9_is_propti_loader: bool,
     pub d3d9_chain_present: bool,
@@ -64,6 +65,9 @@ pub fn inspect_game_dir(dir: &Path, extra_targets: &[CompatibleTarget]) -> GameB
     let pr_opti_dll_sha256 = find_file_ci(dir, DLL_PR_OPTI)
         .as_deref()
         .and_then(|p| sha256_file(p).ok());
+    let pr_qol_dll_sha256 = find_file_ci(dir, DLL_PR_QOL)
+        .as_deref()
+        .and_then(|p| sha256_file(p).ok());
     let d3d9_path = find_file_ci(dir, DLL_D3D9);
     let d3d9_dll_sha256 = d3d9_path.as_deref().and_then(|p| sha256_file(p).ok());
     let d3d9_is_propti_loader = d3d9_path
@@ -105,6 +109,7 @@ pub fn inspect_game_dir(dir: &Path, extra_targets: &[CompatibleTarget]) -> GameB
         renddx9_sha256,
         memory_dll_sha256,
         pr_opti_dll_sha256,
+        pr_qol_dll_sha256,
         d3d9_dll_sha256,
         d3d9_is_propti_loader,
         d3d9_chain_present,

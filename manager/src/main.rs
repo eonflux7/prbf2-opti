@@ -10,6 +10,7 @@ mod detect;
 mod hash;
 mod installer;
 mod manifest;
+mod qol_ini;
 mod settings;
 mod ui;
 mod updater;

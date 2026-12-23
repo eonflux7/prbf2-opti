@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::constants::{KNOWN_GAME_VERSIONS, MANAGED_DLLS};
+use crate::constants::{KNOWN_GAME_VERSIONS, MANAGED_DLLS, OPTIONAL_DLLS};
 use crate::hash::sha256_file;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -83,6 +83,14 @@ impl ReleaseManifest {
                 .map_err(|e| format!("Failed to hash {}: {}", p.display(), e))?;
             files.insert(name.to_string(), h);
         }
+        for name in OPTIONAL_DLLS {
+            let p = dir.join(name);
+            if p.is_file() {
+                if let Ok(h) = sha256_file(&p) {
+                    files.insert(name.to_string(), h);
+                }
+            }
+        }
 
         // Optional version.txt next to built DLLs, otherwise mark as local dev build.
         let version = fs::read_to_string(dir.join("version.txt"))
@@ -151,6 +159,24 @@ impl ReleaseManifest {
                 format!("Bundle {} is missing {}", zip_path.display(), name)
             })?;
             files.insert(name.to_string(), h);
+        }
+        for name in OPTIONAL_DLLS {
+            for i in 0..archive.len() {
+                let mut entry = archive
+                    .by_index(i)
+                    .map_err(|e| format!("ZIP read error: {}", e))?;
+                let entry_name = Path::new(entry.name())
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("");
+                if entry_name.eq_ignore_ascii_case(name) {
+                    let mut buf = Vec::new();
+                    std::io::Read::read_to_end(&mut entry, &mut buf)
+                        .map_err(|e| format!("Failed reading {} from zip: {}", name, e))?;
+                    files.insert(name.to_string(), crate::hash::sha256_bytes(&buf));
+                    break;
+                }
+            }
         }
 
         let version = zip_path

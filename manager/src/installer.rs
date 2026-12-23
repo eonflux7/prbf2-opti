@@ -6,9 +6,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::config_ini::PrOptiConfig;
 use crate::constants::{
-    BACKUP_DIR_NAME, DLL_D3D9, DLL_D3D9_CHAIN, DLL_MEMORY, DLL_PR_OPTI, INI_FILE_NAME,
-    KNOWN_GAME_VERSIONS, LOG_FILE_NAME, MANAGED_DLLS, MEMORY_BACKUP_NAME, STATE_FILE_NAME,
+    BACKUP_DIR_NAME, DLL_D3D9, DLL_D3D9_CHAIN, DLL_MEMORY, DLL_PR_OPTI, DLL_PR_QOL, INI_FILE_NAME,
+    KNOWN_GAME_VERSIONS, LOG_FILE_NAME, MANAGED_DLLS, MEMORY_BACKUP_NAME, OPTIONAL_DLLS,
+    QOL_INI_FILE_NAME, QOL_LOG_FILE_NAME, STATE_FILE_NAME,
 };
+use crate::qol_ini::PrQolConfig;
 use crate::detect::{
     find_file_ci, inspect_game_dir, is_prbf2_running, is_propti_d3d9_loader_file, GameBinaryCheck,
 };
@@ -98,9 +100,10 @@ pub fn inspect_install(game_dir: &Path, latest_manifest: Option<&ReleaseManifest
         }
         Some(st) => {
             let mut drift = Vec::new();
-            for name in MANAGED_DLLS {
+            for name in MANAGED_DLLS.iter().chain(OPTIONAL_DLLS.iter()).copied() {
                 let current_hash = match name {
                     DLL_PR_OPTI => check.pr_opti_dll_sha256.as_deref(),
+                    DLL_PR_QOL => check.pr_qol_dll_sha256.as_deref(),
                     DLL_MEMORY => check.memory_dll_sha256.as_deref(),
                     DLL_D3D9 => check.d3d9_dll_sha256.as_deref(),
                     _ => None,
@@ -122,15 +125,19 @@ pub fn inspect_install(game_dir: &Path, latest_manifest: Option<&ReleaseManifest
                 }
             } else if let Some(m) = latest_manifest {
                 // Compare semver; for local builds (0.0.0-*), compare actual DLL hashes!
-                let hashes_differ = MANAGED_DLLS.iter().any(|name| {
-                    match (
-                        m.runtime.files.get(*name).map(String::as_str),
-                        st.installed_hashes.get(*name).map(String::as_str),
-                    ) {
-                        (Some(avail), Some(inst)) => !avail.eq_ignore_ascii_case(inst),
-                        _ => false,
-                    }
-                });
+                let hashes_differ = MANAGED_DLLS
+                    .iter()
+                    .chain(OPTIONAL_DLLS.iter())
+                    .any(|name| {
+                        match (
+                            m.runtime.files.get(*name).map(String::as_str),
+                            st.installed_hashes.get(*name).map(String::as_str),
+                        ) {
+                            (Some(avail), Some(inst)) => !avail.eq_ignore_ascii_case(inst),
+                            (Some(_), None) => true,
+                            _ => false,
+                        }
+                    });
 
                 let version_newer =
                     compare_versions(&m.version, &st.version) == std::cmp::Ordering::Greater;
@@ -327,21 +334,37 @@ pub fn install_payload(
         }
     }
 
-    // 3. Atomically write all 3 managed DLLs.
+    // 3. Atomically write all managed DLLs (+ optional pr_qol.dll if present in payload).
     for name in MANAGED_DLLS {
         let bytes = payload.dll_bytes.get(name).unwrap();
         let target = game_dir.join(name);
         write_atomic(&target, bytes)?;
         log.push(format!("Installed {} ({} bytes)", name, bytes.len()));
     }
+    for name in OPTIONAL_DLLS {
+        if let Some(bytes) = payload.dll_bytes.get(name) {
+            let target = game_dir.join(name);
+            write_atomic(&target, bytes)?;
+            log.push(format!("Installed {} ({} bytes)", name, bytes.len()));
+        }
+    }
 
-    // 4. Create default pr_opti.ini only if it does not already exist (never clobber user settings).
+    // 4. Create default pr_opti.ini (and pr_qol.ini if pr_qol.dll was installed) only if missing.
     let ini_path = game_dir.join(INI_FILE_NAME);
     if !ini_path.is_file() {
         PrOptiConfig::recommended().save_to_file(&ini_path)?;
         log.push(format!("Created default {}", INI_FILE_NAME));
     } else {
         log.push(format!("Preserved existing {}", INI_FILE_NAME));
+    }
+    if payload.dll_bytes.contains_key(DLL_PR_QOL) {
+        let qol_ini_path = game_dir.join(QOL_INI_FILE_NAME);
+        if !qol_ini_path.is_file() {
+            PrQolConfig::recommended().save_to_file(&qol_ini_path)?;
+            log.push(format!("Created default {}", QOL_INI_FILE_NAME));
+        } else {
+            log.push(format!("Preserved existing {}", QOL_INI_FILE_NAME));
+        }
     }
 
     // 5. Persist manager state.
@@ -376,10 +399,12 @@ pub fn uninstall_runtime(game_dir: &Path, purge_config_and_log: bool) -> Result<
     let mut log = Vec::new();
     let state = load_state(game_dir);
 
-    // 1. Remove pr_opti.dll
-    if let Some(p) = find_file_ci(game_dir, DLL_PR_OPTI) {
-        fs::remove_file(&p).map_err(|e| format!("Failed removing {}: {}", p.display(), e))?;
-        log.push(format!("Removed {}", DLL_PR_OPTI));
+    // 1. Remove pr_opti.dll and optional pr_qol.dll
+    for dll_name in [DLL_PR_OPTI, DLL_PR_QOL] {
+        if let Some(p) = find_file_ci(game_dir, dll_name) {
+            fs::remove_file(&p).map_err(|e| format!("Failed removing {}: {}", p.display(), e))?;
+            log.push(format!("Removed {}", dll_name));
+        }
     }
 
     // 2. Remove our d3d9.dll and restore chained d3d9_chain.dll if present.
@@ -439,9 +464,9 @@ pub fn uninstall_runtime(game_dir: &Path, purge_config_and_log: bool) -> Result<
         log.push("Warning: no stock Memory.dll backup found; left Memory.dll untouched".to_string());
     }
 
-    // 4. Optional purge of pr_opti.ini & pr_opti.log.
+    // 4. Optional purge of pr_opti.ini/log and pr_qol.ini/log.
     if purge_config_and_log {
-        for name in [INI_FILE_NAME, LOG_FILE_NAME] {
+        for name in [INI_FILE_NAME, LOG_FILE_NAME, QOL_INI_FILE_NAME, QOL_LOG_FILE_NAME] {
             if let Some(p) = find_file_ci(game_dir, name) {
                 if fs::remove_file(&p).is_ok() {
                     log.push(format!("Removed {}", name));

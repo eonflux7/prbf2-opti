@@ -12,7 +12,7 @@ import shutil
 import tomllib
 import zipfile
 
-MANAGED_DLLS = ("pr_opti.dll", "Memory.dll", "d3d9.dll")
+MANAGED_DLLS = ("pr_opti.dll", "pr_qol.dll", "Memory.dll", "d3d9.dll")
 
 # Verified retail PR:BF2 v1.9.0.1 binary hashes
 DEFAULT_COMPATIBLE_TARGETS = [

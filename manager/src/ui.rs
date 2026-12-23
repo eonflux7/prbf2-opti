@@ -6,8 +6,9 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use crate::config_ini::{ConfigPreset, PrOptiConfig};
 use crate::constants::{
     github_releases_page_url, APP_NAME, APP_VERSION, DLL_D3D9, DLL_D3D9_CHAIN, DLL_MEMORY,
-    DLL_PR_OPTI, INI_FILE_NAME, LOG_FILE_NAME,
+    DLL_PR_OPTI, DLL_PR_QOL, INI_FILE_NAME, LOG_FILE_NAME, QOL_INI_FILE_NAME, QOL_LOG_FILE_NAME,
 };
+use crate::qol_ini::{PrQolConfig, QolPreset};
 use crate::detect::discover_pr_installs;
 use crate::hash::short_hash;
 use crate::installer::{
@@ -24,7 +25,14 @@ use crate::wine::{
 enum Tab {
     Install,
     Settings,
+    Qol,
     Diagnostics,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LogView {
+    Opti,
+    Qol,
 }
 
 enum WorkerMsg {
@@ -48,6 +56,11 @@ pub struct ManagerApp {
     ini_dirty: bool,
     ini_loaded_from: Option<PathBuf>,
 
+    qol_cfg: PrQolConfig,
+    qol_dirty: bool,
+    qol_loaded_from: Option<PathBuf>,
+
+    log_view: LogView,
     log_preview: String,
     activity_log: Vec<String>,
     status_banner: Option<(Color32, String)>,
@@ -90,6 +103,10 @@ impl ManagerApp {
             ini_cfg: PrOptiConfig::recommended(),
             ini_dirty: false,
             ini_loaded_from: None,
+            qol_cfg: PrQolConfig::recommended(),
+            qol_dirty: false,
+            qol_loaded_from: None,
+            log_view: LogView::Opti,
             log_preview: String::new(),
             activity_log: Vec::new(),
             status_banner: None,
@@ -153,11 +170,30 @@ impl ManagerApp {
         if !self.prefs.game_dir.trim().is_empty() {
             self.report = Some(inspect_install(&dir, self.manifest.as_ref()));
             self.reload_ini_if_needed(&dir);
+            self.reload_qol_if_needed(&dir);
             self.refresh_log_preview(&dir);
         } else {
             self.report = None;
             self.log_preview.clear();
         }
+    }
+
+    fn reload_qol_if_needed(&mut self, dir: &Path) {
+        let qol_path = dir.join(QOL_INI_FILE_NAME);
+        if self.qol_dirty && self.qol_loaded_from.as_deref() == Some(qol_path.as_path()) {
+            return;
+        }
+        if qol_path.is_file() {
+            if let Ok(cfg) = PrQolConfig::load_from_file(&qol_path) {
+                self.qol_cfg = cfg;
+                self.qol_dirty = false;
+                self.qol_loaded_from = Some(qol_path);
+                return;
+            }
+        }
+        self.qol_cfg = PrQolConfig::recommended();
+        self.qol_dirty = false;
+        self.qol_loaded_from = Some(qol_path);
     }
 
     fn reload_ini_if_needed(&mut self, dir: &Path) {
@@ -179,14 +215,18 @@ impl ManagerApp {
     }
 
     fn refresh_log_preview(&mut self, dir: &Path) {
-        let log_path = dir.join(LOG_FILE_NAME);
+        let fname = match self.log_view {
+            LogView::Opti => LOG_FILE_NAME,
+            LogView::Qol => QOL_LOG_FILE_NAME,
+        };
+        let log_path = dir.join(fname);
         if let Ok(text) = fs::read_to_string(&log_path) {
             // Keep last ~120 lines so the UI stays crisp and lightweight.
             let lines: Vec<&str> = text.lines().collect();
             let start = lines.len().saturating_sub(120);
             self.log_preview = lines[start..].join("\n");
         } else {
-            self.log_preview = format!("No {} found in game directory yet.", LOG_FILE_NAME);
+            self.log_preview = format!("No {} found in game directory yet.", fname);
         }
     }
 
@@ -309,6 +349,7 @@ impl ManagerApp {
                         "Runtime DLLs installed successfully.".to_string(),
                     ));
                     self.ini_dirty = false;
+                    self.qol_dirty = false;
                     self.refresh_local_state();
                 }
                 WorkerMsg::InstallFinished(Err(e)) => {
@@ -456,11 +497,17 @@ impl eframe::App for ManagerApp {
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut self.tab, Tab::Install, "Install & Update");
                     let settings_label = if self.ini_dirty {
-                        "Settings (pr_opti.ini) *"
+                        "Opti (pr_opti.ini) *"
                     } else {
-                        "Settings (pr_opti.ini)"
+                        "Opti (pr_opti.ini)"
                     };
                     ui.selectable_value(&mut self.tab, Tab::Settings, settings_label);
+                    let qol_label = if self.qol_dirty {
+                        "QoL (pr_qol.ini) *"
+                    } else {
+                        "QoL (pr_qol.ini)"
+                    };
+                    ui.selectable_value(&mut self.tab, Tab::Qol, qol_label);
                     let diag_label = if cfg!(target_os = "linux") {
                         "Diagnostics & Linux/Proton"
                     } else {
@@ -535,6 +582,7 @@ impl eframe::App for ManagerApp {
                 egui::ScrollArea::vertical().show(ui, |ui| match self.tab {
                     Tab::Install => self.draw_install_tab(ui),
                     Tab::Settings => self.draw_settings_tab(ui),
+                    Tab::Qol => self.draw_qol_tab(ui),
                     Tab::Diagnostics => self.draw_diagnostics_tab(ui),
                 });
             });
@@ -650,7 +698,7 @@ impl ManagerApp {
             ui.add_space(6.0);
             ui.checkbox(
                 &mut self.purge_config_on_uninstall,
-                "Also delete pr_opti.ini and pr_opti.log on uninstall",
+                "Also delete pr_opti.ini/log and pr_qol.ini/log on uninstall",
             );
         });
 
@@ -1004,6 +1052,184 @@ impl ManagerApp {
         }
     }
 
+    fn draw_qol_tab(&mut self, ui: &mut egui::Ui) {
+        let valid_dir = self.report.as_ref().is_some_and(|r| r.check.valid_dir);
+        let qol_path = self.game_dir_path().join(QOL_INI_FILE_NAME);
+
+        card_frame(Color32::from_rgb(33, 38, 46)).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Presets:").strong());
+                if ui.button("Recommended").clicked() {
+                    self.qol_cfg.apply_preset(QolPreset::Recommended);
+                    self.qol_dirty = true;
+                }
+                if ui.button("Bugfixes Only").clicked() {
+                    self.qol_cfg.apply_preset(QolPreset::BugfixesOnly);
+                    self.qol_dirty = true;
+                }
+                if ui.button("Disable All").clicked() {
+                    self.qol_cfg.apply_preset(QolPreset::Disabled);
+                    self.qol_dirty = true;
+                }
+            });
+
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let save_btn = egui::Button::new(
+                    RichText::new("Save pr_qol.ini").strong().color(Color32::WHITE),
+                )
+                .fill(Color32::from_rgb(46, 118, 200));
+                if ui.add_enabled(valid_dir, save_btn).clicked() {
+                    match self.qol_cfg.save_to_file(&qol_path) {
+                        Ok(()) => {
+                            self.qol_dirty = false;
+                            let msg = format!("Saved {}", qol_path.display());
+                            self.push_log(msg.clone());
+                            self.status_banner = Some((Color32::from_rgb(90, 195, 130), msg));
+                        }
+                        Err(e) => {
+                            self.status_banner = Some((Color32::from_rgb(225, 100, 100), e));
+                        }
+                    }
+                }
+                if ui.add_enabled(valid_dir, egui::Button::new("Reload")).clicked() {
+                    self.qol_dirty = false;
+                    let dir = self.game_dir_path();
+                    self.reload_qol_if_needed(&dir);
+                }
+                if self.qol_dirty {
+                    ui.label(
+                        RichText::new("Unsaved changes")
+                            .color(Color32::from_rgb(240, 190, 90)),
+                    );
+                }
+            });
+        });
+
+        ui.add_space(8.0);
+        let mut changed = false;
+
+        card_frame(Color32::from_rgb(33, 38, 46)).show(ui, |ui| {
+            ui.label(RichText::new("General").size(14.0).strong());
+            changed |= ui
+                .checkbox(&mut self.qol_cfg.enabled, "Enable PR QoL hooks (enabled)")
+                .changed();
+            changed |= ui
+                .checkbox(&mut self.qol_cfg.log, "Write hook status & stats to pr_qol.log (log)")
+                .changed();
+        });
+
+        ui.add_space(8.0);
+        card_frame(Color32::from_rgb(33, 38, 46)).show(ui, |ui| {
+            ui.label(RichText::new("Input Modernization").size(14.0).strong());
+            changed |= ui
+                .checkbox(&mut self.qol_cfg.raw_input, "Raw Input (WM_INPUT) mouse aiming — eliminates 1k-8kHz DI overflow & 15.6ms jitter (raw_input)")
+                .changed();
+            changed |= ui
+                .checkbox(&mut self.qol_cfg.kbd_overflow_fix, "Keyboard DirectInput overflow fix — 1024-event buffer & non-destructive drain (kbd_overflow_fix)")
+                .changed();
+        });
+
+        ui.add_space(8.0);
+        card_frame(Color32::from_rgb(33, 38, 46)).show(ui, |ui| {
+            ui.label(RichText::new("Network Compensation (Matched Client + Server)").size(14.0).strong());
+            changed |= ui
+                .checkbox(&mut self.qol_cfg.net_interp_fix, "Prevent setConnectionType from clobbering GSInterpolationTime (net_interp_fix)")
+                .changed();
+            changed |= ui
+                .checkbox(&mut self.qol_cfg.force_lan_rate, "Promote connection tier to Tier 5 / LAN rates (force_lan_rate)")
+                .changed();
+            ui.horizontal(|ui| {
+                ui.label("Interpolation ms (50-200, default 100):");
+                changed |= ui
+                    .add(egui::Slider::new(&mut self.qol_cfg.interp_ms, 50..=200))
+                    .changed();
+            });
+            ui.horizontal(|ui| {
+                ui.label("Extrapolation ms (50-1200, default 200):");
+                changed |= ui
+                    .add(egui::Slider::new(&mut self.qol_cfg.extrap_ms, 50..=1200))
+                    .changed();
+            });
+        });
+
+        ui.add_space(8.0);
+        card_frame(Color32::from_rgb(33, 38, 46)).show(ui, |ui| {
+            ui.label(RichText::new("Hybrid Frame Pacer (Replaces 100% CPU Busy-Spin)").size(14.0).strong());
+            changed |= ui
+                .checkbox(&mut self.qol_cfg.frame_pacer, "Enable hybrid WaitableTimer + QPC frame pacer (frame_pacer)")
+                .changed();
+            ui.horizontal(|ui| {
+                ui.label("In-game FPS cap (0 = engine lockFPS):");
+                changed |= ui
+                    .add(egui::Slider::new(&mut self.qol_cfg.fps_cap_game, 0..=300))
+                    .changed();
+            });
+            ui.horizontal(|ui| {
+                ui.label("Menu FPS cap (0 = uncapped):");
+                changed |= ui
+                    .add(egui::Slider::new(&mut self.qol_cfg.fps_cap_menu, 0..=240))
+                    .changed();
+            });
+            ui.horizontal(|ui| {
+                ui.label("Unfocused / Alt-Tab FPS cap (0 = default):");
+                changed |= ui
+                    .add(egui::Slider::new(&mut self.qol_cfg.fps_cap_unfocused, 0..=120))
+                    .changed();
+            });
+        });
+
+        ui.add_space(8.0);
+        card_frame(Color32::from_rgb(33, 38, 46)).show(ui, |ui| {
+            ui.label(RichText::new("Verified Retail PR Bugfixes").size(14.0).strong());
+            changed |= ui
+                .checkbox(&mut self.qol_cfg.fix_minimap_laa, "Minimap LAA (>2 GB) icon fix (fix_minimap_laa)")
+                .changed();
+            changed |= ui
+                .checkbox(&mut self.qol_cfg.fix_audio_ram, "4 GB+ RAM audio detection wrap fix (fix_audio_ram)")
+                .changed();
+            changed |= ui
+                .checkbox(&mut self.qol_cfg.fix_water_snap, "3D water 25-30s animation snap fix (fix_water_snap)")
+                .changed();
+            changed |= ui
+                .checkbox(&mut self.qol_cfg.fix_water_ring_guard, "256-cell water ring buffer overflow guard (fix_water_ring_guard)")
+                .changed();
+            changed |= ui
+                .checkbox(&mut self.qol_cfg.fix_ground_fx_mat, "GroundEffectBundle raycast hit-material fix (fix_ground_fx_mat)")
+                .changed();
+            changed |= ui
+                .checkbox(&mut self.qol_cfg.fix_logo_url, "ServerLogoManager URL path-traversal filter (fix_logo_url)")
+                .changed();
+            changed |= ui
+                .checkbox(&mut self.qol_cfg.fix_first_spawn_kit, "First-spawn kit selection desync fix (fix_first_spawn_kit)")
+                .changed();
+        });
+
+        ui.add_space(8.0);
+        card_frame(Color32::from_rgb(33, 38, 46)).show(ui, |ui| {
+            ui.label(RichText::new("Alt-Tab & Opt-In Ergonomics").size(14.0).strong());
+            changed |= ui
+                .checkbox(&mut self.qol_cfg.flash_on_load, "Flash taskbar icon when map load completes while unfocused (flash_on_load)")
+                .changed();
+            ui.horizontal(|ui| {
+                ui.label("Unfocused game volume (1.0 = off, leaves PRMumble untouched):");
+                changed |= ui
+                    .add(egui::Slider::new(&mut self.qol_cfg.unfocused_volume, 0.0..=1.0).fixed_decimals(2))
+                    .changed();
+            });
+            changed |= ui
+                .checkbox(&mut self.qol_cfg.ultrawide_fov, "Ultrawide Hor+ FOV beyond 16:9 (ultrawide_fov)")
+                .changed();
+            changed |= ui
+                .checkbox(&mut self.qol_cfg.zoom_sens_scale, "Optics focal-length zoom sensitivity scaling (zoom_sens_scale)")
+                .changed();
+        });
+
+        if changed {
+            self.qol_dirty = true;
+        }
+    }
+
     fn draw_diagnostics_tab(&mut self, ui: &mut egui::Ui) {
         // Linux / Wine / Proton helper (shown prominently on Linux, collapsible elsewhere)
         if cfg!(target_os = "linux") {
@@ -1028,11 +1254,12 @@ impl ManagerApp {
                     .num_columns(2)
                     .spacing([16.0, 4.0])
                     .show(ui, |ui| {
-                        let rows: [(&str, Option<&str>); 5] = [
+                        let rows: [(&str, Option<&str>); 6] = [
                             ("PRBF2.exe", rep.check.prbf2_exe_sha256.as_deref()),
                             ("RendDX9.dll", rep.check.renddx9_sha256.as_deref()),
                             (DLL_MEMORY, rep.check.memory_dll_sha256.as_deref()),
                             (DLL_PR_OPTI, rep.check.pr_opti_dll_sha256.as_deref()),
+                            (DLL_PR_QOL, rep.check.pr_qol_dll_sha256.as_deref()),
                             (DLL_D3D9, rep.check.d3d9_dll_sha256.as_deref()),
                         ];
                         for (name, h) in rows {
@@ -1087,16 +1314,23 @@ impl ManagerApp {
 
         ui.add_space(10.0);
 
-        // pr_opti.log viewer
+        // pr_opti.log / pr_qol.log viewer
         card_frame(Color32::from_rgb(33, 38, 46)).show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("pr_opti.log Preview").size(14.0).strong());
+                ui.label(RichText::new("Log Preview").size(14.0).strong());
+                let mut switched = false;
+                switched |= ui.selectable_value(&mut self.log_view, LogView::Opti, LOG_FILE_NAME).changed();
+                switched |= ui.selectable_value(&mut self.log_view, LogView::Qol, QOL_LOG_FILE_NAME).changed();
+                if switched {
+                    let dir = self.game_dir_path();
+                    self.refresh_log_preview(&dir);
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.small_button("Copy Log").clicked() {
                         ui.ctx().copy_text(self.log_preview.clone());
                         self.status_banner = Some((
                             Color32::from_rgb(90, 195, 130),
-                            "Copied pr_opti.log to clipboard.".to_string(),
+                            "Copied log preview to clipboard.".to_string(),
                         ));
                     }
                     if ui.small_button("Refresh").clicked() {
