@@ -37,6 +37,7 @@ void applyKeyValue(Config& cfg, const std::string& rawKey, const std::string& ra
     if (k == "enabled" || k == "enable") cfg.enabled = parseBool(v);
     else if (k == "log") cfg.logEnabled = parseBool(v);
     else if (k == "cull" || k == "cull_prep" || k == "1a") cfg.optCullPrep = parseBool(v);
+    else if (k == "sim" || k == "sim_opt" || k == "w5") cfg.optSimOpt = parseBool(v);
     else if (k == "light_fast" || k == "1b_light") cfg.optLightFast = parseBool(v);
     else if (k == "static_inv" || k == "1b_inv") cfg.optStaticInv = parseBool(v);
     else if (k == "rashader" || k == "1c") cfg.optRaShader = parseBool(v);

@@ -220,6 +220,39 @@ constexpr uintptr_t kFn_RagDoll_ApplyOnSkeleton    = 0x3EA390; // 0x007EA390
 constexpr uintptr_t kGlobal_RagDollClientMaxMs     = 0x626198; // 0x00A26198 (float**)
 constexpr uintptr_t kGlobal_RagDollDt              = 0x626148; // 0x00A26148 (float**)
 
+// Wave 5: Sim-tick stability (ObjectMgr::updateObjects, EffectBundle, PhysicsNodeMgr, FrameInterp::update)
+constexpr uintptr_t kFn_Exe_OpNew                  = 0x002CD0; // 0x00402CD0 (__cdecl void*(size_t) -> Memory.dll)
+constexpr uintptr_t kFn_WorldPref_GetTickCount     = 0x0C4420; // 0x004C4420 (__cdecl uint32_t())
+constexpr uintptr_t kGlobal_CullUpdateFactor       = 0x60F754; // 0x00A0F754 (float**)
+constexpr uintptr_t kGlobal_IID_IObject            = 0x51C16C; // 0x0091C16C
+constexpr uintptr_t kGlobal_CID_EffectBundleTmpl   = 0x51C1E4; // 0x0091C1E4
+constexpr uintptr_t kGlobal_CID_EngineTmpl         = 0x51C1EC; // 0x0091C1EC
+constexpr uintptr_t kGlobal_CID_WheelEffTmpl       = 0x51C214; // 0x0091C214
+constexpr uintptr_t kGlobal_CID_AirDraftEffTmpl    = 0x51C218; // 0x0091C218
+constexpr uintptr_t kGlobal_CID_GenericFireArmTmpl = 0x51C250; // 0x0091C250
+constexpr uintptr_t kVtable_EffectBundle           = 0x4FF488; // 0x008FF488
+constexpr uintptr_t kFn_EffectBundle_HandleUpdate  = 0x243400; // 0x00643400
+constexpr uintptr_t kFn_EffectBundleTmpl_PropsUsed = 0x27EB30; // 0x0067EB30
+constexpr uintptr_t kFn_FindOwningPCO              = 0x040060; // 0x00440060 (__fastcall/thiscall IPlayerControlObject*(IObject*))
+constexpr uintptr_t kFn_ObjMgr_UpdateObjects       = 0x325E50; // 0x00725E50 (slot +0x28)
+constexpr uintptr_t kFn_ObjMgr_Unregister          = 0x323A30; // 0x00723A30 (slot +0xE0)
+constexpr uintptr_t kFn_ObjMgr_DeleteAllReg        = 0x328400; // 0x00728400 (slot +0xE4)
+constexpr uintptr_t kFn_ObjMgr_AddToUpdate         = 0x3247A0; // 0x007247A0 (slot +0xF0)
+constexpr uintptr_t kFn_ObjMgr_RemFromUpdate       = 0x3247C0; // 0x007247C0 (slot +0xF4)
+constexpr uintptr_t kFn_ObjMgr_CheckMessages       = 0x325C40; // 0x00725C40
+constexpr int       kSlot_ObjMgr_Unregister        = 0xE0 / 4;
+constexpr int       kSlot_ObjMgr_DeleteAllReg      = 0xE4 / 4;
+constexpr int       kSlot_ObjMgr_AddToUpdate       = 0xF0 / 4;
+constexpr int       kSlot_ObjMgr_RemFromUpdate     = 0xF4 / 4;
+constexpr uintptr_t kGlobal_BasicPhysicsSystem     = 0x605F9C; // 0x00A05F9C
+constexpr uintptr_t kVtable_PhysicsNodeMgr         = 0x5193B0; // 0x009193B0
+constexpr uintptr_t kFn_PhysNodeMgr_Add            = 0x2FEF50; // 0x006FEF50 (slot +0x18)
+constexpr uintptr_t kFn_PhysNodeMgr_Remove         = 0x2FED10; // 0x006FED10 (slot +0x1C)
+constexpr uintptr_t kFn_PhysNodeMgr_Update         = 0x2FEDC0; // 0x006FEDC0 (slot +0x20)
+constexpr int       kSlot_PhysNodeMgr_Add          = 0x18 / 4;
+constexpr int       kSlot_PhysNodeMgr_Remove       = 0x1C / 4;
+constexpr uintptr_t kFn_FrameInterp_SnapshotObj    = 0x05B1F0; // 0x0045B1F0
+
 } // namespace exe
 
 // ---------------------------------------------------------------------------

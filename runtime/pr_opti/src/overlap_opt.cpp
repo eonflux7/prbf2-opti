@@ -275,8 +275,12 @@ void flushPendingSoundSync() {
 // ---------------------------------------------------------------------------
 
 void __attribute__((thiscall)) hookTerrainWorldBegin(void* self) {
-    onEnqueueEndOverlapHook();
+    // Let Terrain::worldBegin run concurrently with async ParticleMgr::update, then join
+    // strictly before OverGrowth::render touches WindManager.
     g_origTerrainWorldBegin(self);
+    if (!g_enabled) return;
+    joinPsmIfNeeded();
+    launchPendingSoundAsync();
 }
 
 void ensureTerrainHooked() {
@@ -517,9 +521,10 @@ bool installOverlapHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Log
 
 void onEnqueueEndOverlapHook() {
     if (!g_enabled) return;
-    // Stage 1 barrier: finish ParticleMgr::update before OverGrowth::render touches WindManager.
+    // When Terrain::worldBegin is hooked, defer Stage 1 join until right after Terrain::worldBegin
+    // (strictly before OverGrowth::render) for +0.2-0.4ms extra ParticleMgr::update overlap.
+    if (g_terrainHooked) return;
     joinPsmIfNeeded();
-    // Stage 2 launch: run deferred BfSound::update while main thread runs Terrain/OverGrowth/flushWorld.
     launchPendingSoundAsync();
 }
 

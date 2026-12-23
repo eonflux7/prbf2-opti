@@ -10,6 +10,7 @@ struct Config {
 
     // Tier 1 (Single-threaded algorithmic fixes)
     bool optCullPrep = true;     // Phase 1A: O(N) occluder compaction, key-cached sort, flat plane arena
+    bool optSimOpt = true;       // Wave 5: flat ObjectMgr::updateObjects + dormant EffectBundle skip + flat PhysicsNodeMgr + fast FrameInterp::update
     bool optLightFast = true;    // Phase 1B: skip gatherLightsForGeometry when visibleLights empty
     bool optStaticInv = false;   // Phase 1B: cached static inverse transform
     bool optRaShader = true;     // Phase 1C: direct D3D9 constant binding bypassing ID3DXEffect
@@ -24,7 +25,7 @@ struct Config {
     bool optFastGameSpy = true;           // L1: bypass dead GameSpy availability check timeout (~32s)
     bool optSkipFirstShaderReload = true; // L2a: skip redundant first-load shader wipe (~3.2s)
     bool optSingleReadCfx = true;         // L2b: fix shipped .cfx cache double-read bug
-    bool optDeferredShaders = true;       // L2c: enable GSDeferredShaderPermutation lazy shader build
+    bool optDeferredShaders = false;      // L2c: opt-in lazy shader build (disabled by default to eliminate 10-25ms flushWorld compile hitches)
     bool optFastArchiveIndex = true;      // L5: unified O(1) archive hash index + negative loose-file cache
     bool optFastConsole = true;           // L6: zero-alloc OldConsole::executeLine + O(1) ConsoleObjects cache
     bool optTexPrefetch = true;           // L7: parallel ZIP DDS inflate prefetch during TextureMgr::sweep(postLoad)

@@ -19,6 +19,7 @@
 #include "overlap_opt.h"
 #include "pr_offsets.h"
 #include "ra_shader_opt.h"
+#include "sim_opt.h"
 #include "tex_prefetch_opt.h"
 #include "thread_pool.h"
 
@@ -71,9 +72,10 @@ void initOnce() {
     HMODULE rendMod = GetModuleHandleA("RendDX9.dll");
     HMODULE memMod = GetModuleHandleA("Memory.dll");
 
-    logLine("loaded: enabled=%d cull=%d light_fast=%d rashader=%d mt_cull=%d mt_enq=%d mt_ovl=%d mt_og=%d l1_gsi=%d l2a=%d l2b=%d l2c=%d l5=%d l6=%d l7=%d l8=%d threads=%d",
+    logLine("loaded: enabled=%d cull=%d sim=%d light_fast=%d rashader=%d mt_cull=%d mt_enq=%d mt_ovl=%d mt_og=%d l1_gsi=%d l2a=%d l2b=%d l2c=%d l5=%d l6=%d l7=%d l8=%d threads=%d",
             g_cfg.enabled ? 1 : 0,
             g_cfg.optCullPrep ? 1 : 0,
+            g_cfg.optSimOpt ? 1 : 0,
             g_cfg.optLightFast ? 1 : 0,
             g_cfg.optRaShader ? 1 : 0,
             g_cfg.mtCullPrep ? 1 : 0,
@@ -122,6 +124,9 @@ void initOnce() {
             propti::installObjectDrawerHooks(exeMod, rendMod, g_cfg, &g_pool, &logLine);
             propti::installFrameOptHooks(exeMod, rendMod, g_cfg, &logLine);
         }
+        if (g_cfg.optSimOpt) {
+            propti::installSimOptHooks(exeMod, rendMod, g_cfg, &logLine);
+        }
         if (g_cfg.optLightFast) {
             propti::initLightManagerOpt(rendMod, g_cfg, &logLine);
         }
@@ -157,6 +162,7 @@ __declspec(dllexport) void WINAPI PrOpti_Shutdown() {
     propti::logTexPrefetchStats(&logLine);
     propti::logObjectDrawerStats(&logLine);
     propti::logFrameOptStats(&logLine);
+    propti::logSimOptStats(&logLine);
     propti::logEnqueueStats(&logLine);
     propti::logOverGrowthStats(&logLine);
     propti::logOverlapStats(&logLine);
@@ -184,6 +190,7 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
         propti::logTexPrefetchStats(&logLine);
         propti::logObjectDrawerStats(&logLine);
     propti::logFrameOptStats(&logLine);
+    propti::logSimOptStats(&logLine);
         propti::logEnqueueStats(&logLine);
         propti::logOverGrowthStats(&logLine);
         propti::logOverlapStats(&logLine);

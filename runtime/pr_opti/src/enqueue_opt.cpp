@@ -460,6 +460,12 @@ bool shouldRunHeightProbe(void* mesh, uint32_t frame, double nowSec, float x, fl
     }
 
     if (!found || isBrandNew || nowSec < found->lastTime) {
+        // Amortize bursts of newly visible meshes (e.g. camera snap / spawn wave) to <= 6/frame
+        // so collision raycasts never cause 1.5-2.0ms spikes; deferred meshes run on the next frame (~5ms).
+        if (!found && probesThisFrame >= 6u) {
+            ++g_statHeightProbesSkipped;
+            return false;
+        }
         HeightProbeSlot& s = found ? *found : *lru;
         s.ptr = mesh;
         s.lastSeenFrame = frame;
@@ -484,11 +490,13 @@ bool shouldRunHeightProbe(void* mesh, uint32_t frame, double nowSec, float x, fl
     const float distSq = dx * dx + dy * dy + dz * dz;
     const double stagger = static_cast<double>((reinterpret_cast<uintptr_t>(mesh) >> 6) & 7u) * 0.02;
 
-    const bool urgent = (distSq >= 25.0f) || (distSq >= 4.0f && ageSec >= 0.08); // teleport >=5m immediate; fast motion >=2m capped to ~12 Hz
+    const bool teleport = (distSq >= 100.0f); // >= 10m teleport: immediate
+    const bool urgent = teleport || ((probesThisFrame < 4u) &&
+                        ((distSq >= 25.0f) || (distSq >= 4.0f && ageSec >= 0.08)));
     bool need = urgent;
     if (!need) {
-        // Amortize non-urgent refreshes to <= 4 per frame so no frame spikes when many soldiers appear.
-        if (probesThisFrame < 4u) {
+        // Amortize non-urgent refreshes to <= 2 per frame so no frame spikes when many soldiers appear.
+        if (probesThisFrame < 2u) {
             if (distSq >= 0.09f) {
                 need = (ageSec >= 0.16 + stagger); // moving >= 30cm: ~5-6 Hz (still 3x faster than 0.5s fade)
             } else {
