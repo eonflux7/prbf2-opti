@@ -18,6 +18,10 @@ bool installObjectDrawerHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg
 bool objectDrawerHasOccluders();
 bool objectDrawerIsSphereBoxOccluded(const float worldMat[16], const float boxMin[3], const float boxMax[3], float radius);
 
+// Lightweight visibility & camera queries shared with frame_opt (main-thread only).
+void objectDrawerGetLastCamera(float& x, float& y, float& z, uint32_t& visFrame);
+bool objectDrawerWasSoldierVisibleRecently(void* soldier);
+
 // Log summary statistics at shutdown.
 void logObjectDrawerStats(LogFn logFn);
 

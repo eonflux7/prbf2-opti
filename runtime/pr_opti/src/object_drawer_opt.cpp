@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <emmintrin.h>
 #include <vector>
 
 #include "pr_offsets.h"
@@ -305,6 +306,10 @@ void* g_vtableSkinnedMesh = nullptr;
 void* g_vtableBinTreeCuller = nullptr;
 void* g_vtableFlagPredicator = nullptr;
 void* g_vtableExeFlagPredicator = nullptr;
+void* g_fnObjGetAbsPos = nullptr;
+void* g_fnObjGetVisRad = nullptr;
+void* g_fnObjGetChild = nullptr;
+void* g_fnTmplGetCullScale = nullptr;
 uint32_t g_cidPcoTemplate = 0;
 uint32_t g_cidSoldierTemplate = 0;
 FnMeshBoundsFinalize g_meshBoundsFinalize = nullptr;
@@ -321,12 +326,96 @@ uint32_t* g_rendCulledObjCount = nullptr;
 constexpr uint32_t kMaxGridWorkers = 8u;
 std::vector<void*> g_gridVecOut[kMaxGridWorkers];
 
-struct BinTreeTask {
-    BinTreeNodeRaw* node;
-    bool whollyInside;
+struct FlatBinNode {
+    Vec3 position;       // +0x00
+    float radius;        // +0x0C
+    uint32_t rightIdx;   // +0x10 (0xFFFFFFFFu => leaf; else right child idx, left = idx + 1)
+    uint32_t leafBegin;  // +0x14
+    uint32_t leafEnd;    // +0x18
+    uint32_t pad;        // +0x1C
 };
-std::vector<BinTreeTask> g_btTasks;
-std::vector<BinTreeTask> g_btNext;
+static_assert(sizeof(FlatBinNode) == 32, "FlatBinNode must be 32 bytes");
+
+struct FlatBinLeaf {
+    void* obj;           // +0x00
+    Vec3 pos;            // +0x04
+    float visRad;        // +0x10
+    float cullScale;     // +0x14
+    void* geom;          // +0x18 (guards cached visRad against wreck geometry swaps)
+    uint32_t bits;       // +0x1C (bit0=isPcoOrSoldier, bit1=fastPos, bit2=fastRad)
+};
+static_assert(sizeof(FlatBinLeaf) == 32, "FlatBinLeaf must be 32 bytes");
+
+struct FlatBinCache {
+    void* culler = nullptr;
+    BinTreeNodeRaw* cachedRoot = nullptr;
+    bool dirty = true;
+    std::vector<FlatBinNode> nodes;
+    std::vector<FlatBinLeaf> leaves;
+};
+
+constexpr uint32_t kMaxFlatBinCaches = 8u;
+FlatBinCache g_flatBinCaches[kMaxFlatBinCaches];
+
+struct FlatGridTask {
+    uint32_t nodeIdx;
+    uint32_t leafBegin;
+    uint32_t leafEnd;
+    bool isLeafSlice;
+};
+std::vector<FlatGridTask> g_flatTasks;
+
+using FnBinTreeCreate  = void* (__attribute__((thiscall)) *)(void*, const Vec3*, float, void*);
+using FnBinTreeDestroy = void  (__attribute__((thiscall)) *)(void*, void*);
+using FnBinTreeUpdate  = void* (__attribute__((thiscall)) *)(void*, void*, const Vec3*, float);
+using FnBinTreeVoid    = void  (__attribute__((thiscall)) *)(void*);
+using FnBinTreeDtor    = void* (__attribute__((thiscall)) *)(void*, uint32_t);
+using FnBinTreeGetFrust = void (__attribute__((thiscall)) *)(void*, const void*, VC71Vector<void*>*, VC71Vector<void*>*, void*);
+
+FnBinTreeCreate   g_origBinTreeCreate   = nullptr;
+FnBinTreeDestroy  g_origBinTreeDestroy  = nullptr;
+FnBinTreeUpdate   g_origBinTreeUpdate   = nullptr;
+FnBinTreeVoid     g_origBinTreeOptimize = nullptr;
+FnBinTreeVoid     g_origBinTreeClear    = nullptr;
+FnBinTreeDtor     g_origBinTreeDtor     = nullptr;
+FnBinTreeGetFrust g_origBinTreeGetFrust = nullptr;
+bool              g_binTreeHooksInstalled = false;
+
+std::vector<void*> g_btFrustVisScratch;
+std::vector<void*> g_btFrustAllScratch;
+
+uint64_t g_statFlatRebuilds = 0;
+uint64_t g_statFlatFrustCalls = 0;
+
+inline FlatBinCache* findOrAllocFlatCache(void* culler) {
+    FlatBinCache* emptySlot = nullptr;
+    for (uint32_t i = 0; i < kMaxFlatBinCaches; ++i) {
+        if (g_flatBinCaches[i].culler == culler) return &g_flatBinCaches[i];
+        if (!emptySlot && g_flatBinCaches[i].culler == nullptr) emptySlot = &g_flatBinCaches[i];
+    }
+    if (emptySlot) {
+        emptySlot->culler = culler;
+        emptySlot->cachedRoot = nullptr;
+        emptySlot->dirty = true;
+        return emptySlot;
+    }
+    return nullptr;
+}
+
+inline void invalidateFlatCache(void* culler, bool remove) {
+    for (uint32_t i = 0; i < kMaxFlatBinCaches; ++i) {
+        if (g_flatBinCaches[i].culler == culler) {
+            g_flatBinCaches[i].dirty = true;
+            g_flatBinCaches[i].cachedRoot = nullptr;
+            if (remove) {
+                g_flatBinCaches[i].nodes.clear();
+                g_flatBinCaches[i].leaves.clear();
+                g_flatBinCaches[i].culler = nullptr;
+            }
+            return;
+        }
+    }
+}
 
 ThreadPool* g_pool = nullptr;
 bool g_mtCullPrep = false;
@@ -402,6 +491,32 @@ inline RagDollVisCacheSlot& lookupRagDollVisSlot(void* obj, uint32_t frame) {
 }
 
 uint32_t g_visFrameCounter = 0;
+float g_lastCamX = 0.0f;
+float g_lastCamY = 0.0f;
+float g_lastCamZ = 0.0f;
+uint32_t g_lastCamVisFrame = 0;
+
+struct SoldierVisSeenSlot {
+    void* soldier = nullptr;
+    uint32_t seenFrame = 0;
+};
+constexpr uint32_t kSoldierVisSeenSets = 128u;
+constexpr uint32_t kSoldierVisSeenWays = 2u;
+SoldierVisSeenSlot g_soldierVisSeen[kSoldierVisSeenSets * kSoldierVisSeenWays];
+
+inline void markSoldierVisible(void* soldier, uint32_t frame) {
+    const uint32_t setIdx = (static_cast<uint32_t>(reinterpret_cast<uintptr_t>(soldier) * 2654435761u) >> 25) & (kSoldierVisSeenSets - 1u);
+    SoldierVisSeenSlot* base = &g_soldierVisSeen[setIdx * kSoldierVisSeenWays];
+    if (base[0].soldier == soldier) { base[0].seenFrame = frame; return; }
+    if (base[1].soldier == soldier) { base[1].seenFrame = frame; return; }
+    if (base[0].soldier == nullptr) { base[0] = {soldier, frame}; return; }
+    if (base[1].soldier == nullptr) { base[1] = {soldier, frame}; return; }
+    if ((frame - base[0].seenFrame) >= (frame - base[1].seenFrame)) {
+        base[0] = {soldier, frame};
+    } else {
+        base[1] = {soldier, frame};
+    }
+}
 uint64_t g_statVisSoldiersRun = 0;
 uint64_t g_statVisSoldiersSkipped = 0;
 uint64_t g_statVisRagSkipped = 0;
@@ -897,6 +1012,10 @@ void __attribute__((thiscall)) hookVisualDistanceUpdate(ObjectDrawerRaw* self, V
         const float camY = viewMat->m[13];
         const float camZ = viewMat->m[14];
         const uint32_t frame = g_visFrameCounter;
+        g_lastCamX = camX;
+        g_lastCamY = camY;
+        g_lastCamZ = camZ;
+        g_lastCamVisFrame = frame;
 
         void** cur = set->first;
         void** end = set->last;
@@ -912,6 +1031,9 @@ void __attribute__((thiscall)) hookVisualDistanceUpdate(ObjectDrawerRaw* self, V
             const float dist = std::sqrt(distSq);
 
             const bool isSoldier = (g_vtableSoldier && *reinterpret_cast<void**>(obj) == g_vtableSoldier);
+            if (isSoldier) {
+                markSoldierVisible(obj, frame);
+            }
             if (isSoldier && distSq >= (45.0f * 45.0f) && isThrottleable3pSoldier(obj)) {
                 const uint32_t stride = (distSq >= (150.0f * 150.0f)) ? 4u
                                       : (distSq >= (90.0f * 90.0f))   ? 3u
@@ -1162,38 +1284,87 @@ bool __attribute__((thiscall)) hookIsBoundsOccluded(ObjectDrawerRaw* self, Local
 }
 
 // ---------------------------------------------------------------------------
-// Fused parallel BinTreeCuller + QuadTreeCuller + inlined cullHierarchy/fade
+// Fused parallel BinTreeCuller + QuadTreeCuller + SSE2 frustum & inlined getters
 // ---------------------------------------------------------------------------
 
-inline bool frustumInsideSphereFast(const Plane3* planes, const Vec3& pos, float radius) {
-    // Matches PRBF2.exe Frustum::inside (0x006DC780) plane test order: 5, 4, 1, 0, 2, 3.
-    const float px = pos.x, py = pos.y, pz = pos.z;
-    static constexpr int kOrder[6] = {5, 4, 1, 0, 2, 3};
-    for (int i = 0; i < 6; ++i) {
-        const Plane3& pl = planes[kOrder[i]];
-        const float d = pl.normal.x * px + pl.normal.y * py + pl.normal.z * pz + pl.d;
-        if (!(d <= radius)) return false;
-    }
+struct alignas(16) FrustumSSE {
+    __m128 nx0, ny0, nz0, d0; // planes 4, 5, 0, 1
+    __m128 nx1, ny1, nz1, d1; // planes 2, 3, 2, 3
+};
+
+inline FrustumSSE buildFrustumSSE(const Plane3* p) {
+    FrustumSSE f;
+    f.nx0 = _mm_set_ps(p[1].normal.x, p[0].normal.x, p[5].normal.x, p[4].normal.x);
+    f.ny0 = _mm_set_ps(p[1].normal.y, p[0].normal.y, p[5].normal.y, p[4].normal.y);
+    f.nz0 = _mm_set_ps(p[1].normal.z, p[0].normal.z, p[5].normal.z, p[4].normal.z);
+    f.d0  = _mm_set_ps(p[1].d,        p[0].d,        p[5].d,        p[4].d);
+    f.nx1 = _mm_set_ps(p[3].normal.x, p[2].normal.x, p[3].normal.x, p[2].normal.x);
+    f.ny1 = _mm_set_ps(p[3].normal.y, p[2].normal.y, p[3].normal.y, p[2].normal.y);
+    f.nz1 = _mm_set_ps(p[3].normal.z, p[2].normal.z, p[3].normal.z, p[2].normal.z);
+    f.d1  = _mm_set_ps(p[3].d,        p[2].d,        p[3].d,        p[2].d);
+    return f;
+}
+
+inline bool frustumInsideSphereSSE(const FrustumSSE& f, const Vec3& pos, float radius) {
+    const __m128 px = _mm_set1_ps(pos.x);
+    const __m128 py = _mm_set1_ps(pos.y);
+    const __m128 pz = _mm_set1_ps(pos.z);
+    const __m128 r  = _mm_set1_ps(radius);
+    const __m128 d0 = _mm_add_ps(_mm_add_ps(_mm_mul_ps(f.nx0, px), _mm_mul_ps(f.ny0, py)),
+                                 _mm_add_ps(_mm_mul_ps(f.nz0, pz), f.d0));
+    if (_mm_movemask_ps(_mm_cmpnle_ps(d0, r)) != 0) return false;
+    const __m128 d1 = _mm_add_ps(_mm_add_ps(_mm_mul_ps(f.nx1, px), _mm_mul_ps(f.ny1, py)),
+                                 _mm_add_ps(_mm_mul_ps(f.nz1, pz), f.d1));
+    return _mm_movemask_ps(_mm_cmpnle_ps(d1, r)) == 0;
+}
+
+inline bool frustumTestNodeSSE(const FrustumSSE& f, const Vec3& pos, float radius, bool& fullyInside) {
+    const __m128 px = _mm_set1_ps(pos.x);
+    const __m128 py = _mm_set1_ps(pos.y);
+    const __m128 pz = _mm_set1_ps(pos.z);
+    const __m128 r  = _mm_set1_ps(radius);
+    const __m128 d0 = _mm_add_ps(_mm_add_ps(_mm_mul_ps(f.nx0, px), _mm_mul_ps(f.ny0, py)),
+                                 _mm_add_ps(_mm_mul_ps(f.nz0, pz), f.d0));
+    if (_mm_movemask_ps(_mm_cmpnle_ps(d0, r)) != 0) return false;
+    const __m128 d1 = _mm_add_ps(_mm_add_ps(_mm_mul_ps(f.nx1, px), _mm_mul_ps(f.ny1, py)),
+                                 _mm_add_ps(_mm_mul_ps(f.nz1, pz), f.d1));
+    if (_mm_movemask_ps(_mm_cmpnle_ps(d1, r)) != 0) return false;
+    const __m128 negR = _mm_set1_ps(-radius);
+    const int inMask = _mm_movemask_ps(_mm_and_ps(_mm_cmplt_ps(d0, negR), _mm_cmplt_ps(d1, negR)));
+    fullyInside = (inMask == 0xF);
     return true;
 }
 
-inline bool frustumTestNodeFast(const Plane3* planes, const Vec3& pos, float radius, bool& fullyInside) {
-    // Matches PRBF2.exe 3-arg Frustum::inside (0x006DC860): planes 4, 5, 0, 1, 2, 3.
-    const float px = pos.x, py = pos.y, pz = pos.z;
-    const float negRadius = -radius;
-    bool allIn = true;
-    static constexpr int kOrder[6] = {4, 5, 0, 1, 2, 3};
-    for (int i = 0; i < 6; ++i) {
-        const Plane3& pl = planes[kOrder[i]];
-        const float d = pl.normal.x * px + pl.normal.y * py + pl.normal.z * pz + pl.d;
-        if (!(d <= radius)) return false;
-        if (!(d < negRadius)) allIn = false;
+inline const Vec3& fastObjectAbsolutePosition(void* obj, uint32_t flags) {
+    if ((flags & 0x00080000u) == 0 && g_fnObjGetAbsPos && vtblOf(obj)[0x68 / 4] == g_fnObjGetAbsPos) {
+        return *reinterpret_cast<const Vec3*>(static_cast<const uint8_t*>(obj) + 0xB8);
     }
-    fullyInside = allIn;
-    return true;
+    return objectAbsolutePosition(obj);
 }
 
-struct FusedGridCullCtx {
+inline float fastObjectVisualBoundingRadius(void* obj, uint32_t flags) {
+    if ((flags & 0x00040001u) == 0 && g_fnObjGetVisRad && vtblOf(obj)[0x90 / 4] == g_fnObjGetVisRad) {
+        return *reinterpret_cast<const float*>(static_cast<const uint8_t*>(obj) + 0xE8);
+    }
+    return objectVisualBoundingRadius(obj);
+}
+
+inline void* fastObjectChild(void* obj) {
+    if (g_fnObjGetChild && vtblOf(obj)[0xEC / 4] == g_fnObjGetChild) {
+        return *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(obj) + 0x30);
+    }
+    return objectChild(obj);
+}
+
+inline float fastTmplCullRadiusScale(void* tmpl) {
+    if (g_fnTmplGetCullScale && vtblOf(tmpl)[0x70 / 4] == g_fnTmplGetCullScale) {
+        return *reinterpret_cast<const float*>(static_cast<const uint8_t*>(tmpl) + 0x58);
+    }
+    return tmplCullRadiusScale(tmpl);
+}
+
+struct alignas(16) FusedGridCullCtx {
+    FrustumSSE frustumSse;
     ObjectManagerRaw* self;
     const void* frustum;
     const Plane3* planes;
@@ -1206,8 +1377,10 @@ struct FusedGridCullCtx {
     float cullConstPcoVal;
     float subCullConstVal;
     float subMinCullVal;
-    const BinTreeTask* btTasks;
-    uint32_t btTaskCount;
+    const FlatBinNode* flatNodes;
+    const FlatBinLeaf* flatLeaves;
+    const FlatGridTask* flatTasks;
+    uint32_t flatTaskCount;
     void* cullerB;
 };
 
@@ -1220,10 +1393,14 @@ inline bool evalPredicate(void* obj, uint32_t flags, const FusedGridCullCtx* ctx
 
 inline void applyGeomOpacityFast(void* geom, float fade, float baseOp) {
     auto* gb = static_cast<uint8_t*>(geom);
-    *reinterpret_cast<float*>(gb + 0x2C) = fade;
+    if (*reinterpret_cast<const float*>(gb + 0x2C) != fade) {
+        *reinterpret_cast<float*>(gb + 0x2C) = fade;
+    }
     const float opacity = fade * baseOp;
     if (*reinterpret_cast<void**>(geom) == g_vtableStaticMesh) {
-        *reinterpret_cast<float*>(gb + 0x1E8) = opacity;
+        if (*reinterpret_cast<const float*>(gb + 0x1E8) != opacity) {
+            *reinterpret_cast<float*>(gb + 0x1E8) = opacity;
+        }
     } else {
         geomSetOpacity(geom, opacity);
     }
@@ -1245,16 +1422,28 @@ inline bool fastSetCullFade(void* obj, void* geom, const Vec3& pos, float scaled
     const float baseOp = *reinterpret_cast<const float*>(gb + 0x28);
 
     if (distSq > outer * outer || distSq > 1.2f * threshold) {
-        applyGeomOpacityFast(geom, 0.0f, baseOp);
+        const float cur = *reinterpret_cast<const float*>(gb + 0x2C);
+        if (*reinterpret_cast<void**>(geom) == g_vtableStaticMesh) {
+            if (cur != 0.0f) *reinterpret_cast<float*>(gb + 0x2C) = 0.0f;
+            if (*reinterpret_cast<const float*>(gb + 0x1E8) != 0.0f) {
+                *reinterpret_cast<float*>(gb + 0x1E8) = 0.0f;
+            }
+        } else {
+            applyGeomOpacityFast(geom, 0.0f, baseOp);
+        }
         return false;
     }
 
     const float inner = 0.8f * threshold;
     if (!(distSq > inner)) {
-        *reinterpret_cast<float*>(gb + 0x2C) = 1.0f;
+        const float cur = *reinterpret_cast<const float*>(gb + 0x2C);
         if (*reinterpret_cast<void**>(geom) == g_vtableStaticMesh) {
-            *reinterpret_cast<float*>(gb + 0x1E8) = baseOp;
+            if (cur != 1.0f) *reinterpret_cast<float*>(gb + 0x2C) = 1.0f;
+            if (*reinterpret_cast<const float*>(gb + 0x1E8) != baseOp) {
+                *reinterpret_cast<float*>(gb + 0x1E8) = baseOp;
+            }
         } else {
+            if (cur != 1.0f) *reinterpret_cast<float*>(gb + 0x2C) = 1.0f;
             geomSetOpacity(geom, baseOp);
         }
         return true;
@@ -1306,8 +1495,8 @@ void fastCullChild(void* obj, const CullConstsRaw& parentC, const CullConstsRaw&
         localC.distanceCullConst = ctx->cullConstPcoVal;
         localSC.distanceCullConst = ctx->subCullConstVal;
         localSC.minCullDistance = parentC.minCullDistance * 0.25f;
-        cachedVisRad = objectVisualBoundingRadius(obj);
-        cachedCullScale = tmplCullRadiusScale(tmpl);
+        cachedVisRad = fastObjectVisualBoundingRadius(obj, flags);
+        cachedCullScale = fastTmplCullRadiusScale(tmpl);
         const float thr = cachedCullScale * cachedVisRad * 0.8f;
         localC.radiusThreshold = thr;
         localSC.radiusThreshold = thr;
@@ -1317,18 +1506,18 @@ void fastCullChild(void* obj, const CullConstsRaw& parentC, const CullConstsRaw&
 
     void* const geom = objectGeometry(obj);
     if (geom) {
-        const float visRad = (cachedVisRad >= 0.0f) ? cachedVisRad : objectVisualBoundingRadius(obj);
-        const float cullScale = (cachedCullScale >= 0.0f) ? cachedCullScale : tmplCullRadiusScale(tmpl);
+        const float visRad = (cachedVisRad >= 0.0f) ? cachedVisRad : fastObjectVisualBoundingRadius(obj, flags);
+        const float cullScale = (cachedCullScale >= 0.0f) ? cachedCullScale : fastTmplCullRadiusScale(tmpl);
         const float scaledRadius = cullScale * visRad;
         const CullConstsRaw* fc = (selC->radiusThreshold > scaledRadius) ? selSC : selC;
-        const Vec3& pos = objectAbsolutePosition(obj);
+        const Vec3& pos = fastObjectAbsolutePosition(obj, flags);
         if (!fastSetCullFade(obj, geom, pos, scaledRadius, *fc)) return;
     }
 
     out.push_back(obj);
 
     if ((flags & 0x00800000u) != 0) {
-        for (void* ch = objectChild(obj); ch; ch = objectSibling(ch)) {
+        for (void* ch = fastObjectChild(obj); ch; ch = objectSibling(ch)) {
             fastCullChild(ch, *selC, *selSC, ctx, out);
         }
     }
@@ -1345,11 +1534,11 @@ inline void fastCullRoot(void* obj, bool whollyInside, const FusedGridCullCtx* c
     bool hasRad = false;
 
     if (!whollyInside && ctx->frustumTestEachObject) {
-        visRad = objectVisualBoundingRadius(obj);
-        pos = objectAbsolutePosition(obj);
+        visRad = fastObjectVisualBoundingRadius(obj, flags);
+        pos = fastObjectAbsolutePosition(obj, flags);
         hasRad = true;
         hasPos = true;
-        if (!frustumInsideSphereFast(ctx->planes, pos, visRad)) return;
+        if (!frustumInsideSphereSSE(ctx->frustumSse, pos, visRad)) return;
     }
 
     void* const tmpl = objectTemplate(obj);
@@ -1359,72 +1548,201 @@ inline void fastCullRoot(void* obj, bool whollyInside, const FusedGridCullCtx* c
     void* const geom = objectGeometry(obj);
     const bool hasChildren = (flags & 0x00800000u) != 0;
 
-    // Fast path: root has geometry or children -> compute c/sc once
     CullConstsRaw c = ctx->baseConsts;
-    CullConstsRaw sc = ctx->baseConsts;
     c.distanceCullConst = isPcoOrSoldier ? ctx->cullConstPcoVal : ctx->cullConstVal;
-    sc.distanceCullConst = ctx->subCullConstVal;
-    sc.minCullDistance = ctx->subMinCullVal;
 
+    float scaledRadius = 0.0f;
     if (geom || hasChildren) {
-        if (!hasRad) visRad = objectVisualBoundingRadius(obj);
-        const float cullScale = tmplCullRadiusScale(tmpl);
-        const float scaledRadius = cullScale * visRad;
+        if (!hasRad) visRad = fastObjectVisualBoundingRadius(obj, flags);
+        const float cullScale = fastTmplCullRadiusScale(tmpl);
+        scaledRadius = cullScale * visRad;
         const float thr = scaledRadius * 0.8f;
         c.radiusThreshold = thr;
-        sc.radiusThreshold = thr;
 
         if (geom) {
-            const CullConstsRaw* fc = (thr > scaledRadius) ? &sc : &c;
-            if (!hasPos) pos = objectAbsolutePosition(obj);
-            if (!fastSetCullFade(obj, geom, pos, scaledRadius, *fc)) return;
+            if (!hasPos) pos = fastObjectAbsolutePosition(obj, flags);
+            if (thr > scaledRadius) {
+                CullConstsRaw sc = ctx->baseConsts;
+                sc.distanceCullConst = ctx->subCullConstVal;
+                sc.minCullDistance = ctx->subMinCullVal;
+                sc.radiusThreshold = thr;
+                if (!fastSetCullFade(obj, geom, pos, scaledRadius, sc)) return;
+            } else {
+                if (!fastSetCullFade(obj, geom, pos, scaledRadius, c)) return;
+            }
         }
     }
 
     out.push_back(obj);
 
     if (hasChildren) {
-        for (void* ch = objectChild(obj); ch; ch = objectSibling(ch)) {
+        CullConstsRaw sc = ctx->baseConsts;
+        sc.distanceCullConst = ctx->subCullConstVal;
+        sc.minCullDistance = ctx->subMinCullVal;
+        sc.radiusThreshold = c.radiusThreshold;
+        for (void* ch = fastObjectChild(obj); ch; ch = objectSibling(ch)) {
             fastCullChild(ch, c, sc, ctx, out);
         }
     }
 }
 
-void traverseBinTreeSubtree(BinTreeNodeRaw* startNode, bool startInside,
-                            const FusedGridCullCtx* ctx, std::vector<void*>& out) {
-    struct StackItem {
-        BinTreeNodeRaw* node;
-        bool inside;
-    };
-    StackItem stack[128];
-    int sp = 0;
-    stack[sp++] = StackItem{startNode, startInside};
+// Fast leaf cull using pre-packed FlatBinLeaf (eliminates tmpl/pos/visRad cache misses & virtual calls)
+inline void fastCullFlatLeaf(const FlatBinLeaf& leaf, bool whollyInside,
+                             const FusedGridCullCtx* ctx, std::vector<void*>& out) {
+    void* const obj = leaf.obj;
+    if (!obj) return;
+    const uint32_t flags = objectFlags(obj);
+    if ((flags & 1u) != 0) return;
+    if (!evalPredicate(obj, flags, ctx)) return;
 
-    while (sp > 0) {
-        const StackItem cur = stack[--sp];
-        BinTreeNodeRaw* n = cur.node;
-        bool inside = cur.inside;
+    void* const geom = objectGeometry(obj);
+    const bool posFresh = ((flags & 0x00080000u) == 0) && ((leaf.bits & 2u) != 0);
+    const bool radFresh = (geom == leaf.geom) && ((flags & 0x00040001u) == 0) && ((leaf.bits & 4u) != 0);
 
-        if (!inside) {
-            if (!frustumTestNodeFast(ctx->planes, n->position, n->radius, inside)) {
-                continue;
+    float visRad = leaf.visRad;
+    Vec3 pos = leaf.pos;
+    bool hasPos = posFresh;
+    bool hasRad = radFresh;
+
+    if (!whollyInside && ctx->frustumTestEachObject) {
+        if (!hasRad) { visRad = objectVisualBoundingRadius(obj); hasRad = true; }
+        if (!hasPos) { pos = objectAbsolutePosition(obj); hasPos = true; }
+        if (!frustumInsideSphereSSE(ctx->frustumSse, pos, visRad)) return;
+    }
+
+    const bool hasChildren = (flags & 0x00800000u) != 0;
+    const bool isPcoOrSoldier = (leaf.bits & 1u) != 0;
+
+    if (geom || hasChildren) {
+        if (!hasRad) visRad = objectVisualBoundingRadius(obj);
+        const float scaledRadius = leaf.cullScale * visRad;
+
+        CullConstsRaw c = ctx->baseConsts;
+        c.distanceCullConst = isPcoOrSoldier ? ctx->cullConstPcoVal : ctx->cullConstVal;
+        const float thr = scaledRadius * 0.8f;
+        c.radiusThreshold = thr;
+
+        if (geom) {
+            if (!hasPos) pos = objectAbsolutePosition(obj);
+            if (thr > scaledRadius) {
+                CullConstsRaw sc = ctx->baseConsts;
+                sc.distanceCullConst = ctx->subCullConstVal;
+                sc.minCullDistance = ctx->subMinCullVal;
+                sc.radiusThreshold = thr;
+                if (!fastSetCullFade(obj, geom, pos, scaledRadius, sc)) return;
+            } else {
+                if (!fastSetCullFade(obj, geom, pos, scaledRadius, c)) return;
             }
         }
 
-        if (n->left) {
-            // Internal node: push right then left
+        out.push_back(obj);
+
+        if (hasChildren) {
+            CullConstsRaw sc = ctx->baseConsts;
+            sc.distanceCullConst = ctx->subCullConstVal;
+            sc.minCullDistance = ctx->subMinCullVal;
+            sc.radiusThreshold = thr;
+            for (void* ch = fastObjectChild(obj); ch; ch = objectSibling(ch)) {
+                fastCullChild(ch, c, sc, ctx, out);
+            }
+        }
+        return;
+    }
+
+    out.push_back(obj);
+}
+
+uint32_t buildFlatBinRec(BinTreeNodeRaw* raw, FlatBinCache& cache) {
+    const uint32_t idx = static_cast<uint32_t>(cache.nodes.size());
+    const uint32_t lBegin = static_cast<uint32_t>(cache.leaves.size());
+    cache.nodes.push_back(FlatBinNode{raw->position, raw->radius, 0xFFFFFFFFu, lBegin, lBegin, 0u});
+    if (raw->left && raw->right) {
+        buildFlatBinRec(raw->left, cache); // placed at idx + 1
+        const uint32_t rightIdx = buildFlatBinRec(raw->right, cache);
+        cache.nodes[idx].rightIdx = rightIdx;
+        cache.nodes[idx].leafEnd = static_cast<uint32_t>(cache.leaves.size());
+    } else {
+        void* obj = raw->object;
+        FlatBinLeaf leaf{};
+        leaf.obj = obj;
+        if (obj) {
+            const uint32_t flags = objectFlags(obj);
+            leaf.geom = objectGeometry(obj);
+            leaf.pos = fastObjectAbsolutePosition(obj, flags);
+            leaf.visRad = fastObjectVisualBoundingRadius(obj, flags);
+            void* tmpl = objectTemplate(obj);
+            leaf.cullScale = tmpl ? fastTmplCullRadiusScale(tmpl) : 1.0f;
+            uint32_t bits = 0u;
+            if (tmpl) {
+                const uint32_t cid = tmplClassId(tmpl);
+                if (cid == g_cidPcoTemplate || cid == g_cidSoldierTemplate) bits |= 1u;
+            }
+            void** vt = vtblOf(obj);
+            if (g_fnObjGetAbsPos && vt[0x68 / 4] == g_fnObjGetAbsPos) bits |= 2u;
+            if (g_fnObjGetVisRad && vt[0x90 / 4] == g_fnObjGetVisRad) bits |= 4u;
+            leaf.bits = bits;
+        }
+        cache.leaves.push_back(leaf);
+        cache.nodes[idx].leafEnd = static_cast<uint32_t>(cache.leaves.size());
+    }
+    return idx;
+}
+
+FlatBinCache* ensureFlatBinTree(void* culler) {
+    if (!culler || !g_binTreeHooksInstalled) return nullptr;
+    BinTreeNodeRaw* root = *reinterpret_cast<BinTreeNodeRaw**>(static_cast<uint8_t*>(culler) + 0x08);
+    FlatBinCache* cache = findOrAllocFlatCache(culler);
+    if (!cache) return nullptr;
+    if (!root) {
+        cache->nodes.clear();
+        cache->leaves.clear();
+        cache->cachedRoot = nullptr;
+        cache->dirty = false;
+        return cache;
+    }
+    if (!cache->dirty && cache->cachedRoot == root) return cache;
+    cache->nodes.clear();
+    cache->leaves.clear();
+    if (cache->nodes.capacity() < 4096) cache->nodes.reserve(16384);
+    if (cache->leaves.capacity() < 2048) cache->leaves.reserve(8192);
+    buildFlatBinRec(root, *cache);
+    cache->cachedRoot = root;
+    cache->dirty = false;
+    ++g_statFlatRebuilds;
+    return cache;
+}
+
+void traverseFlatBinSubtree(uint32_t startIdx, const FusedGridCullCtx* ctx, std::vector<void*>& out) {
+    const FlatBinNode* nodes = ctx->flatNodes;
+    const FlatBinLeaf* leaves = ctx->flatLeaves;
+    uint32_t stack[128];
+    int sp = 0;
+    stack[sp++] = startIdx;
+
+    while (sp > 0) {
+        const uint32_t idx = stack[--sp];
+        const FlatBinNode& n = nodes[idx];
+
+        bool inside = false;
+        if (!frustumTestNodeSSE(ctx->frustumSse, n.position, n.radius, inside)) {
+            continue;
+        }
+
+        if (inside) {
+            // Subtree is wholly inside frustum: scan contiguous leaf slice directly!
+            for (uint32_t li = n.leafBegin; li < n.leafEnd; ++li) {
+                fastCullFlatLeaf(leaves[li], true, ctx, out);
+            }
+        } else if (n.rightIdx != 0xFFFFFFFFu) {
             if (sp + 2 <= 128) {
-                stack[sp++] = StackItem{n->right, inside};
-                stack[sp++] = StackItem{n->left, inside};
+                stack[sp++] = n.rightIdx;
+                stack[sp++] = idx + 1u;
             } else {
-                traverseBinTreeSubtree(n->left, inside, ctx, out);
-                traverseBinTreeSubtree(n->right, inside, ctx, out);
+                traverseFlatBinSubtree(idx + 1u, ctx, out);
+                traverseFlatBinSubtree(n.rightIdx, ctx, out);
             }
         } else {
-            void* obj = n->object;
-            if (obj) {
-                fastCullRoot(obj, inside, ctx, out);
-            }
+            fastCullFlatLeaf(leaves[n.leafBegin], false, ctx, out);
         }
     }
 }
@@ -1436,7 +1754,7 @@ void fusedGridWorkerSlice(uint32_t begin, uint32_t end, uint32_t workerIdx, void
 
     for (uint32_t t = begin; t < end; ++t) {
         if (t == 0 && ctx->cullerB) {
-            // Task 0 runs QuadTreeCuller in parallel with BinTreeCuller subtrees on other workers.
+            // Task 0 runs QuadTreeCuller in parallel with FlatBinTree tasks on other workers.
             ObjectManagerRaw* self = ctx->self;
             self->rendAllVisibleObjects.last = self->rendAllVisibleObjects.first;
             self->rendVisibleObjects.last = self->rendVisibleObjects.first;
@@ -1450,69 +1768,199 @@ void fusedGridWorkerSlice(uint32_t begin, uint32_t end, uint32_t workerIdx, void
             }
         } else {
             const uint32_t btIdx = ctx->cullerB ? (t - 1u) : t;
-            const BinTreeTask& bt = ctx->btTasks[btIdx];
-            traverseBinTreeSubtree(bt.node, bt.whollyInside, ctx, wOut);
+            const FlatGridTask& ft = ctx->flatTasks[btIdx];
+            if (ft.isLeafSlice) {
+                const FlatBinLeaf* leaves = ctx->flatLeaves;
+                for (uint32_t li = ft.leafBegin; li < ft.leafEnd; ++li) {
+                    fastCullFlatLeaf(leaves[li], true, ctx, wOut);
+                }
+            } else {
+                traverseFlatBinSubtree(ft.nodeIdx, ctx, wOut);
+            }
         }
     }
 }
 
-void traverseBinTreeRootOnly(BinTreeNodeRaw* root, const Plane3* planes,
+void traverseFlatBinRootOnly(const FlatBinCache& cache, const FrustumSSE& frustumSse,
                              void* predicator, bool predIsFlag, uint32_t predMask,
                              bool frustumTestEachObject, std::vector<void*>& out,
                              uint32_t& partialCount) {
-    if (!root) return;
-    struct StackItem {
-        BinTreeNodeRaw* node;
-        bool inside;
-    };
-    StackItem stack[128];
+    if (cache.nodes.empty()) return;
+    const FlatBinNode* nodes = cache.nodes.data();
+    const FlatBinLeaf* leaves = cache.leaves.data();
+    uint32_t stack[128];
     int sp = 0;
-    stack[sp++] = StackItem{root, false};
+    stack[sp++] = 0u;
 
     using FnPred = bool (__attribute__((thiscall)) *)(void*, void*);
 
-    while (sp > 0) {
-        const StackItem cur = stack[--sp];
-        BinTreeNodeRaw* n = cur.node;
-        bool inside = cur.inside;
-
-        if (!inside) {
-            if (!frustumTestNodeFast(planes, n->position, n->radius, inside)) {
-                continue;
+    auto emitLeaf = [&](const FlatBinLeaf& leaf, bool inside) {
+        void* obj = leaf.obj;
+        if (!obj) return;
+        const uint32_t flags = objectFlags(obj);
+        if (predicator) {
+            if (predIsFlag) {
+                if ((flags & predMask) != predMask) return;
+            } else if (!reinterpret_cast<FnPred>(vtblOf(predicator)[0])(predicator, obj)) {
+                return;
             }
         }
+        if (!inside) {
+            ++partialCount;
+            if (frustumTestEachObject) {
+                void* geom = objectGeometry(obj);
+                const float visRad = (geom == leaf.geom && (flags & 0x00040001u) == 0 && (leaf.bits & 4u))
+                                         ? leaf.visRad : objectVisualBoundingRadius(obj);
+                const Vec3& pos = ((flags & 0x00080000u) == 0 && (leaf.bits & 2u))
+                                      ? leaf.pos : objectAbsolutePosition(obj);
+                if (!frustumInsideSphereSSE(frustumSse, pos, visRad)) return;
+            }
+        }
+        out.push_back(obj);
+    };
 
-        if (n->left) {
-            if (sp + 2 <= 128) {
-                stack[sp++] = StackItem{n->right, inside};
-                stack[sp++] = StackItem{n->left, inside};
-            } else {
-                traverseBinTreeRootOnly(n->left, planes, predicator, predIsFlag, predMask,
-                                        frustumTestEachObject, out, partialCount);
-                traverseBinTreeRootOnly(n->right, planes, predicator, predIsFlag, predMask,
-                                        frustumTestEachObject, out, partialCount);
+    while (sp > 0) {
+        const uint32_t idx = stack[--sp];
+        const FlatBinNode& n = nodes[idx];
+        bool inside = false;
+        if (!frustumTestNodeSSE(frustumSse, n.position, n.radius, inside)) {
+            continue;
+        }
+        if (inside) {
+            for (uint32_t li = n.leafBegin; li < n.leafEnd; ++li) {
+                emitLeaf(leaves[li], true);
             }
+        } else if (n.rightIdx != 0xFFFFFFFFu) {
+            stack[sp++] = n.rightIdx;
+            stack[sp++] = idx + 1u;
         } else {
-            void* obj = n->object;
-            if (!obj) continue;
-            if (predicator) {
-                if (predIsFlag) {
-                    if ((objectFlags(obj) & predMask) != predMask) continue;
-                } else if (!reinterpret_cast<FnPred>(vtblOf(predicator)[0])(predicator, obj)) {
-                    continue;
-                }
-            }
-            if (!inside) {
-                ++partialCount;
-                if (frustumTestEachObject) {
-                    const float visRad = objectVisualBoundingRadius(obj);
-                    const Vec3& pos = objectAbsolutePosition(obj);
-                    if (!frustumInsideSphereFast(planes, pos, visRad)) continue;
-                }
-            }
-            out.push_back(obj);
+            emitLeaf(leaves[n.leafBegin], false);
         }
     }
+}
+
+// BinTreeCuller vtable hooks (mutation invalidation + fast FlatBinTree getObjects(Frustum))
+void* __attribute__((thiscall)) hookBinTreeCreateObject(void* self, const Vec3* pos, float radius, void* obj) {
+    invalidateFlatCache(self, false);
+    return g_origBinTreeCreate(self, pos, radius, obj);
+}
+void __attribute__((thiscall)) hookBinTreeDestroyObject(void* self, void* cullerObj) {
+    invalidateFlatCache(self, false);
+    g_origBinTreeDestroy(self, cullerObj);
+}
+void* __attribute__((thiscall)) hookBinTreeUpdateObject(void* self, void* cullerObj, const Vec3* pos, float radius) {
+    invalidateFlatCache(self, false);
+    return g_origBinTreeUpdate(self, cullerObj, pos, radius);
+}
+void __attribute__((thiscall)) hookBinTreeOptimize(void* self) {
+    invalidateFlatCache(self, false);
+    g_origBinTreeOptimize(self);
+}
+void __attribute__((thiscall)) hookBinTreeClear(void* self) {
+    invalidateFlatCache(self, false);
+    g_origBinTreeClear(self);
+}
+void* __attribute__((thiscall)) hookBinTreeDtor(void* self, uint32_t flags) {
+    invalidateFlatCache(self, true);
+    return g_origBinTreeDtor(self, flags);
+}
+
+void __attribute__((thiscall)) hookBinTreeGetObjectsFrustum(void* self, const void* frustum,
+                                                            VC71Vector<void*>* visible,
+                                                            VC71Vector<void*>* allVisible,
+                                                            void* predicator) {
+    if (!self || !frustum || !g_ptrVecResize) {
+        g_origBinTreeGetFrust(self, frustum, visible, allVisible, predicator);
+        return;
+    }
+    FlatBinCache* cache = ensureFlatBinTree(self);
+    if (!cache) {
+        g_origBinTreeGetFrust(self, frustum, visible, allVisible, predicator);
+        return;
+    }
+    ++g_statFlatFrustCalls;
+    if (cache->nodes.empty()) return;
+
+    const Plane3* planes = reinterpret_cast<const Plane3*>(frustum);
+    const FrustumSSE frustumSse = buildFrustumSSE(planes);
+
+    bool predIsFlag = false;
+    uint32_t predMask = 0;
+    if (predicator) {
+        void* const pvt = *reinterpret_cast<void**>(predicator);
+        if ((g_vtableFlagPredicator && pvt == g_vtableFlagPredicator) ||
+            (g_vtableExeFlagPredicator && pvt == g_vtableExeFlagPredicator)) {
+            predIsFlag = true;
+            predMask = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(predicator) + 0x04);
+        }
+    }
+    using FnPred = bool (__attribute__((thiscall)) *)(void*, void*);
+
+    g_btFrustVisScratch.clear();
+    g_btFrustAllScratch.clear();
+
+    const FlatBinNode* nodes = cache->nodes.data();
+    const FlatBinLeaf* leaves = cache->leaves.data();
+    uint32_t stack[128];
+    int sp = 0;
+    stack[sp++] = 0u;
+
+    while (sp > 0) {
+        const uint32_t idx = stack[--sp];
+        const FlatBinNode& n = nodes[idx];
+        bool inside = false;
+        if (!frustumTestNodeSSE(frustumSse, n.position, n.radius, inside)) {
+            continue;
+        }
+        if (inside) {
+            if (!predicator) {
+                for (uint32_t li = n.leafBegin; li < n.leafEnd; ++li) {
+                    if (leaves[li].obj) g_btFrustVisScratch.push_back(leaves[li].obj);
+                }
+            } else if (predIsFlag) {
+                for (uint32_t li = n.leafBegin; li < n.leafEnd; ++li) {
+                    void* obj = leaves[li].obj;
+                    if (obj && (objectFlags(obj) & predMask) == predMask) g_btFrustVisScratch.push_back(obj);
+                }
+            } else {
+                for (uint32_t li = n.leafBegin; li < n.leafEnd; ++li) {
+                    void* obj = leaves[li].obj;
+                    if (obj && reinterpret_cast<FnPred>(vtblOf(predicator)[0])(predicator, obj)) {
+                        g_btFrustVisScratch.push_back(obj);
+                    }
+                }
+            }
+        } else if (n.rightIdx != 0xFFFFFFFFu) {
+            stack[sp++] = n.rightIdx;
+            stack[sp++] = idx + 1u;
+        } else {
+            void* obj = leaves[n.leafBegin].obj;
+            if (obj) {
+                bool ok = true;
+                if (predicator) {
+                    ok = predIsFlag ? ((objectFlags(obj) & predMask) == predMask)
+                                    : reinterpret_cast<FnPred>(vtblOf(predicator)[0])(predicator, obj);
+                }
+                if (ok) g_btFrustAllScratch.push_back(obj);
+            }
+        }
+    }
+
+    auto appendToVcVec = [](VC71Vector<void*>* dst, const std::vector<void*>& src) {
+        if (!dst || src.empty()) return;
+        const size_t oldSz = dst->size();
+        const size_t addSz = src.size();
+        const size_t newSz = oldSz + addSz;
+        const size_t cap = dst->first ? static_cast<size_t>(dst->end - dst->first) : 0u;
+        if (newSz > cap) {
+            g_ptrVecResize(dst, static_cast<uint32_t>(newSz), nullptr);
+        } else {
+            dst->last = dst->first + newSz;
+        }
+        std::memcpy(dst->first + oldSz, src.data(), addSz * sizeof(void*));
+    };
+    appendToVcVec(visible, g_btFrustVisScratch);
+    appendToVcVec(allVisible, g_btFrustAllScratch);
 }
 
 void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const void* frustum,
@@ -1547,8 +1995,8 @@ void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const voi
     void* cullerA = collision ? self->gridCuller : self->noCollisionGridCuller;
     void* cullerB = collision ? self->quadTreeCuller : self->noCollisionQuadTreeCuller;
 
-    // Verify cullerA is a BinTreeCuller (or null); otherwise fall back cleanly to retail.
-    if (cullerA && (!g_vtableBinTreeCuller || *reinterpret_cast<void**>(cullerA) != g_vtableBinTreeCuller)) {
+    // Verify cullerA is a BinTreeCuller (or null) and FlatBinTree hooks are active; otherwise fall back cleanly.
+    if (cullerA && (!g_binTreeHooksInstalled || !g_vtableBinTreeCuller || *reinterpret_cast<void**>(cullerA) != g_vtableBinTreeCuller)) {
         ++g_statGridFallbackCalls;
         if (collision) g_origGetFromGrid(self, frustum, out, predicator, frustumTestEachObject, unused, fadeStep);
         else g_origGetNoCollFromGrid(self, frustum, out, predicator, frustumTestEachObject, unused, fadeStep);
@@ -1556,6 +2004,7 @@ void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const voi
     }
 
     const Plane3* planes = reinterpret_cast<const Plane3*>(frustum);
+    const FrustumSSE frustumSse = buildFrustumSSE(planes);
 
     // Fast root-only no-distance-cull path (predFlags & 0x01000000: BF2FrameInterpolator, shadows, etc.).
     if ((predFlags & 0x01000000u) != 0) {
@@ -1573,8 +2022,10 @@ void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const voi
         uint32_t partialCount = 0;
 
         if (!skipBinTree && cullerA) {
-            BinTreeNodeRaw* root = *reinterpret_cast<BinTreeNodeRaw**>(static_cast<uint8_t*>(cullerA) + 0x08);
-            traverseBinTreeRootOnly(root, planes, predicator, predIsFlag, predMask, testEach, tmpOut, partialCount);
+            FlatBinCache* cache = ensureFlatBinTree(cullerA);
+            if (cache) {
+                traverseFlatBinRootOnly(*cache, frustumSse, predicator, predIsFlag, predMask, testEach, tmpOut, partialCount);
+            }
         }
 
         if (cullerB) {
@@ -1590,9 +2041,10 @@ void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const voi
             for (void** p = self->rendAllVisibleObjects.first; p != self->rendAllVisibleObjects.last; ++p) {
                 void* obj = *p;
                 if (testEach) {
-                    const float visRad = objectVisualBoundingRadius(obj);
-                    const Vec3& pos = objectAbsolutePosition(obj);
-                    if (!frustumInsideSphereFast(planes, pos, visRad)) continue;
+                    const uint32_t flags = objectFlags(obj);
+                    const float visRad = fastObjectVisualBoundingRadius(obj, flags);
+                    const Vec3& pos = fastObjectAbsolutePosition(obj, flags);
+                    if (!frustumInsideSphereSSE(frustumSse, pos, visRad)) continue;
                 }
                 tmpOut.push_back(obj);
             }
@@ -1618,39 +2070,50 @@ void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const voi
     const int64_t t0 = qpcNow();
     ++g_statGridFusedCalls;
 
-    // 1. Breadth-first split top levels of BinTreeCuller into ~24 balanced subtrees on main thread (<3 us).
-    g_btTasks.clear();
-    if (cullerA) {
-        BinTreeNodeRaw* root = *reinterpret_cast<BinTreeNodeRaw**>(static_cast<uint8_t*>(cullerA) + 0x08);
-        if (root) {
-            bool rootIn = false;
-            if (frustumTestNodeFast(planes, root->position, root->radius, rootIn)) {
-                g_btTasks.push_back(BinTreeTask{root, rootIn});
-                for (int level = 0; level < 6 && g_btTasks.size() < 24; ++level) {
-                    bool splitAny = false;
-                    g_btNext.clear();
-                    for (const BinTreeTask& bt : g_btTasks) {
-                        if (bt.node->left) {
-                            splitAny = true;
-                            if (bt.whollyInside) {
-                                g_btNext.push_back(BinTreeTask{bt.node->left, true});
-                                g_btNext.push_back(BinTreeTask{bt.node->right, true});
-                            } else {
-                                bool inL = false;
-                                if (frustumTestNodeFast(planes, bt.node->left->position, bt.node->left->radius, inL)) {
-                                    g_btNext.push_back(BinTreeTask{bt.node->left, inL});
-                                }
-                                bool inR = false;
-                                if (frustumTestNodeFast(planes, bt.node->right->position, bt.node->right->radius, inR)) {
-                                    g_btNext.push_back(BinTreeTask{bt.node->right, inR});
-                                }
-                            }
-                        } else {
-                            g_btNext.push_back(bt);
+    // 1. Ensure FlatBinTree is up to date & split largest visible subtrees into <= 20 balanced tasks.
+    g_flatTasks.clear();
+    FlatBinCache* flatCache = cullerA ? ensureFlatBinTree(cullerA) : nullptr;
+    if (flatCache && !flatCache->nodes.empty()) {
+        const FlatBinNode* nodes = flatCache->nodes.data();
+        bool rootIn = false;
+        if (frustumTestNodeSSE(frustumSse, nodes[0].position, nodes[0].radius, rootIn)) {
+            if (rootIn) {
+                g_flatTasks.push_back(FlatGridTask{0u, nodes[0].leafBegin, nodes[0].leafEnd, true});
+            } else {
+                g_flatTasks.push_back(FlatGridTask{0u, nodes[0].leafBegin, nodes[0].leafEnd, false});
+            }
+            while (g_flatTasks.size() < 20u) {
+                int bestIdx = -1;
+                uint32_t bestCount = 128u; // don't over-split tiny subtrees
+                for (size_t i = 0; i < g_flatTasks.size(); ++i) {
+                    const FlatGridTask& ft = g_flatTasks[i];
+                    const uint32_t cnt = ft.leafEnd - ft.leafBegin;
+                    if (cnt > bestCount) {
+                        if (ft.isLeafSlice || nodes[ft.nodeIdx].rightIdx != 0xFFFFFFFFu) {
+                            bestCount = cnt;
+                            bestIdx = static_cast<int>(i);
                         }
                     }
-                    g_btTasks.swap(g_btNext);
-                    if (!splitAny) break;
+                }
+                if (bestIdx < 0) break;
+                const FlatGridTask ft = g_flatTasks[bestIdx];
+                g_flatTasks[bestIdx] = g_flatTasks.back();
+                g_flatTasks.pop_back();
+                if (ft.isLeafSlice) {
+                    const uint32_t mid = ft.leafBegin + ((ft.leafEnd - ft.leafBegin) >> 1);
+                    g_flatTasks.push_back(FlatGridTask{0u, ft.leafBegin, mid, true});
+                    g_flatTasks.push_back(FlatGridTask{0u, mid, ft.leafEnd, true});
+                } else {
+                    const uint32_t leftIdx = ft.nodeIdx + 1u;
+                    const uint32_t rightIdx = nodes[ft.nodeIdx].rightIdx;
+                    bool inL = false;
+                    if (frustumTestNodeSSE(frustumSse, nodes[leftIdx].position, nodes[leftIdx].radius, inL)) {
+                        g_flatTasks.push_back(FlatGridTask{leftIdx, nodes[leftIdx].leafBegin, nodes[leftIdx].leafEnd, inL});
+                    }
+                    bool inR = false;
+                    if (frustumTestNodeSSE(frustumSse, nodes[rightIdx].position, nodes[rightIdx].radius, inR)) {
+                        g_flatTasks.push_back(FlatGridTask{rightIdx, nodes[rightIdx].leafBegin, nodes[rightIdx].leafEnd, inR});
+                    }
                 }
             }
         }
@@ -1659,7 +2122,7 @@ void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const voi
     const int64_t t1 = qpcNow();
     g_ticksGridCuller += (t1 - t0);
 
-    const uint32_t btCount = static_cast<uint32_t>(g_btTasks.size());
+    const uint32_t btCount = static_cast<uint32_t>(g_flatTasks.size());
     const uint32_t totalTasks = btCount + (cullerB ? 1u : 0u);
     if (totalTasks == 0u) {
         out->last = out->first;
@@ -1696,6 +2159,7 @@ void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const voi
     }
 
     FusedGridCullCtx ctx{};
+    ctx.frustumSse = frustumSse;
     ctx.self = self;
     ctx.frustum = frustum;
     ctx.planes = planes;
@@ -1708,8 +2172,10 @@ void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const voi
     ctx.cullConstPcoVal = cullConstPcoVal;
     ctx.subCullConstVal = cullConstVal * 0.5f;
     ctx.subMinCullVal = baseConsts.minCullDistance * 0.25f;
-    ctx.btTasks = g_btTasks.data();
-    ctx.btTaskCount = btCount;
+    ctx.flatNodes = flatCache ? flatCache->nodes.data() : nullptr;
+    ctx.flatLeaves = flatCache ? flatCache->leaves.data() : nullptr;
+    ctx.flatTasks = g_flatTasks.data();
+    ctx.flatTaskCount = btCount;
     ctx.cullerB = cullerB;
 
     if (totalTasks >= 4u) {
@@ -1832,6 +2298,10 @@ bool installObjectDrawerHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg
     g_vtableBinTreeCuller = exeMod ? (reinterpret_cast<uint8_t*>(exeMod) + proffsets::exe::kVtable_BinTreeCuller) : nullptr;
     if (exeMod) {
         uint8_t* exeBase = reinterpret_cast<uint8_t*>(exeMod);
+        g_fnObjGetAbsPos = exeBase + proffsets::exe::kFn_Obj_GetAbsPos;
+        g_fnObjGetVisRad = exeBase + proffsets::exe::kFn_Obj_GetVisRad;
+        g_fnObjGetChild  = exeBase + proffsets::exe::kFn_Obj_GetChild;
+        g_fnTmplGetCullScale = exeBase + proffsets::exe::kFn_ObjTmpl_GetCullScale;
         g_cidPcoTemplate = *reinterpret_cast<const uint32_t*>(exeBase + proffsets::exe::kGlobal_CID_PcoTemplate);
         g_cidSoldierTemplate = *reinterpret_cast<const uint32_t*>(exeBase + proffsets::exe::kGlobal_CID_SoldierTemplate);
     }
@@ -1843,8 +2313,9 @@ bool installObjectDrawerHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg
     // Pre-reserve scratch arenas to avoid first-frame spikes
     g_sortScratch.reserve(8192);
     g_sortTmp.reserve(8192);
-    g_btTasks.reserve(64);
-    g_btNext.reserve(64);
+    g_flatTasks.reserve(32);
+    g_btFrustVisScratch.reserve(1024);
+    g_btFrustAllScratch.reserve(512);
     for (uint32_t w = 0; w < kMaxGridWorkers; ++w) {
         g_gridVecOut[w].reserve(2048);
     }
@@ -1925,6 +2396,61 @@ bool installObjectDrawerHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg
             g_origGetNoCollFromGrid = reinterpret_cast<FnGetFromGrid>(origG2);
             ++okGrid;
         }
+        // Install BinTreeCuller mutation + getObjects(Frustum) vtable hooks for FlatBinTree cache
+        int okBt = 0;
+        void* oCreate = nullptr;
+        void* oDestroy = nullptr;
+        void* oUpdate = nullptr;
+        void* oOpt = nullptr;
+        void* oClear = nullptr;
+        void* oDtor = nullptr;
+        void* oFrust = nullptr;
+        if (patchVtableSlot(exeBase, kVtable_BinTreeCuller, kSlot_BinTree_CreateObject,
+                            kFn_BinTree_CreateObject, reinterpret_cast<void*>(&hookBinTreeCreateObject),
+                            &oCreate, "BinTree::createObj", logFn)) {
+            g_origBinTreeCreate = reinterpret_cast<FnBinTreeCreate>(oCreate);
+            ++okBt;
+        }
+        if (patchVtableSlot(exeBase, kVtable_BinTreeCuller, kSlot_BinTree_DestroyObject,
+                            kFn_BinTree_DestroyObject, reinterpret_cast<void*>(&hookBinTreeDestroyObject),
+                            &oDestroy, "BinTree::destroyObj", logFn)) {
+            g_origBinTreeDestroy = reinterpret_cast<FnBinTreeDestroy>(oDestroy);
+            ++okBt;
+        }
+        if (patchVtableSlot(exeBase, kVtable_BinTreeCuller, kSlot_BinTree_UpdateObject,
+                            kFn_BinTree_UpdateObject, reinterpret_cast<void*>(&hookBinTreeUpdateObject),
+                            &oUpdate, "BinTree::updateObj", logFn)) {
+            g_origBinTreeUpdate = reinterpret_cast<FnBinTreeUpdate>(oUpdate);
+            ++okBt;
+        }
+        if (patchVtableSlot(exeBase, kVtable_BinTreeCuller, kSlot_BinTree_Optimize,
+                            kFn_BinTree_Optimize, reinterpret_cast<void*>(&hookBinTreeOptimize),
+                            &oOpt, "BinTree::optimize", logFn)) {
+            g_origBinTreeOptimize = reinterpret_cast<FnBinTreeVoid>(oOpt);
+            ++okBt;
+        }
+        if (patchVtableSlot(exeBase, kVtable_BinTreeCuller, kSlot_BinTree_Clear,
+                            kFn_BinTree_Clear, reinterpret_cast<void*>(&hookBinTreeClear),
+                            &oClear, "BinTree::clear", logFn)) {
+            g_origBinTreeClear = reinterpret_cast<FnBinTreeVoid>(oClear);
+            ++okBt;
+        }
+        if (patchVtableSlot(exeBase, kVtable_BinTreeCuller, kSlot_BinTree_Dtor,
+                            kFn_BinTree_Dtor, reinterpret_cast<void*>(&hookBinTreeDtor),
+                            &oDtor, "BinTree::dtor", logFn)) {
+            g_origBinTreeDtor = reinterpret_cast<FnBinTreeDtor>(oDtor);
+            ++okBt;
+        }
+        if (okBt == 6) {
+            g_binTreeHooksInstalled = true;
+            if (patchVtableSlot(exeBase, kVtable_BinTreeCuller, kSlot_BinTree_GetObjFrustum,
+                                kFn_BinTree_GetObjFrustum, reinterpret_cast<void*>(&hookBinTreeGetObjectsFrustum),
+                                &oFrust, "BinTree::getObjFrust", logFn)) {
+                g_origBinTreeGetFrust = reinterpret_cast<FnBinTreeGetFrust>(oFrust);
+                ++okBt;
+            }
+        }
+        logFn("ObjectDrawer FlatBinTree hooks installed: %d/7", okBt);
     }
 
     logFn("ObjectDrawer Phase 1A/2A hooks installed: %d/9 patches, gridHooks=%d/2 (mt_cull=%d soldierVtbl=%p)",
@@ -1987,6 +2513,22 @@ bool objectDrawerIsSphereBoxOccluded(const float worldMat[16], const float boxMi
     return false;
 }
 
+void objectDrawerGetLastCamera(float& x, float& y, float& z, uint32_t& visFrame) {
+    x = g_lastCamX;
+    y = g_lastCamY;
+    z = g_lastCamZ;
+    visFrame = g_lastCamVisFrame;
+}
+
+bool objectDrawerWasSoldierVisibleRecently(void* soldier) {
+    if (!soldier || g_visFrameCounter == 0) return true;
+    const uint32_t setIdx = (static_cast<uint32_t>(reinterpret_cast<uintptr_t>(soldier) * 2654435761u) >> 25) & (kSoldierVisSeenSets - 1u);
+    const SoldierVisSeenSlot* base = &g_soldierVisSeen[setIdx * kSoldierVisSeenWays];
+    if (base[0].soldier == soldier) return (g_visFrameCounter - base[0].seenFrame) <= 1u;
+    if (base[1].soldier == soldier) return (g_visFrameCounter - base[1].seenFrame) <= 1u;
+    return false;
+}
+
 void logObjectDrawerStats(LogFn logFn) {
     if (!logFn || g_statCullCalls == 0) return;
     logFn("ObjectDrawer stats: sortCalls=%llu sortObjs=%llu buildCalls=%llu occluders=%llu "
@@ -2002,7 +2544,7 @@ void logObjectDrawerStats(LogFn logFn) {
     if (g_statUpdateVisCalls > 0) {
         const double toMs = 1000.0 / static_cast<double>(g_qpcFreq);
         const double inv = 1.0 / static_cast<double>(g_statUpdateVisCalls);
-        logFn("ObjectDrawer QPC/f: updateVis=%.3fms draw=%.3fms (total=%.3fms) | gridSplit=%.3f gridFused=%.3f rootOnly=%.3f (fused=%llu rootMob=%llu rootFull=%llu fb=%llu par=%llu) sort=%.3f buildOcc=%.3f cull=%.3f visDist=%.3f (sFar=%.3f/%.1f skip=%.1f sClose=%.3f/%.1f sOth=%.3f/%.1f[m=%.1f,r=%.1f,rSkip=%.1f,v=%.1f] nonS=%.3f/%.1f)",
+        logFn("ObjectDrawer QPC/f: updateVis=%.3fms draw=%.3fms (total=%.3fms) | gridSplit=%.3f gridFused=%.3f rootOnly=%.3f (fused=%llu rootMob=%llu rootFull=%llu fb=%llu par=%llu flatReb=%llu flatFrust=%llu) sort=%.3f buildOcc=%.3f cull=%.3f visDist=%.3f (sFar=%.3f/%.1f skip=%.1f sClose=%.3f/%.1f sOth=%.3f/%.1f[m=%.1f,r=%.1f,rSkip=%.1f,v=%.1f] nonS=%.3f/%.1f)",
               g_ticksUpdateVis * toMs * inv,
               g_ticksDraw * toMs * inv,
               (g_ticksUpdateVis + g_ticksDraw) * toMs * inv,
@@ -2014,6 +2556,8 @@ void logObjectDrawerStats(LogFn logFn) {
               static_cast<unsigned long long>(g_statGridRootFullCalls),
               static_cast<unsigned long long>(g_statGridFallbackCalls),
               static_cast<unsigned long long>(g_statGridParDispatches),
+              static_cast<unsigned long long>(g_statFlatRebuilds),
+              static_cast<unsigned long long>(g_statFlatFrustCalls),
               g_ticksSort * toMs * inv,
               g_ticksBuildOcc * toMs * inv,
               g_ticksCull * toMs * inv,
