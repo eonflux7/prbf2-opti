@@ -134,7 +134,11 @@ void onRawInput(HRAWINPUT hRawInput) {
         g_incomingEvents.push_back(ev);
     }
     LeaveCriticalSection(&g_rawCs);
-    g_rawPacketCount.fetch_add(1, std::memory_order_relaxed);
+    uint64_t prev = g_rawPacketCount.fetch_add(1, std::memory_order_relaxed);
+    if (prev == 0 && g_logFn) {
+        g_logFn("raw_input: first WM_INPUT mouse packet received (dx=%d dy=%d btnDown=0x%x)",
+                ev.dx, ev.dy, ev.buttonDownMask);
+    }
 }
 
 void onFocusChanged(bool focused, HWND) {
@@ -308,6 +312,22 @@ void __fastcall hookMouseUpdate(void* thisPtr, void* /*edx*/, float dt) {
 
     // Poll phase (dt <= 0.0f): transfer incoming WM_INPUT events into sample & peak accumulators
     double now = nowMs();
+
+    // DirectInput8 registers its own hidden window for raw mouse input during MouseDevice init,
+    // which overwrites our early RegisterRawInputDevices call from Window::wndProc. Reclaim
+    // WM_INPUT ownership on the first poll (after DirectInput8 init) and verify every ~1s.
+    static bool s_reclaimedAfterInit = false;
+    static double s_lastOwnershipCheckMs = 0.0;
+    if (!s_reclaimedAfterInit) {
+        if (ensureRawMouseRegistered(true)) {
+            s_reclaimedAfterInit = true;
+            s_lastOwnershipCheckMs = now;
+        }
+    } else if (now - s_lastOwnershipCheckMs >= 1000.0) {
+        s_lastOwnershipCheckMs = now;
+        ensureRawMouseRegistered(false);
+    }
+
     if (g_pollTimeMs == 0.0) {
         g_sampleTimeMs = now;
     } else {

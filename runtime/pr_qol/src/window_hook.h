@@ -18,5 +18,6 @@ HWND getGameHwnd();
 bool isAppFocused();
 bool isRawMouseRegistered();
 void requestRawMouseRegistration();
+bool ensureRawMouseRegistered(bool forceReRegister = false);
 
 } // namespace prqol
