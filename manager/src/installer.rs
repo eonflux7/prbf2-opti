@@ -7,9 +7,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::config_ini::PrOptiConfig;
 use crate::constants::{
     BACKUP_DIR_NAME, DLL_D3D9, DLL_D3D9_CHAIN, DLL_MEMORY, DLL_PR_OPTI, INI_FILE_NAME,
-    LOG_FILE_NAME, MANAGED_DLLS, MEMORY_BACKUP_NAME, STATE_FILE_NAME,
+    KNOWN_GAME_VERSIONS, LOG_FILE_NAME, MANAGED_DLLS, MEMORY_BACKUP_NAME, STATE_FILE_NAME,
 };
-use crate::detect::{find_file_ci, inspect_game_dir, is_prbf2_running, GameBinaryCheck};
+use crate::detect::{
+    find_file_ci, inspect_game_dir, is_prbf2_running, is_propti_d3d9_loader_file, GameBinaryCheck,
+};
 use crate::hash::sha256_file;
 use crate::manifest::{compare_versions, ReleaseManifest};
 
@@ -193,39 +195,84 @@ pub fn install_payload(
     fs::create_dir_all(&backup_dir)
         .map_err(|e| format!("Failed to create {}: {}", backup_dir.display(), e))?;
 
-    // 1. Safely back up stock Memory.dll (never overwrite an existing valid stock backup).
+    // 1. Safely back up stock Memory.dll (never overwrite an existing valid stock backup,
+    //    and never back up an older manual build of our own Memory.dll as stock).
     let mem_backup_path = backup_dir.join(MEMORY_BACKUP_NAME);
     let mut memory_backup_sha256 = prev_state
         .as_ref()
         .and_then(|s| s.memory_backup_sha256.clone());
 
-    if !mem_backup_path.is_file() {
-        if let Some(current_mem_path) = find_file_ci(game_dir, DLL_MEMORY) {
-            let cur_hash = sha256_file(&current_mem_path)
-                .map_err(|e| format!("Failed hashing {}: {}", current_mem_path.display(), e))?;
-            let already_ours = prev_state
-                .as_ref()
-                .and_then(|s| s.installed_hashes.get(DLL_MEMORY))
-                .is_some_and(|h| h.eq_ignore_ascii_case(&cur_hash))
-                || payload
-                    .dll_hashes
-                    .get(DLL_MEMORY)
-                    .is_some_and(|h| h.eq_ignore_ascii_case(&cur_hash));
+    let is_known_stock_hash = |h: &str| {
+        KNOWN_GAME_VERSIONS
+            .iter()
+            .any(|v| v.stock_memory_dll_sha256.eq_ignore_ascii_case(h))
+    };
 
-            if !already_ours {
-                fs::copy(&current_mem_path, &mem_backup_path).map_err(|e| {
-                    format!(
-                        "Failed to back up {} to {}: {}",
-                        current_mem_path.display(),
-                        mem_backup_path.display(),
-                        e
-                    )
-                })?;
-                memory_backup_sha256 = Some(cur_hash);
-                log.push(format!(
-                    "Backed up original Memory.dll -> {}/{}",
-                    BACKUP_DIR_NAME, MEMORY_BACKUP_NAME
-                ));
+    if !mem_backup_path.is_file() {
+        let mut backed_up = false;
+
+        // If adopting an existing manual install where user already saved Memory.dll.bak/orig, prefer that verified stock backup!
+        if !check.is_stock_memory_dll {
+            for manual_bak in ["Memory.dll.bak", "Memory.dll.orig", "Memory.dll.stock", "Memory.dll.vanilla"] {
+                if let Some(bak_path) = find_file_ci(game_dir, manual_bak) {
+                    if let Ok(bak_hash) = sha256_file(&bak_path) {
+                        if is_known_stock_hash(&bak_hash) {
+                            fs::copy(&bak_path, &mem_backup_path).map_err(|e| {
+                                format!(
+                                    "Failed copying manual stock backup {} to {}: {}",
+                                    bak_path.display(),
+                                    mem_backup_path.display(),
+                                    e
+                                )
+                            })?;
+                            memory_backup_sha256 = Some(bak_hash);
+                            backed_up = true;
+                            log.push(format!(
+                                "Adopted verified stock backup {} -> {}/{}",
+                                manual_bak, BACKUP_DIR_NAME, MEMORY_BACKUP_NAME
+                            ));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if !backed_up {
+            if let Some(current_mem_path) = find_file_ci(game_dir, DLL_MEMORY) {
+                let cur_hash = sha256_file(&current_mem_path)
+                    .map_err(|e| format!("Failed hashing {}: {}", current_mem_path.display(), e))?;
+                let already_ours = prev_state
+                    .as_ref()
+                    .and_then(|s| s.installed_hashes.get(DLL_MEMORY))
+                    .is_some_and(|h| h.eq_ignore_ascii_case(&cur_hash))
+                    || payload
+                        .dll_hashes
+                        .get(DLL_MEMORY)
+                        .is_some_and(|h| h.eq_ignore_ascii_case(&cur_hash));
+                let manual_opti_already_present =
+                    prev_state.is_none() && check.pr_opti_dll_sha256.is_some() && !is_known_stock_hash(&cur_hash);
+
+                if !already_ours && !manual_opti_already_present {
+                    fs::copy(&current_mem_path, &mem_backup_path).map_err(|e| {
+                        format!(
+                            "Failed to back up {} to {}: {}",
+                            current_mem_path.display(),
+                            mem_backup_path.display(),
+                            e
+                        )
+                    })?;
+                    memory_backup_sha256 = Some(cur_hash);
+                    log.push(format!(
+                        "Backed up original Memory.dll -> {}/{}",
+                        BACKUP_DIR_NAME, MEMORY_BACKUP_NAME
+                    ));
+                } else if manual_opti_already_present {
+                    log.push(
+                        "Warning: adopting manual install without a verified stock Memory.dll backup (existing Memory.dll was not overwritten into backup)."
+                            .to_string(),
+                    );
+                }
             }
         }
     } else if memory_backup_sha256.is_none() {
@@ -233,6 +280,7 @@ pub fn install_payload(
     }
 
     // 2. Handle pre-existing third-party d3d9.dll (e.g., DXVK / ReShade) via d3d9_chain.dll.
+    //    Never chain an older build of our own PR Opti d3d9.dll loader to itself!
     let mut chained_existing_d3d9 = prev_state
         .as_ref()
         .map(|s| s.chained_existing_d3d9)
@@ -251,7 +299,8 @@ pub fn install_payload(
             || payload
                 .dll_hashes
                 .get(DLL_D3D9)
-                .is_some_and(|h| h.eq_ignore_ascii_case(&cur_hash));
+                .is_some_and(|h| h.eq_ignore_ascii_case(&cur_hash))
+            || is_propti_d3d9_loader_file(&existing_d3d9_path);
 
         if !is_ours {
             let chain_path = game_dir.join(DLL_D3D9_CHAIN);
@@ -273,6 +322,8 @@ pub fn install_payload(
                 "Detected existing third-party d3d9.dll -> chained as {}",
                 DLL_D3D9_CHAIN
             ));
+        } else if prev_state.is_none() {
+            log.push("Detected existing PR Opti d3d9.dll loader -> replacing cleanly (not chaining)".to_string());
         }
     }
 
@@ -503,6 +554,43 @@ mod tests {
         assert!(!dir.join("d3d9_chain.dll").exists());
         assert!(!dir.join("pr_opti.dll").exists());
         assert!(!dir.join("pr_opti.ini").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adopt_manual_install_does_not_self_chain_d3d9() {
+        let dir = make_temp_dir("adopt_manual");
+        fs::write(dir.join("PRBF2.exe"), b"fake-exe").unwrap();
+        fs::write(dir.join("RendDX9.dll"), b"fake-rend").unwrap();
+        fs::write(dir.join("Memory.dll"), b"older-propti-memory").unwrap();
+        fs::write(dir.join("pr_opti.dll"), b"older-propti-dll").unwrap();
+        fs::write(dir.join("d3d9.dll"), b"older-loader-with-PR_OPTI_REAL_D3D9-marker").unwrap();
+
+        let mut dll_bytes = BTreeMap::new();
+        let mut dll_hashes = BTreeMap::new();
+        for (name, content) in [
+            (DLL_PR_OPTI, b"new-opti".as_slice()),
+            (DLL_MEMORY, b"new-memory".as_slice()),
+            (DLL_D3D9, b"new-loader-PR_OPTI_REAL_D3D9".as_slice()),
+        ] {
+            dll_bytes.insert(name.to_string(), content.to_vec());
+            dll_hashes.insert(name.to_string(), sha256_bytes(content));
+        }
+
+        let payload = StagedPayload {
+            version: "0.1.0".to_string(),
+            source_desc: "test".to_string(),
+            dll_bytes,
+            dll_hashes,
+        };
+
+        install_payload(&dir, &payload, &[], true).unwrap();
+        // Must NOT chain our own older d3d9.dll loader to d3d9_chain.dll!
+        assert!(!dir.join("d3d9_chain.dll").exists());
+        assert_eq!(fs::read(dir.join("d3d9.dll")).unwrap(), b"new-loader-PR_OPTI_REAL_D3D9");
+        // Must NOT poison Memory.dll.stock with older custom Memory.dll!
+        assert!(!dir.join(BACKUP_DIR_NAME).join(MEMORY_BACKUP_NAME).exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

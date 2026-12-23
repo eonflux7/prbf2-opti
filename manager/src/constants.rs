@@ -31,7 +31,7 @@ pub const KNOWN_GAME_VERSIONS: &[KnownGameVersion] = &[KnownGameVersion {
     label: "PR:BF2 v1.9.0.1 (Retail)",
     prbf2_exe_sha256: "aa27cf11a1f6710109c41fe9894f6fce8491dc1391fe909e9ec89aa7a53c384d",
     renddx9_dll_sha256: "96d95a5753abd02ce48e8c06f63fe20a8d98353bbc96f39fcfaa9257df210e8e",
-    stock_memory_dll_sha256: "552d3805c1ac8e136617c109edb5add52759ca5129f0f90a28a49dd08083104b",
+    stock_memory_dll_sha256: "db02f11f2213e95079f4c948ae8c3ced3a0f7b536f39d00f888739930b2328be",
 }];
 
 pub fn github_latest_manifest_url(repo: &str) -> String {

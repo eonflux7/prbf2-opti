@@ -593,10 +593,13 @@ impl ManagerApp {
                             .size(12.0)
                             .color(Color32::from_rgb(145, 185, 230)),
                     );
-                } else if rep.state.is_none() && rep.check.d3d9_dll_sha256.is_some() {
+                } else if rep.state.is_none()
+                    && rep.check.d3d9_dll_sha256.is_some()
+                    && !rep.check.d3d9_is_propti_loader
+                {
                     ui.add_space(4.0);
                     ui.label(
-                        RichText::new("Detected an existing d3d9.dll (e.g. DXVK/ReShade). On install, it will be preserved as d3d9_chain.dll and chained automatically.")
+                        RichText::new("Detected an existing third-party d3d9.dll (e.g. DXVK/ReShade). On install, it will be preserved as d3d9_chain.dll and chained automatically.")
                             .size(12.0)
                             .color(Color32::from_rgb(235, 195, 110)),
                     );

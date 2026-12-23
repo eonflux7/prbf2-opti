@@ -16,6 +16,7 @@ pub struct GameBinaryCheck {
     pub memory_dll_sha256: Option<String>,
     pub pr_opti_dll_sha256: Option<String>,
     pub d3d9_dll_sha256: Option<String>,
+    pub d3d9_is_propti_loader: bool,
     pub d3d9_chain_present: bool,
     pub matched_version_label: Option<String>,
     pub is_stock_memory_dll: bool,
@@ -63,9 +64,11 @@ pub fn inspect_game_dir(dir: &Path, extra_targets: &[CompatibleTarget]) -> GameB
     let pr_opti_dll_sha256 = find_file_ci(dir, DLL_PR_OPTI)
         .as_deref()
         .and_then(|p| sha256_file(p).ok());
-    let d3d9_dll_sha256 = find_file_ci(dir, DLL_D3D9)
+    let d3d9_path = find_file_ci(dir, DLL_D3D9);
+    let d3d9_dll_sha256 = d3d9_path.as_deref().and_then(|p| sha256_file(p).ok());
+    let d3d9_is_propti_loader = d3d9_path
         .as_deref()
-        .and_then(|p| sha256_file(p).ok());
+        .is_some_and(is_propti_d3d9_loader_file);
     let d3d9_chain_present = find_file_ci(dir, DLL_D3D9_CHAIN).is_some();
 
     let mut matched_version_label = None;
@@ -103,10 +106,26 @@ pub fn inspect_game_dir(dir: &Path, extra_targets: &[CompatibleTarget]) -> GameB
         memory_dll_sha256,
         pr_opti_dll_sha256,
         d3d9_dll_sha256,
+        d3d9_is_propti_loader,
         d3d9_chain_present,
         matched_version_label,
         is_stock_memory_dll,
     }
+}
+
+/// Detect whether a `d3d9.dll` file is any build of PR Opti's own loader shim (so we never chain it to itself).
+pub fn is_propti_d3d9_loader_file(path: &Path) -> bool {
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    bytes_contain(&bytes, b"PR_OPTI_REAL_D3D9") || bytes_contain(&bytes, b"PrOpti_Init")
+}
+
+fn bytes_contain(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return false;
+    }
+    haystack.windows(needle.len()).any(|w| w == needle)
 }
 
 /// Auto-detect candidate Project Reality: BF2 installation directories on Windows and Linux.
