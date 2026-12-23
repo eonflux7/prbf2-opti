@@ -93,6 +93,11 @@ def verify_staging(cfg: RunConfig) -> PassReport:
                         shader_checks["unguarded_ps_depth"] += 1
                 elif rel.startswith("levels/") and rel.endswith("/server.zip"):
                     map_checks["maps_checked"] += 1
+                    level_dir = zp.parent
+                    has_opti_srv = (level_dir / "opti_server.zip").is_file()
+                    has_opti_cli = (level_dir / "opti_client.zip").is_file()
+                    saw_opti_srv_mount = False
+                    saw_opti_cli_mount = False
                     for info in zf.infolist():
                         norm = normalize_vfs_path(info.filename)
                         files_inspected += 1
@@ -100,9 +105,21 @@ def verify_staging(cfg: RunConfig) -> PassReport:
                             doc = ConDocument.from_bytes(zf.read(info.filename))
                             if doc.find_command("renderer.qualitylodenabled"):
                                 map_checks["quality_lod_present"] += 1
+                        elif norm == "serverarchives.con":
+                            txt = zf.read(info.filename).decode("latin1", errors="ignore").lower()
+                            if "opti_server.zip" in txt and " _opti" in txt:
+                                saw_opti_srv_mount = True
+                        elif norm == "clientarchives.con":
+                            txt = zf.read(info.filename).decode("latin1", errors="ignore").lower()
+                            if "opti_client.zip" in txt and " _opti" in txt:
+                                saw_opti_cli_mount = True
                         elif norm.endswith("_old.con") or norm.endswith(".bak"):
                             map_checks["backup_files_remaining"] += 1
                             warnings.append(f"Backup file still present in {rel}: {info.filename}")
+                    if has_opti_srv and not saw_opti_srv_mount:
+                        errors.append(f"{rel}: opti_server.zip present but not mounted under _opti in serverarchives.con")
+                    if has_opti_cli and not saw_opti_cli_mount:
+                        errors.append(f"{rel}: opti_client.zip present but not mounted under _opti in clientarchives.con")
                 elif rel.startswith("levels/") and rel.endswith("/client.zip"):
                     lm_dds_names: set[str] = set()
                     tai_members: list[str] = []
@@ -150,7 +167,11 @@ def verify_staging(cfg: RunConfig) -> PassReport:
                                     break
                         except Exception as exc:
                             errors.append(f"{rel}:{tm}: tai parse error: {exc}")
-                elif rel.endswith("objects_client.zip") or rel == "content/objects_statics_client.zip":
+                elif (
+                    rel.endswith("objects_client.zip")
+                    or rel.endswith("opti_client.zip")
+                    or rel == "content/objects_statics_client.zip"
+                ):
                     # Read optional batch manifest so float32 (compressVertexData 0) 128m chunks
                     # are validated against their 128m ceiling instead of the 64m SHORT4 ceiling.
                     chunk_compress_vd: dict[str, bool] = {}
@@ -198,7 +219,11 @@ def verify_staging(cfg: RunConfig) -> PassReport:
                                     errors.append(f"{rel}:{info.filename}: {err}")
                             except Exception as exc:
                                 errors.append(f"{rel}:{info.filename}: occ parse error: {exc}")
-                elif rel.endswith("objects_server.zip") or rel == "content/objects_statics_server.zip":
+                elif (
+                    rel.endswith("objects_server.zip")
+                    or rel.endswith("opti_server.zip")
+                    or rel == "content/objects_statics_server.zip"
+                ):
                     for info in zf.infolist():
                         norm = normalize_vfs_path(info.filename)
                         files_inspected += 1

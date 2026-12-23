@@ -35,7 +35,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from offline.core.archive import DETERMINISTIC_ZIP_DATE, ArchiveStager, normalize_vfs_path
+from offline.core.archive import (
+    DETERMINISTIC_ZIP_DATE,
+    OPTI_MOUNT_POINT,
+    ArchiveStager,
+    append_run_to_gameplayobjects,
+    ensure_archive_mounted,
+    normalize_vfs_path,
+    write_or_patch_zip,
+)
 from offline.core.collisionmesh_io import (
     CollisionMeshFile,
     merge_collision_instances,
@@ -1166,40 +1174,17 @@ def _ensure_zip_exists_and_patch(
     replacements: dict[str, bytes],
 ) -> None:
     """Patch ``rel_archive`` via ArchiveStager, creating a fresh zip if absent in retail."""
-    if stager.dry_run or not replacements:
-        return
-    src = stager.source_path(rel_archive)
-    if src.is_file():
-        stager.write_patched_zip(rel_archive, replacements)
-        return
-    dst = stager.staged_path(rel_archive)
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dst.with_name(dst.name + ".tmp")
-    with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zout:
-        for name, payload in sorted(replacements.items()):
-            info = zipfile.ZipInfo(name, date_time=DETERMINISTIC_ZIP_DATE)
-            info.compress_type = zipfile.ZIP_DEFLATED
-            zout.writestr(info, payload)
-    os.replace(tmp, dst)
+    write_or_patch_zip(stager, rel_archive, replacements)
 
 
 def _ensure_archive_mounted(
     zsrv: zipfile.ZipFile,
     archive_con_name: str,
     mount_rel_zip: str,
+    mount_point: str = OPTI_MOUNT_POINT,
 ) -> tuple[str, bytes] | None:
     """Ensure ``serverarchives.con`` / ``clientarchives.con`` mounts ``mount_rel_zip``."""
-    by_norm = {normalize_vfs_path(n): n for n in zsrv.namelist()}
-    mount_line = f"fileManager.mountArchive {mount_rel_zip} Objects"
-    if archive_con_name in by_norm:
-        orig_name = by_norm[archive_con_name]
-        txt = zsrv.read(orig_name).decode("latin1", errors="ignore")
-        if mount_rel_zip.lower() in txt.replace("\\", "/").lower():
-            return None
-        sep = "\r\n" if "\r\n" in txt else "\n"
-        new_txt = txt.rstrip("\r\n") + sep + mount_line + sep
-        return orig_name, new_txt.encode("latin1")
-    return archive_con_name, (mount_line + "\r\n").encode("latin1")
+    return ensure_archive_mounted(zsrv, archive_con_name, mount_rel_zip, mount_point=mount_point)
 
 
 def _cluster_cell_instances(
@@ -1394,6 +1379,8 @@ def run(cfg: RunConfig) -> PassReport:
             cli_rel = Path("levels") / map_name / "client.zip"
             obj_srv_rel = Path("levels") / map_name / "objects_server.zip"
             obj_cli_rel = Path("levels") / map_name / "objects_client.zip"
+            opti_srv_rel = Path("levels") / map_name / "opti_server.zip"
+            opti_cli_rel = Path("levels") / map_name / "opti_client.zip"
 
             srv_path = stager.source_path(srv_rel)
             cli_path = stager.source_path(cli_rel)
@@ -1887,9 +1874,10 @@ def run(cfg: RunConfig) -> PassReport:
                         else:
                             batched_placement_action[bkey] = None
 
-                    # Append chunk placement block to target staticobjects*.con
+                    # Append chunk placement block (with explicit unconditional `run` under /_opti)
                     chunk_block = (
                         f"\r\nrem *** {chunk_name} (batched {len(sub)} objects: {orig_dcs}->{new_dcs} DCs) ***\r\n"
+                        f"run /{OPTI_MOUNT_POINT}/{con_vfs}\r\n"
                         f"Object.create {chunk_name}\r\n"
                         f"Object.absolutePosition {chunk_pos[0]:.3f}/{chunk_pos[1]:.3f}/{chunk_pos[2]:.3f}\r\n"
                         f"Object.layer 1\r\n"
@@ -1938,8 +1926,20 @@ def run(cfg: RunConfig) -> PassReport:
                 ).encode("utf-8")
                 cli_replacements[MANIFEST_VFS_PATH] = manifest_payload
 
-                # Rewrite modified staticobjects*.con files in server.zip
+                # Rewrite modified staticobjects*.con files in server.zip and collect late
+                # _opti template registrations + placements into opti_staticbatch.con so they
+                # run at the very end of GamePlayObjects.con (after all vanilla networkable
+                # ControlPoint/ObjectSpawner templates receive their sequential template IDs).
+                gpo_patches = append_run_to_gameplayobjects(
+                    zsrv, f"/{OPTI_MOUNT_POINT}/opti_staticbatch.con"
+                )
+                use_late_gpo = bool(gpo_patches)
+
                 srv_replacements: dict[str, bytes] = {}
+                late_opti_parts: list[str] = [
+                    "rem *** Auto-generated late-registered static batch templates & placements ***\r\n"
+                ]
+                emitted_col_runs: set[str] = set()
                 for cm, segs in con_segments.items():
                     out_parts: list[str] = []
                     con_changed = False
@@ -1963,25 +1963,44 @@ def run(cfg: RunConfig) -> PassReport:
                                         count=1,
                                         flags=re.I,
                                     )
-                                    out_parts.append(first)
-                                    out_parts.extend(pl.raw_lines[1:])
+                                    shell_block: list[str] = []
+                                    if action not in emitted_col_runs:
+                                        shell_block.append(
+                                            f"run /{OPTI_MOUNT_POINT}/staticobjects/_opti_col/{action}/{action}.con\r\n"
+                                        )
+                                        emitted_col_runs.add(action)
+                                    shell_block.append(first)
+                                    shell_block.extend(pl.raw_lines[1:])
+                                    shell_block.append("\r\n")
+                                    if use_late_gpo:
+                                        late_opti_parts.extend(shell_block)
+                                    else:
+                                        out_parts.extend(shell_block)
                                 # else action is None => visual-only object dropped completely
 
                     if cm in chunk_placements_by_con:
                         con_changed = True
-                        out_parts.extend(chunk_placements_by_con[cm])
+                        if use_late_gpo:
+                            late_opti_parts.extend(chunk_placements_by_con[cm])
+                        else:
+                            out_parts.extend(chunk_placements_by_con[cm])
 
                     if con_changed:
                         srv_replacements[cm] = "".join(out_parts).encode("latin1")
 
-                # Ensure serverarchives.con & clientarchives.con mount map-local object zips
+                if use_late_gpo:
+                    srv_obj_replacements["opti_staticbatch.con"] = "".join(late_opti_parts).encode("latin1")
+                    srv_replacements.update(gpo_patches)
+
+                # Mount generated opti archives under _opti so BF2's Objects/ auto-scan
+                # never loads them before map-local networkables (preventing netId=0 drift).
                 sa_patch = _ensure_archive_mounted(
-                    zsrv, "serverarchives.con", f"Levels/{map_name}/objects_server.zip"
+                    zsrv, "serverarchives.con", f"Levels/{map_name}/opti_server.zip", OPTI_MOUNT_POINT
                 )
                 if sa_patch is not None:
                     srv_replacements[sa_patch[0]] = sa_patch[1]
                 ca_patch = _ensure_archive_mounted(
-                    zsrv, "clientarchives.con", f"Levels/{map_name}/objects_client.zip"
+                    zsrv, "clientarchives.con", f"Levels/{map_name}/opti_client.zip", OPTI_MOUNT_POINT
                 )
                 if ca_patch is not None:
                     srv_replacements[ca_patch[0]] = ca_patch[1]
@@ -1989,8 +2008,8 @@ def run(cfg: RunConfig) -> PassReport:
             # Write all staged zips for this map
             if srv_replacements:
                 stager.write_patched_zip(srv_rel, srv_replacements)
-            _ensure_zip_exists_and_patch(stager, obj_srv_rel, srv_obj_replacements)
-            _ensure_zip_exists_and_patch(stager, obj_cli_rel, cli_replacements)
+            _ensure_zip_exists_and_patch(stager, opti_srv_rel, srv_obj_replacements)
+            _ensure_zip_exists_and_patch(stager, opti_cli_rel, cli_replacements)
 
             total_maps_batched += 1
             total_objs_batched += map_objs_batched

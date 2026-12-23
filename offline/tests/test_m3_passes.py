@@ -406,22 +406,31 @@ class TestMilestone3Pipeline(unittest.TestCase):
             self.assertGreaterEqual(r_sb.metrics["occs_generated"], 1)
             self.assertEqual(r_sb.metrics["col_shells_created"], 1)
 
-            # Check collision-only shell kept .tweak mapMaterial 1002 override and stripped geometry
-            with zipfile.ZipFile(out_dir / "levels/m3_map/objects_server.zip", "r") as zos:
+            # Check collision-only shell kept .tweak mapMaterial 1002 override and stripped geometry,
+            # and opti_staticbatch.con holds late /_opti registrations + placements.
+            with zipfile.ZipFile(out_dir / "levels/m3_map/opti_server.zip", "r") as zos:
                 col_txt = zos.read("staticobjects/_opti_col/opticol_wall_rich/opticol_wall_rich.con").decode("latin1")
                 self.assertIn("ObjectTemplate.collisionMesh wall_rich", col_txt)
                 self.assertIn("ObjectTemplate.mapMaterial 0 Concrete 1002", col_txt)
                 self.assertNotIn("ObjectTemplate.geometry", col_txt)
+                late_txt = zos.read("opti_staticbatch.con").decode("latin1")
+                self.assertIn("run /_opti/staticobjects/_opti_col/opticol_wall_rich/opticol_wall_rich.con", late_txt)
+                self.assertIn("Object.create opticol_wall_rich", late_txt)
+                self.assertIn("run /_opti/staticobjects/_opti_batch/optib_l_", late_txt)
+                self.assertIn("Object.create optib_l_", late_txt)
 
-            # Check DestroyableObject untouched in staticobjects.con & relative map resolved
+            # Check DestroyableObject untouched in staticobjects.con, late run appended to GamePlayObjects.con, & _opti mounts
             with zipfile.ZipFile(out_dir / "levels/m3_map/server.zip", "r") as zsrv:
                 so_new = zsrv.read("staticobjects.con").decode("latin1")
                 self.assertIn("Object.create destr_barrel", so_new)
-                self.assertIn("Object.create opticol_wall_rich", so_new)
-                self.assertIn("Object.create optib_l_", so_new)
                 self.assertNotIn("Object.create prop_base", so_new)
+                self.assertNotIn("Object.create optib_l_", so_new)
+                gpo_new = zsrv.read("gamemodes/gpm_cq/64/gameplayobjects.con").decode("latin1")
+                self.assertIn("run /_opti/opti_staticbatch.con", gpo_new)
+                self.assertIn("opti_server.zip _opti", zsrv.read("serverarchives.con").decode("latin1"))
+                self.assertIn("opti_client.zip _opti", zsrv.read("clientarchives.con").decode("latin1"))
 
-            with zipfile.ZipFile(out_dir / "levels/m3_map/objects_client.zip", "r") as zoc:
+            with zipfile.ZipFile(out_dir / "levels/m3_map/opti_client.zip", "r") as zoc:
                 manifest = json.loads(zoc.read(static_batch.MANIFEST_VFS_PATH).decode("utf-8"))
                 ch = manifest["chunks"][0]
                 ch_mesh = read_staticmesh(zoc.read(ch["mesh_path"]))
@@ -451,7 +460,7 @@ class TestMilestone3Pipeline(unittest.TestCase):
             self.assertLess(r_hl.metrics["lod1_tris"], r_hl.metrics["lod0_tris"])
             self.assertLess(r_hl.metrics["lod2_tris"], r_hl.metrics["lod1_tris"])
 
-            with zipfile.ZipFile(out_dir / "levels/m3_map/objects_client.zip", "r") as zoc:
+            with zipfile.ZipFile(out_dir / "levels/m3_map/opti_client.zip", "r") as zoc:
                 ch_mesh2 = read_staticmesh(zoc.read(ch["mesh_path"]))
                 self.assertEqual(len(ch_mesh2.geoms[0]), 3)
                 lod1_techs = {m.technique for m in ch_mesh2.geoms[0][1].materials}
@@ -460,7 +469,7 @@ class TestMilestone3Pipeline(unittest.TestCase):
                 self.assertTrue(lod2_techs <= {"Base", "BaseDetail"})
                 self.assertIn("BaseDetail", lod2_techs)
 
-            with zipfile.ZipFile(out_dir / "levels/m3_map/objects_server.zip", "r") as zos:
+            with zipfile.ZipFile(out_dir / "levels/m3_map/opti_server.zip", "r") as zos:
                 tw_txt = zos.read(ch["tweak_path"]).decode("latin1")
                 self.assertIn("GeometryTemplate.setSubGeometryLodDistance 0 0", tw_txt)
                 self.assertIn("GeometryTemplate.setSubGeometryLodDistance 0 1", tw_txt)

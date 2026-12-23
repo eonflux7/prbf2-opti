@@ -7,11 +7,85 @@ import zipfile
 from pathlib import Path
 
 DETERMINISTIC_ZIP_DATE = (2025, 1, 1, 0, 0, 0)
+OPTI_MOUNT_POINT = "_opti"
 
 
 def normalize_vfs_path(path: str) -> str:
     """Normalize a BF2 virtual filesystem path (forward slashes, lowercase, no leading slash)."""
     return path.replace("\\", "/").lstrip("/").lower()
+
+
+def ensure_archive_mounted(
+    zsrv: zipfile.ZipFile,
+    archive_con_name: str,
+    mount_rel_zip: str,
+    mount_point: str = OPTI_MOUNT_POINT,
+) -> tuple[str, bytes] | None:
+    """Ensure ``serverarchives.con`` / ``clientarchives.con`` mounts ``mount_rel_zip``."""
+    by_norm = {normalize_vfs_path(n): n for n in zsrv.namelist()}
+    mount_line = f"fileManager.mountArchive {mount_rel_zip} {mount_point}"
+    if archive_con_name in by_norm:
+        orig_name = by_norm[archive_con_name]
+        txt = zsrv.read(orig_name).decode("latin1", errors="ignore")
+        if mount_rel_zip.lower() in txt.replace("\\", "/").lower():
+            return None
+        sep = "\r\n" if "\r\n" in txt else "\n"
+        new_txt = txt.rstrip("\r\n") + sep + mount_line + sep
+        return orig_name, new_txt.encode("latin1")
+    return archive_con_name, (mount_line + "\r\n").encode("latin1")
+
+
+def append_run_to_gameplayobjects(
+    zsrv: zipfile.ZipFile,
+    run_vfs_path: str,
+) -> dict[str, bytes]:
+    """Append ``run <run_vfs_path>`` to the end of every ``GamePlayObjects.con`` in ``server.zip``.
+
+    Executing ``ObjectTemplate.create`` for generated ``_opti`` templates at the very end of
+    ``GamePlayObjects.con`` ensures they run *after* every vanilla ``Objects/``, ``Init.con``
+    (faction), and ``GamePlayObjects.con`` (``ControlPoint`` / ``ObjectSpawner``) template has
+    already received its sequential ``ObjectTemplateManager`` ID, preventing any ``templateId``
+    shift in retail ``.bf2demo`` playback or netcode.
+    """
+    patches: dict[str, bytes] = {}
+    run_line = f"run {run_vfs_path}"
+    run_low = run_line.lower()
+    for member in zsrv.namelist():
+        norm = normalize_vfs_path(member)
+        if not norm.endswith("/gameplayobjects.con"):
+            continue
+        if not (norm.startswith("gamemodes/") or norm == "editor/gameplayobjects.con"):
+            continue
+        txt = zsrv.read(member).decode("latin1", errors="ignore")
+        if run_low in txt.lower():
+            continue
+        sep = "\r\n" if "\r\n" in txt else "\n"
+        new_txt = txt.rstrip("\r\n") + sep + sep + run_line + sep
+        patches[member] = new_txt.encode("latin1")
+    return patches
+
+
+def write_or_patch_zip(
+    stager: ArchiveStager,
+    rel_archive: Path,
+    replacements: dict[str, bytes],
+) -> None:
+    """Patch ``rel_archive`` via ArchiveStager, creating a fresh zip if absent in retail/staging."""
+    if stager.dry_run or not replacements:
+        return
+    src = stager.source_path(rel_archive)
+    if src.is_file():
+        stager.write_patched_zip(rel_archive, replacements)
+        return
+    dst = stager.staged_path(rel_archive)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(dst.name + ".tmp")
+    with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zout:
+        for name, payload in sorted(replacements.items()):
+            info = zipfile.ZipInfo(name, date_time=DETERMINISTIC_ZIP_DATE)
+            info.compress_type = zipfile.ZIP_DEFLATED
+            zout.writestr(info, payload)
+    os.replace(tmp, dst)
 
 
 class ArchiveStager:

@@ -11,7 +11,14 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
-from offline.core.archive import ArchiveStager, normalize_vfs_path
+from offline.core.archive import (
+    OPTI_MOUNT_POINT,
+    ArchiveStager,
+    append_run_to_gameplayobjects,
+    ensure_archive_mounted,
+    normalize_vfs_path,
+    write_or_patch_zip,
+)
 from offline.core.config import PassReport, RunConfig
 from offline.core.staticmesh_io import (
     HARD_INDEX16_CAP,
@@ -344,6 +351,8 @@ def run(cfg: RunConfig) -> PassReport:
         srv_rel = Path("levels") / map_name / "server.zip"
         obj_srv_rel = Path("levels") / map_name / "objects_server.zip"
         obj_cli_rel = Path("levels") / map_name / "objects_client.zip"
+        opti_srv_rel = Path("levels") / map_name / "opti_server.zip"
+        opti_cli_rel = Path("levels") / map_name / "opti_client.zip"
         srv_path = stager.source_path(srv_rel)
         obj_srv_path = stager.source_path(obj_srv_rel)
         obj_cli_path = stager.source_path(obj_cli_rel)
@@ -417,7 +426,7 @@ def run(cfg: RunConfig) -> PassReport:
                     cli_replacements[f"{tdir}/meshes/{tname}.staticmesh"] = write_staticmesh(tmesh)
                     srv_obj_replacements[f"{tdir}/{tname}.con"] = _make_tile_con(tname)
                     srv_obj_replacements[f"{tdir}/{tname}.tweak"] = _make_tile_tweak(tname)
-                    tile_records.append((tname, shift, f"/objects/{tdir}/{tname}.con"))
+                    tile_records.append((tname, shift, f"/{OPTI_MOUNT_POINT}/{tdir}/{tname}.con"))
                     new_lod1_tris += tmesh.geoms[0][1].total_tris
                     new_lod2_tris += tmesh.geoms[0][2].total_tris
 
@@ -428,23 +437,29 @@ def run(cfg: RunConfig) -> PassReport:
         if not sliced_info:
             continue
 
-        # Rewrite fields.con: inject run lines for tiles & replace giant Object.create blocks
+        with zipfile.ZipFile(srv_path, "r") as zsrv:
+            gpo_patches = append_run_to_gameplayobjects(
+                zsrv, f"/{OPTI_MOUNT_POINT}/opti_fields.con"
+            )
+            sa_patch = ensure_archive_mounted(
+                zsrv, "serverarchives.con", f"Levels/{map_name}/opti_server.zip", OPTI_MOUNT_POINT
+            )
+            ca_patch = ensure_archive_mounted(
+                zsrv, "clientarchives.con", f"Levels/{map_name}/opti_client.zip", OPTI_MOUNT_POINT
+            )
+        use_late_gpo = bool(gpo_patches)
+
+        # Rewrite fields.con: strip giant field placements and emit tile registrations +
+        # placements into /_opti/opti_fields.con (run at the end of GamePlayObjects.con)
+        # so zero ObjectTemplate IDs shift before faction_init.con or GamePlayObjects.con.
         out_lines: list[str] = []
+        late_field_lines: list[str] = [
+            "rem *** Auto-generated late-registered sliced field templates & placements ***\r\n"
+        ]
+        emitted_tile_runs: set[str] = set()
         i = 0
-        in_editor_block = False
-        inserted_runs = False
         while i < len(lines):
             line = lines[i]
-            low = line.strip().lower()
-            if low.startswith("if v_arg1 == bf2editor"):
-                in_editor_block = True
-            if in_editor_block and low.startswith("console.allowmultiplefileload 1") and not inserted_runs:
-                for tmpl, recs in sorted(sliced_info.items()):
-                    for _tname, _shift, con_path in recs:
-                        out_lines.append(f"run {con_path}\r\n")
-                inserted_runs = True
-            if in_editor_block and low == "endif":
-                in_editor_block = False
 
             m_create = _CREATE_RE.match(line)
             if m_create and m_create.group(1).lower() in sliced_info:
@@ -470,15 +485,19 @@ def run(cfg: RunConfig) -> PassReport:
                         layer_line = nxt
                     j += 1
 
-                for tname, shift, _con_path in sliced_info[tmpl]:
+                dst_lines = late_field_lines if use_late_gpo else out_lines
+                for tname, shift, con_path in sliced_info[tmpl]:
+                    if tname not in emitted_tile_runs:
+                        dst_lines.append(f"run {con_path}\r\n")
+                        emitted_tile_runs.add(tname)
                     rshift = _rotate_bf2_euler(shift, rot) if rot != (0.0, 0.0, 0.0) else shift
                     wx, wy, wz = pos[0] + rshift[0], pos[1] + rshift[1], pos[2] + rshift[2]
-                    out_lines.append(f"Object.create {tname}\r\n")
-                    out_lines.append(f"Object.absolutePosition {wx:.3f}/{wy:.3f}/{wz:.3f}\r\n")
+                    dst_lines.append(f"Object.create {tname}\r\n")
+                    dst_lines.append(f"Object.absolutePosition {wx:.3f}/{wy:.3f}/{wz:.3f}\r\n")
                     if rot != (0.0, 0.0, 0.0):
-                        out_lines.append(f"Object.rotation {rot[0]:.3f}/{rot[1]:.3f}/{rot[2]:.3f}\r\n")
-                    out_lines.append(layer_line)
-                    out_lines.append("Object.isOvergrowth 0\r\n\r\n")
+                        dst_lines.append(f"Object.rotation {rot[0]:.3f}/{rot[1]:.3f}/{rot[2]:.3f}\r\n")
+                    dst_lines.append(layer_line)
+                    dst_lines.append("Object.isOvergrowth 0\r\n\r\n")
                 i = j
                 continue
 
@@ -486,14 +505,23 @@ def run(cfg: RunConfig) -> PassReport:
             i += 1
 
         new_fields_bytes = "".join(out_lines).encode("latin1")
-        stager.write_patched_zip(srv_rel, {fields_member: new_fields_bytes})
-        stager.write_patched_zip(obj_srv_rel, srv_obj_replacements)
-        stager.write_patched_zip(obj_cli_rel, cli_replacements)
+        srv_replacements: dict[str, bytes] = {fields_member: new_fields_bytes}
+        if use_late_gpo:
+            srv_obj_replacements["opti_fields.con"] = "".join(late_field_lines).encode("latin1")
+            srv_replacements.update(gpo_patches)
+        if sa_patch is not None:
+            srv_replacements[sa_patch[0]] = sa_patch[1]
+        if ca_patch is not None:
+            srv_replacements[ca_patch[0]] = ca_patch[1]
+
+        stager.write_patched_zip(srv_rel, srv_replacements)
+        write_or_patch_zip(stager, opti_srv_rel, srv_obj_replacements)
+        write_or_patch_zip(stager, opti_cli_rel, cli_replacements)
 
         maps_sliced += 1
         fields_sliced += map_fields
         tiles_generated += map_tiles
-        report.files_modified += 1 + len(srv_obj_replacements) + len(cli_replacements)
+        report.files_modified += len(srv_replacements) + len(srv_obj_replacements) + len(cli_replacements)
         per_map[map_name] = {"fields_sliced": map_fields, "tiles_generated": map_tiles}
 
     report.status = "dry_run" if cfg.dry_run else "ok"

@@ -251,6 +251,11 @@ class TestMilestone2Passes(unittest.TestCase):
                     "Object.layer 1\r\n"
                     "Object.isOvergrowth 0\r\n",
                 )
+                z.writestr(
+                    "gamemodes/gpm_cq/64/gameplayobjects.con",
+                    "ObjectTemplate.create ControlPoint cp_main\r\n"
+                    "Object.create cp_main\r\n",
+                )
             with zipfile.ZipFile(pr_dir / "levels" / "test_map" / "objects_server.zip", "w") as z:
                 z.writestr(
                     "vegitation/test/test_field01/test_field01.con",
@@ -271,6 +276,19 @@ class TestMilestone2Passes(unittest.TestCase):
             r_fs = field_slice.run(cfg)
             self.assertEqual(r_fs.status, "ok")
             self.assertGreaterEqual(r_fs.metrics["tiles_generated"], 4)
+
+            with zipfile.ZipFile(out_dir / "levels" / "test_map" / "server.zip", "r") as zsrv:
+                fc_txt = zsrv.read("fields.con").decode("latin1")
+                self.assertNotIn("Object.create test_field01", fc_txt)
+                gpo_txt = zsrv.read("gamemodes/gpm_cq/64/gameplayobjects.con").decode("latin1")
+                self.assertIn("run /_opti/opti_fields.con", gpo_txt)
+                self.assertIn("opti_server.zip _opti", zsrv.read("serverarchives.con").decode("latin1"))
+                self.assertIn("opti_client.zip _opti", zsrv.read("clientarchives.con").decode("latin1"))
+            with zipfile.ZipFile(out_dir / "levels" / "test_map" / "opti_server.zip", "r") as zos:
+                opti_fc = zos.read("opti_fields.con").decode("latin1")
+                self.assertIn("run /_opti/vegitation/test/test_field01_t00/test_field01_t00.con", opti_fc)
+                self.assertIn("Object.create test_field01_t00", opti_fc)
+            self.assertTrue((out_dir / "levels" / "test_map" / "opti_client.zip").is_file())
 
             r_occ = occ_gen.run(cfg)
             self.assertEqual(r_occ.status, "ok")

@@ -447,10 +447,12 @@ class _AlbedoAtlasBuilder:
         tile_size: int = DEFAULT_ALBEDO_TILE_SIZE,
         atlas_size: int = DEFAULT_ALBEDO_ATLAS_SIZE,
         map_name: str = "map",
+        mount_prefix: str = "objects",
     ) -> None:
         self.tile_size = max(32, int(tile_size))
         self.atlas_size = max(self.tile_size, int(atlas_size))
         self.map_tag = "".join(c if c.isalnum() or c == "_" else "_" for c in map_name.lower()) or "map"
+        self.mount_prefix = mount_prefix.strip("/") or "objects"
         self.grid_n = max(1, self.atlas_size // self.tile_size)
         self._pow2_grid = (self.grid_n & (self.grid_n - 1)) == 0
         self.tiles_per_page = self.grid_n * self.grid_n
@@ -668,7 +670,7 @@ def _bake_chunk_lod2_albedo(
         alpha_mode=0,
         fx_file=proto.fx_file,
         technique="Base",
-        maps=[f"objects/{atlas_vfs}"],
+        maps=[f"{atlas.mount_prefix}/{atlas_vfs}"],
         vstart=0,
         istart=0,
         inum=0,
@@ -888,11 +890,17 @@ def run(cfg: RunConfig) -> PassReport:
     per_map: dict[str, Any] = {}
 
     for map_name in maps:
-        obj_cli_rel = Path("levels") / map_name / "objects_client.zip"
-        obj_srv_rel = Path("levels") / map_name / "objects_server.zip"
+        opti_cli_rel = Path("levels") / map_name / "opti_client.zip"
+        opti_srv_rel = Path("levels") / map_name / "opti_server.zip"
+        retail_obj_cli_rel = Path("levels") / map_name / "objects_client.zip"
+        retail_obj_srv_rel = Path("levels") / map_name / "objects_server.zip"
+        use_opti = stager.source_path(opti_cli_rel).is_file() and stager.source_path(opti_srv_rel).is_file()
+        obj_cli_rel = opti_cli_rel if use_opti else retail_obj_cli_rel
+        obj_srv_rel = opti_srv_rel if use_opti else retail_obj_srv_rel
         map_cli_rel = Path("levels") / map_name / "client.zip"
         obj_cli_path = stager.source_path(obj_cli_rel)
         obj_srv_path = stager.source_path(obj_srv_rel)
+        retail_obj_cli_path = stager.source_path(retail_obj_cli_rel)
         map_cli_path = stager.source_path(map_cli_rel)
 
         if not (obj_cli_path.is_file() and obj_srv_path.is_file()):
@@ -901,9 +909,17 @@ def run(cfg: RunConfig) -> PassReport:
         tex_loader: _TextureLoader | None = None
         albedo_atlas: _AlbedoAtlasBuilder | None = None
         if bake_albedo:
-            tex_loader = _TextureLoader([obj_cli_path, map_cli_path] + shared_tex_zips)
+            tex_zips = [obj_cli_path]
+            if use_opti and retail_obj_cli_path.is_file():
+                tex_zips.append(retail_obj_cli_path)
+            tex_zips.append(map_cli_path)
+            tex_zips.extend(shared_tex_zips)
+            tex_loader = _TextureLoader(tex_zips)
             albedo_atlas = _AlbedoAtlasBuilder(
-                tile_size=albedo_tile_size, atlas_size=albedo_atlas_size, map_name=map_name
+                tile_size=albedo_tile_size,
+                atlas_size=albedo_atlas_size,
+                map_name=map_name,
+                mount_prefix="_opti" if use_opti else "objects",
             )
 
         try:

@@ -371,7 +371,9 @@ def run(cfg: RunConfig) -> PassReport:
     for map_name in maps:
         srv_rel = Path("levels") / map_name / "server.zip"
         cli_rel = Path("levels") / map_name / "client.zip"
-        obj_cli_rel = Path("levels") / map_name / "objects_client.zip"
+        opti_cli_rel = Path("levels") / map_name / "opti_client.zip"
+        fallback_obj_cli_rel = Path("levels") / map_name / "objects_client.zip"
+        obj_cli_rel = opti_cli_rel if stager.source_path(opti_cli_rel).is_file() else fallback_obj_cli_rel
 
         srv_path = stager.source_path(srv_rel)
         cli_path = stager.source_path(cli_rel)
