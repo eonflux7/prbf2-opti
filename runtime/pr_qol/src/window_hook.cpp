@@ -18,6 +18,8 @@ std::atomic<bool> g_wantRawMouse{false};
 std::atomic<bool> g_rawMouseRegistered{false};
 std::atomic<bool> g_rawLoggedInitial{false};
 std::atomic<uint32_t> g_rawReclaimCount{0};
+std::atomic<uint32_t> g_focusGainEpoch{0};
+std::atomic<uint64_t> g_legacyMouseActivity{0};
 
 RawInputCallback g_rawInputCb = nullptr;
 constexpr int kMaxFocusCbs = 4;
@@ -99,15 +101,37 @@ LRESULT CALLBACK hookWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             g_rawInputCb(reinterpret_cast<HRAWINPUT>(lParam));
         }
         // DefWindowProc cleans up WM_INPUT; pass through to original wndProc
-    } else if (msg == WM_ACTIVATEAPP) {
+        return g_origWndProc(hwnd, msg, wParam, lParam);
+    }
+
+    if (msg == WM_MOUSEMOVE || msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN) {
+        g_legacyMouseActivity.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    if (msg == WM_ACTIVATEAPP) {
         bool focused = (wParam != 0);
         g_appFocused.store(focused, std::memory_order_release);
-        if (focused && hwnd && g_wantRawMouse.load(std::memory_order_relaxed)) {
-            ensureRawMouseRegisteredInternal(hwnd, false);
-        }
         for (int i = 0; i < g_focusCbCount; ++i) {
             if (g_focusCbs[i]) g_focusCbs[i](focused, hwnd);
         }
+        // Run PRBF2's original WM_ACTIVATEAPP handler FIRST so DirectInput8 finishes any
+        // Acquire() call, then reclaim WM_INPUT ownership for gameHwnd afterward.
+        LRESULT res = g_origWndProc(hwnd, msg, wParam, lParam);
+        if (focused && hwnd && g_wantRawMouse.load(std::memory_order_relaxed)) {
+            ensureRawMouseRegisteredInternal(hwnd, true);
+            g_focusGainEpoch.fetch_add(1, std::memory_order_release);
+        }
+        return res;
+    }
+
+    if (msg == WM_SETFOCUS || (msg == WM_ACTIVATE && LOWORD(wParam) != WA_INACTIVE)) {
+        g_appFocused.store(true, std::memory_order_release);
+        LRESULT res = g_origWndProc(hwnd, msg, wParam, lParam);
+        if (hwnd && g_wantRawMouse.load(std::memory_order_relaxed)) {
+            ensureRawMouseRegisteredInternal(hwnd, true);
+            g_focusGainEpoch.fetch_add(1, std::memory_order_release);
+        }
+        return res;
     }
 
     return g_origWndProc(hwnd, msg, wParam, lParam);
@@ -163,6 +187,14 @@ void requestRawMouseRegistration() {
 bool ensureRawMouseRegistered(bool forceReRegister) {
     HWND hwnd = g_gameHwnd.load(std::memory_order_acquire);
     return ensureRawMouseRegisteredInternal(hwnd, forceReRegister);
+}
+
+uint32_t getFocusGainEpoch() {
+    return g_focusGainEpoch.load(std::memory_order_acquire);
+}
+
+uint64_t getLegacyMouseActivity() {
+    return g_legacyMouseActivity.load(std::memory_order_relaxed);
 }
 
 } // namespace prqol

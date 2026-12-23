@@ -19,5 +19,7 @@ bool isAppFocused();
 bool isRawMouseRegistered();
 void requestRawMouseRegistration();
 bool ensureRawMouseRegistered(bool forceReRegister = false);
+uint32_t getFocusGainEpoch();
+uint64_t getLegacyMouseActivity();
 
 } // namespace prqol

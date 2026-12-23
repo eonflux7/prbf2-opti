@@ -149,6 +149,7 @@ void onFocusChanged(bool focused, HWND) {
         g_incomingEvents.clear();
         g_sampleQueue.clear();
         g_peakQueue.clear();
+        g_pollTimeMs = 0.0;
         LeaveCriticalSection(&g_rawCs);
     }
 }
@@ -257,7 +258,14 @@ void __fastcall hookMouseUpdate(void* thisPtr, void* /*edx*/, float dt) {
     }
 
     auto* self = static_cast<uint8_t*>(thisPtr);
-    if (self[0x30] == 0) return; // !m_active
+    static uint8_t s_prevActive = 0;
+    static bool s_pendingActiveReclaim = false;
+    uint8_t curActive = self[0x30];
+    if (curActive != 0 && s_prevActive == 0) {
+        s_pendingActiveReclaim = true;
+    }
+    s_prevActive = curActive;
+    if (curActive == 0) return; // !m_active
     void* diDev = *reinterpret_cast<void**>(self + 0xD0);
     if (!diDev) return; // !m_device
 
@@ -323,26 +331,49 @@ void __fastcall hookMouseUpdate(void* thisPtr, void* /*edx*/, float dt) {
     // Poll phase (dt <= 0.0f): transfer incoming WM_INPUT events into sample & peak accumulators
     double now = nowMs();
 
-    // DirectInput8 registers its own hidden window for raw mouse input during MouseDevice init,
-    // which overwrites our early RegisterRawInputDevices call from Window::wndProc. Reclaim
-    // WM_INPUT ownership on the first poll (after DirectInput8 init); afterwards only re-check
-    // if no WM_INPUT packets arrived for >2s (avoids Wine GetRegisteredRawInputDevices quirks).
+    // DirectInput8 registers its own hidden window for raw mouse input during MouseDevice init
+    // AND again when re-acquiring after Alt-Tab. Reclaim WM_INPUT on first poll, whenever focus
+    // or MouseDevice::m_active transitions back to active (+ a 250ms deferred reclaim in case
+    // DirectInput re-acquires on a subsequent tick), and immediately if legacy Win32 mouse
+    // messages arrive on gameHwnd while WM_INPUT packets are stalled.
     static bool s_reclaimedAfterInit = false;
-    static double s_lastOwnershipCheckMs = 0.0;
-    static uint64_t s_lastPacketCount = 0;
-    if (!s_reclaimedAfterInit) {
+    static uint32_t s_seenFocusEpoch = 0;
+    static double s_deferredReclaimAtMs = 0.0;
+    static double s_lastActivityCheckMs = 0.0;
+    static uint64_t s_lastRawPkts = 0;
+    static uint64_t s_lastLegacyAct = 0;
+    static POINT s_lastCursorPt = {0, 0};
+
+    const uint32_t curEpoch = getFocusGainEpoch();
+    if (!s_reclaimedAfterInit || curEpoch != s_seenFocusEpoch || s_pendingActiveReclaim) {
         if (ensureRawMouseRegistered(true)) {
             s_reclaimedAfterInit = true;
-            s_lastOwnershipCheckMs = now;
-            s_lastPacketCount = g_rawPacketCount.load(std::memory_order_relaxed);
+            s_pendingActiveReclaim = false;
+            s_seenFocusEpoch = curEpoch;
+            s_deferredReclaimAtMs = now + 250.0;
+            s_lastActivityCheckMs = now;
+            s_lastRawPkts = g_rawPacketCount.load(std::memory_order_relaxed);
+            s_lastLegacyAct = getLegacyMouseActivity();
+            GetCursorPos(&s_lastCursorPt);
         }
-    } else if (now - s_lastOwnershipCheckMs >= 2000.0) {
-        s_lastOwnershipCheckMs = now;
-        uint64_t curPkts = g_rawPacketCount.load(std::memory_order_relaxed);
-        if (curPkts == s_lastPacketCount && curPkts == 0) {
-            ensureRawMouseRegistered(false);
+    } else if (s_deferredReclaimAtMs > 0.0 && now >= s_deferredReclaimAtMs) {
+        s_deferredReclaimAtMs = 0.0;
+        ensureRawMouseRegistered(true);
+    } else if (isAppFocused() && now - s_lastActivityCheckMs >= 150.0) {
+        s_lastActivityCheckMs = now;
+        uint64_t curRaw = g_rawPacketCount.load(std::memory_order_relaxed);
+        uint64_t curLegacy = getLegacyMouseActivity();
+        POINT curPt = s_lastCursorPt;
+        GetCursorPos(&curPt);
+        const bool cursorMoved = (curPt.x != s_lastCursorPt.x || curPt.y != s_lastCursorPt.y);
+        if (curRaw == s_lastRawPkts && (curLegacy != s_lastLegacyAct || cursorMoved)) {
+            // User is actively moving/clicking the mouse on the focused window, but WM_INPUT
+            // did not arrive — DirectInput8 stole raw input registration; reclaim immediately!
+            ensureRawMouseRegistered(true);
         }
-        s_lastPacketCount = curPkts;
+        s_lastRawPkts = curRaw;
+        s_lastLegacyAct = curLegacy;
+        s_lastCursorPt = curPt;
     }
 
     if (g_pollTimeMs == 0.0) {
