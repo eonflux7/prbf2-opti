@@ -1,0 +1,73 @@
+{
+  "base_name": "dovre_winter_battle_gpm_cq_64",
+  "cam": {
+    "cam_path": "/home/eon/Projects/prbf2-opti-concept/bench/demos/battle/dovre_winter_battle_gpm_cq_64.bf2cam",
+    "cam_start_tick": 48750,
+    "cam_end_tick": 52050,
+    "samples": 3301,
+    "duration_sec": 110.0,
+    "height_agl": 24.0,
+    "radius": 75.0,
+    "arc_deg": 80.0,
+    "smoothed_targets": [
+      [
+        552.8,
+        121.3,
+        763.5
+      ],
+      [
+        537.7,
+        122.7,
+        790.3
+      ],
+      [
+        529.5,
+        123.3,
+        800.8
+      ],
+      [
+        521.7,
+        124.7,
+        814.4
+      ],
+      [
+        539.8,
+        123.9,
+        779.0
+      ],
+      [
+        556.5,
+        124.0,
+        751.4
+      ],
+      [
+        568.9,
+        124.2,
+        731.5
+      ]
+    ]
+  },
+  "demo": {
+    "demo_path": "/home/eon/Projects/prbf2-opti-concept/bench/demos/battle/dovre_winter_battle_gpm_cq_64.bf2demo",
+    "kept_frames": 45022,
+    "cutoff_tick": 52200,
+    "compressed_mb": 36.52
+  },
+  "demo_start_tick": 7200,
+  "skip_ticks_to_cam": 41550,
+  "zone_rank": 11,
+  "zone_score": 3030.3,
+  "zone_counts": {
+    "death": 7,
+    "kit": 20,
+    "spawn": 33,
+    "missile": 28,
+    "destroy": 21,
+    "veh": 5
+  },
+  "zone_centroid": [
+    545.2,
+    123.6,
+    773.5
+  ]
+}

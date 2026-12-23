@@ -895,27 +895,38 @@ def render_outro_frame(
 
     bar_x = cx + 480.0
     bar_max_w = 1140.0
-    row_h = (ch - 92.0) / max(1, len(summary_rows))
+    n_rows = max(1, len(summary_rows))
+    row_h = (ch - 92.0) / n_rows
+    compact = n_rows > 5
+    bh_sm = 18.0 if compact else 24.0
+    bh_lg = 22.0 if compact else 28.0
+    bar_gap = 5.0 if compact else 8.0
+    bar_stack_h = bh_sm * 2.0 + bh_lg + bar_gap * 2.0
+    name_fs = 24.0 if compact else 28.0
+    note_fs = 14.0 if compact else 15.0
+    val_lg_fs = 15.5 if compact else 17.5
+    val_sm_fs = 14.0 if compact else 15.5
+    mult_fs = 26.0 if compact else 30.0
 
     for idx, r in enumerate(summary_rows):
         ry = cy + 82.0 + idx * row_h
         if idx > 0:
             ctx.set_source_rgba(C_STEEL_LINE[0], C_STEEL_LINE[1], C_STEEL_LINE[2], 0.14 * fade)
             ctx.set_line_width(1.0)
-            ctx.move_to(cx + 28, ry - 12)
-            ctx.line_to(cx + cw - 28, ry - 12)
+            ctx.move_to(cx + 28, ry - (8 if compact else 12))
+            ctx.line_to(cx + cw - 28, ry - (8 if compact else 12))
             ctx.stroke()
 
         mid_y = ry + row_h * 0.44
-        draw_text(ctx, r["name"], cx + 36, mid_y - 8, 28.0, C_TEXT_HI, fade, bold=True, shadow=False)
-        draw_text(ctx, r["note"], cx + 36, mid_y + 22, 15.0, C_TEXT_LO, fade, shadow=False)
+        draw_text(ctx, r["name"], cx + 36, mid_y - 6, name_fs, C_TEXT_HI, fade, bold=True, shadow=False)
+        draw_text(ctx, r["note"], cx + 36, mid_y + (19 if compact else 22), note_fs, C_TEXT_LO, fade, shadow=False)
 
         bars = [
-            (r["retail_fps"], r.get("retail_p1", 0.0), C_RETAIL, 24.0),
-            (r["mt_fps"], r.get("mt_p1", 0.0), C_RETAIL_MT, 24.0),
-            (r["opti_fps"], r.get("opti_p1", 0.0), C_OPTI_MT, 28.0),
+            (r["retail_fps"], r.get("retail_p1", 0.0), C_RETAIL, bh_sm),
+            (r["mt_fps"], r.get("mt_p1", 0.0), C_RETAIL_MT, bh_sm),
+            (r["opti_fps"], r.get("opti_p1", 0.0), C_OPTI_MT, bh_lg),
         ]
-        by = ry + (row_h - 96.0) * 0.42
+        by = ry + (row_h - bar_stack_h) * 0.42
         for b_idx, (val, p1_v, col, bh) in enumerate(bars):
             bw = max(8.0, (val / max_fps) * bar_max_w * ease)
             ctx.rectangle(bar_x, by, bar_max_w, bh)
@@ -927,14 +938,14 @@ def render_outro_frame(
             ctx.fill()
 
             vtxt = f"{val:5.1f} fps" + (f"  (1% {p1_v:.0f})" if p1_v > 0 else "")
-            draw_text(ctx, vtxt, bar_x + bw + 14, by + bh * 0.5 + 6.0, 17.5 if b_idx == 2 else 15.5, C_TEXT_HI if b_idx == 2 else col, fade, bold=True, shadow=False)
-            by += bh + 8.0
+            draw_text(ctx, vtxt, bar_x + bw + 14, by + bh * 0.5 + (5.0 if compact else 6.0), val_lg_fs if b_idx == 2 else val_sm_fs, C_TEXT_HI if b_idx == 2 else col, fade, bold=True, shadow=False)
+            by += bh + bar_gap
 
         mult = r["opti_fps"] / max(0.1, r["retail_fps"])
         pct = (mult - 1.0) * 100.0
         mt_mult = r["mt_fps"] / max(0.1, r["retail_fps"])
-        draw_text(ctx, f"{mult:.2f}×  (+{pct:.0f}%)", cx + cw - 36, mid_y - 8, 30.0, C_PR_BLUE, fade, bold=True, align="right", shadow=False)
-        draw_text(ctx, f"MT alone: {mt_mult:.2f}×  ·  {r['metrics']}", cx + cw - 36, mid_y + 22, 15.0, C_TEXT_MID, fade, align="right", shadow=False)
+        draw_text(ctx, f"{mult:.2f}×  (+{pct:.0f}%)", cx + cw - 36, mid_y - 6, mult_fs, C_PR_BLUE, fade, bold=True, align="right", shadow=False)
+        draw_text(ctx, f"MT alone: {mt_mult:.2f}×  ·  {r['metrics']}", cx + cw - 36, mid_y + (19 if compact else 22), note_fs, C_TEXT_MID, fade, align="right", shadow=False)
 
     draw_text(
         ctx,
@@ -1098,7 +1109,7 @@ def render_design_previews(pdir: Path, right_graph: str = "fps", bg_image: Path 
     render_intro_slate(
         buf,
         eyebrow="PROJECT REALITY: BF2  ·  REFRACTOR 2 ENGINE",
-        title="HOTZONE PERFORMANCE SHOWCASE",
+        title="IMPROVED MT + FIXES SHOWCASE",
         subtitle="30-Second 100-Player Battle Flyovers  ·  1440p60 High  ·  3-Way Split Comparison",
         tiers=[
             ("RETAIL", "Unmodified retail engine & map assets", C_RETAIL),
@@ -1125,7 +1136,7 @@ def render_design_previews(pdir: Path, right_graph: str = "fps", bg_image: Path 
     omaha_spec = SegmentSpec(
         map_id="omaha_beach",
         title="OMAHA BEACH",
-        layer_tag="AAS 64 · 100P HOTZONE",
+        layer_tag="AAS · 100P HOTZONE",
         subtitle="1440p60 HIGH · 30s FLYOVER",
         transition_sub="Normandy Beachhead & Bluffs",
         retail_mp4=Path(),
@@ -1179,7 +1190,7 @@ def render_design_previews(pdir: Path, right_graph: str = "fps", bg_image: Path 
     bs_spec = SegmentSpec(
         map_id="burning_sands",
         title="BURNING SANDS",
-        layer_tag="AAS 128 · 100P HOTZONE",
+        layer_tag="AAS · 100P HOTZONE",
         subtitle="1440p60 HIGH · 30s FLYOVER",
         transition_sub="Dense Desert City & Armor Clash",
         retail_mp4=Path(),
@@ -1213,7 +1224,7 @@ def render_design_previews(pdir: Path, right_graph: str = "fps", bg_image: Path 
     outro_rows = [
         {
             "name": "OMAHA BEACH",
-            "note": "AAS 64 · Beachhead, bunkers & foliage",
+            "note": "AAS · Beachhead, bunkers & foliage",
             "retail_fps": omaha_retail.summary["avg_fps"],
             "retail_p1": omaha_retail.summary["p1_low_fps"],
             "mt_fps": omaha_mt.summary["avg_fps"],
@@ -1224,7 +1235,7 @@ def render_design_previews(pdir: Path, right_graph: str = "fps", bg_image: Path 
         },
         {
             "name": "DONBAS",
-            "note": "AAS 32 · Treeline combat & artillery",
+            "note": "AAS · Treeline combat & artillery",
             "retail_fps": 90.8,
             "retail_p1": 67.7,
             "mt_fps": 168.4,
@@ -1235,7 +1246,7 @@ def render_design_previews(pdir: Path, right_graph: str = "fps", bg_image: Path 
         },
         {
             "name": "BURNING SANDS",
-            "note": "AAS 128 · Desert city & 1500m VD",
+            "note": "AAS · Desert city & 1500m VD",
             "retail_fps": bs_retail.summary["avg_fps"],
             "retail_p1": bs_retail.summary["p1_low_fps"],
             "mt_fps": bs_mt.summary["avg_fps"],
@@ -1246,7 +1257,7 @@ def render_design_previews(pdir: Path, right_graph: str = "fps", bg_image: Path 
         },
         {
             "name": "OPERATION FALCON",
-            "note": "AAS 128 · Forest canopy & rail push",
+            "note": "AAS · Forest canopy & rail push",
             "retail_fps": 96.3,
             "retail_p1": 81.4,
             "mt_fps": 164.0,
@@ -1262,7 +1273,20 @@ def render_design_previews(pdir: Path, right_graph: str = "fps", bg_image: Path 
     return 0
 
 
-def load_manifest(manifest_path: Path) -> tuple[list[SegmentSpec], list[dict[str, Any]]]:
+def probe_audio_duration(audio_path: Path) -> float:
+    out = subprocess.check_output(
+        [
+            "ffprobe", "-v", "error",
+            "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1",
+            str(audio_path),
+        ],
+        text=True,
+    ).strip()
+    return float(out)
+
+
+def load_manifest(manifest_path: Path) -> tuple[list[SegmentSpec], list[dict[str, Any]], dict[str, Any]]:
     data = json.loads(manifest_path.read_text(encoding="utf-8"))
     segments: list[SegmentSpec] = []
     outro_rows: list[dict[str, Any]] = []
@@ -1317,13 +1341,16 @@ def load_manifest(manifest_path: Path) -> tuple[list[SegmentSpec], list[dict[str
                 "metrics": f"DC -{dc_d:.0f}% · CPU -{cpu_d:.0f}%",
             }
         )
-    return segments, outro_rows
+    return segments, outro_rows, data
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Render 1440p60 PR:BF2 3-way split-screen RTSS showcase video")
     ap.add_argument("--manifest", default=None, help="JSON manifest specifying 30s hotzone clips & triple telemetry dirs")
     ap.add_argument("--out", default=str(REPO_ROOT / "bench" / "videos" / "prbf2_hotzone_showcase_1440p60.mp4"))
+    ap.add_argument("--title", default=None, help="Optional intro slate title override")
+    ap.add_argument("--audio", default=None, help="Optional soundtrack audio file (mp3/wav/flac) to mux")
+    ap.add_argument("--audio-volume", type=float, default=0.85, help="Soundtrack volume multiplier (default 0.85)")
     ap.add_argument("--encoder", choices=("nvenc", "x264"), default="nvenc", help="FFmpeg video encoder (default nvenc)")
     ap.add_argument("--crf", type=int, default=15, help="CQ (nvenc) or CRF (x264) quality")
     ap.add_argument("--preset", default="p7", help="Encoder preset (p1-p7 for nvenc, slow/medium/fast for x264)")
@@ -1343,9 +1370,20 @@ def main() -> int:
         print("Error: --manifest is required for video rendering (or pass --preview-dir).", file=sys.stderr)
         return 2
 
-    segments, outro_rows = load_manifest(Path(args.manifest))
+    segments, outro_rows, manifest_data = load_manifest(Path(args.manifest))
+    intro_title = args.title or manifest_data.get("intro_title", "IMPROVED MT + FIXES SHOWCASE")
+    intro_subtitle = manifest_data.get(
+        "intro_subtitle",
+        "30-Second 100-Player Battle Flyovers  ·  1440p60 High  ·  3-Way Split Comparison",
+    )
     out_path = Path(args.out).expanduser().resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    intro_n = 180
+    trans_n = 96
+    outro_n = 390
+    total_expected_frames = intro_n + sum(trans_n + int(round(s.duration_sec * FPS)) for s in segments) + outro_n
+    total_expected_sec = total_expected_frames / float(FPS)
 
     if args.encoder == "nvenc":
         vcodec_args = [
@@ -1368,6 +1406,41 @@ def main() -> int:
             "-preset", args.preset if not args.preset.startswith("p") else "medium",
         ]
 
+    audio_input_args: list[str] = []
+    audio_map_args: list[str] = []
+    audio_path_str = args.audio or manifest_data.get("audio")
+    if audio_path_str:
+        audio_path = Path(audio_path_str).expanduser().resolve()
+        audio_dur = probe_audio_duration(audio_path)
+        gap = total_expected_sec - audio_dur
+        if gap > 12.0:
+            audio_input_args = ["-stream_loop", "-1", "-i", str(audio_path)]
+            fade_out_st = max(0.0, total_expected_sec - 4.0)
+            af = f"volume={args.audio_volume:.3f},afade=t=in:st=0:d=1.5,afade=t=out:st={fade_out_st:.2f}:d=3.5"
+        elif gap > 0.5:
+            delay_ms = int(round(min(2.0, gap * 0.4) * 1000.0))
+            fade_out_st = max(0.0, (delay_ms / 1000.0) + audio_dur - 4.0)
+            audio_input_args = ["-i", str(audio_path)]
+            af = (
+                f"volume={args.audio_volume:.3f},"
+                f"adelay={delay_ms}|{delay_ms},"
+                f"afade=t=in:st={delay_ms / 1000.0:.2f}:d=1.5,"
+                f"afade=t=out:st={fade_out_st:.2f}:d=3.5,"
+                f"apad"
+            )
+        else:
+            audio_input_args = ["-i", str(audio_path)]
+            fade_out_st = max(0.0, total_expected_sec - 4.0)
+            af = f"volume={args.audio_volume:.3f},afade=t=in:st=0:d=1.5,afade=t=out:st={fade_out_st:.2f}:d=3.5"
+        audio_map_args = [
+            "-map", "0:v:0",
+            "-map", "1:a:0",
+            "-af", af,
+            "-c:a", "aac",
+            "-b:a", "192k",
+            "-shortest",
+        ]
+
     enc_cmd = [
         "ffmpeg", "-y", "-hide_banner", "-loglevel", "warning",
         "-f", "rawvideo",
@@ -1375,8 +1448,10 @@ def main() -> int:
         "-s", f"{W}x{H}",
         "-r", str(FPS),
         "-i", "-",
+        *audio_input_args,
         *vcodec_args,
         "-pix_fmt", "yuv420p",
+        *audio_map_args,
         "-movflags", "+faststart",
         str(out_path),
     ]
@@ -1395,14 +1470,13 @@ def main() -> int:
 
     try:
         # 1. Intro slate (3.0s = 180 frames)
-        intro_n = 180
         for i in range(intro_n):
             fade = min(1.0, i / 18.0, (intro_n - 1 - i) / 18.0)
             render_intro_slate(
                 frame_buf,
                 eyebrow="PROJECT REALITY: BF2  ·  REFRACTOR 2 ENGINE",
-                title="HOTZONE PERFORMANCE SHOWCASE",
-                subtitle="30-Second 100-Player Battle Flyovers  ·  1440p60 High  ·  3-Way Split Comparison",
+                title=intro_title,
+                subtitle=intro_subtitle,
                 tiers=[
                     ("RETAIL", "Unmodified retail engine & map assets", C_RETAIL),
                     ("RETAIL + MT", "Multithreaded renderer + engine fixes", C_RETAIL_MT),
@@ -1415,7 +1489,6 @@ def main() -> int:
 
         # 2. 3-way split hotzone flyover segments
         for seg_idx, spec in enumerate(segments):
-            trans_n = 96
             for i in range(trans_n):
                 fade = min(1.0, i / 16.0, (trans_n - 1 - i) / 16.0)
                 render_intro_slate(
@@ -1483,7 +1556,6 @@ def main() -> int:
                         p.wait()
 
         # 3. Outro summary (6.5s = 390 frames)
-        outro_n = 390
         for i in range(outro_n):
             fade = min(1.0, i / 20.0, (outro_n - 1 - i) / 24.0)
             render_outro_frame(frame_buf, outro_rows, progress=i / float(outro_n - 1), fade=fade)

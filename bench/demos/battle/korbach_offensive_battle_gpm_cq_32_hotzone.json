@@ -1,0 +1,73 @@
+{
+  "base_name": "korbach_offensive_battle_gpm_cq_32",
+  "cam": {
+    "cam_path": "/home/eon/Projects/prbf2-opti-concept/bench/demos/battle/korbach_offensive_battle_gpm_cq_32.bf2cam",
+    "cam_start_tick": 27750,
+    "cam_end_tick": 31050,
+    "samples": 3301,
+    "duration_sec": 110.0,
+    "height_agl": 24.0,
+    "radius": 75.0,
+    "arc_deg": 80.0,
+    "smoothed_targets": [
+      [
+        -470.1,
+        144.8,
+        -343.4
+      ],
+      [
+        -462.3,
+        145.0,
+        -346.0
+      ],
+      [
+        -462.4,
+        145.1,
+        -343.5
+      ],
+      [
+        -464.8,
+        145.1,
+        -346.1
+      ],
+      [
+        -455.0,
+        145.0,
+        -353.5
+      ],
+      [
+        -453.1,
+        144.8,
+        -357.5
+      ],
+      [
+        -432.8,
+        145.0,
+        -367.9
+      ]
+    ]
+  },
+  "demo": {
+    "demo_path": "/home/eon/Projects/prbf2-opti-concept/bench/demos/battle/korbach_offensive_battle_gpm_cq_32.bf2demo",
+    "kept_frames": 24021,
+    "cutoff_tick": 31200,
+    "compressed_mb": 19.41
+  },
+  "demo_start_tick": 7200,
+  "skip_ticks_to_cam": 20550,
+  "zone_rank": 12,
+  "zone_score": 2754.0,
+  "zone_counts": {
+    "spawn": 30,
+    "missile": 20,
+    "destroy": 15,
+    "death": 10,
+    "kit": 23,
+    "veh": 7
+  },
+  "zone_centroid": [
+    -458.0,
+    145.1,
+    -351.0
+  ]
+}

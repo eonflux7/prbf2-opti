@@ -1,0 +1,73 @@
+{
+  "base_name": "kokan_battle_gpm_insurgency_64",
+  "cam": {
+    "cam_path": "/home/eon/Projects/prbf2-opti-concept/bench/demos/battle/kokan_battle_gpm_insurgency_64.bf2cam",
+    "cam_start_tick": 31950,
+    "cam_end_tick": 35250,
+    "samples": 3301,
+    "duration_sec": 110.0,
+    "height_agl": 24.0,
+    "radius": 75.0,
+    "arc_deg": 80.0,
+    "smoothed_targets": [
+      [
+        -422.8,
+        17.2,
+        233.3
+      ],
+      [
+        -422.1,
+        17.2,
+        232.2
+      ],
+      [
+        -417.6,
+        17.2,
+        226.5
+      ],
+      [
+        -424.7,
+        42.7,
+        236.3
+      ],
+      [
+        -419.5,
+        42.7,
+        236.8
+      ],
+      [
+        -417.6,
+        42.7,
+        245.2
+      ],
+      [
+        -405.3,
+        17.2,
+        237.1
+      ]
+    ]
+  },
+  "demo": {
+    "demo_path": "/home/eon/Projects/prbf2-opti-concept/bench/demos/battle/kokan_battle_gpm_insurgency_64.bf2demo",
+    "kept_frames": 28228,
+    "cutoff_tick": 35400,
+    "compressed_mb": 21.48
+  },
+  "demo_start_tick": 7200,
+  "skip_ticks_to_cam": 24750,
+  "zone_rank": 0,
+  "zone_score": 16227.8,
+  "zone_counts": {
+    "destroy": 181,
+    "spawn": 189,
+    "veh": 13,
+    "kit": 39,
+    "death": 9,
+    "missile": 175
+  },
+  "zone_centroid": [
+    -423.2,
+    17.2,
+    240.1
+  ]
+}

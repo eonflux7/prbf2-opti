@@ -1,0 +1,72 @@
+{
+  "base_name": "belyaevo_battle_gpm_cq_64",
+  "cam": {
+    "cam_path": "/home/eon/Projects/prbf2-opti-concept/bench/demos/battle/belyaevo_battle_gpm_cq_64.bf2cam",
+    "cam_start_tick": 17250,
+    "cam_end_tick": 20550,
+    "samples": 3301,
+    "duration_sec": 110.0,
+    "height_agl": 24.0,
+    "radius": 75.0,
+    "arc_deg": 80.0,
+    "smoothed_targets": [
+      [
+        847.1,
+        35.8,
+        -290.9
+      ],
+      [
+        854.7,
+        35.4,
+        -266.9
+      ],
+      [
+        856.3,
+        35.0,
+        -250.3
+      ],
+      [
+        858.5,
+        34.6,
+        -227.5
+      ],
+      [
+        860.8,
+        34.6,
+        -228.5
+      ],
+      [
+        868.4,
+        34.6,
+        -217.1
+      ],
+      [
+        869.9,
+        34.7,
+        -222.5
+      ]
+    ]
+  },
+  "demo": {
+    "demo_path": "/home/eon/Projects/prbf2-opti-concept/bench/demos/battle/belyaevo_battle_gpm_cq_64.bf2demo",
+    "kept_frames": 13521,
+    "cutoff_tick": 20700,
+    "compressed_mb": 11.24
+  },
+  "demo_start_tick": 7200,
+  "skip_ticks_to_cam": 10050,
+  "zone_rank": 5,
+  "zone_score": 2661.8,
+  "zone_counts": {
+    "spawn": 32,
+    "missile": 31,
+    "death": 12,
+    "destroy": 28,
+    "kit": 9
+  },
+  "zone_centroid": [
+    862.7,
+    34.7,
+    -237.5
+  ]
+}

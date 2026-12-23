@@ -1,0 +1,73 @@
+{
+  "base_name": "fallujah_west_battle_gpm_insurgency_64",
+  "cam": {
+    "cam_path": "/home/eon/Projects/prbf2-opti-concept/bench/demos/battle/fallujah_west_battle_gpm_insurgency_64.bf2cam",
+    "cam_start_tick": 50250,
+    "cam_end_tick": 53550,
+    "samples": 3301,
+    "duration_sec": 110.0,
+    "height_agl": 24.0,
+    "radius": 75.0,
+    "arc_deg": 80.0,
+    "smoothed_targets": [
+      [
+        -279.9,
+        26.5,
+        308.3
+      ],
+      [
+        -278.7,
+        26.5,
+        309.0
+      ],
+      [
+        -279.8,
+        26.5,
+        310.5
+      ],
+      [
+        -285.0,
+        26.5,
+        310.5
+      ],
+      [
+        -284.2,
+        26.5,
+        313.5
+      ],
+      [
+        -282.3,
+        26.5,
+        313.8
+      ],
+      [
+        -276.7,
+        26.5,
+        317.2
+      ]
+    ]
+  },
+  "demo": {
+    "demo_path": "/home/eon/Projects/prbf2-opti-concept/bench/demos/battle/fallujah_west_battle_gpm_insurgency_64.bf2demo",
+    "kept_frames": 46524,
+    "cutoff_tick": 53700,
+    "compressed_mb": 32.16
+  },
+  "demo_start_tick": 7200,
+  "skip_ticks_to_cam": 43050,
+  "zone_rank": 0,
+  "zone_score": 12785.9,
+  "zone_counts": {
+    "spawn": 152,
+    "missile": 146,
+    "destroy": 171,
+    "kit": 31,
+    "death": 5,
+    "veh": 3
+  },
+  "zone_centroid": [
+    -281.4,
+    26.5,
+    311.7
+  ]
+}

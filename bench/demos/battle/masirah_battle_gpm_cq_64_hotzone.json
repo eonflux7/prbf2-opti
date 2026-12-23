@@ -1,0 +1,73 @@
+{
+  "base_name": "masirah_battle_gpm_cq_64",
+  "cam": {
+    "cam_path": "/home/eon/Projects/prbf2-opti-concept/bench/demos/battle/masirah_battle_gpm_cq_64.bf2cam",
+    "cam_start_tick": 17250,
+    "cam_end_tick": 20550,
+    "samples": 3301,
+    "duration_sec": 110.0,
+    "height_agl": 24.0,
+    "radius": 75.0,
+    "arc_deg": 80.0,
+    "smoothed_targets": [
+      [
+        -411.1,
+        52.8,
+        -135.1
+      ],
+      [
+        -410.7,
+        50.7,
+        -138.6
+      ],
+      [
+        -411.4,
+        47.6,
+        -141.1
+      ],
+      [
+        -413.5,
+        46.2,
+        -166.7
+      ],
+      [
+        -413.4,
+        45.8,
+        -178.1
+      ],
+      [
+        -408.2,
+        46.4,
+        -183.7
+      ],
+      [
+        -400.3,
+        46.4,
+        -177.3
+      ]
+    ]
+  },
+  "demo": {
+    "demo_path": "/home/eon/Projects/prbf2-opti-concept/bench/demos/battle/masirah_battle_gpm_cq_64.bf2demo",
+    "kept_frames": 13521,
+    "cutoff_tick": 20700,
+    "compressed_mb": 10.48
+  },
+  "demo_start_tick": 7200,
+  "skip_ticks_to_cam": 10050,
+  "zone_rank": 0,
+  "zone_score": 4651.4,
+  "zone_counts": {
+    "spawn": 38,
+    "missile": 35,
+    "destroy": 34,
+    "death": 21,
+    "kit": 17,
+    "veh": 1
+  },
+  "zone_centroid": [
+    -411.8,
+    46.4,
+    -157.4
+  ]
+}
