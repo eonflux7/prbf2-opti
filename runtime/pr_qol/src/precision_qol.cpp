@@ -1,6 +1,9 @@
 #include "precision_qol.h"
 
+#include <windows.h>
+
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 
@@ -24,9 +27,11 @@ struct ViewPrecisionSlot {
     const Mat4f* invViewPtr = nullptr;
     const Mat4f* viewProjPtr = nullptr;
     double camPos[3] = {0.0, 0.0, 0.0};
-    Mat4d invViewRot{}; // pure R^T (translation = 0)
-    Mat4d invView{};    // full world-to-view in double
-    Mat4d proj{};       // projection in double
+    Mat4d invViewRot{};     // pure R^T (translation = 0)
+    Mat4d invView{};        // full world-to-view in double
+    Mat4d proj{};           // projection in double
+    Mat4f viewProjF{};      // exact float32 ViewProj written to RenderView+0xFC
+    Mat4f camRelViewProjF{};// exact float32 (invViewRot * proj) computed in double
 };
 
 constexpr int kViewSlots = 4;
@@ -35,6 +40,36 @@ std::atomic<uint32_t> g_nextSlot{0};
 
 std::atomic<uint64_t> g_wvpCamRelHits{0};
 std::atomic<uint64_t> g_wvCamRelHits{0};
+std::atomic<uint64_t> g_bmCamRelBatches{0};
+std::atomic<uint64_t> g_bmCamRelDraws{0};
+
+// ---------------------------------------------------------------------------
+// RaShader BundledMesh camera-relative precision state (main render thread)
+// ---------------------------------------------------------------------------
+using FnRaBegin         = uint32_t (__attribute__((thiscall)) *)(void* shader, void* entry);
+using FnRaEnd           = void (__attribute__((thiscall)) *)(void* shader);
+using FnRaApplyInstance = void (__attribute__((thiscall)) *)(void* shader, void* entry);
+using FnRaApplyTemplate = void (__attribute__((thiscall)) *)(void* shader, void* entry);
+using FnRaDraw          = void (__attribute__((thiscall)) *)(void* shader, void* entry);
+
+FnRaBegin         g_origRaBegin         = nullptr;
+FnRaEnd           g_origRaEnd           = nullptr;
+FnRaApplyInstance g_origRaApplyInstance = nullptr;
+FnRaApplyTemplate g_origRaApplyTemplate = nullptr;
+FnRaDraw          g_origRaDraw          = nullptr;
+
+void** g_raShaderConstantsPtr = nullptr;
+void*  g_vtMat4               = nullptr;
+void*  g_vtMatrixPointerArray = nullptr;
+void*  g_vtLightRecordPtr     = nullptr;
+
+// Active BundledMesh camera-relative batch state (begin .. end on render thread)
+bool   g_bmCamRelActive = false;
+void*  g_bmActiveShader = nullptr;
+double g_bmCamPos[3]    = {0.0, 0.0, 0.0};
+Mat4f  g_bmCamRelViewProjF{};
+
+constexpr uint32_t kMaxBmBones = 64;
 
 inline void mat4fToD(const Mat4f& src, Mat4d& dst) {
     for (int i = 0; i < 16; ++i) dst.m[i] = static_cast<double>(src.m[i]);
@@ -156,12 +191,16 @@ Mat4f* __fastcall hookGetViewProjectionMatrixPtr(void* thisPtr, void* /*edx*/) {
         const auto* viewF = reinterpret_cast<const Mat4f*>(self + 0x3C);
 
         double camPos[3];
-        Mat4d invRotD{}, invViewD{}, projD{}, viewProjD{};
+        Mat4d invRotD{}, invViewD{}, projD{}, viewProjD{}, camRelVpD{};
         computeRigidInverseD(*viewF, camPos, invRotD, invViewD);
         mat4fToD(*projF, projD);
         mulMat4d(invViewD, projD, viewProjD);
+        mulMat4d(invRotD, projD, camRelVpD);
         mat4dToF(viewProjD, *viewProjF);
         *dirty42C = 0;
+
+        Mat4f camRelVpF{};
+        mat4dToF(camRelVpD, camRelVpF);
 
         ViewPrecisionSlot* slot = findOrAllocSlot(thisPtr);
         uint32_t s = slot->seq.load(std::memory_order_relaxed);
@@ -175,6 +214,8 @@ Mat4f* __fastcall hookGetViewProjectionMatrixPtr(void* thisPtr, void* /*edx*/) {
         slot->invViewRot = invRotD;
         slot->invView = invViewD;
         slot->proj = projD;
+        slot->viewProjF = *viewProjF;
+        slot->camRelViewProjF = camRelVpF;
         slot->seq.store(s + 2, std::memory_order_release);
     }
 
@@ -242,6 +283,339 @@ Mat4f* __fastcall hookMat4Mult(Mat4f* out, void* /*edx*/, const Mat4f* a, const 
     return out;
 }
 
+// ---------------------------------------------------------------------------
+// BundledMesh (1P weapon / cockpit / vehicles) camera-relative RaShader hooks
+// ---------------------------------------------------------------------------
+// BundledMesh does NOT compute WorldViewProjection on CPU: rashaderbm.fx does
+//   WorldPos = mul(ObjectPos, GeomBones[i]);  HPos = mul(WorldPos, ViewProjection);
+// on the GPU in float32, causing 0.5-2mm wobble on 1P weapons at +/-4096m borders.
+//
+// We shift GeomBones, ViewProjection, WorldSpaceCamPos, HemiMapConstants,
+// ShadowProjMat/ShadowOccProjMat/ShadowTrapMat, and Lights[0].pos consistently
+// by -camPos in 64-bit double for the duration of each RaShaderBM begin/apply/draw
+// call, then immediately restore every mutated block so SkinnedMesh (1P hands),
+// StaticMesh, and pr_opti.dll stay 100% untouched and exact.
+
+inline void shiftRow3ByCamPos(const Mat4f& src, const double camPos[3], Mat4f& dst) {
+    dst = src;
+    for (int c = 0; c < 4; ++c) {
+        const double v = camPos[0] * static_cast<double>(src.m[0 + c]) +
+                         camPos[1] * static_cast<double>(src.m[4 + c]) +
+                         camPos[2] * static_cast<double>(src.m[8 + c]) +
+                         static_cast<double>(src.m[12 + c]);
+        dst.m[12 + c] = static_cast<float>(v);
+    }
+}
+
+bool matchBundledMeshViewSlot(void* entry, double outCamPos[3], Mat4f& outCamRelVpF) {
+    if (!entry || !g_raShaderConstantsPtr || !*g_raShaderConstantsPtr) return false;
+    auto* entryBytes = static_cast<uint8_t*>(entry);
+    auto* objParams = *reinterpret_cast<uint8_t**>(entryBytes + 0x118);
+    if (!objParams) return false;
+
+    // Verify this object block actually has BundledMesh GeomBones + ViewProjection holders
+    void* vpVptr = *reinterpret_cast<void**>(objParams + 0x04C);
+    void* gbVptr = *reinterpret_cast<void**>(objParams + 0x1A0);
+    if (vpVptr != g_vtMat4 || gbVptr != g_vtMatrixPointerArray) return false;
+
+    uintptr_t bonePtrs = *reinterpret_cast<uintptr_t*>(objParams + 0x1A4);
+    uint32_t boneCount = *reinterpret_cast<uint32_t*>(objParams + 0x1A8);
+    if (bonePtrs == 0 || boneCount == 0 || boneCount > kMaxBmBones) return false;
+
+    const auto* entryVp = reinterpret_cast<const Mat4f*>(objParams + 0x050);
+
+    // Read global WorldSpaceCamPos (RaShaderConstants + 96) to ensure we only match
+    // main-world / 1P-weapon views (never reflection/envmap/shadow views).
+    auto* rc = static_cast<uint8_t*>(*g_raShaderConstantsPtr);
+    const auto* worldCam = reinterpret_cast<const float*>(rc + 96);
+
+    for (int i = 0; i < kViewSlots; ++i) {
+        const ViewPrecisionSlot& slot = g_viewSlots[i];
+        uint32_t s1 = slot.seq.load(std::memory_order_acquire);
+        if ((s1 & 1u) != 0 || !slot.viewProjPtr) continue;
+
+        if (std::memcmp(entryVp, &slot.viewProjF, sizeof(Mat4f)) != 0) continue;
+
+        double cp[3] = {slot.camPos[0], slot.camPos[1], slot.camPos[2]};
+        Mat4f crVp = slot.camRelViewProjF;
+
+        uint32_t s2 = slot.seq.load(std::memory_order_acquire);
+        if (s1 != s2) continue;
+
+        // Only bother shifting when > 16m away from map origin
+        if (cp[0] * cp[0] + cp[1] * cp[1] + cp[2] * cp[2] <= 256.0) return false;
+
+        // Confirm WorldSpaceCamPos agrees with this RenderView's camera position
+        if (std::fabs(cp[0] - static_cast<double>(worldCam[0])) > 1.0 ||
+            std::fabs(cp[1] - static_cast<double>(worldCam[1])) > 1.0 ||
+            std::fabs(cp[2] - static_cast<double>(worldCam[2])) > 1.0) {
+            return false;
+        }
+
+        outCamPos[0] = cp[0];
+        outCamPos[1] = cp[1];
+        outCamPos[2] = cp[2];
+        outCamRelVpF = crVp;
+        return true;
+    }
+    return false;
+}
+
+// Temporarily shifts global RaShaderConstants (WorldSpaceCamPos, HemiMapConstants) and
+// optionally entry->objectParameters->viewProjection, restoring all on scope exit.
+struct ScopedBmGlobalShift {
+    uint8_t* rc = nullptr;
+    uint8_t* objParams = nullptr;
+    float origCamPos[3] = {};
+    float origHemiXY[2] = {};
+    Mat4f origViewProj{};
+    bool patchedRc = false;
+    bool patchedVp = false;
+
+    ScopedBmGlobalShift(void* entry, const double camPos[3], const Mat4f& camRelVp) {
+        if (g_raShaderConstantsPtr && *g_raShaderConstantsPtr) {
+            rc = static_cast<uint8_t*>(*g_raShaderConstantsPtr);
+            auto* wCam = reinterpret_cast<float*>(rc + 96);
+            auto* hemi = reinterpret_cast<float*>(rc + 320);
+            origCamPos[0] = wCam[0];
+            origCamPos[1] = wCam[1];
+            origCamPos[2] = wCam[2];
+            origHemiXY[0] = hemi[0];
+            origHemiXY[1] = hemi[1];
+
+            // WorldPos' = WorldPos - camPos => WorldSpaceCamPos' = (0, 0, 0)
+            wCam[0] = 0.0f;
+            wCam[1] = 0.0f;
+            wCam[2] = 0.0f;
+            // RPixel_GetHemiTex uses (WorldPos.xz - HemiMapConstants.xy) / size
+            hemi[0] = static_cast<float>(static_cast<double>(origHemiXY[0]) - camPos[0]);
+            hemi[1] = static_cast<float>(static_cast<double>(origHemiXY[1]) - camPos[2]);
+            patchedRc = true;
+        }
+        if (entry) {
+            auto* entryBytes = static_cast<uint8_t*>(entry);
+            objParams = *reinterpret_cast<uint8_t**>(entryBytes + 0x118);
+            if (objParams && *reinterpret_cast<void**>(objParams + 0x04C) == g_vtMat4) {
+                auto* vp = reinterpret_cast<Mat4f*>(objParams + 0x050);
+                origViewProj = *vp;
+                *vp = camRelVp;
+                patchedVp = true;
+            }
+        }
+    }
+
+    ~ScopedBmGlobalShift() {
+        if (patchedVp && objParams) {
+            *reinterpret_cast<Mat4f*>(objParams + 0x050) = origViewProj;
+        }
+        if (patchedRc && rc) {
+            auto* wCam = reinterpret_cast<float*>(rc + 96);
+            auto* hemi = reinterpret_cast<float*>(rc + 320);
+            wCam[0] = origCamPos[0];
+            wCam[1] = origCamPos[1];
+            wCam[2] = origCamPos[2];
+            hemi[0] = origHemiXY[0];
+            hemi[1] = origHemiXY[1];
+        }
+    }
+};
+
+// Temporarily shifts per-instance BundledMesh GeomBones, Shadow matrices, Lights[0].pos,
+// plus global constants, restoring everything unconditionally on scope exit.
+struct ScopedBmInstanceShift {
+    ScopedBmGlobalShift globalGuard;
+    uint8_t* objParams = nullptr;
+    uintptr_t origBonePtrs = 0;
+    Mat4f origShadowProj{};
+    Mat4f origShadowOcc{};
+    Mat4f origShadowTrap{};
+    bool patchedBones = false;
+    bool patchedShadows = false;
+
+    float* lightPosPtr = nullptr;
+    float origLightPos[3] = {};
+    bool patchedLight = false;
+
+    Mat4f shiftedBones[kMaxBmBones];
+    const Mat4f* shiftedBonePtrs[kMaxBmBones];
+
+    ScopedBmInstanceShift(void* entry, const double camPos[3], const Mat4f& camRelVp)
+        : globalGuard(entry, camPos, camRelVp) {
+        if (!entry) return;
+        auto* entryBytes = static_cast<uint8_t*>(entry);
+        objParams = *reinterpret_cast<uint8_t**>(entryBytes + 0x118);
+        if (objParams && *reinterpret_cast<void**>(objParams + 0x1A0) == g_vtMatrixPointerArray) {
+            origBonePtrs = *reinterpret_cast<uintptr_t*>(objParams + 0x1A4);
+            uint32_t count = *reinterpret_cast<uint32_t*>(objParams + 0x1A8);
+            if (origBonePtrs != 0 && count > 0 && count <= kMaxBmBones) {
+                const auto** srcPtrs = reinterpret_cast<const Mat4f**>(origBonePtrs);
+                for (uint32_t i = 0; i < count; ++i) {
+                    if (srcPtrs[i]) {
+                        shiftedBones[i] = *srcPtrs[i];
+                        shiftedBones[i].m[12] = static_cast<float>(static_cast<double>(srcPtrs[i]->m[12]) - camPos[0]);
+                        shiftedBones[i].m[13] = static_cast<float>(static_cast<double>(srcPtrs[i]->m[13]) - camPos[1]);
+                        shiftedBones[i].m[14] = static_cast<float>(static_cast<double>(srcPtrs[i]->m[14]) - camPos[2]);
+                        shiftedBonePtrs[i] = &shiftedBones[i];
+                    } else {
+                        shiftedBonePtrs[i] = nullptr;
+                    }
+                }
+                *reinterpret_cast<uintptr_t*>(objParams + 0x1A4) = reinterpret_cast<uintptr_t>(shiftedBonePtrs);
+                patchedBones = true;
+            }
+        }
+
+        if (objParams &&
+            *reinterpret_cast<void**>(objParams + 0x0D4) == g_vtMat4 &&
+            *reinterpret_cast<void**>(objParams + 0x118) == g_vtMat4 &&
+            *reinterpret_cast<void**>(objParams + 0x15C) == g_vtMat4) {
+            auto* sp = reinterpret_cast<Mat4f*>(objParams + 0x0D8);
+            auto* so = reinterpret_cast<Mat4f*>(objParams + 0x11C);
+            auto* st = reinterpret_cast<Mat4f*>(objParams + 0x160);
+            origShadowProj = *sp;
+            origShadowOcc  = *so;
+            origShadowTrap = *st;
+            shiftRow3ByCamPos(origShadowProj, camPos, *sp);
+            shiftRow3ByCamPos(origShadowOcc,  camPos, *so);
+            shiftRow3ByCamPos(origShadowTrap, camPos, *st);
+            patchedShadows = true;
+        }
+
+        // Shift point-light position Lights[0].pos (entry->lightArray at +0x11C, lights holder at +0x124)
+        if (*reinterpret_cast<void**>(entryBytes + 0x124) == g_vtLightRecordPtr) {
+            auto* lightRec = *reinterpret_cast<float**>(entryBytes + 0x128);
+            if (lightRec) {
+                lightPosPtr = lightRec;
+                origLightPos[0] = lightRec[0];
+                origLightPos[1] = lightRec[1];
+                origLightPos[2] = lightRec[2];
+                lightRec[0] = static_cast<float>(static_cast<double>(origLightPos[0]) - camPos[0]);
+                lightRec[1] = static_cast<float>(static_cast<double>(origLightPos[1]) - camPos[1]);
+                lightRec[2] = static_cast<float>(static_cast<double>(origLightPos[2]) - camPos[2]);
+                patchedLight = true;
+            }
+        }
+    }
+
+    ~ScopedBmInstanceShift() {
+        if (patchedLight && lightPosPtr) {
+            lightPosPtr[0] = origLightPos[0];
+            lightPosPtr[1] = origLightPos[1];
+            lightPosPtr[2] = origLightPos[2];
+        }
+        if (patchedShadows && objParams) {
+            *reinterpret_cast<Mat4f*>(objParams + 0x0D8) = origShadowProj;
+            *reinterpret_cast<Mat4f*>(objParams + 0x11C) = origShadowOcc;
+            *reinterpret_cast<Mat4f*>(objParams + 0x160) = origShadowTrap;
+        }
+        if (patchedBones && objParams) {
+            *reinterpret_cast<uintptr_t*>(objParams + 0x1A4) = origBonePtrs;
+        }
+    }
+};
+
+uint32_t __attribute__((thiscall)) hookRaShaderBegin(void* shader, void* entry) {
+    g_bmCamRelActive = false;
+    g_bmActiveShader = nullptr;
+
+    double camPos[3] = {0.0, 0.0, 0.0};
+    Mat4f camRelVp{};
+    if (matchBundledMeshViewSlot(entry, camPos, camRelVp)) {
+        g_bmCamRelActive = true;
+        g_bmActiveShader = shader;
+        g_bmCamPos[0] = camPos[0];
+        g_bmCamPos[1] = camPos[1];
+        g_bmCamPos[2] = camPos[2];
+        g_bmCamRelViewProjF = camRelVp;
+        g_bmCamRelBatches.fetch_add(1, std::memory_order_relaxed);
+
+        ScopedBmGlobalShift guard(entry, g_bmCamPos, g_bmCamRelViewProjF);
+        uint32_t passes = g_origRaBegin(shader, entry);
+        if (passes == 0) {
+            g_bmCamRelActive = false;
+            g_bmActiveShader = nullptr;
+        }
+        return passes;
+    }
+
+    return g_origRaBegin(shader, entry);
+}
+
+void __attribute__((thiscall)) hookRaShaderEnd(void* shader) {
+    g_bmCamRelActive = false;
+    g_bmActiveShader = nullptr;
+    g_origRaEnd(shader);
+}
+
+void __attribute__((thiscall)) hookRaShaderApplyTemplate(void* shader, void* entry) {
+    if (g_bmCamRelActive && shader == g_bmActiveShader) {
+        ScopedBmGlobalShift guard(entry, g_bmCamPos, g_bmCamRelViewProjF);
+        g_origRaApplyTemplate(shader, entry);
+        return;
+    }
+    g_origRaApplyTemplate(shader, entry);
+}
+
+void __attribute__((thiscall)) hookRaShaderApplyInstance(void* shader, void* entry) {
+    if (g_bmCamRelActive && shader == g_bmActiveShader) {
+        ScopedBmInstanceShift guard(entry, g_bmCamPos, g_bmCamRelViewProjF);
+        g_origRaApplyInstance(shader, entry);
+        return;
+    }
+    g_origRaApplyInstance(shader, entry);
+}
+
+void __attribute__((thiscall)) hookRaShaderDraw(void* shader, void* entry) {
+    if (g_bmCamRelActive && shader == g_bmActiveShader) {
+        g_bmCamRelDraws.fetch_add(1, std::memory_order_relaxed);
+        ScopedBmInstanceShift guard(entry, g_bmCamPos, g_bmCamRelViewProjF);
+        g_origRaDraw(shader, entry);
+        return;
+    }
+    g_origRaDraw(shader, entry);
+}
+
+bool chainRaVtableSlot(void** vtbl, int slotIdx, void* replacement, void** outOrig) {
+    DWORD oldProt = 0;
+    if (!VirtualProtect(&vtbl[slotIdx], sizeof(void*), PAGE_READWRITE, &oldProt)) {
+        return false;
+    }
+    *outOrig = vtbl[slotIdx];
+    vtbl[slotIdx] = replacement;
+    VirtualProtect(&vtbl[slotIdx], sizeof(void*), oldProt, &oldProt);
+    return true;
+}
+
+bool installBundledMeshCamRelHooks(uintptr_t rendBase) {
+    using namespace proffsets::renddx9;
+    g_raShaderConstantsPtr = reinterpret_cast<void**>(rendBase + kGlobal_RaShaderConstants);
+    g_vtMat4               = reinterpret_cast<void*>(rendBase + kVtable_RaParam_Mat4);
+    g_vtMatrixPointerArray = reinterpret_cast<void*>(rendBase + kVtable_RaParam_MatrixPointerArray);
+    g_vtLightRecordPtr     = reinterpret_cast<void*>(rendBase + kVtable_RaParam_LightRecordPtr);
+
+    void** vtbl = reinterpret_cast<void**>(rendBase + kVtable_RaShader);
+    void* origBegin = nullptr;
+    void* origEnd   = nullptr;
+    void* origInst  = nullptr;
+    void* origTmpl  = nullptr;
+    void* origDraw  = nullptr;
+
+    // Chain on top of either retail RendDX9.dll OR pr_opti.dll's already-installed RaShader hooks.
+    bool ok = true;
+    ok = ok && chainRaVtableSlot(vtbl, kSlot_RaShader_Begin,         reinterpret_cast<void*>(&hookRaShaderBegin),         &origBegin);
+    ok = ok && chainRaVtableSlot(vtbl, kSlot_RaShader_End,           reinterpret_cast<void*>(&hookRaShaderEnd),           &origEnd);
+    ok = ok && chainRaVtableSlot(vtbl, kSlot_RaShader_ApplyInstance, reinterpret_cast<void*>(&hookRaShaderApplyInstance), &origInst);
+    ok = ok && chainRaVtableSlot(vtbl, kSlot_RaShader_ApplyTemplate, reinterpret_cast<void*>(&hookRaShaderApplyTemplate), &origTmpl);
+    ok = ok && chainRaVtableSlot(vtbl, kSlot_RaShader_Draw,          reinterpret_cast<void*>(&hookRaShaderDraw),          &origDraw);
+
+    g_origRaBegin         = reinterpret_cast<FnRaBegin>(origBegin);
+    g_origRaEnd           = reinterpret_cast<FnRaEnd>(origEnd);
+    g_origRaApplyInstance = reinterpret_cast<FnRaApplyInstance>(origInst);
+    g_origRaApplyTemplate = reinterpret_cast<FnRaApplyTemplate>(origTmpl);
+    g_origRaDraw          = reinterpret_cast<FnRaDraw>(origDraw);
+    return ok;
+}
+
 } // namespace
 
 void installPrecisionQol(uintptr_t rendBase, const QolConfig& cfg, LogFn logFn) {
@@ -271,18 +645,21 @@ void installPrecisionQol(uintptr_t rendBase, const QolConfig& cfg, LogFn logFn) 
     bool ok1 = patchJump(fnInvView, reinterpret_cast<const void*>(&hookGetInverseViewMatrixPtr), 5);
     bool ok2 = patchJump(fnViewProj, reinterpret_cast<const void*>(&hookGetViewProjectionMatrixPtr), 5);
     bool ok3 = patchJump(fnMat4Mult, reinterpret_cast<const void*>(&hookMat4Mult), 6);
+    bool ok4 = installBundledMeshCamRelHooks(rendBase);
 
     if (logFn) {
-        logFn("fix_large_map_jitter: installed camera-relative double-precision WVP (invView=%d viewProj=%d mat4Mult=%d)",
-              ok1 ? 1 : 0, ok2 ? 1 : 0, ok3 ? 1 : 0);
+        logFn("fix_large_map_jitter: installed camera-relative double-precision WVP (invView=%d viewProj=%d mat4Mult=%d bundledMesh=%d)",
+              ok1 ? 1 : 0, ok2 ? 1 : 0, ok3 ? 1 : 0, ok4 ? 1 : 0);
     }
 }
 
 void logPrecisionQolStats(LogFn logFn) {
     if (!logFn) return;
-    logFn("precision_stats: cam_rel_wvp=%llu cam_rel_wv=%llu",
+    logFn("precision_stats: cam_rel_wvp=%llu cam_rel_wv=%llu bm_batches=%llu bm_draws=%llu",
           static_cast<unsigned long long>(g_wvpCamRelHits.load(std::memory_order_relaxed)),
-          static_cast<unsigned long long>(g_wvCamRelHits.load(std::memory_order_relaxed)));
+          static_cast<unsigned long long>(g_wvCamRelHits.load(std::memory_order_relaxed)),
+          static_cast<unsigned long long>(g_bmCamRelBatches.load(std::memory_order_relaxed)),
+          static_cast<unsigned long long>(g_bmCamRelDraws.load(std::memory_order_relaxed)));
 }
 
 } // namespace prqol
