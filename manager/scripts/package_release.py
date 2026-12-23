@@ -33,7 +33,7 @@ def sha256_file(path: Path) -> str:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Build release zip + manifest.json for PR Opti Manager")
-    ap.add_argument("--version", required=True, help="Release version without leading v (e.g. 0.1.0)")
+    ap.add_argument("--version", default="", help="Release version without leading v (default: read runtime/VERSION)")
     ap.add_argument("--repo", default="prbf2-opti/prbf2-opti", help="GitHub owner/repo slug")
     ap.add_argument("--runtime-dir", default="runtime/build", help="Directory containing built DLLs")
     ap.add_argument("--manager-dist", default="manager/dist", help="Directory containing built manager binaries")
@@ -42,7 +42,16 @@ def main() -> int:
     ap.add_argument("--base-url", default="", help="Override asset download base URL (default: GitHub release URL)")
     args = ap.parse_args()
 
-    version = args.version.lstrip("vV")
+    raw_version = args.version.strip()
+    if not raw_version:
+        for candidate in (Path(args.runtime_dir) / "version.txt", Path("runtime/VERSION")):
+            if candidate.is_file():
+                raw_version = candidate.read_text(encoding="utf-8").strip()
+                break
+    if not raw_version:
+        raise SystemExit("Missing --version and no runtime/VERSION or runtime/build/version.txt found")
+
+    version = raw_version.lstrip("vV")
     tag = f"v{version}"
     runtime_dir = Path(args.runtime_dir)
     manager_dist = Path(args.manager_dist)

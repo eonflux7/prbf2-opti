@@ -198,18 +198,32 @@ pub fn default_compatible_targets() -> Vec<CompatibleTarget> {
         .collect()
 }
 
-/// Compare semantic version strings like `"0.2.1"`, `"v0.2.0-beta.1"`.
+/// Compare version strings like `"0.2.1"`, `"v1.0.0a"`, `"1.0.0b"`, `"1.0.0-beta.1"`.
 pub fn compare_versions(a: &str, b: &str) -> Ordering {
     let parse = |s: &str| -> (Vec<u64>, bool, String) {
         let trimmed = s.trim().trim_start_matches(['v', 'V']);
-        let (core, pre) = match trimmed.split_once('-') {
+        let (core, dash_pre) = match trimmed.split_once('-') {
             Some((c, p)) => (c, Some(p.to_string())),
             None => (trimmed, None),
         };
-        let nums: Vec<u64> = core
-            .split('.')
-            .map(|p| p.parse::<u64>().unwrap_or(0))
-            .collect();
+        let mut nums = Vec::new();
+        let mut trailing_alpha = String::new();
+        for part in core.split('.') {
+            let digits_end = part
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(part.len());
+            let num = part[..digits_end].parse::<u64>().unwrap_or(0);
+            nums.push(num);
+            if digits_end < part.len() {
+                trailing_alpha.push_str(&part[digits_end..]);
+            }
+        }
+        let pre = match (trailing_alpha.is_empty(), dash_pre) {
+            (true, None) => None,
+            (false, None) => Some(trailing_alpha),
+            (true, Some(p)) => Some(p),
+            (false, Some(p)) => Some(format!("{}-{}", trailing_alpha, p)),
+        };
         (nums, pre.is_none(), pre.unwrap_or_default())
     };
 
@@ -239,6 +253,9 @@ mod tests {
         assert_eq!(compare_versions("0.2.0", "0.1.9"), Ordering::Greater);
         assert_eq!(compare_versions("v1.0.0", "1.0.0"), Ordering::Equal);
         assert_eq!(compare_versions("1.0.0", "1.0.0-beta.1"), Ordering::Greater);
+        assert_eq!(compare_versions("1.0.0", "1.0.0a"), Ordering::Greater);
+        assert_eq!(compare_versions("1.0.0b", "1.0.0a"), Ordering::Greater);
+        assert_eq!(compare_versions("1.0.0a", "0.9.9"), Ordering::Greater);
         assert_eq!(compare_versions("0.1.0", "0.1.1"), Ordering::Less);
     }
 }

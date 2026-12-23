@@ -11,7 +11,6 @@ pub struct PrOptiConfig {
     pub cull: bool,
     pub sim: bool,
     pub light_fast: bool,
-    pub static_inv: bool,
     pub rashader: bool,
 
     // Tier 2 (Worker-thread parallelization; requires thread-safe Memory.dll)
@@ -57,7 +56,6 @@ impl PrOptiConfig {
             cull: true,
             sim: true,
             light_fast: true,
-            static_inv: false,
             rashader: true,
             mt_cull: true,
             mt_enqueue: true,
@@ -90,7 +88,6 @@ impl PrOptiConfig {
         c.cull = false;
         c.sim = false;
         c.light_fast = false;
-        c.static_inv = false;
         c.rashader = false;
         c
     }
@@ -140,7 +137,6 @@ impl PrOptiConfig {
                 "cull" | "cull_prep" | "1a" => cfg.cull = parse_bool(v),
                 "sim" | "sim_opt" | "w5" => cfg.sim = parse_bool(v),
                 "light_fast" | "1b_light" => cfg.light_fast = parse_bool(v),
-                "static_inv" | "1b_inv" => cfg.static_inv = parse_bool(v),
                 "rashader" | "1c" => cfg.rashader = parse_bool(v),
                 "mt_cull" | "2a" => cfg.mt_cull = parse_bool(v),
                 "mt_enqueue" | "2b" => cfg.mt_enqueue = parse_bool(v),
@@ -181,7 +177,6 @@ impl PrOptiConfig {
         out.push_str(&format!("cull={}\n", b(self.cull)));
         out.push_str(&format!("sim={}\n", b(self.sim)));
         out.push_str(&format!("light_fast={}\n", b(self.light_fast)));
-        out.push_str(&format!("static_inv={}\n", b(self.static_inv)));
         out.push_str(&format!("rashader={}\n\n", b(self.rashader)));
 
         out.push_str("# Tier 2: Multi-threaded worker parallelization (requires Memory.dll)\n");

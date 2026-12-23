@@ -6,10 +6,17 @@ REPO_ROOT="$(cd "$RUNTIME_DIR/.." && pwd)"
 OUT_DIR="$RUNTIME_DIR/build"
 mkdir -p "$OUT_DIR"
 
+RUNTIME_VERSION="1.0.0a"
+if [ -f "$RUNTIME_DIR/VERSION" ]; then
+  RUNTIME_VERSION="$(tr -d '[:space:]' < "$RUNTIME_DIR/VERSION")"
+fi
+printf '%s\n' "$RUNTIME_VERSION" > "$OUT_DIR/version.txt"
+echo "==> Building PR Opti runtime DLLs v${RUNTIME_VERSION}"
+
 COMPILE_CMD='
 set -euo pipefail
 mkdir -p /out/obj
-CXXFLAGS="-O2 -msse2 -mfpmath=sse -std=c++17 -Wall -Wextra -Wno-unused-parameter -D_WIN32_WINNT=0x0601 -DWIN32_LEAN_AND_MEAN -DNOMINMAX -I/rt/common -I/rt/pr_opti/include -I/rt/pr_opti/src -I/rt/pr_opti/third_party/zlib"
+CXXFLAGS="-O2 -msse2 -mfpmath=sse -std=c++17 -Wall -Wextra -Wno-unused-parameter -D_WIN32_WINNT=0x0601 -DWIN32_LEAN_AND_MEAN -DNOMINMAX -DPR_OPTI_VERSION_STR=\"__RUNTIME_VERSION__\" -I/rt/common -I/rt/pr_opti/include -I/rt/pr_opti/src -I/rt/pr_opti/third_party/zlib"
 SRCS=(
   /rt/common/config.cpp
   /rt/common/thread_pool.cpp
@@ -38,7 +45,7 @@ ZLIB_SRCS=(
 )
 OBJS=()
 newest_hdr=0
-for h in /rt/common/*.h /rt/pr_opti/include/*.h /rt/pr_opti/src/*.h; do
+for h in /rt/VERSION /rt/common/*.h /rt/pr_opti/include/*.h /rt/pr_opti/src/*.h; do
   [ -f "$h" ] || continue
   hm="$(stat -c %Y "$h")"
   if [ "$hm" -gt "$newest_hdr" ]; then newest_hdr="$hm"; fi
@@ -115,6 +122,8 @@ i686-w64-mingw32-strip --strip-unneeded /out/d3d9.dll
 i686-w64-mingw32-objdump -p /out/d3d9.dll | grep -E "DLL Name:|Direct3DCreate9"
 ls -lh /out/d3d9.dll
 '
+
+COMPILE_CMD="${COMPILE_CMD//__RUNTIME_VERSION__/$RUNTIME_VERSION}"
 
 if command -v i686-w64-mingw32-g++ >/dev/null 2>&1; then
   CMD="${COMPILE_CMD//\/rt/$RUNTIME_DIR}"

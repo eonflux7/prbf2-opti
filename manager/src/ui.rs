@@ -919,12 +919,6 @@ impl ManagerApp {
             changed |= ui
                 .checkbox(&mut self.ini_cfg.rashader, "Direct D3D9 shader constant binding (rashader)")
                 .changed();
-            changed |= ui
-                .checkbox(
-                    &mut self.ini_cfg.static_inv,
-                    "Cached static inverse transform — experimental (static_inv)",
-                )
-                .changed();
         });
 
         ui.add_space(8.0);

@@ -72,7 +72,12 @@ void initOnce() {
     HMODULE rendMod = GetModuleHandleA("RendDX9.dll");
     HMODULE memMod = GetModuleHandleA("Memory.dll");
 
-    logLine("loaded: enabled=%d cull=%d sim=%d light_fast=%d rashader=%d mt_cull=%d mt_enq=%d mt_ovl=%d mt_og=%d l1_gsi=%d l2a=%d l2b=%d l2c=%d l5=%d l6=%d l7=%d l8=%d threads=%d",
+#ifndef PR_OPTI_VERSION_STR
+#define PR_OPTI_VERSION_STR "1.0.0a"
+#endif
+
+    logLine("loaded: version=%s enabled=%d cull=%d sim=%d light_fast=%d rashader=%d mt_cull=%d mt_enq=%d mt_ovl=%d mt_og=%d l1_gsi=%d l2a=%d l2b=%d l2c=%d l5=%d l6=%d l7=%d l8=%d threads=%d",
+            PR_OPTI_VERSION_STR,
             g_cfg.enabled ? 1 : 0,
             g_cfg.optCullPrep ? 1 : 0,
             g_cfg.optSimOpt ? 1 : 0,
