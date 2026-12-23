@@ -1,0 +1,5 @@
+LIBRARY pr_qol
+EXPORTS
+    PrQol_Init
+    PrQol_Shutdown
+    PrQol_Version

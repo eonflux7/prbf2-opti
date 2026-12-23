@@ -1,0 +1,132 @@
+#include "qol_config.h"
+
+#include <algorithm>
+#include <cctype>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+
+namespace prqol {
+
+namespace {
+
+std::string trim(const std::string& s) {
+    size_t b = 0;
+    while (b < s.size() && std::isspace(static_cast<unsigned char>(s[b]))) ++b;
+    size_t e = s.size();
+    while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1]))) --e;
+    return s.substr(b, e - b);
+}
+
+std::string toLower(std::string s) {
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+bool parseBool(const std::string& v) {
+    std::string l = toLower(trim(v));
+    return l == "1" || l == "true" || l == "yes" || l == "on";
+}
+
+int parseInt(const std::string& v, int fallback) {
+    std::string t = trim(v);
+    if (t.empty()) return fallback;
+    char* end = nullptr;
+    long val = std::strtol(t.c_str(), &end, 10);
+    if (end == t.c_str()) return fallback;
+    return static_cast<int>(val);
+}
+
+float parseFloat(const std::string& v, float fallback) {
+    std::string t = trim(v);
+    if (t.empty()) return fallback;
+    char* end = nullptr;
+    float val = std::strtof(t.c_str(), &end);
+    if (end == t.c_str()) return fallback;
+    return val;
+}
+
+void applyKeyValue(QolConfig& cfg, const std::string& rawKey, const std::string& rawVal) {
+    std::string k = toLower(trim(rawKey));
+    std::string v = trim(rawVal);
+    if (k.empty()) return;
+
+    if (k == "enabled") cfg.enabled = parseBool(v);
+    else if (k == "log") cfg.logEnabled = parseBool(v);
+    else if (k == "raw_input") cfg.rawInput = parseBool(v);
+    else if (k == "kbd_overflow_fix") cfg.kbdOverflowFix = parseBool(v);
+    else if (k == "net_interp_fix") cfg.netInterpFix = parseBool(v);
+    else if (k == "force_lan_rate") cfg.forceLanRate = parseBool(v);
+    else if (k == "interp_ms") cfg.interpMs = parseInt(v, cfg.interpMs);
+    else if (k == "extrap_ms") cfg.extrapMs = parseInt(v, cfg.extrapMs);
+    else if (k == "frame_pacer") cfg.framePacer = parseBool(v);
+    else if (k == "fps_cap_game") cfg.fpsCapGame = std::max(0, parseInt(v, cfg.fpsCapGame));
+    else if (k == "fps_cap_menu") cfg.fpsCapMenu = std::max(0, parseInt(v, cfg.fpsCapMenu));
+    else if (k == "fps_cap_unfocused") cfg.fpsCapUnfocused = std::max(0, parseInt(v, cfg.fpsCapUnfocused));
+    else if (k == "fix_minimap_laa") cfg.fixMinimapLaa = parseBool(v);
+    else if (k == "fix_audio_ram") cfg.fixAudioRam = parseBool(v);
+    else if (k == "fix_video_fallback") cfg.fixVideoFallback = parseBool(v);
+    else if (k == "fix_water_snap") cfg.fixWaterSnap = parseBool(v);
+    else if (k == "fix_water_ring_guard") cfg.fixWaterRingGuard = parseBool(v);
+    else if (k == "fix_ground_fx_mat") cfg.fixGroundFxMat = parseBool(v);
+    else if (k == "fix_logo_url") cfg.fixLogoUrl = parseBool(v);
+    else if (k == "fix_first_spawn_kit") cfg.fixFirstSpawnKit = parseBool(v);
+    else if (k == "flash_on_load") cfg.flashOnLoad = parseBool(v);
+    else if (k == "unfocused_volume") {
+        cfg.unfocusedVolume = std::clamp(parseFloat(v, cfg.unfocusedVolume), 0.0f, 1.0f);
+    }
+    else if (k == "ultrawide_fov") cfg.ultrawideFov = parseBool(v);
+    else if (k == "zoom_sens_scale") cfg.zoomSensScale = parseBool(v);
+}
+
+void parseIniFile(QolConfig& cfg, const char* path) {
+    if (!path || !path[0]) return;
+    std::FILE* fp = std::fopen(path, "rb");
+    if (!fp) return;
+    char line[512];
+    while (std::fgets(line, sizeof(line), fp)) {
+        std::string s(line);
+        size_t comment = s.find_first_of(";#");
+        if (comment != std::string::npos) s.resize(comment);
+        s = trim(s);
+        if (s.empty() || s[0] == '[') continue;
+        size_t eq = s.find('=');
+        if (eq == std::string::npos) continue;
+        applyKeyValue(cfg, s.substr(0, eq), s.substr(eq + 1));
+    }
+    std::fclose(fp);
+}
+
+void parseEnvFlags(QolConfig& cfg, const char* env) {
+    if (!env || !env[0]) return;
+    std::string s(env);
+    size_t pos = 0;
+    while (pos < s.size()) {
+        size_t comma = s.find(',', pos);
+        if (comma == std::string::npos) comma = s.size();
+        std::string tok = trim(s.substr(pos, comma - pos));
+        size_t eq = tok.find('=');
+        if (eq != std::string::npos) {
+            applyKeyValue(cfg, tok.substr(0, eq), tok.substr(eq + 1));
+        }
+        pos = comma + 1;
+    }
+}
+
+} // namespace
+
+QolConfig loadQolConfig(const char* iniPath) {
+    QolConfig cfg{};
+    parseIniFile(cfg, iniPath);
+    parseEnvFlags(cfg, std::getenv("PR_QOL_FLAGS"));
+
+    // Clamp network compensation bounds per safety invariants
+    if (cfg.interpMs != 0) {
+        cfg.interpMs = std::clamp(cfg.interpMs, 50, 200);
+    }
+    cfg.extrapMs = std::clamp(cfg.extrapMs, 50, 1200);
+    return cfg;
+}
+
+} // namespace prqol

@@ -28,8 +28,10 @@ namespace {
 HMODULE g_selfModule = nullptr;
 HMODULE g_realD3D9 = nullptr;
 HMODULE g_optDll = nullptr;
+HMODULE g_qolDll = nullptr;
 INIT_ONCE g_realInitOnce = INIT_ONCE_STATIC_INIT;
 INIT_ONCE g_optInitOnce = INIT_ONCE_STATIC_INIT;
+INIT_ONCE g_qolInitOnce = INIT_ONCE_STATIC_INIT;
 
 using FnDirect3DCreate9 = IDirect3D9*(WINAPI*)(UINT);
 using FnDirect3DCreate9Ex = HRESULT(WINAPI*)(UINT, IDirect3D9Ex**);
@@ -167,6 +169,37 @@ void ensureOptDllLoaded() {
     InitOnceExecuteOnce(&g_optInitOnce, initOptDllCallback, nullptr, nullptr);
 }
 
+BOOL CALLBACK initQolDllCallback(PINIT_ONCE, PVOID, PVOID*) {
+    if (!isTargetGameProcess()) return TRUE;
+
+    const char* disabled = std::getenv("PR_QOL_DISABLE");
+    if (disabled && disabled[0] == '1' && disabled[1] == '\0') return TRUE;
+
+    std::string qolPath;
+    const char* customPath = std::getenv("PR_QOL_DLL");
+    if (customPath && customPath[0] != '\0') {
+        qolPath = customPath;
+    } else {
+        qolPath = getModuleDir(g_selfModule) + "\\pr_qol.dll";
+    }
+
+    DWORD attrs = GetFileAttributesA(qolPath.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        return TRUE;
+    }
+
+    g_qolDll = LoadLibraryA(qolPath.c_str());
+    if (g_qolDll) {
+        auto pInit = reinterpret_cast<FnPrOptiInit>(GetProcAddress(g_qolDll, "PrQol_Init"));
+        if (pInit) pInit();
+    }
+    return TRUE;
+}
+
+void ensureQolDllLoaded() {
+    InitOnceExecuteOnce(&g_qolInitOnce, initQolDllCallback, nullptr, nullptr);
+}
+
 } // namespace
 
 BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
@@ -174,9 +207,15 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
         g_selfModule = hinstDLL;
         DisableThreadLibraryCalls(hinstDLL);
     } else if (fdwReason == DLL_PROCESS_DETACH) {
-        if (lpvReserved == nullptr && g_optDll) {
-            auto pShutdown = reinterpret_cast<FnPrOptiShutdown>(GetProcAddress(g_optDll, "PrOpti_Shutdown"));
-            if (pShutdown) pShutdown();
+        if (lpvReserved == nullptr) {
+            if (g_qolDll) {
+                auto pShutdown = reinterpret_cast<FnPrOptiShutdown>(GetProcAddress(g_qolDll, "PrQol_Shutdown"));
+                if (pShutdown) pShutdown();
+            }
+            if (g_optDll) {
+                auto pShutdown = reinterpret_cast<FnPrOptiShutdown>(GetProcAddress(g_optDll, "PrOpti_Shutdown"));
+                if (pShutdown) pShutdown();
+            }
         }
     }
     return TRUE;
@@ -186,12 +225,14 @@ extern "C" {
 
 IDirect3D9* WINAPI Direct3DCreate9(UINT SDKVersion) {
     ensureOptDllLoaded();
+    ensureQolDllLoaded();
     if (!ensureRealD3D9()) return nullptr;
     return pDirect3DCreate9(SDKVersion);
 }
 
 HRESULT WINAPI Direct3DCreate9Ex(UINT SDKVersion, IDirect3D9Ex** ppD3D) {
     ensureOptDllLoaded();
+    ensureQolDllLoaded();
     if (!ensureRealD3D9() || !pDirect3DCreate9Ex) return D3DERR_NOTAVAILABLE;
     return pDirect3DCreate9Ex(SDKVersion, ppD3D);
 }

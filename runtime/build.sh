@@ -105,7 +105,7 @@ i686-w64-mingw32-strip --strip-unneeded /out/Memory.dll
 i686-w64-mingw32-objdump -p /out/Memory.dll | grep -E "DLL Name:|bf_malloc|bf_free|getSizeOfAllocation"
 ls -lh /out/Memory.dll
 
-# Build standalone zero-overhead d3d9.dll loader shim (auto-loads sibling pr_opti.dll in PRBF2.exe)
+# Build standalone zero-overhead d3d9.dll loader shim (auto-loads sibling pr_opti.dll + optional pr_qol.dll in PRBF2.exe)
 LOADER_OBJ="/out/obj/d3d9_loader.o"
 if [ ! -f "$LOADER_OBJ" ] || [ /rt/loader/d3d9_loader.cpp -nt "$LOADER_OBJ" ]; then
   i686-w64-mingw32-g++ -O2 -std=c++17 -Wall -Wextra -Wno-unused-parameter \
@@ -121,6 +121,55 @@ i686-w64-mingw32-g++ -shared -m32 \
 i686-w64-mingw32-strip --strip-unneeded /out/d3d9.dll
 i686-w64-mingw32-objdump -p /out/d3d9.dll | grep -E "DLL Name:|Direct3DCreate9"
 ls -lh /out/d3d9.dll
+
+# Build sibling pr_qol.dll (client-side QoL & verified retail PR bugfixes)
+QOL_CXXFLAGS="-O2 -msse2 -mfpmath=sse -std=c++17 -Wall -Wextra -Wno-unused-parameter -D_WIN32_WINNT=0x0601 -DWIN32_LEAN_AND_MEAN -DNOMINMAX -DPR_OPTI_VERSION_STR=\"__RUNTIME_VERSION__\" -I/rt/pr_opti/include -I/rt/pr_qol/src"
+QOL_SRCS=(
+  /rt/pr_qol/src/dllmain.cpp
+  /rt/pr_qol/src/qol_config.cpp
+  /rt/pr_qol/src/window_hook.cpp
+  /rt/pr_qol/src/input_qol.cpp
+  /rt/pr_qol/src/net_qol.cpp
+  /rt/pr_qol/src/frame_pacer.cpp
+  /rt/pr_qol/src/bugfixes_qol.cpp
+  /rt/pr_qol/src/ergonomics_qol.cpp
+)
+QOL_OBJS=()
+qol_newest_hdr=0
+for h in /rt/VERSION /rt/pr_opti/include/*.h /rt/pr_qol/src/*.h; do
+  [ -f "$h" ] || continue
+  hm="$(stat -c %Y "$h")"
+  if [ "$hm" -gt "$qol_newest_hdr" ]; then qol_newest_hdr="$hm"; fi
+done
+QOL_PIDS=()
+for s in "${QOL_SRCS[@]}"; do
+  base="$(basename "$s" .cpp)"
+  obj="/out/obj/qol_${base}.o"
+  QOL_OBJS+=("$obj")
+  need=0
+  if [ ! -f "$obj" ] || [ "$s" -nt "$obj" ]; then
+    need=1
+  else
+    om="$(stat -c %Y "$obj")"
+    if [ "$qol_newest_hdr" -gt "$om" ]; then need=1; fi
+  fi
+  if [ "$need" -eq 1 ]; then
+    i686-w64-mingw32-g++ $QOL_CXXFLAGS -c "$s" -o "$obj" &
+    QOL_PIDS+=($!)
+  fi
+done
+for pid in "${QOL_PIDS[@]}"; do
+  wait "$pid"
+done
+i686-w64-mingw32-g++ -shared -m32 \
+  -static -static-libgcc -static-libstdc++ \
+  -Wl,--enable-stdcall-fixup -Wl,--kill-at \
+  "${QOL_OBJS[@]}" /rt/pr_qol/pr_qol.def \
+  -o /out/pr_qol.dll \
+  -lkernel32 -luser32 -lwinmm -lole32 -luuid
+i686-w64-mingw32-strip --strip-unneeded /out/pr_qol.dll
+i686-w64-mingw32-objdump -p /out/pr_qol.dll | grep -E "DLL Name:|PrQol_"
+ls -lh /out/pr_qol.dll
 '
 
 COMPILE_CMD="${COMPILE_CMD//__RUNTIME_VERSION__/$RUNTIME_VERSION}"

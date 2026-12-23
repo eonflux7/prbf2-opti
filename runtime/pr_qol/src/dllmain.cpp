@@ -1,0 +1,165 @@
+#include <windows.h>
+
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+
+#include "bugfixes_qol.h"
+#include "ergonomics_qol.h"
+#include "frame_pacer.h"
+#include "input_qol.h"
+#include "net_qol.h"
+#include "qol_config.h"
+#include "window_hook.h"
+
+namespace {
+
+HMODULE g_self = nullptr;
+prqol::QolConfig g_cfg{};
+bool g_initialized = false;
+bool g_shutdownLogged = false;
+std::string g_logPath;
+
+void logLine(const char* fmt, ...) {
+    if (!g_cfg.logEnabled || g_logPath.empty()) return;
+    std::FILE* fp = std::fopen(g_logPath.c_str(), "ab");
+    if (!fp) return;
+    std::fprintf(fp, "[pr_qol] ");
+    va_list ap;
+    va_start(ap, fmt);
+    std::vfprintf(fp, fmt, ap);
+    va_end(ap);
+    std::fprintf(fp, "\n");
+    std::fclose(fp);
+}
+
+std::string getModuleDir(HMODULE mod) {
+    char path[MAX_PATH] = {};
+    DWORD n = GetModuleFileNameA(mod, path, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return ".";
+    char* slash = std::strrchr(path, '\\');
+    if (slash) *slash = '\0';
+    return std::string(path);
+}
+
+void initOnce() {
+    if (g_initialized) return;
+    g_initialized = true;
+
+    std::string dir = getModuleDir(g_self);
+    std::string iniPath = dir + "\\pr_qol.ini";
+    g_cfg = prqol::loadQolConfig(iniPath.c_str());
+
+    const char* benchOut = std::getenv("PRBENCH_OUT_DIR");
+    if (benchOut && benchOut[0]) {
+        g_logPath = std::string(benchOut) + "\\pr_qol.log";
+    } else {
+        g_logPath = dir + "\\pr_qol.log";
+    }
+
+    HMODULE exeMod = GetModuleHandleA(nullptr);
+    HMODULE rendMod = GetModuleHandleA("RendDX9.dll");
+    HMODULE rhooksMod = GetModuleHandleA("rhooks.dll");
+
+#ifndef PR_OPTI_VERSION_STR
+#define PR_OPTI_VERSION_STR "1.0.0a"
+#endif
+
+    logLine("loaded: version=%s enabled=%d raw_input=%d kbd_fix=%d net_interp=%d(lan=%d,interp=%d,extrap=%d) pacer=%d(%d/%d/%d) flash=%d duck=%.2f uw_fov=%d zoom_sens=%d",
+            PR_OPTI_VERSION_STR,
+            g_cfg.enabled ? 1 : 0,
+            g_cfg.rawInput ? 1 : 0,
+            g_cfg.kbdOverflowFix ? 1 : 0,
+            g_cfg.netInterpFix ? 1 : 0,
+            g_cfg.forceLanRate ? 1 : 0,
+            g_cfg.interpMs,
+            g_cfg.extrapMs,
+            g_cfg.framePacer ? 1 : 0,
+            g_cfg.fpsCapGame,
+            g_cfg.fpsCapMenu,
+            g_cfg.fpsCapUnfocused,
+            g_cfg.flashOnLoad ? 1 : 0,
+            g_cfg.unfocusedVolume,
+            g_cfg.ultrawideFov ? 1 : 0,
+            g_cfg.zoomSensScale ? 1 : 0);
+    logLine("modules: exe=%p RendDX9=%p rhooks=%p", exeMod, rendMod, rhooksMod);
+
+    if (!g_cfg.enabled) {
+        logLine("disabled by config; standing down");
+        return;
+    }
+
+    uintptr_t exeBase = reinterpret_cast<uintptr_t>(exeMod);
+    uintptr_t rendBase = reinterpret_cast<uintptr_t>(rendMod);
+
+    // Phase 0: Shared Window::wndProc hook (needed by raw_input, frame_pacer, focus ducking, taskbar flash)
+    if (exeBase && (g_cfg.rawInput || g_cfg.framePacer || g_cfg.flashOnLoad || g_cfg.unfocusedVolume < 0.999f)) {
+        prqol::installWindowHook(exeBase, &logLine);
+    }
+
+    // Phase 1: Input modernization
+    if (exeBase) {
+        prqol::installInputQol(exeBase, rendBase, g_cfg, &logLine);
+    }
+
+    // Phase 2: Network compensation clobber fix
+    if (exeBase) {
+        prqol::installNetQol(exeBase, g_cfg, &logLine);
+    }
+
+    // Phase 3: Hybrid frame pacer
+    if (exeBase) {
+        prqol::installFramePacer(exeBase, g_cfg, &logLine);
+    }
+
+    // Phase 4: Verified retail PR bugfix pack
+    prqol::installBugfixQol(exeBase, rendBase, g_cfg, &logLine);
+
+    // Phase 5: Alt-Tab & opt-in ergonomics
+    prqol::installErgonomicsQol(exeBase, rendBase, g_cfg, &logLine);
+}
+
+void shutdownOnce() {
+    if (!g_initialized || g_shutdownLogged) return;
+    g_shutdownLogged = true;
+    prqol::logInputQolStats(&logLine);
+    prqol::logNetQolStats(&logLine);
+    prqol::logFramePacerStats(&logLine);
+    prqol::logBugfixQolStats(&logLine);
+    prqol::logErgonomicsQolStats(&logLine);
+    prqol::shutdownErgonomicsQol();
+    prqol::shutdownFramePacer();
+}
+
+} // namespace
+
+extern "C" {
+
+__declspec(dllexport) int WINAPI PrQol_Init() {
+    initOnce();
+    return g_cfg.enabled ? 1 : 0;
+}
+
+__declspec(dllexport) void WINAPI PrQol_Shutdown() {
+    shutdownOnce();
+}
+
+__declspec(dllexport) int WINAPI PrQol_Version() {
+    return 1;
+}
+
+} // extern "C"
+
+BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
+    if (fdwReason == DLL_PROCESS_ATTACH) {
+        g_self = hinstDLL;
+        DisableThreadLibraryCalls(hinstDLL);
+    } else if (fdwReason == DLL_PROCESS_DETACH) {
+        if (lpvReserved == nullptr) {
+            shutdownOnce();
+        }
+    }
+    return TRUE;
+}

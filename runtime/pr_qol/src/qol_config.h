@@ -1,0 +1,47 @@
+#pragma once
+
+#include <cstdint>
+
+namespace prqol {
+
+struct QolConfig {
+    bool enabled = true;
+    bool logEnabled = true;
+
+    // Phase 1: Input
+    bool rawInput = true;
+    bool kbdOverflowFix = true;
+
+    // Phase 2: Network compensation
+    bool netInterpFix = true;
+    bool forceLanRate = true;
+    int interpMs = 100;   // 0 = preserve Usersettings.con GSInterpolationTime; else clamped [50, 200]
+    int extrapMs = 200;   // clamped [50, 1200]
+
+    // Phase 3: Frame pacer
+    bool framePacer = true;
+    int fpsCapGame = 0;       // 0 = respect engine lockFPS
+    int fpsCapMenu = 60;      // 0 = uncapped
+    int fpsCapUnfocused = 30; // 0 = engine default
+
+    // Phase 4: Verified retail PR bugfixes
+    bool fixMinimapLaa = true;
+    bool fixAudioRam = true;
+    bool fixVideoFallback = true;
+    bool fixWaterSnap = true;
+    bool fixWaterRingGuard = true;
+    bool fixGroundFxMat = true;
+    bool fixLogoUrl = true;
+    bool fixFirstSpawnKit = true;
+
+    // Phase 5: Alt-Tab & opt-in ergonomics
+    bool flashOnLoad = true;
+    float unfocusedVolume = 1.0f; // [0.0, 1.0]; < 1.0 enables WASAPI focus ducking
+    bool ultrawideFov = false;    // opt-in Hor+ FOV beyond 16:9
+    bool zoomSensScale = false;   // opt-in zoom sensitivity scaling
+};
+
+// Parse config from optional pr_qol.ini (next to DLL) overlaid with PR_QOL_FLAGS env var.
+QolConfig loadQolConfig(const char* iniPath = nullptr);
+
+} // namespace prqol

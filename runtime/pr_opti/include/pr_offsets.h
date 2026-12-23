@@ -253,6 +253,30 @@ constexpr int       kSlot_PhysNodeMgr_Add          = 0x18 / 4;
 constexpr int       kSlot_PhysNodeMgr_Remove       = 0x1C / 4;
 constexpr uintptr_t kFn_FrameInterp_SnapshotObj    = 0x05B1F0; // 0x0045B1F0
 
+// PR QoL RVAs (verified in retail PRBF2.exe v1.9.0.1)
+constexpr uintptr_t kFn_Window_WndProc             = 0x18DF40; // 0x0058DF40
+constexpr uintptr_t kFn_MouseDevice_Init           = 0x2D7EE0; // 0x006D7EE0
+constexpr uintptr_t kPatch_MouseDevice_BufSize     = 0x2D7FFC; // 0x006D7FFC (c7 45 fc 80 00 00 00)
+constexpr uintptr_t kFn_MouseDevice_PeakXYAxis     = 0x2D8200; // 0x006D8200
+constexpr uintptr_t kFn_MouseDevice_Update         = 0x2D8570; // 0x006D8570
+constexpr uintptr_t kFn_KeyboardDevice_Init        = 0x2AE060; // 0x006AE060
+constexpr uintptr_t kPatch_KeyboardDevice_BufSize  = 0x2AE17C; // 0x006AE17C (c7 45 fc 64 00 00 00)
+constexpr uintptr_t kFn_KeyboardDevice_Update      = 0x2AE5F0; // 0x006AE5F0
+constexpr uintptr_t kFn_GameClient_SetConnType     = 0x0D3F00; // 0x004D3F00
+constexpr uintptr_t kGlobal_NetworkManager         = 0x60398C; // 0x00A0398C (NetworkManager*)
+constexpr uintptr_t kNetMgr_InterpTimeOff          = 0x50;     // uint32_t m_interpolationTime
+constexpr uintptr_t kNetMgr_ExtrapTimeOff          = 0x54;     // uint32_t m_extrapolationTime
+constexpr uintptr_t kPatch_MainLoop_SpinStart      = 0x00CB88; // 0x0040CB88 (lockFPS block in BF2Engine::mainLoop)
+constexpr uintptr_t kPatch_MainLoop_SpinLoop       = 0x00CBD0; // 0x0040CBD0 (busy-wait loop)
+constexpr uintptr_t kPatch_MainLoop_SpinEnd        = 0x00CBE8; // 0x0040CBE8 (post-wait)
+constexpr uintptr_t kGlobal_MainTimer              = 0x59E2B8; // 0x0099E2B8 (WallClockTimer*)
+constexpr uintptr_t kGlobal_LockFpsPtr             = 0x58724C; // 0x0098724C (float* lockFPS)
+constexpr uintptr_t kPatch_MiniMenuMap_LaaJle      = 0x3CF032; // 0x007CF032 (0f 8e -> 0f 84)
+constexpr uintptr_t kFn_GetSystemMemoryMB          = 0x0B0B80; // 0x004B0B80 (GlobalMemoryStatus 4GB wrap)
+constexpr uintptr_t kPatch_GroundEffect_HitMat     = 0x246D18; // 0x00646D18 (push 0 -> hit material)
+constexpr uintptr_t kFn_ServerLogo_ParseUrl        = 0x0C3550; // 0x004C3550
+constexpr uintptr_t kFn_HudMgr_SetDone             = 0x34F180; // 0x0074F180
+
 } // namespace exe
 
 // ---------------------------------------------------------------------------
@@ -511,6 +535,13 @@ constexpr uintptr_t kCallSite_CompileEffect_Read   = 0x035FA9; // call 0x10034B8
 constexpr uintptr_t kFn_EffectMgr_ReadEffectFile   = 0x034B80;
 constexpr uintptr_t kPatch_DeferredShaderDef1      = 0x042C7E; // C6 45 0F 00 -> 01 (L2c findOrCreateShader)
 constexpr uintptr_t kPatch_DeferredShaderDef2      = 0x042D3F; // C6 45 0B 00 -> 01 (L2c getShader)
+
+// PR QoL RVAs (verified in retail RendDX9.dll)
+constexpr uintptr_t kPatch_VideoOpt_DynOptCrash    = 0x00FAA4; // 0x1000FAA4 (Unknown DynamicOption value fatal path)
+constexpr uintptr_t kFn_Terrain_UpdateWaterConst   = 0x0DC1AC; // 0x100DC1AC (frac(GlobalTime / waterAnimSpeed))
+constexpr uintptr_t kPatch_Terrain_DrawWaterCell   = 0x0DCCA1; // 0x100DCCA1 (256-cell water ring guard)
+constexpr uintptr_t kFn_RenderView_SetAdjustedFov  = 0x1C2B80; // 0x101C2B80 (Hor+ FOV clamp)
+constexpr uintptr_t kGlobal_RenderView_Zoom        = 0x267D08; // 0x10267D08 (cached base FOV)
 
 } // namespace renddx9
 
