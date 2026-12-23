@@ -1249,6 +1249,9 @@ impl ManagerApp {
             changed |= ui
                 .checkbox(&mut self.qol_cfg.kbd_overflow_fix, "Keyboard DirectInput overflow fix — 1024-event buffer & non-destructive drain (kbd_overflow_fix)")
                 .changed();
+            changed |= ui
+                .checkbox(&mut self.qol_cfg.fix_look_deadzone, "Remove 0.001 sim-tick look deadzone — fixes high-DPI micro-aim snap-back (fix_look_deadzone)")
+                .changed();
         });
 
         ui.add_space(8.0);
@@ -1345,8 +1348,22 @@ impl ManagerApp {
                 .checkbox(&mut self.qol_cfg.ultrawide_fov, "Ultrawide Hor+ FOV beyond 16:9 (ultrawide_fov)")
                 .changed();
             changed |= ui
-                .checkbox(&mut self.qol_cfg.zoom_sens_scale, "Optics focal-length zoom sensitivity scaling (zoom_sens_scale)")
+                .checkbox(&mut self.qol_cfg.zoom_sens_scale, "Uniform Soldier Aiming / focal-length optic zoom scaling (<= retail cap) (zoom_sens_scale)")
                 .changed();
+            if self.qol_cfg.zoom_sens_scale {
+                ui.horizontal(|ui| {
+                    ui.label("  USA Monitor Distance Coeff (0.00 = focal-length, 1.00 = linear FOV, 1.33 = BF4 USA):");
+                    changed |= ui
+                        .add(egui::Slider::new(&mut self.qol_cfg.zoom_sens_coeff, 0.0..=2.0).fixed_decimals(2))
+                        .changed();
+                });
+            }
+            ui.horizontal(|ui| {
+                ui.label("ADS sensitivity multiplier (1.00 = retail, applies to 1x irons/RDS too, <= retail cap):");
+                changed |= ui
+                    .add(egui::Slider::new(&mut self.qol_cfg.ads_sens_scale, 0.1..=1.0).fixed_decimals(2))
+                    .changed();
+            });
         });
 
         if changed {

@@ -14,6 +14,7 @@ Documentation is organized by lifecycle across three areas:
 - [benchmark_harness.md](benchmarks/benchmark_harness.md) — **Steam Proton (`GE-Proton10-34`) automated timedemo & 32-bit `d3d9.dll` metrics/CPU profiler harness guide** (including `--cpu-profile`, `--opt-dll`, and `--memory-dll` runtime A/B flags).
 
 ## Historical Static Analysis & Audits (`docs/research/`)
+- [mouse_sensitivity_and_optics.md](research/mouse_sensitivity_and_optics.md) — Forensic audit of retail `PRBF2.exe` mouse scaling, the `0x005A61EC` FOV-scaling binary patch, weapon `.tweak` `mouseSpeedMod` distributions, and `pr_qol.dll` USA/ADS design.
 - [prbf2_all_maps_audit.md](research/prbf2_all_maps_audit.md) — Mod-wide 85-map forensic audit (root causes, shared-asset offenders, ranked worst maps).
 - [fallujah_west_static_analysis.md](research/fallujah_west_static_analysis.md) — Deep single-map archive/binary format & 13-map urban analysis.
 - [fallujah_west_optimization_blueprint.md](research/fallujah_west_optimization_blueprint.md) — OpenBF2-verified optimization blueprint for `fallujah_west`.

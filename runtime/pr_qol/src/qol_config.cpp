@@ -56,6 +56,7 @@ void applyKeyValue(QolConfig& cfg, const std::string& rawKey, const std::string&
     else if (k == "log") cfg.logEnabled = parseBool(v);
     else if (k == "raw_input") cfg.rawInput = parseBool(v);
     else if (k == "kbd_overflow_fix") cfg.kbdOverflowFix = parseBool(v);
+    else if (k == "fix_look_deadzone") cfg.fixLookDeadzone = parseBool(v);
     else if (k == "net_interp_fix") cfg.netInterpFix = parseBool(v);
     else if (k == "force_lan_rate") cfg.forceLanRate = parseBool(v);
     else if (k == "interp_ms") cfg.interpMs = parseInt(v, cfg.interpMs);
@@ -79,6 +80,12 @@ void applyKeyValue(QolConfig& cfg, const std::string& rawKey, const std::string&
     }
     else if (k == "ultrawide_fov") cfg.ultrawideFov = parseBool(v);
     else if (k == "zoom_sens_scale") cfg.zoomSensScale = parseBool(v);
+    else if (k == "zoom_sens_coeff") {
+        cfg.zoomSensCoeff = std::clamp(parseFloat(v, cfg.zoomSensCoeff), 0.0f, 3.0f);
+    }
+    else if (k == "ads_sens_scale") {
+        cfg.adsSensScale = std::clamp(parseFloat(v, cfg.adsSensScale), 0.1f, 1.0f);
+    }
 }
 
 void parseIniFile(QolConfig& cfg, const char* path) {

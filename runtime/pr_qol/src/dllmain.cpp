@@ -68,11 +68,12 @@ void initOnce() {
 #define PR_QOL_VERSION_STR "0.1.0"
 #endif
 
-    logLine("loaded: version=%s enabled=%d raw_input=%d kbd_fix=%d net_interp=%d(lan=%d,interp=%d,extrap=%d) pacer=%d(%d/%d/%d) flash=%d duck=%.2f uw_fov=%d zoom_sens=%d",
+    logLine("loaded: version=%s enabled=%d raw_input=%d kbd_fix=%d deadzone_fix=%d net_interp=%d(lan=%d,interp=%d,extrap=%d) pacer=%d(%d/%d/%d) flash=%d duck=%.2f uw_fov=%d zoom_sens=%d(coeff=%.2f) ads_sens=%.2f",
             PR_QOL_VERSION_STR,
             g_cfg.enabled ? 1 : 0,
             g_cfg.rawInput ? 1 : 0,
             g_cfg.kbdOverflowFix ? 1 : 0,
+            g_cfg.fixLookDeadzone ? 1 : 0,
             g_cfg.netInterpFix ? 1 : 0,
             g_cfg.forceLanRate ? 1 : 0,
             g_cfg.interpMs,
@@ -84,7 +85,9 @@ void initOnce() {
             g_cfg.flashOnLoad ? 1 : 0,
             g_cfg.unfocusedVolume,
             g_cfg.ultrawideFov ? 1 : 0,
-            g_cfg.zoomSensScale ? 1 : 0);
+            g_cfg.zoomSensScale ? 1 : 0,
+            g_cfg.zoomSensCoeff,
+            g_cfg.adsSensScale);
     logLine("modules: exe=%p RendDX9=%p rhooks=%p", exeMod, rendMod, rhooksMod);
 
     if (!g_cfg.enabled) {

@@ -10,6 +10,7 @@ pub struct PrQolConfig {
     // Phase 1: Input modernization
     pub raw_input: bool,
     pub kbd_overflow_fix: bool,
+    pub fix_look_deadzone: bool,
 
     // Phase 2: Network compensation clobber fix
     pub net_interp_fix: bool,
@@ -39,6 +40,8 @@ pub struct PrQolConfig {
     pub unfocused_volume: f32, // 0.0..=1.0
     pub ultrawide_fov: bool,
     pub zoom_sens_scale: bool,
+    pub zoom_sens_coeff: f32, // 0.0..=3.0 (0.0 = focal-length, 1.0 = linear FOV, 1.33 = BF4 USA)
+    pub ads_sens_scale: f32,  // 0.1..=1.0 (opt-in ADS multiplier, clamped <= retail)
 
     /// Extra unrecognized `key=value` lines preserved on round-trip save.
     pub extra_lines: Vec<String>,
@@ -64,6 +67,7 @@ impl PrQolConfig {
             log: true,
             raw_input: true,
             kbd_overflow_fix: true,
+            fix_look_deadzone: true,
             net_interp_fix: true,
             force_lan_rate: true,
             interp_ms: 100,
@@ -85,6 +89,8 @@ impl PrQolConfig {
             unfocused_volume: 1.0,
             ultrawide_fov: false,
             zoom_sens_scale: false,
+            zoom_sens_coeff: 0.0,
+            ads_sens_scale: 1.0,
             extra_lines: Vec::new(),
         }
     }
@@ -98,6 +104,8 @@ impl PrQolConfig {
         c.unfocused_volume = 1.0;
         c.ultrawide_fov = false;
         c.zoom_sens_scale = false;
+        c.zoom_sens_coeff = 0.0;
+        c.ads_sens_scale = 1.0;
         c
     }
 
@@ -144,6 +152,7 @@ impl PrQolConfig {
                 "log" => cfg.log = parse_bool(v),
                 "raw_input" => cfg.raw_input = parse_bool(v),
                 "kbd_overflow_fix" => cfg.kbd_overflow_fix = parse_bool(v),
+                "fix_look_deadzone" => cfg.fix_look_deadzone = parse_bool(v),
                 "net_interp_fix" => cfg.net_interp_fix = parse_bool(v),
                 "force_lan_rate" => cfg.force_lan_rate = parse_bool(v),
                 "interp_ms" => {
@@ -189,6 +198,16 @@ impl PrQolConfig {
                 }
                 "ultrawide_fov" => cfg.ultrawide_fov = parse_bool(v),
                 "zoom_sens_scale" => cfg.zoom_sens_scale = parse_bool(v),
+                "zoom_sens_coeff" => {
+                    if let Ok(f) = v.parse::<f32>() {
+                        cfg.zoom_sens_coeff = f.clamp(0.0, 3.0);
+                    }
+                }
+                "ads_sens_scale" => {
+                    if let Ok(f) = v.parse::<f32>() {
+                        cfg.ads_sens_scale = f.clamp(0.1, 1.0);
+                    }
+                }
                 _ => {
                     cfg.extra_lines.push(line.to_string());
                 }
@@ -214,7 +233,8 @@ impl PrQolConfig {
 
         out.push_str("; Phase 1: Input modernization\n");
         out.push_str(&format!("raw_input = {}\n", b(self.raw_input)));
-        out.push_str(&format!("kbd_overflow_fix = {}\n\n", b(self.kbd_overflow_fix)));
+        out.push_str(&format!("kbd_overflow_fix = {}\n", b(self.kbd_overflow_fix)));
+        out.push_str(&format!("fix_look_deadzone = {}\n\n", b(self.fix_look_deadzone)));
 
         out.push_str("; Phase 2: Network compensation clobber fix (client & server stay matched)\n");
         out.push_str(&format!("net_interp_fix = {}\n", b(self.net_interp_fix)));
@@ -250,6 +270,14 @@ impl PrQolConfig {
         ));
         out.push_str(&format!("ultrawide_fov = {}\n", b(self.ultrawide_fov)));
         out.push_str(&format!("zoom_sens_scale = {}\n", b(self.zoom_sens_scale)));
+        out.push_str(&format!(
+            "zoom_sens_coeff = {:.2}\n",
+            self.zoom_sens_coeff.clamp(0.0, 3.0)
+        ));
+        out.push_str(&format!(
+            "ads_sens_scale = {:.2}\n",
+            self.ads_sens_scale.clamp(0.1, 1.0)
+        ));
 
         if !self.extra_lines.is_empty() {
             out.push_str("\n; Custom / preserved keys\n");
@@ -288,6 +316,9 @@ mod tests {
         cfg.interp_ms = 75;
         cfg.unfocused_volume = 0.25;
         cfg.ultrawide_fov = true;
+        cfg.zoom_sens_scale = true;
+        cfg.zoom_sens_coeff = 1.33;
+        cfg.ads_sens_scale = 0.75;
         cfg.extra_lines.push("custom_qol=99".to_string());
         let text = cfg.serialize();
         let parsed = PrQolConfig::parse(&text);

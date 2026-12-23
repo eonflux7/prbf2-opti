@@ -277,6 +277,12 @@ constexpr uintptr_t kPatch_GroundEffect_HitMat     = 0x246D18; // 0x00646D18 (pu
 constexpr uintptr_t kFn_ServerLogo_ParseUrl        = 0x0C3550; // 0x004C3550
 constexpr uintptr_t kFn_HudMgr_SetDone             = 0x34F180; // 0x0074F180
 constexpr uintptr_t kPatch_Soldier_1pWeaponBones   = 0x21F8DE; // 0x0061F8DE (Soldier::updateAnimationSystems 1P weapon bone loop)
+constexpr uintptr_t kGlobal_IID_IWeaponObject      = 0x51C3DC; // 0x0091C3DC (IID_IWeaponObject)
+constexpr uintptr_t kFn_Soldier_GetMouseSpeedMod   = 0x1A61A0; // 0x005A61A0 (__thiscall float(Soldier*))
+constexpr uintptr_t kCallSite_Soldier_IncCam_Mod   = 0x1A99AF; // 0x005A99AF (call 0x005A61A0 in increaseSoldierCameraTransformation)
+constexpr uintptr_t kCallSite_Soldier_Input_Mod    = 0x1AE27B; // 0x005AE27B (call 0x005A61A0 in handlePlayerInput)
+constexpr uintptr_t kPatch_Soldier_LookDeadzoneX   = 0x1AE242; // 0x005AE242 (7a 07 c7 45 fc 00 00 00 00)
+constexpr uintptr_t kPatch_Soldier_LookDeadzoneY   = 0x1AE25B; // 0x005AE25B (7a 07 c7 45 f8 00 00 00 00)
 
 } // namespace exe
 

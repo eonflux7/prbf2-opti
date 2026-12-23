@@ -52,6 +52,8 @@ struct RawEvent {
 uintptr_t g_exeBase = 0;
 uintptr_t g_rendBase = 0;
 bool g_zoomSensScale = false;
+float g_zoomSensCoeff = 0.0f;
+float g_adsSensScale = 1.0f;
 LogFn g_logFn = nullptr;
 
 CRITICAL_SECTION g_rawCs;
@@ -67,16 +69,19 @@ double g_qpcFreqMs = 1.0;
 
 std::atomic<uint64_t> g_rawPacketCount{0};
 std::atomic<uint64_t> g_kbdOverflowDrains{0};
+std::atomic<uint64_t> g_zoomSensScaledCalls{0};
 
 using FnMouseUpdate = void(__thiscall*)(void* thisPtr, float dt);
 using FnMousePeakXY = void(__thiscall*)(void* thisPtr, float* outX, float* outY);
 using FnKbdUpdate = void(__thiscall*)(void* thisPtr, float dt);
 using FnKbdPushBack = void(__thiscall*)(void* listPtr, const DIDeviceObjectData8* ev);
 using FnListClear = void(__thiscall*)(void* listPtr);
+using FnSoldierGetMouseMod = float(__thiscall*)(void* soldier);
 
 FnMouseUpdate g_origMouseUpdate = nullptr;
 FnMousePeakXY g_origMousePeakXY = nullptr;
 FnKbdUpdate g_origKbdUpdate = nullptr;
+FnSoldierGetMouseMod g_origSoldierMouseMod = nullptr;
 
 double nowMs() {
     LARGE_INTEGER li{};
@@ -181,6 +186,18 @@ bool controlMapGetInvertMouse(void* map) {
     return reinterpret_cast<Fn>(vt[0x84 / 4])(map);
 }
 
+float controlMapGetYawFactor(void* map) {
+    auto** vt = *reinterpret_cast<void***>(map);
+    using Fn = float(__thiscall*)(void*);
+    return reinterpret_cast<Fn>(vt[0xB8 / 4])(map);
+}
+
+float controlMapGetPitchFactor(void* map) {
+    auto** vt = *reinterpret_cast<void***>(map);
+    using Fn = float(__thiscall*)(void*);
+    return reinterpret_cast<Fn>(vt[0xC0 / 4])(map);
+}
+
 bool isHudPointerActive() {
     if (!g_exeBase) return false;
     uint8_t* hudMgr = *reinterpret_cast<uint8_t**>(g_exeBase + proffsets::exe::kGlobal_HudManager);
@@ -188,26 +205,105 @@ bool isHudPointerActive() {
     return hudMgr[proffsets::exe::kHudMgr_PointerEnabledOff] != 0;
 }
 
-// Opt-in optics zoom sensitivity scaling using RendDX9 cached base FOV vs active RenderView FOV.
-float getZoomSensMultiplier() {
-    if (!g_zoomSensScale || !g_rendBase || isHudPointerActive()) return 1.0f;
-    // Renderer* at RendDX9 + kGlobal_Renderer; RenderView is obtained via Renderer->getMainView or
-    // we can read cached base FOV at kGlobal_RenderView_Zoom (ds:0x10267D08) vs current view.
-    // Keep safe 1.0f if renderer/view is unavailable.
-    uint8_t* renderer = *reinterpret_cast<uint8_t**>(g_rendBase + proffsets::renddx9::kGlobal_Renderer);
-    if (!renderer) return 1.0f;
-    float baseFov = *reinterpret_cast<float*>(g_rendBase + proffsets::renddx9::kGlobal_RenderView_Zoom);
-    if (!(baseFov > 0.1f && baseFov < 3.0f)) return 1.0f;
+// Intercepts ONLY the 2 infantry mouse-look call sites to Soldier::getMouseSpeedMod
+// (0x005A99AF increaseSoldierCameraTransformation and 0x005AE27B handlePlayerInput),
+// leaving all 3 crouch movement-speed call sites and vehicle RotationalBundles untouched.
+// Applies opt-in Uniform Soldier Aiming / focal-length optic scaling and/or ADS scalar,
+// strictly clamped <= retailMod so deployed LMGs / heavy AT can never turn faster than retail PR.
+float __fastcall hookSoldierMouseLookMod(void* soldier, void* /*edx*/) {
+    if (!g_origSoldierMouseMod) return 1.0f;
+    const float retailMod = g_origSoldierMouseMod(soldier);
+    if (!soldier || !(retailMod > 0.0f) || isHudPointerActive()) {
+        return retailMod;
+    }
+    if (!g_zoomSensScale && g_adsSensScale >= 0.9999f) {
+        return retailMod;
+    }
 
-    // Renderer+0x5B4 is primary RenderView* in retail RendDX9; verify readable & valid FOV at +0x24
-    uint8_t* view = *reinterpret_cast<uint8_t**>(renderer + 0x5B4);
-    if (!view || !isReadable(view + 0x24, sizeof(float))) return 1.0f;
-    float curFov = *reinterpret_cast<float*>(view + 0x24);
-    if (!(curFov > 0.01f && curFov < baseFov - 0.01f)) return 1.0f;
+    auto* s = static_cast<uint8_t*>(soldier);
+    // IPlayerControlObject subobject at Soldier+0x154 -> getOccupingPlayer() (+0x10)
+    uint8_t* pco = s + 0x154;
+    auto** pcoVt = *reinterpret_cast<void***>(pco);
+    using FnGetPtr = void*(__thiscall*)(void*);
+    void* player = reinterpret_cast<FnGetPtr>(pcoVt[0x10 / 4])(pco);
+    if (!player) return retailMod;
 
-    // Focal-length scaling: tan(curFov/2) / tan(baseFov/2)
-    float ratio = std::tan(curFov * 0.5f) / std::tan(baseFov * 0.5f);
-    return std::clamp(ratio, 0.05f, 1.0f);
+    // IPlayer: getCamera() (+0x17C), getFov() (+0x8C)
+    auto** plVt = *reinterpret_cast<void***>(player);
+    void* cam = reinterpret_cast<FnGetPtr>(plVt[0x17C / 4])(player);
+    if (!cam) return retailMod;
+
+    using FnGetFloat = float(__thiscall*)(void*);
+    const float playerFov = reinterpret_cast<FnGetFloat>(plVt[0x8C / 4])(player);
+    auto** camVt = *reinterpret_cast<void***>(cam);
+    const float activeFov = reinterpret_cast<FnGetFloat>(camVt[0x58 / 4])(cam);
+    if (!(playerFov > 0.01f && playerFov < 3.1f && activeFov > 0.1f && activeFov < 3.1f)) {
+        return retailMod;
+    }
+
+    // Detect active weapon zoom state via IItemContainer (+0x158) -> getItem(m_activeItemIndex +0x1E0)
+    // -> queryInterface(IID_IWeaponObject) -> IWeaponObject::getZoom() (+0x108).
+    bool isZoomed = (activeFov > playerFov + 0.01f);
+    if (!isZoomed && g_adsSensScale < 0.9999f) {
+        const int activeIdx = *reinterpret_cast<int*>(s + 0x1E0);
+        uint8_t* itemCont = s + 0x158;
+        auto** itemVt = *reinterpret_cast<void***>(itemCont);
+        using FnGetItem = void*(__thiscall*)(void*, int);
+        void* item = reinterpret_cast<FnGetItem>(itemVt[0x14 / 4])(itemCont, activeIdx);
+        if (item) {
+            const uint32_t iidWeapon =
+                *reinterpret_cast<uint32_t*>(g_exeBase + proffsets::exe::kGlobal_IID_IWeaponObject);
+            auto** objVt = *reinterpret_cast<void***>(item);
+            using FnQI = void*(__thiscall*)(void*, uint32_t);
+            void* weapon = reinterpret_cast<FnQI>(objVt[0x0C / 4])(item, iidWeapon);
+            if (weapon) {
+                auto** weapVt = *reinterpret_cast<void***>(weapon);
+                using FnGetZoom = int(__thiscall*)(void*);
+                isZoomed = (reinterpret_cast<FnGetZoom>(weapVt[0x108 / 4])(weapon) != 0);
+            }
+        }
+    }
+
+    // Retail PR hipfire baseline is (activeFov > 1.0f) ? (1.0f / activeFov) : 1.0f (= 0.90909 for 1.1 rad).
+    const float baseMod = (activeFov > 1.0f) ? (1.0f / activeFov) : 1.0f;
+
+    float fovScale = 1.0f;
+    if (g_zoomSensScale && activeFov > playerFov + 0.01f) {
+        const double tCur = std::tan(0.5 * static_cast<double>(playerFov));
+        const double tBase = std::tan(0.5 * static_cast<double>(activeFov));
+        if (tCur > 1e-6 && tBase > 1e-6) {
+            double ratio = 1.0;
+            if (g_zoomSensCoeff <= 0.001f) {
+                // 0% Monitor Distance = true focal-length scaling: tan(cur/2) / tan(base/2)
+                ratio = tCur / tBase;
+            } else {
+                // BF4-style Monitor Distance Coefficient c (1.0 = linear FOV, 1.33 = 133% 4:3 USA)
+                const double c = static_cast<double>(g_zoomSensCoeff);
+                ratio = std::atan(c * tCur) / std::atan(c * tBase);
+            }
+            fovScale = std::clamp(static_cast<float>(ratio), 0.04f, 1.0f);
+        }
+    }
+
+    const float adsMul = isZoomed ? g_adsSensScale : 1.0f;
+    const float desiredMod = baseMod * fovScale * adsMul;
+
+    // Fairness ceiling: never exceed retail PR turn speed (preserves deployed LMG / heavy AT limits).
+    const float finalMod = (desiredMod < retailMod) ? desiredMod : retailMod;
+    if (finalMod < retailMod - 1e-5f) {
+        g_zoomSensScaledCalls.fetch_add(1, std::memory_order_relaxed);
+    }
+    return finalMod;
+}
+
+bool patchRel32Call(void* callSite, const uint8_t* expected5, const void* target) {
+    if (!verifyBytes(callSite, expected5, 5)) return false;
+    uint8_t patch[5];
+    patch[0] = 0xE8;
+    const int32_t rel = static_cast<int32_t>(
+        reinterpret_cast<intptr_t>(target) - (reinterpret_cast<intptr_t>(callSite) + 5));
+    std::memcpy(patch + 1, &rel, 4);
+    return writeBytes(callSite, patch, 5);
 }
 
 void __fastcall hookMousePeakXYAxis(void* thisPtr, void* /*edx*/, float* outX, float* outY) {
@@ -237,11 +333,20 @@ void __fastcall hookMousePeakXYAxis(void* thisPtr, void* /*edx*/, float* outX, f
 
     void* map = getActiveControlMap();
     if (map) {
-        const float zoomMul = getZoomSensMultiplier();
         x = controlMapGetAxisScale(map, 0) * x;
-        x = controlMapGetMouseSens(map) * x * zoomMul;
+        x = controlMapGetMouseSens(map) * x;
         y = controlMapGetAxisScale(map, 1) * y;
-        y = controlMapGetMouseSens(map) * y * zoomMul;
+        y = controlMapGetMouseSens(map) * y;
+        // Match ControlMap::axisToAxis (0x006AE858) yaw/pitch factor parity so render-frame
+        // interpolation and 30Hz simulation ticks agree when yawFactor != pitchFactor.
+        const float yawF = controlMapGetYawFactor(map);
+        const float pitchF = controlMapGetPitchFactor(map);
+        if (yawF > pitchF && pitchF > 0.0f) {
+            x *= (yawF / pitchF);
+        }
+        if (pitchF > yawF && yawF > 0.0f) {
+            y *= (pitchF / yawF);
+        }
         if (controlMapGetInvertMouse(map)) {
             y = -y;
         }
@@ -319,9 +424,8 @@ void __fastcall hookMouseUpdate(void* thisPtr, void* /*edx*/, float dt) {
 
         void* map = getActiveControlMap();
         if (map) {
-            const float zoomMul = getZoomSensMultiplier();
-            axes[0] = controlMapGetAxisScale(map, 0) * axes[0] * zoomMul;
-            axes[1] = controlMapGetAxisScale(map, 1) * axes[1] * zoomMul;
+            axes[0] = controlMapGetAxisScale(map, 0) * axes[0];
+            axes[1] = controlMapGetAxisScale(map, 1) * axes[1];
             axes[2] = controlMapGetAxisScale(map, 2) * axes[2];
             axes[3] = controlMapGetAxisScale(map, 3) * axes[3];
         }
@@ -457,6 +561,8 @@ void installInputQol(uintptr_t exeBase, uintptr_t rendBase, const QolConfig& cfg
     g_exeBase = exeBase;
     g_rendBase = rendBase;
     g_zoomSensScale = cfg.zoomSensScale;
+    g_zoomSensCoeff = std::clamp(cfg.zoomSensCoeff, 0.0f, 3.0f);
+    g_adsSensScale = std::clamp(cfg.adsSensScale, 0.1f, 1.0f);
     g_logFn = logFn;
 
     LARGE_INTEGER freq{};
@@ -531,14 +637,50 @@ void installInputQol(uintptr_t exeBase, uintptr_t rendBase, const QolConfig& cfg
             if (logFn) logFn("kbd_overflow_fix: prologue mismatch at %p (buf_1024=%d)", kbdUpdTarget, bufOk ? 1 : 0);
         }
     }
+
+    if (cfg.fixLookDeadzone) {
+        // Soldier::handlePlayerInput (0x005AE242 / 0x005AE25B): skip the 0.001f sim-tick zeroing
+        // so high-DPI / low-sens micro-aiming matches increaseSoldierCameraTransformation 1:1.
+        static const uint8_t kDzXExpected[9] = {0x7A, 0x07, 0xC7, 0x45, 0xFC, 0x00, 0x00, 0x00, 0x00};
+        static const uint8_t kDzYExpected[9] = {0x7A, 0x07, 0xC7, 0x45, 0xF8, 0x00, 0x00, 0x00, 0x00};
+        static const uint8_t kJmpShort = 0xEB;
+        void* siteX = reinterpret_cast<void*>(exeBase + proffsets::exe::kPatch_Soldier_LookDeadzoneX);
+        void* siteY = reinterpret_cast<void*>(exeBase + proffsets::exe::kPatch_Soldier_LookDeadzoneY);
+        bool okX = verifyBytes(siteX, kDzXExpected, sizeof(kDzXExpected)) && writeBytes(siteX, &kJmpShort, 1);
+        bool okY = verifyBytes(siteY, kDzYExpected, sizeof(kDzYExpected)) && writeBytes(siteY, &kJmpShort, 1);
+        if (logFn) {
+            logFn("fix_look_deadzone: x=%d y=%d (sites=%p,%p)", okX ? 1 : 0, okY ? 1 : 0, siteX, siteY);
+        }
+    }
+
+    if (cfg.zoomSensScale || cfg.adsSensScale < 0.9999f) {
+        // Patch ONLY the 2 infantry mouse-look call sites to Soldier::getMouseSpeedMod (0x005A61A0),
+        // keeping crouch movement speed (0x005A69AC/0x005A7CA7/0x005AC13F) and vehicles untouched.
+        g_origSoldierMouseMod = reinterpret_cast<FnSoldierGetMouseMod>(
+            exeBase + proffsets::exe::kFn_Soldier_GetMouseSpeedMod);
+        static const uint8_t kCallIncCamExpected[5] = {0xE8, 0xEC, 0xC7, 0xFF, 0xFF};
+        static const uint8_t kCallInputExpected[5]  = {0xE8, 0x20, 0x7F, 0xFF, 0xFF};
+        void* incCamSite = reinterpret_cast<void*>(exeBase + proffsets::exe::kCallSite_Soldier_IncCam_Mod);
+        void* inputSite  = reinterpret_cast<void*>(exeBase + proffsets::exe::kCallSite_Soldier_Input_Mod);
+        bool okInc = patchRel32Call(incCamSite, kCallIncCamExpected,
+                                    reinterpret_cast<const void*>(&hookSoldierMouseLookMod));
+        bool okInp = patchRel32Call(inputSite, kCallInputExpected,
+                                    reinterpret_cast<const void*>(&hookSoldierMouseLookMod));
+        if (logFn) {
+            logFn("zoom_sens_scale: installed incCam=%d input=%d (usa=%d coeff=%.2f ads=%.2f)",
+                  okInc ? 1 : 0, okInp ? 1 : 0, cfg.zoomSensScale ? 1 : 0,
+                  g_zoomSensCoeff, g_adsSensScale);
+        }
+    }
 }
 
 void logInputQolStats(LogFn logFn) {
     if (!logFn) return;
-    logFn("input_stats: raw_registered=%d raw_packets=%llu kbd_overflow_drains=%llu",
+    logFn("input_stats: raw_registered=%d raw_packets=%llu kbd_overflow_drains=%llu zoom_scaled_calls=%llu",
           isRawMouseRegistered() ? 1 : 0,
           static_cast<unsigned long long>(g_rawPacketCount.load(std::memory_order_relaxed)),
-          static_cast<unsigned long long>(g_kbdOverflowDrains.load(std::memory_order_relaxed)));
+          static_cast<unsigned long long>(g_kbdOverflowDrains.load(std::memory_order_relaxed)),
+          static_cast<unsigned long long>(g_zoomSensScaledCalls.load(std::memory_order_relaxed)));
 }
 
 } // namespace prqol
