@@ -5,7 +5,9 @@
 #include <algorithm>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <x86intrin.h>
 
 namespace prbench {
 
@@ -231,6 +233,311 @@ bool isReadableRange(const void* ptr, size_t len) {
     return (p + len) <= end;
 }
 
+// ---------------------------------------------------------------------------
+// Opt-in Sim-Tick & Hitch Diagnostic (PRBENCH_SIM_DIAG=1)
+// ---------------------------------------------------------------------------
+bool g_simDiagEnabled = false;
+bool g_simDiagHooked = false;
+uintptr_t g_simExeBase = 0;
+std::string g_simDiagLogPath;
+uint32_t g_simRecFrameIdx = 0;
+uint32_t g_simSpikeLogs = 0;
+
+struct Vc71Str {
+    uint32_t allocPad;
+    union { char buf[16]; const char* ptr; } bx;
+    uint32_t size;
+    uint32_t capacity;
+    const char* c_str() const { return (capacity >= 16u) ? (bx.ptr ? bx.ptr : "") : bx.buf; }
+};
+
+struct RbNode {
+    RbNode* left;
+    RbNode* parent;
+    RbNode* right;
+    uint32_t key;
+    void* value;
+    uint8_t color;
+    uint8_t isnil;
+};
+
+struct SimDiagBucket {
+    uint32_t vtbl = 0;
+    uint32_t classId = 0;
+    char sampleName[48] = {};
+    uint64_t callsNear = 0;
+    uint64_t tscNear = 0;
+    uint64_t callsExemptFar = 0;
+    uint64_t tscExemptFar = 0;
+    uint64_t callsSweepFar = 0;
+    uint64_t tscSweepFar = 0;
+};
+
+constexpr int kSimDiagMaxBuckets = 256;
+SimDiagBucket g_simBuckets[kSimDiagMaxBuckets]{};
+int g_simBucketCount = 0;
+
+struct SimDiagStats {
+    uint64_t totalTicks = 0;
+    uint64_t normalTicks = 0;
+    uint64_t sweepTicks = 0;
+    int64_t qpcNormalSum = 0;
+    int64_t qpcNormalMax = 0;
+    int64_t qpcSweepSum = 0;
+    int64_t qpcSweepMax = 0;
+    uint64_t tscTotal = 0;
+    int64_t qpcTotal = 0;
+    uint64_t tscLoopTotal = 0;
+    uint64_t tscHandleUpdateTotal = 0;
+    uint64_t tscRemoveDef = 0;
+    uint64_t tscDestroy = 0;
+    uint64_t tscCheckMsg = 0;
+    uint64_t sumMapSize = 0;
+    uint64_t sumSkipFlag1 = 0;
+    uint64_t sumSkipFreq = 0;
+    uint64_t sumSkipDist = 0;
+    uint64_t sumCallNear = 0;
+    uint64_t sumCallExemptFar = 0;
+    uint64_t sumCallSweepFar = 0;
+    uint64_t sumRespMesh = 0;
+    uint64_t sumRespPoint = 0;
+    uint64_t sumRespRotPt = 0;
+    uint64_t sumRespSoldier = 0;
+    uint64_t sumRespChild = 0;
+    uint64_t sumPhysNodes = 0;
+    float lastRadius = 0.0f;
+} g_simStats{};
+
+using FnUpdateObjects = void (__attribute__((thiscall)) *)(void*, float, uint32_t, uint32_t);
+FnUpdateObjects g_origUpdateObjects = nullptr;
+
+SimDiagBucket* findOrAddSimBucket(uint32_t vtbl, uint32_t classId, void* tmpl) {
+    for (int i = 0; i < g_simBucketCount; ++i) {
+        if (g_simBuckets[i].vtbl == vtbl && g_simBuckets[i].classId == classId) {
+            return &g_simBuckets[i];
+        }
+    }
+    if (g_simBucketCount >= kSimDiagMaxBuckets) return nullptr;
+    SimDiagBucket& b = g_simBuckets[g_simBucketCount++];
+    b = SimDiagBucket{};
+    b.vtbl = vtbl;
+    b.classId = classId;
+    if (tmpl && isReadableRange(reinterpret_cast<const uint8_t*>(tmpl) + 0x0C, sizeof(Vc71Str))) {
+        const auto* ns = reinterpret_cast<const Vc71Str*>(reinterpret_cast<const uint8_t*>(tmpl) + 0x0C);
+        if (ns->size > 0 && ns->size < 256) {
+            const char* cs = ns->c_str();
+            if (cs && isReadableRange(cs, 1)) {
+                std::strncpy(b.sampleName, cs, sizeof(b.sampleName) - 1);
+                b.sampleName[sizeof(b.sampleName) - 1] = '\0';
+            }
+        }
+    }
+    return &b;
+}
+
+uint32_t countRespList(void* rpm, uintptr_t off) {
+    if (!rpm) return 0;
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(rpm) + off;
+    void* head = *reinterpret_cast<void* const*>(p);
+    void* tail = *reinterpret_cast<void* const*>(p + 4);
+    if (!head) return 0;
+    void* end = tail ? *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(tail) + 8) : nullptr;
+    uint32_t n = 0;
+    for (void* cur = head; cur != end && n < 10000; cur = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(cur) + 8)) {
+        ++n;
+    }
+    return n;
+}
+
+void __attribute__((thiscall)) hookSimDiagUpdateObjects(void* thisPtr, float dt, uint32_t type, uint32_t flags) {
+    if (!g_samplingActive || !g_origUpdateObjects || !g_simExeBase) {
+        if (g_origUpdateObjects) g_origUpdateObjects(thisPtr, dt, type, flags);
+        return;
+    }
+
+    // Check server mode
+    void* gameLogic = *reinterpret_cast<void**>(g_simExeBase + proffsets::exe::kGlobal_GameLogic);
+    if (gameLogic) {
+        using FnIsServer = uint8_t (__attribute__((thiscall)) *)(void*);
+        void** glVt = *reinterpret_cast<void***>(gameLogic);
+        if (reinterpret_cast<FnIsServer>(glVt[0x13C / 4])(gameLogic)) {
+            g_origUpdateObjects(thisPtr, dt, type, flags);
+            return;
+        }
+    }
+
+    int64_t q0 = readQpcInt();
+    uint64_t t0 = __rdtsc();
+
+    uint8_t* objMgr = reinterpret_cast<uint8_t*>(thisPtr);
+    objMgr[0x30] = 1; // m_isUpdatingObjects = true
+
+    using FnGetTick = uint32_t (__cdecl *)();
+    uint32_t tick = reinterpret_cast<FnGetTick>(g_simExeBase + 0x0C4420)();
+
+    float camMat[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+    float viewDist = 0.0f;
+    void** omVt = *reinterpret_cast<void***>(thisPtr);
+    using FnGetCam = void (__attribute__((thiscall)) *)(void*, float*, void*, float*);
+    reinterpret_cast<FnGetCam>(omVt[0x10C / 4])(thisPtr, camMat, nullptr, &viewDist);
+
+    float* cullFactorPtr = *reinterpret_cast<float**>(g_simExeBase + 0x60F754);
+    float radius = (cullFactorPtr ? (*cullFactorPtr * viewDist) : (0.5f * viewDist));
+    if (radius < 200.0f) radius = 200.0f;
+    if (radius > 2000.0f) radius = 2000.0f;
+    float radiusSq = radius * radius;
+    g_simStats.lastRadius = radius;
+
+    uint32_t& clientUpdTick = *reinterpret_cast<uint32_t*>(objMgr + 0x13C);
+    bool is2HzSweep = (tick >= clientUpdTick);
+
+    const uint32_t cidEngine = *reinterpret_cast<const uint32_t*>(g_simExeBase + 0x51C1EC);
+    const uint32_t cidFireArm = *reinterpret_cast<const uint32_t*>(g_simExeBase + 0x51C250);
+    const uint32_t cidEff = *reinterpret_cast<const uint32_t*>(g_simExeBase + 0x51C1E4);
+    const uint32_t cidAirEff = *reinterpret_cast<const uint32_t*>(g_simExeBase + 0x51C218);
+    const uint32_t cidWhlEff = *reinterpret_cast<const uint32_t*>(g_simExeBase + 0x51C214);
+
+    RbNode* head = *reinterpret_cast<RbNode**>(objMgr + 0x4C);
+    uint32_t mapSize = *reinterpret_cast<uint32_t*>(objMgr + 0x50);
+    g_simStats.sumMapSize += mapSize;
+
+    uint64_t tLoop0 = __rdtsc();
+    uint64_t handleUpdTsc = 0;
+
+    using FnGetU32 = uint32_t (__attribute__((thiscall)) *)(void*);
+    using FnGetPos = const float* (__attribute__((thiscall)) *)(void*);
+    using FnHandleUpd = void (__attribute__((thiscall)) *)(void*, float, uint32_t);
+
+    RbNode* it = head->left;
+    while (it != head) {
+        void* obj = it->value;
+        uint32_t objFlags = *reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(obj) + 0x04);
+        if (objFlags & 1u) {
+            g_simStats.sumSkipFlag1++;
+        } else {
+            void** oVt = *reinterpret_cast<void***>(obj);
+            uint32_t freq = reinterpret_cast<FnGetU32>(oVt[0xBC / 4])(obj);
+            if (freq != type) {
+                g_simStats.sumSkipFreq++;
+            } else {
+                void* tmpl = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(obj) + 0x14);
+                void** tVt = *reinterpret_cast<void***>(tmpl);
+                uint32_t cid = reinterpret_cast<FnGetU32>(tVt[0x10 / 4])(tmpl);
+                const float* p = reinterpret_cast<FnGetPos>(oVt[0x68 / 4])(obj);
+                float dx = camMat[12] - p[0];
+                float dy = camMat[13] - p[1];
+                float dz = camMat[14] - p[2];
+                float d2 = dx * dx + dy * dy + dz * dz;
+
+                int reason = 0; // 1=near, 2=exemptFar, 3=sweepFar
+                if (radiusSq > d2) {
+                    reason = 1;
+                } else if (cid == cidEngine || cid == cidFireArm || cid == cidEff || cid == cidAirEff || cid == cidWhlEff) {
+                    reason = 2;
+                } else if (is2HzSweep) {
+                    reason = 3;
+                }
+
+                if (reason != 0) {
+                    uint64_t ht0 = __rdtsc();
+                    reinterpret_cast<FnHandleUpd>(oVt[0xAC / 4])(obj, dt, flags);
+                    uint64_t dtTsc = __rdtsc() - ht0;
+                    handleUpdTsc += dtTsc;
+                    SimDiagBucket* b = findOrAddSimBucket(reinterpret_cast<uint32_t>(oVt), cid, tmpl);
+                    if (reason == 1) {
+                        g_simStats.sumCallNear++;
+                        if (b) { b->callsNear++; b->tscNear += dtTsc; }
+                    } else if (reason == 2) {
+                        g_simStats.sumCallExemptFar++;
+                        if (b) { b->callsExemptFar++; b->tscExemptFar += dtTsc; }
+                    } else {
+                        g_simStats.sumCallSweepFar++;
+                        if (b) { b->callsSweepFar++; b->tscSweepFar += dtTsc; }
+                    }
+                } else {
+                    g_simStats.sumSkipDist++;
+                }
+            }
+        }
+
+        // VC7.1 RB-tree successor
+        if (!it->isnil) {
+            if (!it->right->isnil) {
+                it = it->right;
+                while (!it->left->isnil) it = it->left;
+            } else {
+                RbNode* par = it->parent;
+                while (!par->isnil && it == par->right) {
+                    it = par;
+                    par = it->parent;
+                }
+                it = par;
+            }
+        }
+    }
+    if (is2HzSweep) {
+        clientUpdTick = tick + 15;
+    }
+    uint64_t tLoop1 = __rdtsc();
+    g_simStats.tscLoopTotal += (tLoop1 - tLoop0);
+    g_simStats.tscHandleUpdateTotal += handleUpdTsc;
+
+    // Drain m_removeFromUpdateList (+0x34 VC7.1 vector: +0x38 first, +0x3C last)
+    uint64_t tRem0 = __rdtsc();
+    objMgr[0x30] = 0; // m_isUpdatingObjects = false
+    void** remFirst = *reinterpret_cast<void***>(objMgr + 0x38);
+    void** remLast  = *reinterpret_cast<void***>(objMgr + 0x3C);
+    using FnRemove = void (__attribute__((thiscall)) *)(void*, void*);
+    for (void** p = remFirst; p != remLast; ++p) {
+        reinterpret_cast<FnRemove>(omVt[0xF4 / 4])(thisPtr, *p);
+    }
+    using FnVecResize = void (__attribute__((thiscall)) *)(void*, uint32_t, uint32_t);
+    reinterpret_cast<FnVecResize>(g_simExeBase + proffsets::exe::kFn_PtrVec_Resize)(objMgr + 0x34, 0, 0);
+    uint64_t tRem1 = __rdtsc();
+    g_simStats.tscRemoveDef += (tRem1 - tRem0);
+
+    // destroyObjects() (+0x98)
+    using FnVoid = void (__attribute__((thiscall)) *)(void*);
+    reinterpret_cast<FnVoid>(omVt[0x98 / 4])(thisPtr);
+    uint64_t tDes1 = __rdtsc();
+    g_simStats.tscDestroy += (tDes1 - tRem1);
+
+    // checkMessages(dt) (0x00725C40)
+    using FnFloat = void (__attribute__((thiscall)) *)(void*, float);
+    reinterpret_cast<FnFloat>(g_simExeBase + 0x325C40)(thisPtr, dt);
+    uint64_t tMsg1 = __rdtsc();
+    g_simStats.tscCheckMsg += (tMsg1 - tDes1);
+
+    int64_t q1 = readQpcInt();
+    int64_t dq = (q1 >= q0) ? (q1 - q0) : 0;
+    g_simStats.totalTicks++;
+    g_simStats.qpcTotal += dq;
+    g_simStats.tscTotal += (tMsg1 - t0);
+    if (is2HzSweep) {
+        g_simStats.sweepTicks++;
+        g_simStats.qpcSweepSum += dq;
+        if (dq > g_simStats.qpcSweepMax) g_simStats.qpcSweepMax = dq;
+    } else {
+        g_simStats.normalTicks++;
+        g_simStats.qpcNormalSum += dq;
+        if (dq > g_simStats.qpcNormalMax) g_simStats.qpcNormalMax = dq;
+    }
+
+    // Sample ResponsePhysicsManager and PhysicsNodeManager list sizes
+    void* rpm = *reinterpret_cast<void**>(g_simExeBase + 0x605F98);
+    if (rpm) {
+        g_simStats.sumRespMesh    += countRespList(rpm, 0x08);
+        g_simStats.sumRespPoint   += countRespList(rpm, 0x10);
+        g_simStats.sumRespRotPt   += countRespList(rpm, 0x18);
+        g_simStats.sumRespSoldier += countRespList(rpm, 0x20);
+        g_simStats.sumRespChild   += countRespList(rpm, 0x28);
+    }
+    void* pnm = *reinterpret_cast<void**>(g_simExeBase + proffsets::exe::kGlobal_PhysicsNodeManager);
+    if (pnm && isReadableRange(reinterpret_cast<const uint8_t*>(pnm) + 0x10, 4)) {
+        g_simStats.sumPhysNodes += *reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(pnm) + 0x10);
+    }
+}
+
 } // namespace
 
 CpuProfiler::CpuProfiler() {
@@ -254,10 +561,13 @@ CpuProfiler::~CpuProfiler() {
 void CpuProfiler::configure(bool enabled, const std::string& logPath) {
     enabled_ = enabled;
     logPath_ = logPath;
+    g_simDiagLogPath = logPath;
+    const char* simDiagEnv = std::getenv("PRBENCH_SIM_DIAG");
+    g_simDiagEnabled = enabled && simDiagEnv && (simDiagEnv[0] == '1' || simDiagEnv[0] == 'y' || simDiagEnv[0] == 't');
     g_mainThreadId = GetCurrentThreadId();
     resetRecorded();
     if (enabled_) {
-        logLine("cpu_profiler enabled (mainTid=%lu)", static_cast<unsigned long>(g_mainThreadId));
+        logLine("cpu_profiler enabled (mainTid=%lu simDiag=%d)", static_cast<unsigned long>(g_mainThreadId), g_simDiagEnabled ? 1 : 0);
     }
 }
 
@@ -509,6 +819,23 @@ void CpuProfiler::ensureHooksInstalled() {
     tryVhook(3, gameLogic, E::kSlot_GameLogic_Update, nullptr, kCpuGameLogic, "GameLogic::update");
 
     void* objMgr = readPtr(exeBase, E::kGlobal_ObjectManager);
+    if (g_simDiagEnabled && !g_simDiagHooked && objMgr && isReadableRange(objMgr, sizeof(void*))) {
+        g_simExeBase = reinterpret_cast<uintptr_t>(exeBase);
+        void** vt = *reinterpret_cast<void***>(objMgr);
+        if (vt && isReadableRange(vt + E::kSlot_ObjectMgr_UpdateObjects, sizeof(void*))) {
+            void** slotAddr = &vt[E::kSlot_ObjectMgr_UpdateObjects];
+            g_origUpdateObjects = reinterpret_cast<FnUpdateObjects>(*slotAddr);
+            DWORD oldProt = 0;
+            if (VirtualProtect(slotAddr, sizeof(void*), PAGE_READWRITE, &oldProt)) {
+                VtablePatch vp{slotAddr, *slotAddr};
+                vtablePatches_.push_back(vp);
+                *slotAddr = reinterpret_cast<void*>(&hookSimDiagUpdateObjects);
+                VirtualProtect(slotAddr, sizeof(void*), oldProt, &oldProt);
+                g_simDiagHooked = true;
+                logLine("sim_diag installed on ObjectMgr::updateObjects (orig=%p)", reinterpret_cast<void*>(g_origUpdateObjects));
+            }
+        }
+    }
     tryVhook(4, objMgr, E::kSlot_ObjectMgr_UpdateObjects, nullptr, kCpuObjectUpdate,      "ObjectMgr::updateObjects");
     tryVhook(5, objMgr, E::kSlot_ObjectMgr_FrameUpdates,  nullptr, kCpuObjectFrameUpdate, "ObjectMgr::frameUpdates");
     tryVhook(6, objMgr, E::kSlot_ObjectMgr_UpdateGrid,    nullptr, kCpuObjectGrid,        "ObjectMgr::updateGrid");
@@ -628,6 +955,7 @@ void CpuProfiler::uninstallAllHooks() {
     codePatches_.clear();
     installedHooks_ = 0;
     coreInstalled_ = false;
+    g_simDiagHooked = false;
     std::memset(hookDone_, 0, sizeof(hookDone_));
 }
 
@@ -644,17 +972,47 @@ void CpuProfiler::resetRecorded() {
     std::memset(g_recMaxSelfTicks, 0, sizeof(g_recMaxSelfTicks));
     std::memset(g_recMaxInclTicks, 0, sizeof(g_recMaxInclTicks));
     std::memset(g_recCalls, 0, sizeof(g_recCalls));
+    g_simBucketCount = 0;
+    g_simStats = SimDiagStats{};
+    g_simRecFrameIdx = 0;
+    g_simSpikeLogs = 0;
 }
 
 void CpuProfiler::onFrameEnd(bool recordThisFrame) {
     if (!enabled_) return;
     if (recordThisFrame) {
+        int64_t frameSumTicks = 0;
         for (int i = 0; i < kCpuScopeCount; ++i) {
             g_recSelfTicks[i] += g_curSelfTicks[i];
             g_recInclTicks[i] += g_curInclTicks[i];
             if (g_curSelfTicks[i] > g_recMaxSelfTicks[i]) g_recMaxSelfTicks[i] = g_curSelfTicks[i];
             if (g_curInclTicks[i] > g_recMaxInclTicks[i]) g_recMaxInclTicks[i] = g_curInclTicks[i];
             g_recCalls[i] += g_curCalls[i];
+            frameSumTicks += g_curSelfTicks[i];
+        }
+        if (g_simDiagEnabled) {
+            const double ticksToMs = 1000.0 / static_cast<double>(g_qpcFreq);
+            const double frameSumMs = static_cast<double>(frameSumTicks) * ticksToMs;
+            if ((frameSumMs >= 9.0 && g_simSpikeLogs < 40) || g_simRecFrameIdx == 24 || g_simRecFrameIdx == 32 || g_simRecFrameIdx == 856) {
+                int order[kCpuScopeCount];
+                for (int i = 0; i < kCpuScopeCount; ++i) order[i] = i;
+                std::sort(order, order + kCpuScopeCount, [](int a, int b) {
+                    return g_curSelfTicks[a] > g_curSelfTicks[b];
+                });
+                char line[512];
+                int off = std::snprintf(line, sizeof(line), "spike idx=%u sum=%.2fms simCalls=%llu :",
+                                        g_simRecFrameIdx, frameSumMs,
+                                        static_cast<unsigned long long>(g_curCalls[kCpuGameUpdate]));
+                for (int k = 0; k < 6 && off < 460; ++k) {
+                    int s = order[k];
+                    double ms = static_cast<double>(g_curSelfTicks[s]) * ticksToMs;
+                    if (ms < 0.15) break;
+                    off += std::snprintf(line + off, sizeof(line) - off, " %s=%.2f", kScopeMeta[s].name, ms);
+                }
+                logLine("%s", line);
+                g_simSpikeLogs++;
+            }
+            g_simRecFrameIdx++;
         }
     }
     std::memset(g_curSelfTicks, 0, sizeof(g_curSelfTicks));
@@ -698,6 +1056,60 @@ std::vector<CpuScopeReport> CpuProfiler::buildReport(int recordedFrames) const {
     std::sort(out.begin(), out.end(), [](const CpuScopeReport& a, const CpuScopeReport& b) {
         return a.avgSelfMs > b.avgSelfMs;
     });
+
+    if (g_simDiagEnabled && g_simStats.totalTicks > 0) {
+        const double invT = 1.0 / static_cast<double>(g_simStats.totalTicks);
+        const double totalMs = static_cast<double>(g_simStats.qpcTotal) * ticksToMs;
+        const double tscToMs = (g_simStats.tscTotal > 0) ? (totalMs / static_cast<double>(g_simStats.tscTotal)) : 0.0;
+        const double normAvg = g_simStats.normalTicks ? (static_cast<double>(g_simStats.qpcNormalSum) * ticksToMs / g_simStats.normalTicks) : 0.0;
+        const double normMax = static_cast<double>(g_simStats.qpcNormalMax) * ticksToMs;
+        const double swpAvg  = g_simStats.sweepTicks ? (static_cast<double>(g_simStats.qpcSweepSum) * ticksToMs / g_simStats.sweepTicks) : 0.0;
+        const double swpMax  = static_cast<double>(g_simStats.qpcSweepMax) * ticksToMs;
+
+        logLine("=== SIM_DIAG ObjectManager::updateObjects (ticks=%llu: normal=%llu sweep2Hz=%llu) ===",
+                static_cast<unsigned long long>(g_simStats.totalTicks),
+                static_cast<unsigned long long>(g_simStats.normalTicks),
+                static_cast<unsigned long long>(g_simStats.sweepTicks));
+        logLine("  normal tick: avg=%.3fms max=%.3fms | 2Hz sweep tick: avg=%.3fms max=%.3fms | cullRadius=%.1fm",
+                normAvg, normMax, swpAvg, swpMax, g_simStats.lastRadius);
+        logLine("  avg/tick: mapSize=%.1f skipFlag1=%.1f skipFreq=%.1f skipDist=%.1f | callNear=%.1f callExemptFar=%.1f callSweepFar=%.1f",
+                g_simStats.sumMapSize * invT, g_simStats.sumSkipFlag1 * invT,
+                g_simStats.sumSkipFreq * invT, g_simStats.sumSkipDist * invT,
+                g_simStats.sumCallNear * invT, g_simStats.sumCallExemptFar * invT,
+                g_simStats.sumCallSweepFar * invT);
+        logLine("  phases/tick: loopTotal=%.3fms (handleUpdate=%.3fms walk+filter=%.3fms) removeDef=%.3fms destroy=%.3fms checkMsg=%.3fms",
+                g_simStats.tscLoopTotal * tscToMs * invT,
+                g_simStats.tscHandleUpdateTotal * tscToMs * invT,
+                (g_simStats.tscLoopTotal - g_simStats.tscHandleUpdateTotal) * tscToMs * invT,
+                g_simStats.tscRemoveDef * tscToMs * invT,
+                g_simStats.tscDestroy * tscToMs * invT,
+                g_simStats.tscCheckMsg * tscToMs * invT);
+        logLine("  physics lists/tick: respMesh=%.1f respPoint=%.1f respRotPt=%.1f respSoldier=%.1f respChild=%.1f physNodes=%.1f",
+                g_simStats.sumRespMesh * invT, g_simStats.sumRespPoint * invT,
+                g_simStats.sumRespRotPt * invT, g_simStats.sumRespSoldier * invT,
+                g_simStats.sumRespChild * invT, g_simStats.sumPhysNodes * invT);
+
+        std::vector<int> idx(g_simBucketCount);
+        for (int i = 0; i < g_simBucketCount; ++i) idx[i] = i;
+        std::sort(idx.begin(), idx.end(), [](int a, int b) {
+            uint64_t ta = g_simBuckets[a].tscNear + g_simBuckets[a].tscExemptFar + g_simBuckets[a].tscSweepFar;
+            uint64_t tb = g_simBuckets[b].tscNear + g_simBuckets[b].tscExemptFar + g_simBuckets[b].tscSweepFar;
+            return ta > tb;
+        });
+        logLine("  top handleUpdate buckets (ms/tick):");
+        for (int k = 0; k < std::min(g_simBucketCount, 25); ++k) {
+            const auto& b = g_simBuckets[idx[k]];
+            double tot = (b.tscNear + b.tscExemptFar + b.tscSweepFar) * tscToMs * invT;
+            if (tot < 0.002) break;
+            logLine("    vt=0x%08X cid=%5u tot=%.3fms [near=%.3f(%5.1f) exFar=%.3f(%5.1f) swpFar=%.3f(%5.1f)] sample=%s",
+                    b.vtbl, b.classId, tot,
+                    b.tscNear * tscToMs * invT, b.callsNear * invT,
+                    b.tscExemptFar * tscToMs * invT, b.callsExemptFar * invT,
+                    b.tscSweepFar * tscToMs * invT, b.callsSweepFar * invT,
+                    b.sampleName[0] ? b.sampleName : "?");
+        }
+    }
+
     return out;
 }
 
