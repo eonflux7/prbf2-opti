@@ -4,8 +4,8 @@ use crate::constants::{APP_NAME, APP_VERSION, DEFAULT_GITHUB_REPO};
 use crate::detect::discover_pr_installs;
 use crate::hash::short_hash;
 use crate::installer::{inspect_install, install_payload, uninstall_runtime, InstallHealth};
-use crate::manifest::UpdateSource;
-use crate::updater::{fetch_manifest, stage_payload};
+use crate::manifest::{compare_versions, UpdateSource};
+use crate::updater::{fetch_manifest, self_update_manager, stage_payload};
 
 pub enum CliOutcome {
     LaunchGui,
@@ -28,7 +28,7 @@ pub fn maybe_run_cli(args: &[String]) -> CliOutcome {
             return CliOutcome::Exit(0);
         }
         "gui" => return CliOutcome::LaunchGui,
-        "status" | "install" | "update" | "uninstall" | "check-update" => {}
+        "status" | "install" | "update" | "uninstall" | "check-update" | "self-update" => {}
         _ => {
             eprintln!("Unknown command '{}'. Run with --help for usage.", cmd);
             return CliOutcome::Exit(2);
@@ -114,6 +114,12 @@ pub fn maybe_run_cli(args: &[String]) -> CliOutcome {
         match fetch_manifest(&source) {
             Ok(m) => {
                 println!("Latest runtime version: v{}", m.version);
+                if let Some(bin) = m.current_platform_manager_binary() {
+                    println!(
+                        "Latest manager version: v{} (current: v{})",
+                        bin.version, APP_VERSION
+                    );
+                }
                 if !m.released_at.is_empty() {
                     println!("Released: {}", m.released_at);
                 }
@@ -124,6 +130,34 @@ pub fn maybe_run_cli(args: &[String]) -> CliOutcome {
             }
             Err(e) => {
                 eprintln!("Error: {}", e);
+                return CliOutcome::Exit(1);
+            }
+        }
+    }
+
+    if cmd == "self-update" {
+        let manifest = match fetch_manifest(&source) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("Error fetching manifest: {}", e);
+                return CliOutcome::Exit(1);
+            }
+        };
+        let Some(bin) = manifest.current_platform_manager_binary() else {
+            eprintln!("Manifest does not include a manager binary for this platform.");
+            return CliOutcome::Exit(1);
+        };
+        if compare_versions(&bin.version, APP_VERSION) != std::cmp::Ordering::Greater {
+            println!("{} is already up to date (v{}).", APP_NAME, APP_VERSION);
+            return CliOutcome::Exit(0);
+        }
+        match self_update_manager(bin) {
+            Ok((_, ver)) => {
+                println!("Updated {} to v{}.", APP_NAME, ver);
+                return CliOutcome::Exit(0);
+            }
+            Err(e) => {
+                eprintln!("Self-update failed: {}", e);
                 return CliOutcome::Exit(1);
             }
         }
@@ -226,6 +260,7 @@ USAGE:
   pr-opti-manager update [OPTIONS]           Update runtime DLLs
   pr-opti-manager uninstall [OPTIONS]        Restore stock Memory.dll & remove DLLs
   pr-opti-manager check-update [OPTIONS]     Check latest release manifest
+  pr-opti-manager self-update [OPTIONS]      Update PR Opti Manager itself
 
 OPTIONS:
   --path <dir>            PR:BF2 installation directory (auto-detected if omitted)

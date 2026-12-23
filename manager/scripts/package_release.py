@@ -9,6 +9,7 @@ import hashlib
 import json
 from pathlib import Path
 import shutil
+import tomllib
 import zipfile
 
 MANAGED_DLLS = ("pr_opti.dll", "Memory.dll", "d3d9.dll")
@@ -31,9 +32,18 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def read_cargo_manager_version(cargo_toml: Path) -> str:
+    if not cargo_toml.is_file():
+        return ""
+    with cargo_toml.open("rb") as f:
+        data = tomllib.load(f)
+    return str(data.get("package", {}).get("version", "")).strip()
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Build release zip + manifest.json for PR Opti Manager")
-    ap.add_argument("--version", default="", help="Release version without leading v (default: read runtime/VERSION)")
+    ap.add_argument("--version", default="", help="Runtime version without leading v (default: read runtime/VERSION)")
+    ap.add_argument("--manager-version", default="", help="Manager version without leading v (default: read manager/Cargo.toml)")
     ap.add_argument("--repo", default="prbf2-opti/prbf2-opti", help="GitHub owner/repo slug")
     ap.add_argument("--runtime-dir", default="runtime/build", help="Directory containing built DLLs")
     ap.add_argument("--manager-dist", default="manager/dist", help="Directory containing built manager binaries")
@@ -52,6 +62,9 @@ def main() -> int:
         raise SystemExit("Missing --version and no runtime/VERSION or runtime/build/version.txt found")
 
     version = raw_version.lstrip("vV")
+    manager_version = (
+        args.manager_version.strip() or read_cargo_manager_version(Path("manager/Cargo.toml")) or version
+    ).lstrip("vV")
     tag = f"v{version}"
     runtime_dir = Path(args.runtime_dir)
     manager_dist = Path(args.manager_dist)
@@ -80,7 +93,7 @@ def main() -> int:
         win_dst = out_dir / win_src.name
         shutil.copy2(win_src, win_dst)
         manager_section["windows_x64"] = {
-            "version": version,
+            "version": manager_version,
             "url": f"{base_url}/{win_src.name}",
             "sha256": sha256_file(win_dst),
         }
@@ -90,7 +103,7 @@ def main() -> int:
         lin_dst = out_dir / lin_src.name
         shutil.copy2(lin_src, lin_dst)
         manager_section["linux_x64"] = {
-            "version": version,
+            "version": manager_version,
             "url": f"{base_url}/{lin_src.name}",
             "sha256": sha256_file(lin_dst),
         }

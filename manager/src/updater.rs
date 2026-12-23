@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fs;
 use std::io::{Cursor, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::Duration;
 
 use crate::constants::{github_latest_manifest_url, APP_NAME, APP_VERSION, MANAGED_DLLS};
@@ -172,18 +174,26 @@ fn extract_and_verify_zip(
     })
 }
 
-/// Clean up leftover `.old` executable after a Windows self-update.
+fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut os: OsString = path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+/// Clean up leftover `.old` executable after a self-update.
 pub fn cleanup_old_self_update() {
     if let Ok(exe) = std::env::current_exe() {
-        let old = exe.with_extension("old");
-        if old.is_file() {
-            let _ = fs::remove_file(old);
+        for candidate in [append_suffix(&exe, ".old"), exe.with_extension("old")] {
+            if candidate.is_file() {
+                let _ = fs::remove_file(candidate);
+            }
         }
     }
 }
 
 /// Self-update the currently running manager binary from a manifest entry.
-pub fn self_update_manager(info: &ManagerBinaryInfo) -> Result<String, String> {
+/// Returns `(updated_exe_path, version)` on success.
+pub fn self_update_manager(info: &ManagerBinaryInfo) -> Result<(PathBuf, String), String> {
     let exe = std::env::current_exe()
         .map_err(|e| format!("Cannot locate current executable: {}", e))?;
     let bytes = download_bytes(&info.url)?;
@@ -197,7 +207,7 @@ pub fn self_update_manager(info: &ManagerBinaryInfo) -> Result<String, String> {
         }
     }
 
-    let tmp = exe.with_extension("new");
+    let tmp = append_suffix(&exe, ".new");
     fs::write(&tmp, &bytes).map_err(|e| format!("Failed writing {}: {}", tmp.display(), e))?;
 
     #[cfg(unix)]
@@ -212,7 +222,7 @@ pub fn self_update_manager(info: &ManagerBinaryInfo) -> Result<String, String> {
 
     #[cfg(windows)]
     {
-        let old = exe.with_extension("old");
+        let old = append_suffix(&exe, ".old");
         let _ = fs::remove_file(&old);
         fs::rename(&exe, &old)
             .map_err(|e| format!("Failed staging running exe for update: {}", e))?;
@@ -222,8 +232,13 @@ pub fn self_update_manager(info: &ManagerBinaryInfo) -> Result<String, String> {
         }
     }
 
-    Ok(format!(
-        "Updated {} to v{}. Restart the app to use the new version.",
-        APP_NAME, info.version
-    ))
+    Ok((exe, info.version.clone()))
+}
+
+/// Spawn the newly updated manager binary detached so the current process can exit cleanly.
+pub fn relaunch_manager(exe: &Path) -> Result<(), String> {
+    Command::new(exe)
+        .spawn()
+        .map_err(|e| format!("Updated binary, but failed to relaunch {}: {}", exe.display(), e))?;
+    Ok(())
 }

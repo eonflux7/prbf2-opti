@@ -15,7 +15,7 @@ use crate::installer::{
 };
 use crate::manifest::{compare_versions, ManagerBinaryInfo, ReleaseManifest, UpdateSource};
 use crate::settings::{AppPreferences, SourceKind};
-use crate::updater::{fetch_manifest, self_update_manager, stage_payload};
+use crate::updater::{fetch_manifest, relaunch_manager, self_update_manager, stage_payload};
 use crate::wine::{
     apply_d3d9_override, check_d3d9_override, discover_wine_prefixes, WineOverrideStatus,
 };
@@ -31,7 +31,7 @@ enum WorkerMsg {
     ManifestFetched(Result<ReleaseManifest, String>),
     InstallFinished(Result<Vec<String>, String>),
     UninstallFinished(Result<Vec<String>, String>),
-    SelfUpdateFinished(Result<String, String>),
+    SelfUpdateFinished(Result<(PathBuf, String), String>),
 }
 
 pub struct ManagerApp {
@@ -281,7 +281,7 @@ impl ManagerApp {
         });
     }
 
-    fn poll_worker(&mut self) {
+    fn poll_worker(&mut self, ctx: &egui::Context) {
         while let Ok(msg) = self.rx.try_recv() {
             self.busy = None;
             match msg {
@@ -330,9 +330,20 @@ impl ManagerApp {
                     self.push_log(format!("Uninstall error: {}", e));
                     self.status_banner = Some((Color32::from_rgb(225, 100, 100), e));
                 }
-                WorkerMsg::SelfUpdateFinished(Ok(msg)) => {
-                    self.push_log(msg.clone());
-                    self.status_banner = Some((Color32::from_rgb(90, 195, 130), msg));
+                WorkerMsg::SelfUpdateFinished(Ok((exe_path, ver))) => {
+                    match relaunch_manager(&exe_path) {
+                        Ok(()) => {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        Err(e) => {
+                            let msg = format!(
+                                "Updated {} to v{}. Please restart manually ({})",
+                                APP_NAME, ver, e
+                            );
+                            self.push_log(msg.clone());
+                            self.status_banner = Some((Color32::from_rgb(90, 195, 130), msg));
+                        }
+                    }
                 }
                 WorkerMsg::SelfUpdateFinished(Err(e)) => {
                     self.push_log(format!("Self-update error: {}", e));
@@ -355,7 +366,7 @@ impl ManagerApp {
 
 impl eframe::App for ManagerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.poll_worker();
+        self.poll_worker(ctx);
         if self.busy.is_some() {
             ctx.request_repaint();
         }
@@ -508,7 +519,7 @@ impl eframe::App for ManagerApp {
                                     if ui
                                         .add_enabled(
                                             self.busy.is_none(),
-                                            egui::Button::new("Update Manager"),
+                                            egui::Button::new("Update & Restart"),
                                         )
                                         .clicked()
                                     {
