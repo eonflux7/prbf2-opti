@@ -1,0 +1,258 @@
+use std::fs;
+use std::path::Path;
+
+/// 1:1 mirror of `propti::Config` in `runtime/common/config.h` and `config.cpp`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrOptiConfig {
+    pub enabled: bool,
+    pub log: bool,
+
+    // Tier 1 (Single-threaded algorithmic fixes)
+    pub cull: bool,
+    pub sim: bool,
+    pub light_fast: bool,
+    pub static_inv: bool,
+    pub rashader: bool,
+
+    // Tier 2 (Worker-thread parallelization; requires thread-safe Memory.dll)
+    pub mt_cull: bool,
+    pub mt_enqueue: bool,
+    pub mt_overlap: bool,
+    pub mt_overgrowth: bool,
+    pub threads: i32, // 0 = auto (clamped max 6), range 0..=16
+
+    // Load-time optimizations
+    pub fast_gamespy_check: bool,
+    pub skip_first_shader_reload: bool,
+    pub single_read_cfx: bool,
+    pub deferred_shaders: bool,
+    pub fast_archive_index: bool,
+    pub fast_console: bool,
+    pub tex_prefetch: bool,
+    pub fast_hud_init: bool,
+
+    /// Extra unrecognized `key=value` lines preserved on round-trip save.
+    pub extra_lines: Vec<String>,
+}
+
+impl Default for PrOptiConfig {
+    fn default() -> Self {
+        Self::recommended()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigPreset {
+    Recommended,
+    SafeSingleThread,
+    LoadTimeOnly,
+    Disabled,
+}
+
+impl PrOptiConfig {
+    pub fn recommended() -> Self {
+        Self {
+            enabled: true,
+            log: true,
+            cull: true,
+            sim: true,
+            light_fast: true,
+            static_inv: false,
+            rashader: true,
+            mt_cull: true,
+            mt_enqueue: true,
+            mt_overlap: true,
+            mt_overgrowth: true,
+            threads: 4,
+            fast_gamespy_check: true,
+            skip_first_shader_reload: true,
+            single_read_cfx: true,
+            deferred_shaders: false,
+            fast_archive_index: true,
+            fast_console: true,
+            tex_prefetch: true,
+            fast_hud_init: true,
+            extra_lines: Vec::new(),
+        }
+    }
+
+    pub fn safe_single_thread() -> Self {
+        let mut c = Self::recommended();
+        c.mt_cull = false;
+        c.mt_enqueue = false;
+        c.mt_overlap = false;
+        c.mt_overgrowth = false;
+        c
+    }
+
+    pub fn load_time_only() -> Self {
+        let mut c = Self::safe_single_thread();
+        c.cull = false;
+        c.sim = false;
+        c.light_fast = false;
+        c.static_inv = false;
+        c.rashader = false;
+        c
+    }
+
+    pub fn disabled() -> Self {
+        let mut c = Self::recommended();
+        c.enabled = false;
+        c
+    }
+
+    pub fn apply_preset(&mut self, preset: ConfigPreset) {
+        let extra = std::mem::take(&mut self.extra_lines);
+        *self = match preset {
+            ConfigPreset::Recommended => Self::recommended(),
+            ConfigPreset::SafeSingleThread => Self::safe_single_thread(),
+            ConfigPreset::LoadTimeOnly => Self::load_time_only(),
+            ConfigPreset::Disabled => Self::disabled(),
+        };
+        self.extra_lines = extra;
+    }
+
+    pub fn load_from_file(path: &Path) -> Result<Self, String> {
+        let content = fs::read_to_string(path)
+            .map_err(|e| format!("Failed to read {}: {}", path.display(), e))?;
+        Ok(Self::parse(&content))
+    }
+
+    pub fn parse(content: &str) -> Self {
+        let mut cfg = Self::recommended();
+        for raw_line in content.lines() {
+            let line = raw_line.trim();
+            if line.is_empty()
+                || line.starts_with('#')
+                || line.starts_with(';')
+                || line.starts_with('[')
+            {
+                continue;
+            }
+            let Some((raw_k, raw_v)) = line.split_once('=') else {
+                continue;
+            };
+            let k = raw_k.trim().to_ascii_lowercase();
+            let v = raw_v.trim();
+            match k.as_str() {
+                "enabled" | "enable" => cfg.enabled = parse_bool(v),
+                "log" => cfg.log = parse_bool(v),
+                "cull" | "cull_prep" | "1a" => cfg.cull = parse_bool(v),
+                "sim" | "sim_opt" | "w5" => cfg.sim = parse_bool(v),
+                "light_fast" | "1b_light" => cfg.light_fast = parse_bool(v),
+                "static_inv" | "1b_inv" => cfg.static_inv = parse_bool(v),
+                "rashader" | "1c" => cfg.rashader = parse_bool(v),
+                "mt_cull" | "2a" => cfg.mt_cull = parse_bool(v),
+                "mt_enqueue" | "2b" => cfg.mt_enqueue = parse_bool(v),
+                "mt_overlap" | "2c" => cfg.mt_overlap = parse_bool(v),
+                "mt_overgrowth" | "2d" => cfg.mt_overgrowth = parse_bool(v),
+                "fast_gamespy_check" | "gamespy_fast" | "l1" => {
+                    cfg.fast_gamespy_check = parse_bool(v)
+                }
+                "skip_first_shader_reload" | "l2a" => cfg.skip_first_shader_reload = parse_bool(v),
+                "single_read_cfx" | "l2b" => cfg.single_read_cfx = parse_bool(v),
+                "deferred_shaders" | "l2c" => cfg.deferred_shaders = parse_bool(v),
+                "fast_archive_index" | "l5" => cfg.fast_archive_index = parse_bool(v),
+                "fast_console" | "l6" => cfg.fast_console = parse_bool(v),
+                "tex_prefetch" | "l7" => cfg.tex_prefetch = parse_bool(v),
+                "fast_hud_init" | "l8" => cfg.fast_hud_init = parse_bool(v),
+                "threads" | "workers" => {
+                    if let Ok(n) = v.parse::<i32>() {
+                        cfg.threads = n.clamp(0, 16);
+                    }
+                }
+                _ => {
+                    cfg.extra_lines.push(line.to_string());
+                }
+            }
+        }
+        cfg
+    }
+
+    pub fn serialize(&self) -> String {
+        let b = |v: bool| if v { 1 } else { 0 };
+        let mut out = String::new();
+        out.push_str("# PR:BF2 Runtime Optimization Configuration (managed by PR Opti Manager)\n");
+        out.push_str("# Changes take effect on next game launch. PR_OPTI_FLAGS env var overrides this file.\n\n");
+        out.push_str(&format!("enabled={}\n", b(self.enabled)));
+        out.push_str(&format!("log={}\n\n", b(self.log)));
+
+        out.push_str("# Tier 1: Single-threaded CPU optimizations\n");
+        out.push_str(&format!("cull={}\n", b(self.cull)));
+        out.push_str(&format!("sim={}\n", b(self.sim)));
+        out.push_str(&format!("light_fast={}\n", b(self.light_fast)));
+        out.push_str(&format!("static_inv={}\n", b(self.static_inv)));
+        out.push_str(&format!("rashader={}\n\n", b(self.rashader)));
+
+        out.push_str("# Tier 2: Multi-threaded worker parallelization (requires Memory.dll)\n");
+        out.push_str(&format!("mt_cull={}\n", b(self.mt_cull)));
+        out.push_str(&format!("mt_enqueue={}\n", b(self.mt_enqueue)));
+        out.push_str(&format!("mt_overlap={}\n", b(self.mt_overlap)));
+        out.push_str(&format!("mt_overgrowth={}\n", b(self.mt_overgrowth)));
+        out.push_str(&format!("threads={}\n\n", self.threads.clamp(0, 16)));
+
+        out.push_str("# Load-time optimizations\n");
+        out.push_str(&format!("fast_gamespy_check={}\n", b(self.fast_gamespy_check)));
+        out.push_str(&format!(
+            "skip_first_shader_reload={}\n",
+            b(self.skip_first_shader_reload)
+        ));
+        out.push_str(&format!("single_read_cfx={}\n", b(self.single_read_cfx)));
+        out.push_str(&format!("deferred_shaders={}\n", b(self.deferred_shaders)));
+        out.push_str(&format!("fast_archive_index={}\n", b(self.fast_archive_index)));
+        out.push_str(&format!("fast_console={}\n", b(self.fast_console)));
+        out.push_str(&format!("tex_prefetch={}\n", b(self.tex_prefetch)));
+        out.push_str(&format!("fast_hud_init={}\n", b(self.fast_hud_init)));
+
+        if !self.extra_lines.is_empty() {
+            out.push_str("\n# Custom / preserved keys\n");
+            for line in &self.extra_lines {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+        out
+    }
+
+    pub fn save_to_file(&self, path: &Path) -> Result<(), String> {
+        let tmp = path.with_extension("ini.tmp");
+        fs::write(&tmp, self.serialize())
+            .map_err(|e| format!("Failed to write {}: {}", tmp.display(), e))?;
+        fs::rename(&tmp, path)
+            .map_err(|e| format!("Failed to replace {}: {}", path.display(), e))?;
+        Ok(())
+    }
+}
+
+fn parse_bool(v: &str) -> bool {
+    matches!(
+        v.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trip_preserves_values_and_extras() {
+        let mut cfg = PrOptiConfig::safe_single_thread();
+        cfg.threads = 6;
+        cfg.deferred_shaders = true;
+        cfg.extra_lines.push("custom_flag=42".to_string());
+        let text = cfg.serialize();
+        let parsed = PrOptiConfig::parse(&text);
+        assert_eq!(parsed, cfg);
+    }
+
+    #[test]
+    fn parses_cpp_aliases() {
+        let parsed = PrOptiConfig::parse("enable=1\n1a=0\n2b=0\nl2c=yes\nworkers=20\n");
+        assert!(parsed.enabled);
+        assert!(!parsed.cull);
+        assert!(!parsed.mt_enqueue);
+        assert!(parsed.deferred_shaders);
+        assert_eq!(parsed.threads, 16);
+    }
+}

@@ -1,0 +1,1267 @@
+use eframe::egui::{self, Color32, RichText, Rounding, Stroke, Vec2};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender};
+
+use crate::config_ini::{ConfigPreset, PrOptiConfig};
+use crate::constants::{
+    github_releases_page_url, APP_NAME, APP_VERSION, DLL_D3D9, DLL_D3D9_CHAIN, DLL_MEMORY,
+    DLL_PR_OPTI, INI_FILE_NAME, LOG_FILE_NAME,
+};
+use crate::detect::discover_pr_installs;
+use crate::hash::short_hash;
+use crate::installer::{
+    inspect_install, install_payload, uninstall_runtime, InstallHealth, InstallReport,
+};
+use crate::manifest::{compare_versions, ManagerBinaryInfo, ReleaseManifest, UpdateSource};
+use crate::settings::{AppPreferences, SourceKind};
+use crate::updater::{fetch_manifest, self_update_manager, stage_payload};
+use crate::wine::{
+    apply_d3d9_override, check_d3d9_override, discover_wine_prefixes, WineOverrideStatus,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Install,
+    Settings,
+    Diagnostics,
+}
+
+enum WorkerMsg {
+    ManifestFetched(Result<ReleaseManifest, String>),
+    InstallFinished(Result<Vec<String>, String>),
+    UninstallFinished(Result<Vec<String>, String>),
+    SelfUpdateFinished(Result<String, String>),
+}
+
+pub struct ManagerApp {
+    prefs: AppPreferences,
+    tab: Tab,
+    discovered_dirs: Vec<PathBuf>,
+    discovered_prefixes: Vec<PathBuf>,
+
+    report: Option<InstallReport>,
+    manifest: Option<ReleaseManifest>,
+    manifest_error: Option<String>,
+
+    ini_cfg: PrOptiConfig,
+    ini_dirty: bool,
+    ini_loaded_from: Option<PathBuf>,
+
+    log_preview: String,
+    activity_log: Vec<String>,
+    status_banner: Option<(Color32, String)>,
+
+    purge_config_on_uninstall: bool,
+    busy: Option<String>,
+
+    tx: Sender<WorkerMsg>,
+    rx: Receiver<WorkerMsg>,
+}
+
+impl ManagerApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        configure_visuals(&cc.egui_ctx);
+
+        let mut prefs = AppPreferences::load();
+        let discovered_dirs = discover_pr_installs();
+        if prefs.game_dir.trim().is_empty() {
+            if let Some(first) = discovered_dirs.first() {
+                prefs.game_dir = first.to_string_lossy().into_owned();
+            }
+        }
+
+        let discovered_prefixes = discover_wine_prefixes();
+        if prefs.wine_prefix.trim().is_empty() {
+            if let Some(first) = discovered_prefixes.first() {
+                prefs.wine_prefix = first.to_string_lossy().into_owned();
+            }
+        }
+
+        let (tx, rx) = mpsc::channel();
+        let mut app = Self {
+            prefs,
+            tab: Tab::Install,
+            discovered_dirs,
+            discovered_prefixes,
+            report: None,
+            manifest: None,
+            manifest_error: None,
+            ini_cfg: PrOptiConfig::recommended(),
+            ini_dirty: false,
+            ini_loaded_from: None,
+            log_preview: String::new(),
+            activity_log: Vec::new(),
+            status_banner: None,
+            purge_config_on_uninstall: false,
+            busy: None,
+            tx,
+            rx,
+        };
+
+        app.refresh_local_state();
+        if app.prefs.source_kind == SourceKind::LocalDir
+            && !app.prefs.local_dir.trim().is_empty()
+        {
+            app.trigger_check_updates();
+        } else if app.prefs.auto_check_on_startup {
+            app.trigger_check_updates();
+        }
+
+        app
+    }
+
+    fn current_source(&self) -> Result<UpdateSource, String> {
+        match self.prefs.source_kind {
+            SourceKind::GitHub => {
+                let r = self.prefs.github_repo.trim();
+                if r.is_empty() {
+                    return Err("GitHub repository is empty (expected owner/repo).".to_string());
+                }
+                Ok(UpdateSource::GitHubRepo(r.to_string()))
+            }
+            SourceKind::CustomManifestUrl => {
+                let u = self.prefs.custom_manifest_url.trim();
+                if u.is_empty() {
+                    return Err("Manifest URL is empty.".to_string());
+                }
+                Ok(UpdateSource::ManifestUrl(u.to_string()))
+            }
+            SourceKind::LocalDir => {
+                let p = self.prefs.local_dir.trim();
+                if p.is_empty() {
+                    return Err("Local DLL folder is empty.".to_string());
+                }
+                Ok(UpdateSource::LocalDir(PathBuf::from(p)))
+            }
+            SourceKind::LocalZip => {
+                let p = self.prefs.local_zip.trim();
+                if p.is_empty() {
+                    return Err("Local ZIP bundle path is empty.".to_string());
+                }
+                Ok(UpdateSource::LocalZip(PathBuf::from(p)))
+            }
+        }
+    }
+
+    fn game_dir_path(&self) -> PathBuf {
+        PathBuf::from(self.prefs.game_dir.trim())
+    }
+
+    fn refresh_local_state(&mut self) {
+        let dir = self.game_dir_path();
+        if !self.prefs.game_dir.trim().is_empty() {
+            self.report = Some(inspect_install(&dir, self.manifest.as_ref()));
+            self.reload_ini_if_needed(&dir);
+            self.refresh_log_preview(&dir);
+        } else {
+            self.report = None;
+            self.log_preview.clear();
+        }
+    }
+
+    fn reload_ini_if_needed(&mut self, dir: &Path) {
+        let ini_path = dir.join(INI_FILE_NAME);
+        if self.ini_dirty && self.ini_loaded_from.as_deref() == Some(ini_path.as_path()) {
+            return;
+        }
+        if ini_path.is_file() {
+            if let Ok(cfg) = PrOptiConfig::load_from_file(&ini_path) {
+                self.ini_cfg = cfg;
+                self.ini_dirty = false;
+                self.ini_loaded_from = Some(ini_path);
+                return;
+            }
+        }
+        self.ini_cfg = PrOptiConfig::recommended();
+        self.ini_dirty = false;
+        self.ini_loaded_from = Some(ini_path);
+    }
+
+    fn refresh_log_preview(&mut self, dir: &Path) {
+        let log_path = dir.join(LOG_FILE_NAME);
+        if let Ok(text) = fs::read_to_string(&log_path) {
+            // Keep last ~120 lines so the UI stays crisp and lightweight.
+            let lines: Vec<&str> = text.lines().collect();
+            let start = lines.len().saturating_sub(120);
+            self.log_preview = lines[start..].join("\n");
+        } else {
+            self.log_preview = format!("No {} found in game directory yet.", LOG_FILE_NAME);
+        }
+    }
+
+    fn push_log(&mut self, msg: impl Into<String>) {
+        self.activity_log.push(msg.into());
+        if self.activity_log.len() > 80 {
+            let drain = self.activity_log.len() - 80;
+            self.activity_log.drain(0..drain);
+        }
+    }
+
+    fn trigger_check_updates(&mut self) {
+        if self.busy.is_some() {
+            return;
+        }
+        let source = match self.current_source() {
+            Ok(s) => s,
+            Err(e) => {
+                self.manifest_error = Some(e.clone());
+                self.status_banner = Some((Color32::from_rgb(220, 95, 95), e));
+                return;
+            }
+        };
+
+        self.busy = Some("Checking release manifest...".to_string());
+        self.manifest_error = None;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let res = fetch_manifest(&source);
+            let _ = tx.send(WorkerMsg::ManifestFetched(res));
+        });
+    }
+
+    fn trigger_install(&mut self) {
+        if self.busy.is_some() {
+            return;
+        }
+        let source = match self.current_source() {
+            Ok(s) => s,
+            Err(e) => {
+                self.status_banner = Some((Color32::from_rgb(220, 95, 95), e));
+                return;
+            }
+        };
+        let game_dir = self.game_dir_path();
+        let allow_unverified = self.prefs.allow_unverified_game;
+        let cached_manifest = self.manifest.clone();
+
+        self.busy = Some("Downloading & installing runtime DLLs...".to_string());
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let res = (|| -> Result<Vec<String>, String> {
+                let manifest = match cached_manifest {
+                    Some(m) => m,
+                    None => fetch_manifest(&source)?,
+                };
+                let payload = stage_payload(&source, &manifest)?;
+                install_payload(
+                    &game_dir,
+                    &payload,
+                    &manifest.compatible_targets,
+                    allow_unverified,
+                )
+            })();
+            let _ = tx.send(WorkerMsg::InstallFinished(res));
+        });
+    }
+
+    fn trigger_uninstall(&mut self) {
+        if self.busy.is_some() {
+            return;
+        }
+        let game_dir = self.game_dir_path();
+        let purge = self.purge_config_on_uninstall;
+        self.busy = Some("Uninstalling & restoring stock Memory.dll...".to_string());
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let res = uninstall_runtime(&game_dir, purge);
+            let _ = tx.send(WorkerMsg::UninstallFinished(res));
+        });
+    }
+
+    fn trigger_self_update(&mut self, info: ManagerBinaryInfo) {
+        if self.busy.is_some() {
+            return;
+        }
+        self.busy = Some(format!("Updating {} to v{}...", APP_NAME, info.version));
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let res = self_update_manager(&info);
+            let _ = tx.send(WorkerMsg::SelfUpdateFinished(res));
+        });
+    }
+
+    fn poll_worker(&mut self) {
+        while let Ok(msg) = self.rx.try_recv() {
+            self.busy = None;
+            match msg {
+                WorkerMsg::ManifestFetched(Ok(m)) => {
+                    self.push_log(format!("Loaded release manifest v{} ({})", m.version, m.released_at));
+                    self.manifest = Some(m);
+                    self.manifest_error = None;
+                    self.status_banner = Some((
+                        Color32::from_rgb(90, 195, 130),
+                        "Release manifest loaded.".to_string(),
+                    ));
+                    self.refresh_local_state();
+                }
+                WorkerMsg::ManifestFetched(Err(e)) => {
+                    self.push_log(format!("Check failed: {}", e));
+                    self.manifest_error = Some(e.clone());
+                    self.status_banner = Some((Color32::from_rgb(225, 100, 100), e));
+                }
+                WorkerMsg::InstallFinished(Ok(lines)) => {
+                    for l in lines {
+                        self.push_log(l);
+                    }
+                    self.status_banner = Some((
+                        Color32::from_rgb(90, 195, 130),
+                        "Runtime DLLs installed successfully.".to_string(),
+                    ));
+                    self.ini_dirty = false;
+                    self.refresh_local_state();
+                }
+                WorkerMsg::InstallFinished(Err(e)) => {
+                    self.push_log(format!("Install error: {}", e));
+                    self.status_banner = Some((Color32::from_rgb(225, 100, 100), e));
+                    self.refresh_local_state();
+                }
+                WorkerMsg::UninstallFinished(Ok(lines)) => {
+                    for l in lines {
+                        self.push_log(l);
+                    }
+                    self.status_banner = Some((
+                        Color32::from_rgb(90, 195, 130),
+                        "Uninstalled and restored vanilla files.".to_string(),
+                    ));
+                    self.refresh_local_state();
+                }
+                WorkerMsg::UninstallFinished(Err(e)) => {
+                    self.push_log(format!("Uninstall error: {}", e));
+                    self.status_banner = Some((Color32::from_rgb(225, 100, 100), e));
+                }
+                WorkerMsg::SelfUpdateFinished(Ok(msg)) => {
+                    self.push_log(msg.clone());
+                    self.status_banner = Some((Color32::from_rgb(90, 195, 130), msg));
+                }
+                WorkerMsg::SelfUpdateFinished(Err(e)) => {
+                    self.push_log(format!("Self-update error: {}", e));
+                    self.status_banner = Some((Color32::from_rgb(225, 100, 100), e));
+                }
+            }
+        }
+    }
+
+    fn available_manager_update(&self) -> Option<ManagerBinaryInfo> {
+        let m = self.manifest.as_ref()?;
+        let bin = m.current_platform_manager_binary()?;
+        if compare_versions(&bin.version, APP_VERSION) == std::cmp::Ordering::Greater {
+            Some(bin.clone())
+        } else {
+            None
+        }
+    }
+}
+
+impl eframe::App for ManagerApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_worker();
+        if self.busy.is_some() {
+            ctx.request_repaint();
+        }
+
+        // Top header bar
+        egui::TopBottomPanel::top("header_panel")
+            .frame(
+                egui::Frame::none()
+                    .fill(Color32::from_rgb(20, 23, 28))
+                    .inner_margin(egui::Margin::symmetric(14.0, 10.0)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(APP_NAME)
+                            .size(18.0)
+                            .strong()
+                            .color(Color32::from_rgb(235, 240, 248)),
+                    );
+                    ui.label(
+                        RichText::new(format!("v{}", APP_VERSION))
+                            .size(12.0)
+                            .color(Color32::from_rgb(135, 148, 168)),
+                    );
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let checking = self.busy.is_some();
+                        if ui
+                            .add_enabled(!checking, egui::Button::new("Check Updates"))
+                            .clicked()
+                        {
+                            self.trigger_check_updates();
+                        }
+                        if ui
+                            .add_enabled(!checking, egui::Button::new("Rescan"))
+                            .clicked()
+                        {
+                            self.discovered_dirs = discover_pr_installs();
+                            self.discovered_prefixes = discover_wine_prefixes();
+                            self.refresh_local_state();
+                        }
+                    });
+                });
+
+                ui.add_space(6.0);
+                // Game directory picker bar
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("PR:BF2 Folder:").strong());
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.prefs.game_dir)
+                            .desired_width(ui.available_width() - 160.0)
+                            .hint_text("Select folder containing PRBF2.exe"),
+                    );
+                    if resp.changed() {
+                        self.prefs.save();
+                        self.refresh_local_state();
+                    }
+                    if ui.button("Browse...").clicked() {
+                        if let Some(dir) = rfd::FileDialog::new()
+                            .set_title("Select Project Reality: BF2 Directory")
+                            .pick_folder()
+                        {
+                            self.prefs.game_dir = dir.to_string_lossy().into_owned();
+                            self.prefs.save();
+                            self.refresh_local_state();
+                        }
+                    }
+                    if !self.discovered_dirs.is_empty() {
+                        egui::ComboBox::from_id_salt("detected_dirs_combo")
+                            .selected_text("Detected")
+                            .width(85.0)
+                            .show_ui(ui, |ui| {
+                                for p in self.discovered_dirs.clone() {
+                                    let label = p.to_string_lossy().into_owned();
+                                    if ui.selectable_label(self.prefs.game_dir == label, &label).clicked() {
+                                        self.prefs.game_dir = label;
+                                        self.prefs.save();
+                                        self.refresh_local_state();
+                                    }
+                                }
+                            });
+                    }
+                });
+
+                ui.add_space(8.0);
+                // Navigation tabs
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.tab, Tab::Install, "Install & Update");
+                    let settings_label = if self.ini_dirty {
+                        "Settings (pr_opti.ini) *"
+                    } else {
+                        "Settings (pr_opti.ini)"
+                    };
+                    ui.selectable_value(&mut self.tab, Tab::Settings, settings_label);
+                    let diag_label = if cfg!(target_os = "linux") {
+                        "Diagnostics & Linux/Proton"
+                    } else {
+                        "Diagnostics"
+                    };
+                    ui.selectable_value(&mut self.tab, Tab::Diagnostics, diag_label);
+                });
+            });
+
+        // Bottom status bar
+        egui::TopBottomPanel::bottom("footer_panel")
+            .frame(
+                egui::Frame::none()
+                    .fill(Color32::from_rgb(20, 23, 28))
+                    .inner_margin(egui::Margin::symmetric(14.0, 6.0)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if let Some(busy_msg) = &self.busy {
+                        ui.spinner();
+                        ui.label(RichText::new(busy_msg).color(Color32::from_rgb(130, 185, 255)));
+                    } else if let Some((color, msg)) = &self.status_banner {
+                        ui.label(RichText::new(msg).color(*color));
+                    } else {
+                        ui.label(
+                            RichText::new("Ready — 100% client-side runtime DLL manager")
+                                .color(Color32::from_rgb(130, 140, 155)),
+                        );
+                    }
+                });
+            });
+
+        // Main content area
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::none()
+                    .fill(Color32::from_rgb(26, 30, 36))
+                    .inner_margin(egui::Margin::same(14.0)),
+            )
+            .show(ctx, |ui| {
+                // Optional manager self-update banner
+                if let Some(mgr_update) = self.available_manager_update() {
+                    card_frame(Color32::from_rgb(33, 46, 64)).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} v{} is available (current: v{})",
+                                    APP_NAME, mgr_update.version, APP_VERSION
+                                ))
+                                .strong()
+                                .color(Color32::from_rgb(140, 200, 255)),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .add_enabled(
+                                            self.busy.is_none(),
+                                            egui::Button::new("Update Manager"),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.trigger_self_update(mgr_update);
+                                    }
+                                },
+                            );
+                        });
+                    });
+                    ui.add_space(8.0);
+                }
+
+                egui::ScrollArea::vertical().show(ui, |ui| match self.tab {
+                    Tab::Install => self.draw_install_tab(ui),
+                    Tab::Settings => self.draw_settings_tab(ui),
+                    Tab::Diagnostics => self.draw_diagnostics_tab(ui),
+                });
+            });
+    }
+}
+
+impl ManagerApp {
+    fn draw_install_tab(&mut self, ui: &mut egui::Ui) {
+        // 1. Installation status card
+        card_frame(Color32::from_rgb(33, 38, 46)).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Installation Status").size(15.0).strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if let Some(rep) = &self.report {
+                        if let Some(label) = &rep.check.matched_version_label {
+                            badge(ui, label, Color32::from_rgb(40, 110, 70));
+                        } else if rep.check.valid_dir {
+                            badge(ui, "Unverified PR Binary", Color32::from_rgb(155, 105, 35));
+                        } else {
+                            badge(ui, "Invalid Folder", Color32::from_rgb(145, 50, 50));
+                        }
+                    }
+                });
+            });
+            ui.add_space(6.0);
+
+            let (status_text, status_color, primary_label) = match self.report.as_ref().map(|r| &r.health) {
+                None | Some(InstallHealth::InvalidDirectory) => (
+                    "Select a valid Project Reality: BF2 directory containing PRBF2.exe and RendDX9.dll.".to_string(),
+                    Color32::from_rgb(225, 140, 110),
+                    "Install Runtime DLLs",
+                ),
+                Some(InstallHealth::NotInstalled) => (
+                    "Not installed (vanilla PR:BF2).".to_string(),
+                    Color32::from_rgb(190, 200, 215),
+                    "Install Runtime DLLs",
+                ),
+                Some(InstallHealth::InstalledUpToDate { version }) => (
+                    format!("Installed & up to date (v{}).", version),
+                    Color32::from_rgb(100, 210, 140),
+                    "Reinstall / Repair",
+                ),
+                Some(InstallHealth::UpdateAvailable { installed, available }) => (
+                    format!("Update available: v{} -> v{}", installed, available),
+                    Color32::from_rgb(120, 195, 255),
+                    "Update Runtime DLLs",
+                ),
+                Some(InstallHealth::ModifiedExternally { version, details }) => (
+                    format!("Installed v{}, but modified externally: {}", version, details),
+                    Color32::from_rgb(240, 180, 75),
+                    "Repair Installation",
+                ),
+                Some(InstallHealth::UnmanagedFilesPresent { details }) => (
+                    details.clone(),
+                    Color32::from_rgb(240, 180, 75),
+                    "Adopt & Reinstall",
+                ),
+            };
+
+            ui.label(RichText::new(status_text).color(status_color));
+
+            if let Some(rep) = &self.report {
+                if rep.check.d3d9_chain_present {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Chaining active: existing third-party d3d9.dll -> d3d9_chain.dll")
+                            .size(12.0)
+                            .color(Color32::from_rgb(145, 185, 230)),
+                    );
+                } else if rep.state.is_none() && rep.check.d3d9_dll_sha256.is_some() {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Detected an existing d3d9.dll (e.g. DXVK/ReShade). On install, it will be preserved as d3d9_chain.dll and chained automatically.")
+                            .size(12.0)
+                            .color(Color32::from_rgb(235, 195, 110)),
+                    );
+                }
+            }
+
+            ui.add_space(10.0);
+            let can_install = self.busy.is_none()
+                && self.report.as_ref().is_some_and(|r| r.check.valid_dir);
+            let is_installed = self
+                .report
+                .as_ref()
+                .is_some_and(|r| r.state.is_some() || r.check.pr_opti_dll_sha256.is_some());
+
+            ui.horizontal(|ui| {
+                let primary_btn = egui::Button::new(
+                    RichText::new(primary_label).strong().color(Color32::WHITE),
+                )
+                .fill(Color32::from_rgb(46, 118, 200))
+                .min_size(Vec2::new(165.0, 32.0));
+
+                if ui.add_enabled(can_install, primary_btn).clicked() {
+                    self.trigger_install();
+                }
+
+                ui.add_space(6.0);
+                let uninstall_btn = egui::Button::new("Uninstall / Restore Stock")
+                    .min_size(Vec2::new(165.0, 32.0));
+                if ui
+                    .add_enabled(self.busy.is_none() && is_installed, uninstall_btn)
+                    .clicked()
+                {
+                    self.trigger_uninstall();
+                }
+            });
+
+            ui.add_space(6.0);
+            ui.checkbox(
+                &mut self.purge_config_on_uninstall,
+                "Also delete pr_opti.ini and pr_opti.log on uninstall",
+            );
+        });
+
+        ui.add_space(10.0);
+
+        // 2. Release Source card
+        card_frame(Color32::from_rgb(33, 38, 46)).show(ui, |ui| {
+            ui.label(RichText::new("Update Source").size(15.0).strong());
+            ui.add_space(6.0);
+
+            let mut source_changed = false;
+            ui.horizontal(|ui| {
+                source_changed |= ui
+                    .radio_value(&mut self.prefs.source_kind, SourceKind::GitHub, "GitHub Releases")
+                    .changed();
+                source_changed |= ui
+                    .radio_value(&mut self.prefs.source_kind, SourceKind::LocalDir, "Local DLL Folder")
+                    .changed();
+                source_changed |= ui
+                    .radio_value(&mut self.prefs.source_kind, SourceKind::LocalZip, "Local ZIP Bundle")
+                    .changed();
+                source_changed |= ui
+                    .radio_value(
+                        &mut self.prefs.source_kind,
+                        SourceKind::CustomManifestUrl,
+                        "Custom Manifest URL",
+                    )
+                    .changed();
+            });
+            if source_changed {
+                self.manifest = None;
+                self.manifest_error = None;
+                self.prefs.save();
+            }
+
+            ui.add_space(6.0);
+            match self.prefs.source_kind {
+                SourceKind::GitHub => {
+                    ui.horizontal(|ui| {
+                        ui.label("Repository:");
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut self.prefs.github_repo)
+                                    .desired_width(280.0)
+                                    .hint_text("owner/prbf2-opti"),
+                            )
+                            .changed()
+                        {
+                            self.prefs.save();
+                        }
+                        if ui.button("Open Releases").clicked() {
+                            let _ = open::that(github_releases_page_url(&self.prefs.github_repo));
+                        }
+                    });
+                    if ui
+                        .checkbox(
+                            &mut self.prefs.auto_check_on_startup,
+                            "Check GitHub for updates automatically on startup",
+                        )
+                        .changed()
+                    {
+                        self.prefs.save();
+                    }
+                }
+                SourceKind::LocalDir => {
+                    ui.horizontal(|ui| {
+                        ui.label("DLL Folder:");
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut self.prefs.local_dir)
+                                    .desired_width(ui.available_width() - 90.0)
+                                    .hint_text("Path to runtime/build containing the 3 DLLs"),
+                            )
+                            .changed()
+                        {
+                            self.prefs.save();
+                        }
+                        if ui.button("Browse...").clicked() {
+                            if let Some(dir) = rfd::FileDialog::new()
+                                .set_title("Select folder containing pr_opti.dll, Memory.dll, d3d9.dll")
+                                .pick_folder()
+                            {
+                                self.prefs.local_dir = dir.to_string_lossy().into_owned();
+                                self.prefs.save();
+                                self.trigger_check_updates();
+                            }
+                        }
+                    });
+                }
+                SourceKind::LocalZip => {
+                    ui.horizontal(|ui| {
+                        ui.label("ZIP Bundle:");
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut self.prefs.local_zip)
+                                    .desired_width(ui.available_width() - 90.0)
+                                    .hint_text("Path to pr-opti-runtime-vX.Y.Z.zip"),
+                            )
+                            .changed()
+                        {
+                            self.prefs.save();
+                        }
+                        if ui.button("Browse...").clicked() {
+                            if let Some(file) = rfd::FileDialog::new()
+                                .add_filter("ZIP bundle", &["zip"])
+                                .pick_file()
+                            {
+                                self.prefs.local_zip = file.to_string_lossy().into_owned();
+                                self.prefs.save();
+                                self.trigger_check_updates();
+                            }
+                        }
+                    });
+                }
+                SourceKind::CustomManifestUrl => {
+                    ui.horizontal(|ui| {
+                        ui.label("Manifest URL:");
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut self.prefs.custom_manifest_url)
+                                    .desired_width(ui.available_width() - 20.0)
+                                    .hint_text("https://.../manifest.json or file:///.../manifest.json"),
+                            )
+                            .changed()
+                        {
+                            self.prefs.save();
+                        }
+                    });
+                }
+            }
+
+            if let Some(m) = &self.manifest {
+                ui.add_space(6.0);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("Available: v{}", m.version))
+                            .strong()
+                            .color(Color32::from_rgb(130, 210, 150)),
+                    );
+                    if !m.released_at.is_empty() {
+                        ui.label(
+                            RichText::new(format!("({})", m.released_at))
+                                .color(Color32::from_rgb(150, 160, 175)),
+                        );
+                    }
+                });
+                if !m.notes.is_empty() {
+                    ui.label(RichText::new(&m.notes).size(12.0));
+                }
+            } else if let Some(err) = &self.manifest_error {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(err)
+                        .size(12.0)
+                        .color(Color32::from_rgb(230, 125, 115)),
+                );
+            }
+        });
+
+        // 3. Activity log
+        if !self.activity_log.is_empty() {
+            ui.add_space(10.0);
+            card_frame(Color32::from_rgb(28, 32, 39)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Activity Log").size(13.0).strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Clear").clicked() {
+                            self.activity_log.clear();
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                for line in self.activity_log.iter().rev().take(8).rev() {
+                    ui.label(
+                        RichText::new(line)
+                            .monospace()
+                            .size(11.5)
+                            .color(Color32::from_rgb(185, 195, 210)),
+                    );
+                }
+            });
+        }
+    }
+
+    fn draw_settings_tab(&mut self, ui: &mut egui::Ui) {
+        let valid_dir = self.report.as_ref().is_some_and(|r| r.check.valid_dir);
+        let ini_path = self.game_dir_path().join(INI_FILE_NAME);
+
+        card_frame(Color32::from_rgb(33, 38, 46)).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Presets:").strong());
+                if ui.button("Recommended").clicked() {
+                    self.ini_cfg.apply_preset(ConfigPreset::Recommended);
+                    self.ini_dirty = true;
+                }
+                if ui.button("Safe (Single-Thread)").clicked() {
+                    self.ini_cfg.apply_preset(ConfigPreset::SafeSingleThread);
+                    self.ini_dirty = true;
+                }
+                if ui.button("Load-Time Only").clicked() {
+                    self.ini_cfg.apply_preset(ConfigPreset::LoadTimeOnly);
+                    self.ini_dirty = true;
+                }
+                if ui.button("Disable All").clicked() {
+                    self.ini_cfg.apply_preset(ConfigPreset::Disabled);
+                    self.ini_dirty = true;
+                }
+            });
+
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let save_btn = egui::Button::new(
+                    RichText::new("Save pr_opti.ini").strong().color(Color32::WHITE),
+                )
+                .fill(Color32::from_rgb(46, 118, 200));
+                if ui.add_enabled(valid_dir, save_btn).clicked() {
+                    match self.ini_cfg.save_to_file(&ini_path) {
+                        Ok(()) => {
+                            self.ini_dirty = false;
+                            let msg = format!("Saved {}", ini_path.display());
+                            self.push_log(msg.clone());
+                            self.status_banner = Some((Color32::from_rgb(90, 195, 130), msg));
+                        }
+                        Err(e) => {
+                            self.status_banner = Some((Color32::from_rgb(225, 100, 100), e));
+                        }
+                    }
+                }
+                if ui.add_enabled(valid_dir, egui::Button::new("Reload")).clicked() {
+                    self.ini_dirty = false;
+                    let dir = self.game_dir_path();
+                    self.reload_ini_if_needed(&dir);
+                }
+                if self.ini_dirty {
+                    ui.label(
+                        RichText::new("Unsaved changes")
+                            .color(Color32::from_rgb(240, 190, 90)),
+                    );
+                }
+            });
+        });
+
+        ui.add_space(8.0);
+
+        let mut changed = false;
+
+        // Master switches
+        card_frame(Color32::from_rgb(33, 38, 46)).show(ui, |ui| {
+            ui.label(RichText::new("General").size(14.0).strong());
+            changed |= ui
+                .checkbox(&mut self.ini_cfg.enabled, "Enable PR Opti runtime hooks (enabled)")
+                .changed();
+            changed |= ui
+                .checkbox(&mut self.ini_cfg.log, "Write startup & shutdown stats to pr_opti.log (log)")
+                .changed();
+        });
+
+        ui.add_space(8.0);
+
+        // Tier 1
+        card_frame(Color32::from_rgb(33, 38, 46)).show(ui, |ui| {
+            ui.label(
+                RichText::new("Tier 1 — Single-Threaded CPU Optimizations")
+                    .size(14.0)
+                    .strong(),
+            );
+            changed |= ui
+                .checkbox(&mut self.ini_cfg.cull, "Occluder culling prep & flat plane arena (cull)")
+                .changed();
+            changed |= ui
+                .checkbox(&mut self.ini_cfg.sim, "Flat ObjectMgr / PhysicsNode / FrameInterp updates (sim)")
+                .changed();
+            changed |= ui
+                .checkbox(&mut self.ini_cfg.light_fast, "Fast-skip empty visible light gather (light_fast)")
+                .changed();
+            changed |= ui
+                .checkbox(&mut self.ini_cfg.rashader, "Direct D3D9 shader constant binding (rashader)")
+                .changed();
+            changed |= ui
+                .checkbox(
+                    &mut self.ini_cfg.static_inv,
+                    "Cached static inverse transform — experimental (static_inv)",
+                )
+                .changed();
+        });
+
+        ui.add_space(8.0);
+
+        // Tier 2 MT
+        card_frame(Color32::from_rgb(33, 38, 46)).show(ui, |ui| {
+            ui.label(
+                RichText::new("Tier 2 — Worker-Thread Parallelization (uses thread-safe Memory.dll)")
+                    .size(14.0)
+                    .strong(),
+            );
+            changed |= ui
+                .checkbox(&mut self.ini_cfg.mt_cull, "Parallel occluder culling (mt_cull)")
+                .changed();
+            changed |= ui
+                .checkbox(&mut self.ini_cfg.mt_enqueue, "Parallel ObjectDrawer enqueue & queue merge (mt_enqueue)")
+                .changed();
+            changed |= ui
+                .checkbox(&mut self.ini_cfg.mt_overlap, "Async ParticleMgr / BfSound overlap (mt_overlap)")
+                .changed();
+            changed |= ui
+                .checkbox(&mut self.ini_cfg.mt_overgrowth, "Parallel OverGrowth culling & StaticMesh enqueue (mt_overgrowth)")
+                .changed();
+            ui.horizontal(|ui| {
+                ui.label("Worker threads (0 = auto, recommended 4):");
+                changed |= ui
+                    .add(egui::Slider::new(&mut self.ini_cfg.threads, 0..=16))
+                    .changed();
+            });
+        });
+
+        ui.add_space(8.0);
+
+        // Load-time L1-L8
+        card_frame(Color32::from_rgb(33, 38, 46)).show(ui, |ui| {
+            ui.label(
+                RichText::new("Load-Time Optimizations (100% Client-Side)")
+                    .size(14.0)
+                    .strong(),
+            );
+            changed |= ui
+                .checkbox(&mut self.ini_cfg.fast_gamespy_check, "Bypass dead GameSpy availability timeout (fast_gamespy_check)")
+                .changed();
+            changed |= ui
+                .checkbox(&mut self.ini_cfg.skip_first_shader_reload, "Skip redundant first-load shader reload (skip_first_shader_reload)")
+                .changed();
+            changed |= ui
+                .checkbox(&mut self.ini_cfg.single_read_cfx, "Fix double-read .cfx shader cache bug (single_read_cfx)")
+                .changed();
+            changed |= ui
+                .checkbox(&mut self.ini_cfg.fast_archive_index, "Unified O(1) archive hash index (fast_archive_index)")
+                .changed();
+            changed |= ui
+                .checkbox(&mut self.ini_cfg.fast_console, "Zero-alloc console parser & O(1) lookup (fast_console)")
+                .changed();
+            changed |= ui
+                .checkbox(&mut self.ini_cfg.tex_prefetch, "Parallel ZIP DDS inflate prefetch during load (tex_prefetch)")
+                .changed();
+            changed |= ui
+                .checkbox(&mut self.ini_cfg.fast_hud_init, "O(1) HUD texture & NameTree cache (fast_hud_init)")
+                .changed();
+            changed |= ui
+                .checkbox(
+                    &mut self.ini_cfg.deferred_shaders,
+                    "Lazy deferred shader compile — off by default to avoid mid-match hitches (deferred_shaders)",
+                )
+                .changed();
+        });
+
+        if changed {
+            self.ini_dirty = true;
+        }
+    }
+
+    fn draw_diagnostics_tab(&mut self, ui: &mut egui::Ui) {
+        // Linux / Wine / Proton helper (shown prominently on Linux, collapsible elsewhere)
+        if cfg!(target_os = "linux") {
+            self.draw_wine_helper_card(ui);
+            ui.add_space(10.0);
+        }
+
+        // Binary hashes & safety override
+        card_frame(Color32::from_rgb(33, 38, 46)).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("File Verification (SHA-256)").size(14.0).strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("Open Game Folder").clicked() {
+                        let _ = open::that(self.game_dir_path());
+                    }
+                });
+            });
+            ui.add_space(6.0);
+
+            if let Some(rep) = &self.report {
+                egui::Grid::new("hash_grid")
+                    .num_columns(2)
+                    .spacing([16.0, 4.0])
+                    .show(ui, |ui| {
+                        let rows: [(&str, Option<&str>); 5] = [
+                            ("PRBF2.exe", rep.check.prbf2_exe_sha256.as_deref()),
+                            ("RendDX9.dll", rep.check.renddx9_sha256.as_deref()),
+                            (DLL_MEMORY, rep.check.memory_dll_sha256.as_deref()),
+                            (DLL_PR_OPTI, rep.check.pr_opti_dll_sha256.as_deref()),
+                            (DLL_D3D9, rep.check.d3d9_dll_sha256.as_deref()),
+                        ];
+                        for (name, h) in rows {
+                            ui.label(RichText::new(name).monospace());
+                            match h {
+                                Some(hash) => {
+                                    let suffix = if name == DLL_MEMORY && rep.check.is_stock_memory_dll {
+                                        " (stock retail)"
+                                    } else {
+                                        ""
+                                    };
+                                    ui.label(
+                                        RichText::new(format!("{}{}", short_hash(hash), suffix))
+                                            .monospace()
+                                            .color(Color32::from_rgb(175, 190, 210)),
+                                    )
+                                    .on_hover_text(hash);
+                                }
+                                None => {
+                                    ui.label(
+                                        RichText::new("(not present)")
+                                            .color(Color32::from_rgb(130, 138, 150)),
+                                    );
+                                }
+                            }
+                            ui.end_row();
+                        }
+                        if rep.check.d3d9_chain_present {
+                            ui.label(RichText::new(DLL_D3D9_CHAIN).monospace());
+                            ui.label(
+                                RichText::new("present (chained)")
+                                    .color(Color32::from_rgb(130, 195, 255)),
+                            );
+                            ui.end_row();
+                        }
+                    });
+            } else {
+                ui.label("No game folder selected.");
+            }
+
+            ui.add_space(6.0);
+            if ui
+                .checkbox(
+                    &mut self.prefs.allow_unverified_game,
+                    "Allow installing on unverified PRBF2.exe / RendDX9.dll builds (advanced)",
+                )
+                .changed()
+            {
+                self.prefs.save();
+            }
+        });
+
+        ui.add_space(10.0);
+
+        // pr_opti.log viewer
+        card_frame(Color32::from_rgb(33, 38, 46)).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("pr_opti.log Preview").size(14.0).strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("Copy Log").clicked() {
+                        ui.ctx().copy_text(self.log_preview.clone());
+                        self.status_banner = Some((
+                            Color32::from_rgb(90, 195, 130),
+                            "Copied pr_opti.log to clipboard.".to_string(),
+                        ));
+                    }
+                    if ui.small_button("Refresh").clicked() {
+                        let dir = self.game_dir_path();
+                        self.refresh_log_preview(&dir);
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            egui::ScrollArea::vertical()
+                .id_salt("log_scroll")
+                .max_height(180.0)
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.log_preview.as_str())
+                            .font(egui::TextStyle::Monospace)
+                            .desired_width(f32::INFINITY),
+                    );
+                });
+        });
+    }
+
+    fn draw_wine_helper_card(&mut self, ui: &mut egui::Ui) {
+        card_frame(Color32::from_rgb(33, 40, 50)).show(ui, |ui| {
+            ui.label(
+                RichText::new("Linux / Wine / Proton DLL Override Helper")
+                    .size(14.0)
+                    .strong(),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(
+                    "Under Wine/Proton, d3d9 defaults to builtin (DXVK), which ignores local d3d9.dll unless overridden. Set this launch option in Steam/Lutris, or patch user.reg in your prefix below:",
+                )
+                .size(12.0)
+                .color(Color32::from_rgb(185, 195, 210)),
+            );
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let snippet = "WINEDLLOVERRIDES=\"d3d9=n,b\" %command%";
+                ui.monospace(snippet);
+                if ui.small_button("Copy").clicked() {
+                    ui.ctx().copy_text(snippet.to_string());
+                    self.status_banner = Some((
+                        Color32::from_rgb(90, 195, 130),
+                        "Copied Steam/Proton launch option.".to_string(),
+                    ));
+                }
+            });
+
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.label("Prefix (pfx):");
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.prefs.wine_prefix)
+                            .desired_width(ui.available_width() - 170.0)
+                            .hint_text("Folder containing user.reg"),
+                    )
+                    .changed()
+                {
+                    self.prefs.save();
+                }
+                if ui.button("Browse...").clicked() {
+                    if let Some(dir) = rfd::FileDialog::new()
+                        .set_title("Select Wine/Proton prefix folder (containing user.reg)")
+                        .pick_folder()
+                    {
+                        self.prefs.wine_prefix = dir.to_string_lossy().into_owned();
+                        self.prefs.save();
+                    }
+                }
+                if !self.discovered_prefixes.is_empty() {
+                    egui::ComboBox::from_id_salt("wine_pfx_combo")
+                        .selected_text("Detected")
+                        .width(80.0)
+                        .show_ui(ui, |ui| {
+                            for p in self.discovered_prefixes.clone() {
+                                let label = p.to_string_lossy().into_owned();
+                                if ui
+                                    .selectable_label(self.prefs.wine_prefix == label, &label)
+                                    .clicked()
+                                {
+                                    self.prefs.wine_prefix = label;
+                                    self.prefs.save();
+                                }
+                            }
+                        });
+                }
+            });
+
+            let pfx_path = PathBuf::from(self.prefs.wine_prefix.trim());
+            if !self.prefs.wine_prefix.trim().is_empty() {
+                let status = check_d3d9_override(&pfx_path);
+                ui.add_space(4.0);
+                ui.horizontal(|ui| match &status {
+                    WineOverrideStatus::Configured => {
+                        badge(ui, "user.reg: d3d9=native,builtin OK", Color32::from_rgb(40, 110, 70));
+                    }
+                    WineOverrideStatus::Missing => {
+                        badge(ui, "user.reg: d3d9 override missing", Color32::from_rgb(155, 105, 35));
+                        if ui.button("Add d3d9=native,builtin to user.reg").clicked() {
+                            match apply_d3d9_override(&pfx_path) {
+                                Ok(msg) => {
+                                    self.push_log(msg.clone());
+                                    self.status_banner =
+                                        Some((Color32::from_rgb(90, 195, 130), msg));
+                                }
+                                Err(e) => {
+                                    self.status_banner =
+                                        Some((Color32::from_rgb(225, 100, 100), e));
+                                }
+                            }
+                        }
+                    }
+                    WineOverrideStatus::OtherValue(val) => {
+                        badge(
+                            ui,
+                            &format!("user.reg: d3d9=\"{}\"", val),
+                            Color32::from_rgb(155, 105, 35),
+                        );
+                        if ui.button("Set to native,builtin").clicked() {
+                            match apply_d3d9_override(&pfx_path) {
+                                Ok(msg) => {
+                                    self.push_log(msg.clone());
+                                    self.status_banner =
+                                        Some((Color32::from_rgb(90, 195, 130), msg));
+                                }
+                                Err(e) => {
+                                    self.status_banner =
+                                        Some((Color32::from_rgb(225, 100, 100), e));
+                                }
+                            }
+                        }
+                    }
+                    WineOverrideStatus::UserRegNotFound => {
+                        ui.label(
+                            RichText::new("user.reg not found in selected prefix.")
+                                .size(12.0)
+                                .color(Color32::from_rgb(220, 130, 115)),
+                        );
+                    }
+                });
+            }
+        });
+    }
+}
+
+fn configure_visuals(ctx: &egui::Context) {
+    let mut visuals = egui::Visuals::dark();
+    visuals.window_rounding = Rounding::same(6.0);
+    visuals.widgets.noninteractive.rounding = Rounding::same(5.0);
+    visuals.widgets.inactive.rounding = Rounding::same(5.0);
+    visuals.widgets.hovered.rounding = Rounding::same(5.0);
+    visuals.widgets.active.rounding = Rounding::same(5.0);
+    visuals.selection.bg_fill = Color32::from_rgb(46, 118, 200);
+    ctx.set_visuals(visuals);
+}
+
+fn card_frame(bg: Color32) -> egui::Frame {
+    egui::Frame::none()
+        .fill(bg)
+        .rounding(Rounding::same(6.0))
+        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(52, 60, 72)))
+        .inner_margin(egui::Margin::same(12.0))
+}
+
+fn badge(ui: &mut egui::Ui, text: &str, bg: Color32) {
+    egui::Frame::none()
+        .fill(bg)
+        .rounding(Rounding::same(4.0))
+        .inner_margin(egui::Margin::symmetric(8.0, 2.0))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).size(11.5).strong().color(Color32::WHITE));
+        });
+}

@@ -97,6 +97,18 @@ BOOL CALLBACK initRealD3D9Callback(PINIT_ONCE, PVOID, PVOID*) {
         }
     }
 
+    // Optional sibling chain target (e.g. DXVK/ReShade renamed to d3d9_chain.dll by PR Opti Manager).
+    if (!g_realD3D9) {
+        std::string chainPath = getModuleDir(g_selfModule) + "\\d3d9_chain.dll";
+        DWORD attrs = GetFileAttributesA(chainPath.c_str());
+        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+            HMODULE m = LoadLibraryA(chainPath.c_str());
+            if (m && m != g_selfModule) {
+                g_realD3D9 = m;
+            }
+        }
+    }
+
     if (!g_realD3D9) {
         char sysDir[MAX_PATH] = {};
         if (GetSystemDirectoryA(sysDir, MAX_PATH) > 0) {

@@ -1,0 +1,291 @@
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::constants::{
+    DLL_D3D9, DLL_D3D9_CHAIN, DLL_MEMORY, DLL_PR_OPTI, KNOWN_GAME_VERSIONS,
+};
+use crate::hash::sha256_file;
+use crate::manifest::CompatibleTarget;
+
+#[derive(Debug, Clone)]
+pub struct GameBinaryCheck {
+    pub valid_dir: bool,
+    pub prbf2_exe_sha256: Option<String>,
+    pub renddx9_sha256: Option<String>,
+    pub memory_dll_sha256: Option<String>,
+    pub pr_opti_dll_sha256: Option<String>,
+    pub d3d9_dll_sha256: Option<String>,
+    pub d3d9_chain_present: bool,
+    pub matched_version_label: Option<String>,
+    pub is_stock_memory_dll: bool,
+}
+
+impl GameBinaryCheck {
+    pub fn is_compatible(&self) -> bool {
+        self.valid_dir && self.matched_version_label.is_some()
+    }
+}
+
+/// Find a file inside `dir` with exact match first, falling back to ASCII case-insensitive match.
+pub fn find_file_ci(dir: &Path, filename: &str) -> Option<PathBuf> {
+    let direct = dir.join(filename);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let entries = fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        if let Some(name) = entry.file_name().to_str() {
+            if name.eq_ignore_ascii_case(filename) && entry.path().is_file() {
+                return Some(entry.path());
+            }
+        }
+    }
+    None
+}
+
+pub fn is_pr_install_dir(dir: &Path) -> bool {
+    dir.is_dir()
+        && find_file_ci(dir, "PRBF2.exe").is_some()
+        && find_file_ci(dir, "RendDX9.dll").is_some()
+}
+
+pub fn inspect_game_dir(dir: &Path, extra_targets: &[CompatibleTarget]) -> GameBinaryCheck {
+    let prbf2_exe_path = find_file_ci(dir, "PRBF2.exe");
+    let renddx9_path = find_file_ci(dir, "RendDX9.dll");
+    let valid_dir = prbf2_exe_path.is_some() && renddx9_path.is_some();
+
+    let prbf2_exe_sha256 = prbf2_exe_path.as_deref().and_then(|p| sha256_file(p).ok());
+    let renddx9_sha256 = renddx9_path.as_deref().and_then(|p| sha256_file(p).ok());
+    let memory_dll_sha256 = find_file_ci(dir, DLL_MEMORY)
+        .as_deref()
+        .and_then(|p| sha256_file(p).ok());
+    let pr_opti_dll_sha256 = find_file_ci(dir, DLL_PR_OPTI)
+        .as_deref()
+        .and_then(|p| sha256_file(p).ok());
+    let d3d9_dll_sha256 = find_file_ci(dir, DLL_D3D9)
+        .as_deref()
+        .and_then(|p| sha256_file(p).ok());
+    let d3d9_chain_present = find_file_ci(dir, DLL_D3D9_CHAIN).is_some();
+
+    let mut matched_version_label = None;
+    if let (Some(exe_h), Some(rend_h)) = (&prbf2_exe_sha256, &renddx9_sha256) {
+        for t in extra_targets {
+            if t.prbf2_exe_sha256.eq_ignore_ascii_case(exe_h)
+                && t.renddx9_dll_sha256.eq_ignore_ascii_case(rend_h)
+            {
+                matched_version_label = Some(t.label.clone());
+                break;
+            }
+        }
+        if matched_version_label.is_none() {
+            for v in KNOWN_GAME_VERSIONS {
+                if v.prbf2_exe_sha256.eq_ignore_ascii_case(exe_h)
+                    && v.renddx9_dll_sha256.eq_ignore_ascii_case(rend_h)
+                {
+                    matched_version_label = Some(v.label.to_string());
+                    break;
+                }
+            }
+        }
+    }
+
+    let is_stock_memory_dll = memory_dll_sha256.as_deref().is_some_and(|h| {
+        KNOWN_GAME_VERSIONS
+            .iter()
+            .any(|v| v.stock_memory_dll_sha256.eq_ignore_ascii_case(h))
+    });
+
+    GameBinaryCheck {
+        valid_dir,
+        prbf2_exe_sha256,
+        renddx9_sha256,
+        memory_dll_sha256,
+        pr_opti_dll_sha256,
+        d3d9_dll_sha256,
+        d3d9_chain_present,
+        matched_version_label,
+        is_stock_memory_dll,
+    }
+}
+
+/// Auto-detect candidate Project Reality: BF2 installation directories on Windows and Linux.
+pub fn discover_pr_installs() -> Vec<PathBuf> {
+    let mut candidates = BTreeSet::new();
+
+    #[cfg(windows)]
+    {
+        discover_windows(&mut candidates);
+    }
+
+    #[cfg(not(windows))]
+    {
+        discover_linux(&mut candidates);
+    }
+
+    candidates
+        .into_iter()
+        .filter(|p| is_pr_install_dir(p))
+        .collect()
+}
+
+#[cfg(windows)]
+fn discover_windows(out: &mut BTreeSet<PathBuf>) {
+    use winreg::enums::*;
+    use winreg::RegKey;
+
+    let roots = [
+        (HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Project Reality\PRBF2"),
+        (HKEY_LOCAL_MACHINE, r"SOFTWARE\Project Reality\PRBF2"),
+        (HKEY_CURRENT_USER, r"SOFTWARE\Project Reality\PRBF2"),
+        (
+            HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Project Reality: BF2",
+        ),
+        (
+            HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Project Reality: BF2",
+        ),
+    ];
+
+    for (hkey, subkey) in roots {
+        if let Ok(key) = RegKey::predef(hkey).open_subkey(subkey) {
+            for val_name in ["InstallDir", "InstallLocation", "Path"] {
+                if let Ok(val) = key.get_value::<String, _>(val_name) {
+                    let trimmed = val.trim().trim_matches('"');
+                    if !trimmed.is_empty() {
+                        out.insert(PathBuf::from(trimmed));
+                    }
+                }
+            }
+        }
+    }
+
+    for drive in ['C', 'D', 'E', 'F', 'G'] {
+        for suffix in [
+            r"Program Files (x86)\Project Reality\Project Reality BF2",
+            r"Program Files\Project Reality\Project Reality BF2",
+            r"Games\Project Reality BF2",
+            r"Games\PRBF2",
+            r"Games\prbf2",
+            r"Project Reality\Project Reality BF2",
+            r"PRBF2",
+        ] {
+            let p = PathBuf::from(format!(r"{}:\{}", drive, suffix));
+            if p.is_dir() {
+                out.insert(p);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn discover_linux(out: &mut BTreeSet<PathBuf>) {
+    let mut search_roots = Vec::new();
+    if let Some(home) = dirs::home_dir() {
+        search_roots.push(home.join("Games"));
+        search_roots.push(home.join("games"));
+        search_roots.push(home.join(".wine/drive_c/Program Files (x86)/Project Reality"));
+        search_roots.push(home.join(".wine/drive_c/Program Files/Project Reality"));
+        search_roots.push(home.join(".local/share/Steam/steamapps/common"));
+    }
+
+    // Check mounted disks under /run/media/<user>/* and /mnt/*
+    if let Ok(user) = std::env::var("USER") {
+        let media_user = PathBuf::from("/run/media").join(user);
+        if let Ok(mounts) = fs::read_dir(media_user) {
+            for m in mounts.flatten() {
+                let p = m.path();
+                search_roots.push(p.join("games"));
+                search_roots.push(p.join("Games"));
+                search_roots.push(p.join("SteamLibrary/steamapps/common"));
+                search_roots.push(p);
+            }
+        }
+    }
+
+    let common_names = [
+        "prbf2",
+        "PRBF2",
+        "Project Reality BF2",
+        "Project Reality",
+        "project-reality",
+        "project-reality-bf2",
+    ];
+
+    for root in search_roots {
+        if !root.is_dir() {
+            continue;
+        }
+        if is_pr_install_dir(&root) {
+            out.insert(root.clone());
+        }
+        for name in common_names {
+            let child = root.join(name);
+            if child.is_dir() {
+                out.insert(child.clone());
+                let nested = child.join("Project Reality BF2");
+                if nested.is_dir() {
+                    out.insert(nested);
+                }
+            }
+        }
+    }
+}
+
+/// Best-effort check whether PRBF2.exe is currently running.
+pub fn is_prbf2_running(game_dir: &Path) -> bool {
+    #[cfg(not(windows))]
+    {
+        let _ = game_dir;
+        let my_pid = std::process::id();
+        if let Ok(entries) = fs::read_dir("/proc") {
+            for entry in entries.flatten() {
+                let fname = entry.file_name();
+                let Some(s) = fname.to_str() else { continue };
+                let Ok(pid) = s.parse::<u32>() else { continue };
+                if pid == my_pid {
+                    continue;
+                }
+                if let Ok(comm) = fs::read_to_string(entry.path().join("comm")) {
+                    if comm.trim().eq_ignore_ascii_case("PRBF2.exe") {
+                        return true;
+                    }
+                }
+                if let Ok(cmdline) = fs::read(entry.path().join("cmdline")) {
+                    if let Some(arg0) = cmdline.split(|&b| b == 0).next() {
+                        if let Ok(arg0_str) = std::str::from_utf8(arg0) {
+                            let base = arg0_str
+                                .rsplit(['/', '\\'])
+                                .next()
+                                .unwrap_or(arg0_str);
+                            if base.eq_ignore_ascii_case("PRBF2.exe") {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    #[cfg(windows)]
+    {
+        // On Windows, a running PRBF2.exe holds an exclusive image mapping preventing write open.
+        for name in ["PRBF2.exe", "pr_opti.dll", "Memory.dll"] {
+            let p = game_dir.join(name);
+            if p.is_file() {
+                if let Err(e) = fs::OpenOptions::new().write(true).open(&p) {
+                    if e.raw_os_error() == Some(32) || e.raw_os_error() == Some(5) {
+                        // ERROR_SHARING_VIOLATION (32); ignore read-only attribute check unless sharing violation
+                        if e.raw_os_error() == Some(32) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+}

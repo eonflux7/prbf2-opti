@@ -28,6 +28,8 @@ output/
 # Native & runtime build outputs
 offline/native/build/
 runtime/build/
+manager/target/
+manager/dist/
 *.dll
 
 # Benchmark build, shadow runtime, and output artifacts

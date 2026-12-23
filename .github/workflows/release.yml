@@ -1,0 +1,107 @@
+name: Release PR Opti Runtime & Manager
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version without leading v (e.g. 0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-runtime-dlls:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install 32-bit MinGW toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++-mingw-w64-i686-win32 binutils-mingw-w64-i686
+      - name: Build 32-bit runtime DLLs
+        run: bash runtime/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: runtime-dlls
+          path: |
+            runtime/build/pr_opti.dll
+            runtime/build/Memory.dll
+            runtime/build/d3d9.dll
+
+  build-manager-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build PR Opti Manager (Linux x64)
+        run: |
+          cargo build --manifest-path manager/Cargo.toml --release
+          mkdir -p manager/dist
+          cp manager/target/release/pr-opti-manager manager/dist/pr-opti-manager-linux-x64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: manager-linux
+          path: manager/dist/pr-opti-manager-linux-x64
+
+  build-manager-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build PR Opti Manager (Windows x64)
+        shell: pwsh
+        run: |
+          cargo build --manifest-path manager/Cargo.toml --release
+          New-Item -ItemType Directory -Force manager/dist | Out-Null
+          Copy-Item manager/target/release/pr-opti-manager.exe manager/dist/pr-opti-manager-windows-x64.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: manager-windows
+          path: manager/dist/pr-opti-manager-windows-x64.exe
+
+  publish-release:
+    needs: [build-runtime-dlls, build-manager-linux, build-manager-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: runtime-dlls
+          path: runtime/build
+      - uses: actions/download-artifact@v4
+        with:
+          name: manager-linux
+          path: manager/dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: manager-windows
+          path: manager/dist
+      - name: Package release assets & manifest.json
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="v${{ inputs.version }}"
+          fi
+          VER="${TAG#v}"
+          python3 manager/scripts/package_release.py \
+            --version "$VER" \
+            --repo "${{ github.repository }}" \
+            --runtime-dir runtime/build \
+            --manager-dist manager/dist \
+            --out dist/release
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/release/manifest.json
+            dist/release/SHA256SUMS.txt
+            dist/release/pr-opti-runtime-*.zip
+            dist/release/pr-opti-manager-linux-x64
+            dist/release/pr-opti-manager-windows-x64.exe

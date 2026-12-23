@@ -1,0 +1,244 @@
+use std::path::PathBuf;
+
+use crate::constants::{APP_NAME, APP_VERSION, DEFAULT_GITHUB_REPO};
+use crate::detect::discover_pr_installs;
+use crate::hash::short_hash;
+use crate::installer::{inspect_install, install_payload, uninstall_runtime, InstallHealth};
+use crate::manifest::UpdateSource;
+use crate::updater::{fetch_manifest, stage_payload};
+
+pub enum CliOutcome {
+    LaunchGui,
+    Exit(i32),
+}
+
+pub fn maybe_run_cli(args: &[String]) -> CliOutcome {
+    if args.len() <= 1 {
+        return CliOutcome::LaunchGui;
+    }
+
+    let cmd = args[1].as_str();
+    match cmd {
+        "-h" | "--help" | "help" => {
+            print_help();
+            return CliOutcome::Exit(0);
+        }
+        "-V" | "--version" | "version" => {
+            println!("{} v{}", APP_NAME, APP_VERSION);
+            return CliOutcome::Exit(0);
+        }
+        "gui" => return CliOutcome::LaunchGui,
+        "status" | "install" | "update" | "uninstall" | "check-update" => {}
+        _ => {
+            eprintln!("Unknown command '{}'. Run with --help for usage.", cmd);
+            return CliOutcome::Exit(2);
+        }
+    }
+
+    let mut path_arg: Option<PathBuf> = None;
+    let mut repo_arg: Option<String> = None;
+    let mut manifest_url_arg: Option<String> = None;
+    let mut local_dir_arg: Option<PathBuf> = None;
+    let mut bundle_arg: Option<PathBuf> = None;
+    let mut allow_unverified = false;
+    let mut purge_config = false;
+
+    let mut i = 2;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--path" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    path_arg = Some(PathBuf::from(v));
+                }
+            }
+            "--repo" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    repo_arg = Some(v.clone());
+                }
+            }
+            "--manifest-url" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    manifest_url_arg = Some(v.clone());
+                }
+            }
+            "--local-dir" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    local_dir_arg = Some(PathBuf::from(v));
+                }
+            }
+            "--bundle" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    bundle_arg = Some(PathBuf::from(v));
+                }
+            }
+            "--allow-unverified" | "--force" => allow_unverified = true,
+            "--purge-config" => purge_config = true,
+            other => {
+                eprintln!("Unknown flag '{}'", other);
+                return CliOutcome::Exit(2);
+            }
+        }
+        i += 1;
+    }
+
+    let source = if let Some(dir) = local_dir_arg {
+        UpdateSource::LocalDir(dir)
+    } else if let Some(zip) = bundle_arg {
+        UpdateSource::LocalZip(zip)
+    } else if let Some(url) = manifest_url_arg {
+        UpdateSource::ManifestUrl(url)
+    } else if let Ok(url) = std::env::var("PR_OPTI_MANIFEST_URL") {
+        if !url.trim().is_empty() {
+            UpdateSource::ManifestUrl(url)
+        } else {
+            UpdateSource::GitHubRepo(
+                repo_arg
+                    .or_else(|| std::env::var("PR_OPTI_REPO").ok())
+                    .unwrap_or_else(|| DEFAULT_GITHUB_REPO.to_string()),
+            )
+        }
+    } else {
+        UpdateSource::GitHubRepo(
+            repo_arg
+                .or_else(|| std::env::var("PR_OPTI_REPO").ok())
+                .unwrap_or_else(|| DEFAULT_GITHUB_REPO.to_string()),
+        )
+    };
+
+    if cmd == "check-update" {
+        match fetch_manifest(&source) {
+            Ok(m) => {
+                println!("Latest runtime version: v{}", m.version);
+                if !m.released_at.is_empty() {
+                    println!("Released: {}", m.released_at);
+                }
+                if !m.notes.is_empty() {
+                    println!("Notes:\n{}", m.notes);
+                }
+                return CliOutcome::Exit(0);
+            }
+            Err(e) => {
+                eprintln!("Error: {}", e);
+                return CliOutcome::Exit(1);
+            }
+        }
+    }
+
+    let game_dir = match path_arg.or_else(|| discover_pr_installs().into_iter().next()) {
+        Some(p) => p,
+        None => {
+            eprintln!("Could not auto-detect PR:BF2 directory. Pass --path <dir>.");
+            return CliOutcome::Exit(1);
+        }
+    };
+
+    match cmd {
+        "status" => {
+            let manifest = fetch_manifest(&source).ok();
+            let report = inspect_install(&game_dir, manifest.as_ref());
+            println!("Game directory: {}", game_dir.display());
+            println!(
+                "Binary check: {}",
+                report
+                    .check
+                    .matched_version_label
+                    .as_deref()
+                    .unwrap_or(if report.check.valid_dir {
+                        "Unverified binary"
+                    } else {
+                        "Invalid directory (PRBF2.exe / RendDX9.dll missing)"
+                    })
+            );
+            if let Some(h) = &report.check.prbf2_exe_sha256 {
+                println!("  PRBF2.exe   sha256: {}", short_hash(h));
+            }
+            if let Some(h) = &report.check.renddx9_sha256 {
+                println!("  RendDX9.dll sha256: {}", short_hash(h));
+            }
+            println!("Status: {:?}", report.health);
+            match report.health {
+                InstallHealth::InvalidDirectory => CliOutcome::Exit(1),
+                _ => CliOutcome::Exit(0),
+            }
+        }
+        "install" | "update" => {
+            let manifest = match fetch_manifest(&source) {
+                Ok(m) => m,
+                Err(e) => {
+                    eprintln!("Error fetching manifest: {}", e);
+                    return CliOutcome::Exit(1);
+                }
+            };
+            let payload = match stage_payload(&source, &manifest) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("Error staging payload: {}", e);
+                    return CliOutcome::Exit(1);
+                }
+            };
+            match install_payload(
+                &game_dir,
+                &payload,
+                &manifest.compatible_targets,
+                allow_unverified,
+            ) {
+                Ok(lines) => {
+                    for line in lines {
+                        println!("{}", line);
+                    }
+                    CliOutcome::Exit(0)
+                }
+                Err(e) => {
+                    eprintln!("Install failed: {}", e);
+                    CliOutcome::Exit(1)
+                }
+            }
+        }
+        "uninstall" => match uninstall_runtime(&game_dir, purge_config) {
+            Ok(lines) => {
+                for line in lines {
+                    println!("{}", line);
+                }
+                CliOutcome::Exit(0)
+            }
+            Err(e) => {
+                eprintln!("Uninstall failed: {}", e);
+                CliOutcome::Exit(1)
+            }
+        },
+        _ => CliOutcome::Exit(2),
+    }
+}
+
+fn print_help() {
+    println!(
+        "{name} v{ver} — Installer & updater for PR:BF2 runtime optimization DLLs
+
+USAGE:
+  pr-opti-manager                            Launch the graphical manager
+  pr-opti-manager status [OPTIONS]           Inspect installation & compatibility
+  pr-opti-manager install [OPTIONS]          Install or repair runtime DLLs
+  pr-opti-manager update [OPTIONS]           Update runtime DLLs
+  pr-opti-manager uninstall [OPTIONS]        Restore stock Memory.dll & remove DLLs
+  pr-opti-manager check-update [OPTIONS]     Check latest release manifest
+
+OPTIONS:
+  --path <dir>            PR:BF2 installation directory (auto-detected if omitted)
+  --repo <owner/repo>     GitHub repository (default: {repo})
+  --manifest-url <url>    Custom manifest.json URL (http/https/file)
+  --local-dir <dir>       Install from local built DLL directory (e.g. runtime/build)
+  --bundle <zip>          Install from a local pr-opti-runtime-*.zip bundle
+  --allow-unverified      Allow installing onto unverified PRBF2.exe / RendDX9.dll
+  --purge-config          (uninstall) Also remove pr_opti.ini and pr_opti.log
+  -h, --help              Show this help message
+  -V, --version           Print version",
+        name = APP_NAME,
+        ver = APP_VERSION,
+        repo = DEFAULT_GITHUB_REPO
+    );
+}

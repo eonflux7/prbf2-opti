@@ -7,8 +7,10 @@ Performance research, **runtime CPU/renderer optimization DLLs**, **offline asse
 - **`runtime/`** — **Client-side 32-bit Windows runtime optimization DLLs** (100% compatible with retail PR multiplayer servers; zero map/netcode changes):
   - `runtime/common/` — ABI-agnostic thread pool, per-thread bump arena, and feature-toggle config (reusable in both retail hooks and OpenBF2).
   - `runtime/memory_dll/` — Drop-in thread-safe `Memory.dll` replacement (removes Refractor 2's main-thread-only `ChunkPools` abort blocker).
+  - `runtime/loader/` — Zero-overhead `d3d9.dll` loader shim (auto-loads sibling `pr_opti.dll`, supports `d3d9_chain.dll` chaining for DXVK/ReShade).
   - `runtime/pr_opti/` — Retail-compatible `pr_opti.dll` implementing Tier 1 (`ObjectDrawer` `O(N)` compaction, key-cached sort, flat occluder arena, mesh enqueue fast paths) & Tier 2 (worker-thread culling/enqueue/pre-`BeginScene` overlap) against retail `PRBF2.exe` + `RendDX9.dll`, plus shared retail RVAs (`include/pr_offsets.h`).
   - `runtime/openbf2/` — Notes & future patch track for porting the exact same Tier 1 + Tier 2 optimizations directly into OpenBF2's C++ source.
+- **`manager/`** — **PR Opti Manager** (lightweight multiplatform Windows + Linux Rust + `egui` GUI & CLI app for installing, updating via GitHub Releases or local bundles, configuring `pr_opti.ini`, and configuring Wine/Proton `d3d9` overrides; see [manager/README.md](manager/README.md)).
 - **`offline/`** — **Mod-wide offline asset optimization toolchain** (Python 3.11+ stdlib + optional C++20 `pybind11` `meshoptimizer`/`rgbcx` accelerator):
   - `offline/cli.py` (also reachable via root `cli.py` shim or `python3 -m offline.cli`) — 14 optimization passes across M1–M3 & Wave C (`shaders`, `config-sweep`, `tweak-sweep`, `bloat-clean`, `field-slice`, `road-decimate`, `occ-gen`, `mesh-lod`, `static-batch`, `lm-repack`, `hlod`, `terrain-prune`, `destr-convert`, `destr-audit`), `verify`, and parallel `build-all`.
   - `offline/core/`, `offline/passes/`, `offline/verify/`, `offline/native/`, `offline/tests/`.
