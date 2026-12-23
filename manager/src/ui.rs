@@ -1252,11 +1252,17 @@ impl ManagerApp {
             changed |= ui
                 .checkbox(&mut self.qol_cfg.fix_look_deadzone, "Remove 0.001 sim-tick look deadzone — fixes high-DPI micro-aim snap-back (fix_look_deadzone)")
                 .changed();
+            changed |= ui
+                .checkbox(&mut self.qol_cfg.fix_dropped_taps, "Preserve sub-33ms mouse clicks & key taps at 30 Hz sim ticks (fix_dropped_taps)")
+                .changed();
+            changed |= ui
+                .checkbox(&mut self.qol_cfg.fix_joystick_freeze, "Fix joystick / HOTAS disconnect infinite Acquire() freeze (fix_joystick_freeze)")
+                .changed();
         });
 
         ui.add_space(8.0);
         card_frame(Color32::from_rgb(33, 38, 46)).show(ui, |ui| {
-            ui.label(RichText::new("Network Compensation (Matched Client + Server)").size(14.0).strong());
+            ui.label(RichText::new("Network Compensation, Socket & Remote Interpolation").size(14.0).strong());
             changed |= ui
                 .checkbox(&mut self.qol_cfg.net_interp_fix, "Prevent setConnectionType from clobbering GSInterpolationTime (net_interp_fix)")
                 .changed();
@@ -1275,13 +1281,19 @@ impl ManagerApp {
                     .add(egui::Slider::new(&mut self.qol_cfg.extrap_ms, 50..=1200))
                     .changed();
             });
+            changed |= ui
+                .checkbox(&mut self.qol_cfg.net_socket_tuning, "Raise UDP socket buffers (512KB recv / 256KB send) & disable SIO_UDP_CONNRESET (net_socket_tuning)")
+                .changed();
+            changed |= ui
+                .checkbox(&mut self.qol_cfg.fix_remote_soldier_interp, "Smooth remote soldier yaw & look-angle interpolation + 360-deg seam fix (fix_remote_soldier_interp)")
+                .changed();
         });
 
         ui.add_space(8.0);
         card_frame(Color32::from_rgb(33, 38, 46)).show(ui, |ui| {
-            ui.label(RichText::new("Hybrid Frame Pacer (Replaces 100% CPU Busy-Spin)").size(14.0).strong());
+            ui.label(RichText::new("Hybrid Frame Pacer & Display Latency").size(14.0).strong());
             changed |= ui
-                .checkbox(&mut self.qol_cfg.frame_pacer, "Enable hybrid WaitableTimer + QPC frame pacer (frame_pacer)")
+                .checkbox(&mut self.qol_cfg.frame_pacer, "Enable hybrid WaitableTimer + QPC frame pacer & polite GPU fence wait (frame_pacer)")
                 .changed();
             ui.horizontal(|ui| {
                 ui.label("In-game FPS cap (0 = engine lockFPS):");
@@ -1301,6 +1313,18 @@ impl ManagerApp {
                     .add(egui::Slider::new(&mut self.qol_cfg.fps_cap_unfocused, 0..=120))
                     .changed();
             });
+            ui.horizontal(|ui| {
+                ui.label("GPU Render-Ahead Limit:");
+                changed |= ui
+                    .radio_value(&mut self.qol_cfg.render_ahead_limit, 0, "Default (2, best FPS)")
+                    .changed();
+                changed |= ui
+                    .radio_value(&mut self.qol_cfg.render_ahead_limit, 1, "Strict 0-Queue Sync (1, lowest latency)")
+                    .changed();
+            });
+            changed |= ui
+                .checkbox(&mut self.qol_cfg.fix_interp_time_precision, "Double-precision frame-interpolation clock delta — prevents stutter after 2+ hrs (fix_interp_time_precision)")
+                .changed();
         });
 
         ui.add_space(8.0);

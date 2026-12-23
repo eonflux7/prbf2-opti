@@ -51,6 +51,8 @@ struct RawEvent {
 
 uintptr_t g_exeBase = 0;
 uintptr_t g_rendBase = 0;
+bool g_kbdOverflowFix = false;
+bool g_fixDroppedTaps = false;
 bool g_zoomSensScale = false;
 float g_zoomSensCoeff = 0.0f;
 float g_adsSensScale = 1.0f;
@@ -66,10 +68,14 @@ uint64_t g_lastConsumedSeq = 0;
 double g_pollTimeMs = 0.0;
 double g_sampleTimeMs = 0.0;
 double g_qpcFreqMs = 1.0;
+uint32_t g_deferredBtnUpMask = 0;
+uint8_t g_deferredKeyUp[256] = {};
 
 std::atomic<uint64_t> g_rawPacketCount{0};
 std::atomic<uint64_t> g_kbdOverflowDrains{0};
 std::atomic<uint64_t> g_zoomSensScaledCalls{0};
+std::atomic<uint64_t> g_preservedMouseTaps{0};
+std::atomic<uint64_t> g_preservedKeyTaps{0};
 
 using FnMouseUpdate = void(__thiscall*)(void* thisPtr, float dt);
 using FnMousePeakXY = void(__thiscall*)(void* thisPtr, float* outX, float* outY);
@@ -149,13 +155,17 @@ void onRawInput(HRAWINPUT hRawInput) {
 }
 
 void onFocusChanged(bool focused, HWND) {
-    if (!focused && g_rawCsInit) {
-        EnterCriticalSection(&g_rawCs);
-        g_incomingEvents.clear();
-        g_sampleQueue.clear();
-        g_peakQueue.clear();
-        g_pollTimeMs = 0.0;
-        LeaveCriticalSection(&g_rawCs);
+    if (!focused) {
+        g_deferredBtnUpMask = 0;
+        std::memset(g_deferredKeyUp, 0, sizeof(g_deferredKeyUp));
+        if (g_rawCsInit) {
+            EnterCriticalSection(&g_rawCs);
+            g_incomingEvents.clear();
+            g_sampleQueue.clear();
+            g_peakQueue.clear();
+            g_pollTimeMs = 0.0;
+            LeaveCriticalSection(&g_rawCs);
+        }
     }
 }
 
@@ -386,6 +396,17 @@ void __fastcall hookMouseUpdate(void* thisPtr, void* /*edx*/, float dt) {
         axes[2] = 0.0f;
         *prevButtons = *buttons;
 
+        // Release any sub-tick latched button from the previous 30Hz tick now that
+        // *prevButtons captured the latched DOWN state (preserving buttonReleased).
+        const uint32_t prevDeferred = g_deferredBtnUpMask;
+        if (prevDeferred) {
+            *buttons &= ~prevDeferred;
+            g_deferredBtnUpMask = 0;
+        }
+        const uint32_t heldBeforeTick = *buttons;
+        uint32_t pressedThisTick = 0;
+        uint32_t releasedAfterPressThisTick = 0;
+
         g_sampleTimeMs += static_cast<double>(dt) * 1000.0;
 
         size_t consumed = 0;
@@ -409,9 +430,12 @@ void __fastcall hookMouseUpdate(void* thisPtr, void* /*edx*/, float dt) {
                         btnLatency[i] = latency;
                     }
                 }
+                pressedThisTick |= ev.buttonDownMask;
+                releasedAfterPressThisTick &= ~ev.buttonDownMask;
             }
             if (ev.buttonUpMask) {
                 *buttons &= ~ev.buttonUpMask;
+                releasedAfterPressThisTick |= (ev.buttonUpMask & pressedThisTick);
             }
             g_lastConsumedSeq = ev.seq;
             *reinterpret_cast<uint32_t*>(self + 0x100) = static_cast<uint32_t>(ev.seq);
@@ -420,6 +444,23 @@ void __fastcall hookMouseUpdate(void* thisPtr, void* /*edx*/, float dt) {
         if (consumed > 0) {
             g_sampleQueue.erase(g_sampleQueue.begin(),
                                 g_sampleQueue.begin() + static_cast<ptrdiff_t>(consumed));
+        }
+
+        if (g_fixDroppedTaps) {
+            // If a button was deferred-released on this tick AND freshly pressed again
+            // (rapid semi-auto double-tap), clear *prevButtons so buttonPressed fires again.
+            const uint32_t rapidRepress = prevDeferred & pressedThisTick;
+            if (rapidRepress) {
+                *prevButtons &= ~rapidRepress;
+            }
+            // If a button started UP and saw both DOWN and UP within this single 30Hz tick,
+            // latch it DOWN for this 1 tick and defer the UP release to the next tick.
+            const uint32_t swallowed = releasedAfterPressThisTick & ~heldBeforeTick & ~(*buttons);
+            if (swallowed) {
+                *buttons |= swallowed;
+                g_deferredBtnUpMask |= swallowed;
+                g_preservedMouseTaps.fetch_add(1, std::memory_order_relaxed);
+            }
         }
 
         void* map = getActiveControlMap();
@@ -509,7 +550,14 @@ void __fastcall hookMouseUpdate(void* thisPtr, void* /*edx*/, float dt) {
     LeaveCriticalSection(&g_rawCs);
 }
 
-// KeyboardDevice::update(float dt) non-destructive DI_BUFFEROVERFLOW drain
+// VC7.1 std::list<DIDEVICEOBJECTDATA8> node layout verified at KeyboardDevice::updateCurrentState (0x006AE540)
+struct KbdListNode {
+    KbdListNode* next;
+    KbdListNode* prev;
+    DIDeviceObjectData8 ev;
+};
+
+// KeyboardDevice::update(float dt) non-destructive DI_BUFFEROVERFLOW drain + sub-tick key-tap preservation
 void __fastcall hookKeyboardUpdate(void* thisPtr, void* /*edx*/, float dt) {
     auto* self = static_cast<uint8_t*>(thisPtr);
     if (self[0x220] == 0) return; // !m_active
@@ -517,6 +565,79 @@ void __fastcall hookKeyboardUpdate(void* thisPtr, void* /*edx*/, float dt) {
     if (!diDev) return; // !m_device
 
     if (dt > 0.0f) {
+        if (!g_fixDroppedTaps) {
+            g_origKbdUpdate(thisPtr, dt);
+            return;
+        }
+
+        uint8_t* const keys = self + 0x18;
+        uint8_t* const prevKeys = self + 0x118;
+
+        // Read-only scan of the buffered events that updateCurrentState(dt) is about to consume
+        // (matching retail unsigned 32-bit boundary arithmetic at 0x006AE56C..0x006AE598).
+        uint8_t sawDown[256] = {};
+        uint8_t sawUpAfterDown[256] = {};
+        uint8_t heldBefore[256];
+        for (int k = 0; k < 256; ++k) {
+            heldBefore[k] = (keys[k] != 0 && g_deferredKeyUp[k] == 0) ? 1 : 0;
+        }
+
+        auto* head = *reinterpret_cast<KbdListNode**>(self + 0x10);
+        if (head && isReadable(head, sizeof(KbdListNode))) {
+            DWORD firstTs = 0;
+            DWORD boundary = 0;
+            int guard = 0;
+            for (KbdListNode* node = head->next;
+                 node && node != head && guard < 2048;
+                 node = node->next, ++guard) {
+                if (!firstTs) {
+                    firstTs = node->ev.dwTimeStamp;
+                    boundary = firstTs - static_cast<DWORD>(static_cast<int32_t>(static_cast<double>(dt) * -1000.0));
+                }
+                if (node->ev.dwTimeStamp >= boundary) break;
+                const DWORD ofs = node->ev.dwOfs;
+                if (ofs < 255) {
+                    const uint8_t down = static_cast<uint8_t>((node->ev.dwData >> 7) & 1u);
+                    if (down) {
+                        sawDown[ofs] = 1;
+                        sawUpAfterDown[ofs] = 0;
+                    } else if (sawDown[ofs]) {
+                        sawUpAfterDown[ofs] = 1;
+                    }
+                }
+            }
+        }
+
+        // Run retail updateCurrentState(dt): copies keys->prevKeys, applies events, frees list nodes cleanly.
+        g_origKbdUpdate(thisPtr, dt);
+
+        // Apply 1-tick deferred releases and sub-tick tap latching without interfering with held keys.
+        for (int k = 0; k < 255; ++k) {
+            if (g_deferredKeyUp[k]) {
+                if (!sawDown[k]) {
+                    keys[k] = 0;
+                    g_deferredKeyUp[k] = 0;
+                } else {
+                    // Rapid back-to-back tap: allow keyPressed to fire again on this tick.
+                    prevKeys[k] = 0;
+                    if (sawUpAfterDown[k] && keys[k] == 0) {
+                        keys[k] = 1;
+                        g_deferredKeyUp[k] = 1;
+                        g_preservedKeyTaps.fetch_add(1, std::memory_order_relaxed);
+                    } else {
+                        g_deferredKeyUp[k] = 0;
+                    }
+                }
+            } else if (!heldBefore[k] && sawDown[k] && sawUpAfterDown[k] && keys[k] == 0) {
+                keys[k] = 1;
+                g_deferredKeyUp[k] = 1;
+                g_preservedKeyTaps.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        return;
+    }
+
+    if (!g_kbdOverflowFix) {
         g_origKbdUpdate(thisPtr, dt);
         return;
     }
@@ -560,6 +681,8 @@ void __fastcall hookKeyboardUpdate(void* thisPtr, void* /*edx*/, float dt) {
 void installInputQol(uintptr_t exeBase, uintptr_t rendBase, const QolConfig& cfg, LogFn logFn) {
     g_exeBase = exeBase;
     g_rendBase = rendBase;
+    g_kbdOverflowFix = cfg.kbdOverflowFix;
+    g_fixDroppedTaps = cfg.fixDroppedTaps;
     g_zoomSensScale = cfg.zoomSensScale;
     g_zoomSensCoeff = std::clamp(cfg.zoomSensCoeff, 0.0f, 3.0f);
     g_adsSensScale = std::clamp(cfg.adsSensScale, 0.1f, 1.0f);
@@ -569,6 +692,7 @@ void installInputQol(uintptr_t exeBase, uintptr_t rendBase, const QolConfig& cfg
     QueryPerformanceFrequency(&freq);
     g_qpcFreqMs = (freq.QuadPart > 0) ? (static_cast<double>(freq.QuadPart) / 1000.0) : 1.0;
 
+    bool focusRegistered = false;
     if (cfg.rawInput) {
         if (!g_rawCsInit) {
             InitializeCriticalSection(&g_rawCs);
@@ -604,24 +728,27 @@ void installInputQol(uintptr_t exeBase, uintptr_t rendBase, const QolConfig& cfg
             g_origMousePeakXY = reinterpret_cast<FnMousePeakXY>(mousePeakTramp);
             registerRawInputCallback(&onRawInput);
             registerFocusCallback(&onFocusChanged);
+            focusRegistered = true;
             requestRawMouseRegistration();
             if (logFn) {
-                logFn("raw_input: hooks installed (update=%p peakXY=%p zoom_sens=%d)",
-                      mouseUpdTarget, mousePeakTarget, cfg.zoomSensScale ? 1 : 0);
+                logFn("raw_input: hooks installed (update=%p peakXY=%p zoom_sens=%d dropped_taps=%d)",
+                      mouseUpdTarget, mousePeakTarget, cfg.zoomSensScale ? 1 : 0, cfg.fixDroppedTaps ? 1 : 0);
             }
         } else {
             if (logFn) logFn("raw_input: prologue mismatch on MouseDevice hooks");
         }
     }
 
-    if (cfg.kbdOverflowFix) {
-        // Patch KeyboardDevice::init DIPROP_BUFFERSIZE 0x64 -> 0x400
-        static const uint8_t kKbdBufExpected[7] = {0xC7, 0x45, 0xFC, 0x64, 0x00, 0x00, 0x00};
-        static const uint8_t kKbdBufPatched[7]  = {0xC7, 0x45, 0xFC, 0x00, 0x04, 0x00, 0x00};
-        void* kbdBufSite = reinterpret_cast<void*>(exeBase + proffsets::exe::kPatch_KeyboardDevice_BufSize);
+    if (cfg.kbdOverflowFix || cfg.fixDroppedTaps) {
         bool bufOk = false;
-        if (verifyBytes(kbdBufSite, kKbdBufExpected, sizeof(kKbdBufExpected))) {
-            bufOk = writeBytes(kbdBufSite, kKbdBufPatched, sizeof(kKbdBufPatched));
+        if (cfg.kbdOverflowFix) {
+            // Patch KeyboardDevice::init DIPROP_BUFFERSIZE 0x64 -> 0x400
+            static const uint8_t kKbdBufExpected[7] = {0xC7, 0x45, 0xFC, 0x64, 0x00, 0x00, 0x00};
+            static const uint8_t kKbdBufPatched[7]  = {0xC7, 0x45, 0xFC, 0x00, 0x04, 0x00, 0x00};
+            void* kbdBufSite = reinterpret_cast<void*>(exeBase + proffsets::exe::kPatch_KeyboardDevice_BufSize);
+            if (verifyBytes(kbdBufSite, kKbdBufExpected, sizeof(kKbdBufExpected))) {
+                bufOk = writeBytes(kbdBufSite, kKbdBufPatched, sizeof(kKbdBufPatched));
+            }
         }
 
         // Hook KeyboardDevice::update (0x006AE5F0: 55 8B EC 56 8B F1)
@@ -632,9 +759,28 @@ void installInputQol(uintptr_t exeBase, uintptr_t rendBase, const QolConfig& cfg
                                           kKbdUpdExpected, sizeof(kKbdUpdExpected));
         if (kbdUpdTramp) {
             g_origKbdUpdate = reinterpret_cast<FnKbdUpdate>(kbdUpdTramp);
-            if (logFn) logFn("kbd_overflow_fix: installed (buf_1024=%d update=%p)", bufOk ? 1 : 0, kbdUpdTarget);
+            if (!focusRegistered && cfg.fixDroppedTaps) {
+                registerFocusCallback(&onFocusChanged);
+                focusRegistered = true;
+            }
+            if (logFn) {
+                logFn("kbd_qol: installed (overflow_fix=%d buf_1024=%d dropped_taps=%d update=%p)",
+                      cfg.kbdOverflowFix ? 1 : 0, bufOk ? 1 : 0, cfg.fixDroppedTaps ? 1 : 0, kbdUpdTarget);
+            }
         } else {
-            if (logFn) logFn("kbd_overflow_fix: prologue mismatch at %p (buf_1024=%d)", kbdUpdTarget, bufOk ? 1 : 0);
+            if (logFn) logFn("kbd_qol: prologue mismatch at %p (buf_1024=%d)", kbdUpdTarget, bufOk ? 1 : 0);
+        }
+    }
+
+    if (cfg.fixJoystickFreeze) {
+        // GameControllerDevice::update (0x006D6DE9): bound infinite DIERR_INPUTLOST Acquire() loop
+        static const uint8_t kJoyExpected[7] = {0x3D, 0x1E, 0x00, 0x07, 0x80, 0x74, 0xF0};
+        static const uint8_t kNop2[2] = {0x90, 0x90};
+        uint8_t* joySite = reinterpret_cast<uint8_t*>(exeBase + proffsets::exe::kPatch_GameCtrl_AcquireLoop);
+        bool okJoy = verifyBytes(joySite, kJoyExpected, sizeof(kJoyExpected)) &&
+                     writeBytes(joySite + 5, kNop2, sizeof(kNop2));
+        if (logFn) {
+            logFn("fix_joystick_freeze: %s at %p", okJoy ? "patched" : "mismatch", joySite);
         }
     }
 
@@ -676,11 +822,13 @@ void installInputQol(uintptr_t exeBase, uintptr_t rendBase, const QolConfig& cfg
 
 void logInputQolStats(LogFn logFn) {
     if (!logFn) return;
-    logFn("input_stats: raw_registered=%d raw_packets=%llu kbd_overflow_drains=%llu zoom_scaled_calls=%llu",
+    logFn("input_stats: raw_registered=%d raw_packets=%llu kbd_overflow_drains=%llu zoom_scaled_calls=%llu preserved_mouse_taps=%llu preserved_key_taps=%llu",
           isRawMouseRegistered() ? 1 : 0,
           static_cast<unsigned long long>(g_rawPacketCount.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(g_kbdOverflowDrains.load(std::memory_order_relaxed)),
-          static_cast<unsigned long long>(g_zoomSensScaledCalls.load(std::memory_order_relaxed)));
+          static_cast<unsigned long long>(g_zoomSensScaledCalls.load(std::memory_order_relaxed)),
+          static_cast<unsigned long long>(g_preservedMouseTaps.load(std::memory_order_relaxed)),
+          static_cast<unsigned long long>(g_preservedKeyTaps.load(std::memory_order_relaxed)));
 }
 
 } // namespace prqol

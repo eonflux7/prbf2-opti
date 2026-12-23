@@ -283,6 +283,12 @@ constexpr uintptr_t kCallSite_Soldier_IncCam_Mod   = 0x1A99AF; // 0x005A99AF (ca
 constexpr uintptr_t kCallSite_Soldier_Input_Mod    = 0x1AE27B; // 0x005AE27B (call 0x005A61A0 in handlePlayerInput)
 constexpr uintptr_t kPatch_Soldier_LookDeadzoneX   = 0x1AE242; // 0x005AE242 (7a 07 c7 45 fc 00 00 00 00)
 constexpr uintptr_t kPatch_Soldier_LookDeadzoneY   = 0x1AE25B; // 0x005AE25B (7a 07 c7 45 f8 00 00 00 00)
+constexpr uintptr_t kGlobal_BF2Engine              = 0x586F48; // 0x00986F48 (BF2Engine*)
+constexpr uintptr_t kFn_UDPSocket_Create           = 0x2AD0C0; // 0x006AD0C0 (__thiscall bool(UDPSocket*, bool))
+constexpr uintptr_t kFn_SoldierNet_SetPredState    = 0x22CF90; // 0x0062CF90 (__thiscall void(this, Soldier*, UPDATE*, UPDATE*, float))
+constexpr uintptr_t kFn_Soldier_UpdateTransform    = 0x1A7410; // 0x005A7410 (__thiscall void(Soldier*))
+constexpr uintptr_t kFn_Soldier_UpdateCamTransform = 0x1A8630; // 0x005A8630 (__thiscall void(Soldier*))
+constexpr uintptr_t kPatch_GameCtrl_AcquireLoop    = 0x2D6DE9; // 0x006D6DE9 (3d 1e 00 07 80 74 f0 -> nop je at +5)
 
 } // namespace exe
 
@@ -551,6 +557,9 @@ constexpr uintptr_t kFn_RenderView_SetAdjustedFov  = 0x1C2B80; // 0x101C2B80 (Ho
 constexpr uintptr_t kFn_RenderView_GetInvView      = 0x1C2E80; // 0x101C2E80 (RenderView::getInverseViewMatrixPtr)
 constexpr uintptr_t kFn_RenderView_GetViewProj     = 0x1C2EE0; // 0x101C2EE0 (RenderView::getViewProjectionMatrixPtr)
 constexpr uintptr_t kGlobal_RenderView_Zoom        = 0x267D08; // 0x10267D08 (cached base FOV)
+constexpr uintptr_t kPatch_Renderer_RenderAheadDef = 0x02DD4C; // 0x1002DD4C (c7 86 b8 05 00 00 02 00 00 00)
+constexpr uintptr_t kFn_Renderer_SetRenderAhead    = 0x033580; // 0x10033580 (__thiscall void(Renderer*, uint32_t))
+constexpr uintptr_t kRenderer_RenderAheadLimitOff  = 0x5B8;    // uint32_t m_renderAheadLimit
 
 } // namespace renddx9
 

@@ -68,20 +68,26 @@ void initOnce() {
 #define PR_QOL_VERSION_STR "0.1.0"
 #endif
 
-    logLine("loaded: version=%s enabled=%d raw_input=%d kbd_fix=%d deadzone_fix=%d net_interp=%d(lan=%d,interp=%d,extrap=%d) pacer=%d(%d/%d/%d) flash=%d duck=%.2f uw_fov=%d zoom_sens=%d(coeff=%.2f) ads_sens=%.2f",
+    logLine("loaded: version=%s enabled=%d raw_input=%d kbd_fix=%d deadzone_fix=%d dropped_taps=%d joy_fix=%d net_interp=%d(lan=%d,interp=%d,extrap=%d) sock_tune=%d rem_soldier=%d pacer=%d(%d/%d/%d) render_ahead=%d interp_prec=%d flash=%d duck=%.2f uw_fov=%d zoom_sens=%d(coeff=%.2f) ads_sens=%.2f",
             PR_QOL_VERSION_STR,
             g_cfg.enabled ? 1 : 0,
             g_cfg.rawInput ? 1 : 0,
             g_cfg.kbdOverflowFix ? 1 : 0,
             g_cfg.fixLookDeadzone ? 1 : 0,
+            g_cfg.fixDroppedTaps ? 1 : 0,
+            g_cfg.fixJoystickFreeze ? 1 : 0,
             g_cfg.netInterpFix ? 1 : 0,
             g_cfg.forceLanRate ? 1 : 0,
             g_cfg.interpMs,
             g_cfg.extrapMs,
+            g_cfg.netSocketTuning ? 1 : 0,
+            g_cfg.fixRemoteSoldierInterp ? 1 : 0,
             g_cfg.framePacer ? 1 : 0,
             g_cfg.fpsCapGame,
             g_cfg.fpsCapMenu,
             g_cfg.fpsCapUnfocused,
+            g_cfg.renderAheadLimit,
+            g_cfg.fixInterpTimePrecision ? 1 : 0,
             g_cfg.flashOnLoad ? 1 : 0,
             g_cfg.unfocusedVolume,
             g_cfg.ultrawideFov ? 1 : 0,
@@ -98,8 +104,8 @@ void initOnce() {
     uintptr_t exeBase = reinterpret_cast<uintptr_t>(exeMod);
     uintptr_t rendBase = reinterpret_cast<uintptr_t>(rendMod);
 
-    // Phase 0: Shared Window::wndProc hook (needed by raw_input, frame_pacer, focus ducking, taskbar flash)
-    if (exeBase && (g_cfg.rawInput || g_cfg.framePacer || g_cfg.flashOnLoad || g_cfg.unfocusedVolume < 0.999f)) {
+    // Phase 0: Shared Window::wndProc hook (needed by raw_input, dropped_taps, frame_pacer, focus ducking, taskbar flash)
+    if (exeBase && (g_cfg.rawInput || g_cfg.fixDroppedTaps || g_cfg.framePacer || g_cfg.flashOnLoad || g_cfg.unfocusedVolume < 0.999f)) {
         prqol::installWindowHook(exeBase, &logLine);
     }
 
@@ -108,14 +114,14 @@ void initOnce() {
         prqol::installInputQol(exeBase, rendBase, g_cfg, &logLine);
     }
 
-    // Phase 2: Network compensation clobber fix
+    // Phase 2: Network compensation, socket tuning & remote soldier interpolation
     if (exeBase) {
         prqol::installNetQol(exeBase, g_cfg, &logLine);
     }
 
-    // Phase 3: Hybrid frame pacer
-    if (exeBase) {
-        prqol::installFramePacer(exeBase, g_cfg, &logLine);
+    // Phase 3: Hybrid frame pacer, display latency & frame-interpolation time precision
+    if (exeBase || rendBase) {
+        prqol::installFramePacer(exeBase, rendBase, g_cfg, &logLine);
     }
 
     // Phase 4: Verified retail PR bugfix pack & 8km large-map precision fix

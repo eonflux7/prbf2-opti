@@ -11,18 +11,24 @@ pub struct PrQolConfig {
     pub raw_input: bool,
     pub kbd_overflow_fix: bool,
     pub fix_look_deadzone: bool,
+    pub fix_dropped_taps: bool,
+    pub fix_joystick_freeze: bool,
 
-    // Phase 2: Network compensation clobber fix
+    // Phase 2: Network compensation, socket tuning & remote interpolation
     pub net_interp_fix: bool,
     pub force_lan_rate: bool,
     pub interp_ms: i32, // 0 = keep Usersettings.con, else 50..=200
     pub extrap_ms: i32, // 50..=1200
+    pub net_socket_tuning: bool,
+    pub fix_remote_soldier_interp: bool,
 
-    // Phase 3: Hybrid frame pacer
+    // Phase 3: Hybrid frame pacer & display latency
     pub frame_pacer: bool,
     pub fps_cap_game: i32,      // 0 = engine lockFPS
     pub fps_cap_menu: i32,      // default 60
     pub fps_cap_unfocused: i32, // default 30
+    pub render_ahead_limit: i32, // 0 = vanilla (2), 1 = strict 0-queue sync (lowest latency)
+    pub fix_interp_time_precision: bool,
 
     // Phase 4: Verified retail PR bugfixes
     pub fix_minimap_laa: bool,
@@ -68,14 +74,20 @@ impl PrQolConfig {
             raw_input: true,
             kbd_overflow_fix: true,
             fix_look_deadzone: true,
+            fix_dropped_taps: true,
+            fix_joystick_freeze: true,
             net_interp_fix: true,
             force_lan_rate: true,
             interp_ms: 100,
             extrap_ms: 200,
+            net_socket_tuning: true,
+            fix_remote_soldier_interp: true,
             frame_pacer: true,
             fps_cap_game: 0,
             fps_cap_menu: 60,
             fps_cap_unfocused: 30,
+            render_ahead_limit: 0,
+            fix_interp_time_precision: true,
             fix_minimap_laa: true,
             fix_audio_ram: true,
             fix_video_fallback: true,
@@ -100,6 +112,7 @@ impl PrQolConfig {
         c.raw_input = false;
         c.net_interp_fix = false;
         c.frame_pacer = false;
+        c.render_ahead_limit = 0;
         c.flash_on_load = false;
         c.unfocused_volume = 1.0;
         c.ultrawide_fov = false;
@@ -153,6 +166,8 @@ impl PrQolConfig {
                 "raw_input" => cfg.raw_input = parse_bool(v),
                 "kbd_overflow_fix" => cfg.kbd_overflow_fix = parse_bool(v),
                 "fix_look_deadzone" => cfg.fix_look_deadzone = parse_bool(v),
+                "fix_dropped_taps" => cfg.fix_dropped_taps = parse_bool(v),
+                "fix_joystick_freeze" => cfg.fix_joystick_freeze = parse_bool(v),
                 "net_interp_fix" => cfg.net_interp_fix = parse_bool(v),
                 "force_lan_rate" => cfg.force_lan_rate = parse_bool(v),
                 "interp_ms" => {
@@ -165,6 +180,8 @@ impl PrQolConfig {
                         cfg.extrap_ms = n.clamp(50, 1200);
                     }
                 }
+                "net_socket_tuning" => cfg.net_socket_tuning = parse_bool(v),
+                "fix_remote_soldier_interp" => cfg.fix_remote_soldier_interp = parse_bool(v),
                 "frame_pacer" => cfg.frame_pacer = parse_bool(v),
                 "fps_cap_game" => {
                     if let Ok(n) = v.parse::<i32>() {
@@ -181,6 +198,12 @@ impl PrQolConfig {
                         cfg.fps_cap_unfocused = n.clamp(0, 500);
                     }
                 }
+                "render_ahead_limit" => {
+                    if let Ok(n) = v.parse::<i32>() {
+                        cfg.render_ahead_limit = n.clamp(0, 5);
+                    }
+                }
+                "fix_interp_time_precision" => cfg.fix_interp_time_precision = parse_bool(v),
                 "fix_minimap_laa" => cfg.fix_minimap_laa = parse_bool(v),
                 "fix_audio_ram" => cfg.fix_audio_ram = parse_bool(v),
                 "fix_video_fallback" => cfg.fix_video_fallback = parse_bool(v),
@@ -234,21 +257,36 @@ impl PrQolConfig {
         out.push_str("; Phase 1: Input modernization\n");
         out.push_str(&format!("raw_input = {}\n", b(self.raw_input)));
         out.push_str(&format!("kbd_overflow_fix = {}\n", b(self.kbd_overflow_fix)));
-        out.push_str(&format!("fix_look_deadzone = {}\n\n", b(self.fix_look_deadzone)));
+        out.push_str(&format!("fix_look_deadzone = {}\n", b(self.fix_look_deadzone)));
+        out.push_str(&format!("fix_dropped_taps = {}\n", b(self.fix_dropped_taps)));
+        out.push_str(&format!("fix_joystick_freeze = {}\n\n", b(self.fix_joystick_freeze)));
 
-        out.push_str("; Phase 2: Network compensation clobber fix (client & server stay matched)\n");
+        out.push_str("; Phase 2: Network compensation, socket tuning & remote interpolation\n");
         out.push_str(&format!("net_interp_fix = {}\n", b(self.net_interp_fix)));
         out.push_str(&format!("force_lan_rate = {}\n", b(self.force_lan_rate)));
         out.push_str(&format!("interp_ms = {}\n", interp));
-        out.push_str(&format!("extrap_ms = {}\n\n", extrap));
+        out.push_str(&format!("extrap_ms = {}\n", extrap));
+        out.push_str(&format!("net_socket_tuning = {}\n", b(self.net_socket_tuning)));
+        out.push_str(&format!(
+            "fix_remote_soldier_interp = {}\n\n",
+            b(self.fix_remote_soldier_interp)
+        ));
 
-        out.push_str("; Phase 3: Hybrid frame pacer\n");
+        out.push_str("; Phase 3: Hybrid frame pacer & display latency\n");
         out.push_str(&format!("frame_pacer = {}\n", b(self.frame_pacer)));
         out.push_str(&format!("fps_cap_game = {}\n", self.fps_cap_game.clamp(0, 500)));
         out.push_str(&format!("fps_cap_menu = {}\n", self.fps_cap_menu.clamp(0, 500)));
         out.push_str(&format!(
-            "fps_cap_unfocused = {}\n\n",
+            "fps_cap_unfocused = {}\n",
             self.fps_cap_unfocused.clamp(0, 500)
+        ));
+        out.push_str(&format!(
+            "render_ahead_limit = {}\n",
+            self.render_ahead_limit.clamp(0, 5)
+        ));
+        out.push_str(&format!(
+            "fix_interp_time_precision = {}\n\n",
+            b(self.fix_interp_time_precision)
         ));
 
         out.push_str("; Phase 4: Verified retail PR bugfixes\n");
@@ -314,6 +352,12 @@ mod tests {
     fn qol_round_trip_preserves_values_and_extras() {
         let mut cfg = PrQolConfig::bugfixes_only();
         cfg.interp_ms = 75;
+        cfg.render_ahead_limit = 1;
+        cfg.fix_dropped_taps = false;
+        cfg.net_socket_tuning = false;
+        cfg.fix_remote_soldier_interp = false;
+        cfg.fix_interp_time_precision = false;
+        cfg.fix_joystick_freeze = false;
         cfg.unfocused_volume = 0.25;
         cfg.ultrawide_fov = true;
         cfg.zoom_sens_scale = true;

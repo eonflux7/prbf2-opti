@@ -11,19 +11,25 @@ struct QolConfig {
     // Phase 1: Input
     bool rawInput = true;
     bool kbdOverflowFix = true;
-    bool fixLookDeadzone = true;  // remove 0.001 sim-tick look deadzone mismatch in Soldier::handlePlayerInput
+    bool fixLookDeadzone = true;   // remove 0.001 sim-tick look deadzone mismatch in Soldier::handlePlayerInput
+    bool fixDroppedTaps = true;    // preserve sub-33ms mouse clicks and key taps at 30Hz sim ticks
+    bool fixJoystickFreeze = true; // prevent infinite DIERR_INPUTLOST Acquire loop in GameControllerDevice::update
 
-    // Phase 2: Network compensation
+    // Phase 2: Network compensation & socket/interpolation polish
     bool netInterpFix = true;
     bool forceLanRate = true;
-    int interpMs = 100;   // 0 = preserve Usersettings.con GSInterpolationTime; else clamped [50, 200]
-    int extrapMs = 200;   // clamped [50, 1200]
+    int interpMs = 100;            // 0 = preserve Usersettings.con GSInterpolationTime; else clamped [50, 200]
+    int extrapMs = 200;            // clamped [50, 1200]
+    bool netSocketTuning = true;   // SO_RCVBUF=512KB, SO_SNDBUF=256KB, SIO_UDP_CONNRESET=FALSE
+    bool fixRemoteSoldierInterp = true; // shortest-arc yaw + smooth look-angle interpolation on remote soldiers
 
-    // Phase 3: Frame pacer
+    // Phase 3: Frame pacer & display latency
     bool framePacer = true;
     int fpsCapGame = 0;       // 0 = respect engine lockFPS
     int fpsCapMenu = 60;      // 0 = uncapped
     int fpsCapUnfocused = 30; // 0 = engine default
+    int renderAheadLimit = 0; // 0 = engine default (2, overlapped pipelining + polite wait); 1 = strict 0-queue sync (lowest latency)
+    bool fixInterpTimePrecision = true; // subtract double exactTime - prevTickTime before float cast (long sessions)
 
     // Phase 4: Verified retail PR bugfixes
     bool fixMinimapLaa = true;
