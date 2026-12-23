@@ -46,6 +46,7 @@ struct RawEvent {
     uint32_t buttonDownMask;
     uint32_t buttonUpMask;
     double timeMs;
+    uint64_t seq;
 };
 
 uintptr_t g_exeBase = 0;
@@ -57,8 +58,9 @@ CRITICAL_SECTION g_rawCs;
 bool g_rawCsInit = false;
 std::vector<RawEvent> g_incomingEvents;
 std::vector<RawEvent> g_sampleQueue;
-double g_peakX = 0.0;
-double g_peakY = 0.0;
+std::vector<RawEvent> g_peakQueue;
+uint64_t g_nextSeq = 0;
+uint64_t g_lastConsumedSeq = 0;
 double g_pollTimeMs = 0.0;
 double g_sampleTimeMs = 0.0;
 double g_qpcFreqMs = 1.0;
@@ -146,8 +148,7 @@ void onFocusChanged(bool focused, HWND) {
         EnterCriticalSection(&g_rawCs);
         g_incomingEvents.clear();
         g_sampleQueue.clear();
-        g_peakX = 0.0;
-        g_peakY = 0.0;
+        g_peakQueue.clear();
         LeaveCriticalSection(&g_rawCs);
     }
 }
@@ -214,13 +215,20 @@ void __fastcall hookMousePeakXYAxis(void* thisPtr, void* /*edx*/, float* outX, f
         return;
     }
 
+    // Match retail MouseDevice::peakXYAxis (0x006D8200): drain the peak queue and sum ONLY
+    // events whose sequence number is strictly greater than m_lastConsumedSeq (0x100(%esi)).
+    // This prevents double-counting deltas already applied by MouseDevice::update(dt) on
+    // 30Hz simulation tick frames (which otherwise caused snap-back and 1px oscillation).
     double rx = 0.0;
     double ry = 0.0;
     EnterCriticalSection(&g_rawCs);
-    rx = g_peakX;
-    ry = g_peakY;
-    g_peakX = 0.0;
-    g_peakY = 0.0;
+    for (const auto& ev : g_peakQueue) {
+        if (ev.seq > g_lastConsumedSeq) {
+            rx += static_cast<double>(ev.dx);
+            ry += static_cast<double>(ev.dy);
+        }
+    }
+    g_peakQueue.clear();
     LeaveCriticalSection(&g_rawCs);
 
     float x = static_cast<float>(rx);
@@ -292,6 +300,8 @@ void __fastcall hookMouseUpdate(void* thisPtr, void* /*edx*/, float dt) {
             if (ev.buttonUpMask) {
                 *buttons &= ~ev.buttonUpMask;
             }
+            g_lastConsumedSeq = ev.seq;
+            *reinterpret_cast<uint32_t*>(self + 0x100) = static_cast<uint32_t>(ev.seq);
             ++consumed;
         }
         if (consumed > 0) {
@@ -315,17 +325,24 @@ void __fastcall hookMouseUpdate(void* thisPtr, void* /*edx*/, float dt) {
 
     // DirectInput8 registers its own hidden window for raw mouse input during MouseDevice init,
     // which overwrites our early RegisterRawInputDevices call from Window::wndProc. Reclaim
-    // WM_INPUT ownership on the first poll (after DirectInput8 init) and verify every ~1s.
+    // WM_INPUT ownership on the first poll (after DirectInput8 init); afterwards only re-check
+    // if no WM_INPUT packets arrived for >2s (avoids Wine GetRegisteredRawInputDevices quirks).
     static bool s_reclaimedAfterInit = false;
     static double s_lastOwnershipCheckMs = 0.0;
+    static uint64_t s_lastPacketCount = 0;
     if (!s_reclaimedAfterInit) {
         if (ensureRawMouseRegistered(true)) {
             s_reclaimedAfterInit = true;
             s_lastOwnershipCheckMs = now;
+            s_lastPacketCount = g_rawPacketCount.load(std::memory_order_relaxed);
         }
-    } else if (now - s_lastOwnershipCheckMs >= 1000.0) {
+    } else if (now - s_lastOwnershipCheckMs >= 2000.0) {
         s_lastOwnershipCheckMs = now;
-        ensureRawMouseRegistered(false);
+        uint64_t curPkts = g_rawPacketCount.load(std::memory_order_relaxed);
+        if (curPkts == s_lastPacketCount && curPkts == 0) {
+            ensureRawMouseRegistered(false);
+        }
+        s_lastPacketCount = curPkts;
     }
 
     if (g_pollTimeMs == 0.0) {
@@ -344,10 +361,13 @@ void __fastcall hookMouseUpdate(void* thisPtr, void* /*edx*/, float dt) {
         if (g_sampleQueue.size() > 1024) {
             g_sampleQueue.clear();
         }
-        for (const auto& ev : g_incomingEvents) {
+        if (g_peakQueue.size() > 1024) {
+            g_peakQueue.clear();
+        }
+        for (auto ev : g_incomingEvents) {
+            ev.seq = ++g_nextSeq;
             g_sampleQueue.push_back(ev);
-            g_peakX += static_cast<double>(ev.dx);
-            g_peakY += static_cast<double>(ev.dy);
+            g_peakQueue.push_back(ev);
         }
         g_incomingEvents.clear();
     }

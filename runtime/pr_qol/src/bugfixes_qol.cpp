@@ -107,10 +107,10 @@ void __fastcall updateWaterCycleHelper(void* terrainPtr) {
 }
 
 bool applyWaterSnapFix(uintptr_t rendBase, LogFn logFn) {
-    // 100dc1ac: 8b 0d <relocated Renderer*> (mov ecx, ds:Renderer*) ... +0x4D: e9 a0 00 00 00
-    uint32_t expectedRendererPtr = static_cast<uint32_t>(rendBase + proffsets::renddx9::kGlobal_Renderer);
+    // 100dc1ac: 8b 0d <relocated rendBase+0x23DDBC> ... +0x4D: e9 a0 00 00 00
+    uint32_t expectedWaterGlobal = static_cast<uint32_t>(rendBase + 0x23DDBC);
     uint8_t kExpectedHead[6] = {0x8B, 0x0D, 0, 0, 0, 0};
-    std::memcpy(kExpectedHead + 2, &expectedRendererPtr, 4);
+    std::memcpy(kExpectedHead + 2, &expectedWaterGlobal, 4);
     static const uint8_t kExpectedJump[5] = {0xE9, 0xA0, 0x00, 0x00, 0x00};
     uint8_t* site = reinterpret_cast<uint8_t*>(rendBase + proffsets::renddx9::kFn_Terrain_UpdateWaterConst);
     if (!verifyBytes(site, kExpectedHead, sizeof(kExpectedHead)) ||
