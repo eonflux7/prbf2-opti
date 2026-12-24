@@ -14,6 +14,7 @@ struct Config {
     bool optLightFast = true;    // Phase 1B: skip gatherLightsForGeometry when visibleLights empty
     bool optStaticInv = false;   // Phase 1B: cached static inverse transform
     bool optRaShader = true;     // Phase 1C: direct D3D9 constant binding bypassing ID3DXEffect
+    bool optTerrain = true;      // Wave 8B: Terrain drawDetailPass fast path + Effect::setTechnique cache + param dedup
 
     // Tier 2 (Targeted worker-thread parallelization; requires thread-safe Memory.dll)
     bool mtCullPrep = true;      // Phase 2A: parallel occluder culling

@@ -570,8 +570,22 @@ struct alignas(64) AlignedVisVec {
     std::vector<VisibleInst> v;
 };
 
+struct LowLodJob {
+    OverGrowthCellRaw* cell;
+    OverGrowthPatchRaw* patch;
+    uint8_t patchChanged;
+    uint8_t needsRebuild;
+};
+
+struct LowLodCtx {
+    LowLodJob* jobs;
+    Vec3 camPos;
+    const std::vector<TypeCullMeta>* typeMeta;
+};
+
 std::vector<TypeCullMeta> g_typeMeta;
 std::vector<PatchSlice> g_patchSlices;
+std::vector<LowLodJob> g_lowLodJobs;
 std::vector<OverGrowthCellRaw*> g_visCells;
 AlignedVisVec g_workerVis[kMaxOgWorkers];
 std::vector<void*> g_queuedGeoms;
@@ -693,6 +707,19 @@ bool cellLowLodMatchesExact(const OverGrowthCellRaw* cell,
     return true;
 }
 
+void lowLodEvalWorkerSlice(uint32_t begin, uint32_t end, uint32_t /*workerIdx*/, void* rawCtx) {
+    auto* ctx = static_cast<LowLodCtx*>(rawCtx);
+    LowLodJob* jobs = ctx->jobs;
+    const Vec3 camPos = ctx->camPos;
+    const std::vector<TypeCullMeta>& typeMeta = *ctx->typeMeta;
+    for (uint32_t i = begin; i < end; ++i) {
+        LowLodJob& job = jobs[i];
+        job.needsRebuild = job.patchChanged
+            ? 1u
+            : (cellLowLodMatchesExact(job.cell, job.patch, camPos, typeMeta) ? 0u : 1u);
+    }
+}
+
 // Fast replacement for retail OverGrowth::update (0x1015F5E0) + OverGrowth::updateCells (0x100C9C30)
 // when self->updateBeforeRender != 0. Eliminates per-frame vector heap allocations, redundant
 // objectTemplate->vptr[+0x70]() + fdivp calls, and unnecessary isBoundsOccluded calls when
@@ -743,6 +770,9 @@ void updateOverGrowthFast(OverGrowthRaw* self, void* view, bool& outTypeMetaHois
     OverGrowthCellRaw** cells = self->cells;
     uint64_t lowLodReb = 0;
 
+    g_lowLodJobs.clear();
+    size_t totalInsts = 0;
+
     for (int32_t row = 0; row < gridSize; ++row) {
         const int32_t rowBase = row * gridSize;
         for (int32_t col = 0; col < gridSize; ++col) {
@@ -756,12 +786,33 @@ void updateOverGrowthFast(OverGrowthRaw* self, void* view, bool& outTypeMetaHois
             if (!boxIntersectsSphere(patch->bounds, camPos, reach) && !cell->hasCloseOverride) continue;
 
             const uint8_t patchChanged = (cell->lastPatch != patch) ? 1u : 0u;
-            if (patchChanged || !cellLowLodMatchesExact(cell, patch, camPos, g_typeMeta)) {
-                reinterpret_cast<FnUpdateCellLowLod>(vtblOf(self)[0x3C / 4])(
-                    self, cell, &patch->instances, patchChanged);
-                cell->lastPatch = patch;
-                ++lowLodReb;
+            if (!patchChanged) {
+                totalInsts += patch->instances.size();
             }
+            g_lowLodJobs.push_back(LowLodJob{cell, patch, patchChanged, 0u});
+        }
+    }
+
+    const uint32_t jobCount = static_cast<uint32_t>(g_lowLodJobs.size());
+    if (g_pool && g_pool->workerCount() > 0 && totalInsts >= 1024u && g_lowLodJobs.size() >= 4u) {
+        LowLodCtx lodCtx{g_lowLodJobs.data(), camPos, &g_typeMeta};
+        const uint32_t numSlots = g_pool->workerCount() + 1u;
+        const uint32_t grain = std::max<uint32_t>(1u, jobCount / (numSlots * 2u));
+        g_pool->parallelFor(jobCount, grain, &lowLodEvalWorkerSlice, &lodCtx);
+    } else {
+        for (LowLodJob& job : g_lowLodJobs) {
+            job.needsRebuild = job.patchChanged
+                ? 1u
+                : (cellLowLodMatchesExact(job.cell, job.patch, camPos, g_typeMeta) ? 0u : 1u);
+        }
+    }
+
+    for (const LowLodJob& job : g_lowLodJobs) {
+        if (job.needsRebuild) {
+            reinterpret_cast<FnUpdateCellLowLod>(vtblOf(self)[0x3C / 4])(
+                self, job.cell, &job.patch->instances, job.patchChanged);
+            job.cell->lastPatch = job.patch;
+            ++lowLodReb;
         }
     }
     g_statLowLodRebuilds += lowLodReb;
@@ -1224,6 +1275,7 @@ bool installOverGrowthHooks(HMODULE rendMod, const Config& cfg, ThreadPool* pool
 
     g_typeMeta.reserve(64);
     g_patchSlices.reserve(128);
+    g_lowLodJobs.reserve(256);
     g_visCells.reserve(256);
     g_queuedGeoms.reserve(4096);
     for (uint32_t w = 0; w < kMaxOgWorkers; ++w) {

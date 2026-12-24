@@ -596,6 +596,31 @@ constexpr uintptr_t kLightMgr_CameraFrustumOff     = 0x460;    // Frustum camera
 constexpr uintptr_t kLightMgr_DeviceOff            = 0x908;    // IDirect3DDevice9* device
 constexpr uintptr_t kLightMgr_ShadowMapModeOff     = 0x910;    // uint32_t shadowMapMode (0=NV depth, 1=R32F color)
 
+// Wave 8B: Terrain::worldBegin/worldEnd & global Effect::setTechnique optimizations (verified in retail RendDX9.dll)
+constexpr uintptr_t kFn_Effect_SetTechnique          = 0x01DE10; // 0x1001DE10 (__thiscall uint8_t(Effect*, const VC71String*))
+constexpr uintptr_t kCallSite_Terrain_DrawDetailPass = 0x0E13FD; // 0x100E13FD -> 0x100DFFF0
+constexpr uintptr_t kFn_Terrain_DrawDetailPass       = 0x0DFFF0; // 0x100DFFF0 (__thiscall void(Terrain*))
+constexpr uintptr_t kCallSite_Terrain_DrawMain       = 0x0E14D7; // 0x100E14D7 -> 0x100E0FA0
+constexpr uintptr_t kFn_Terrain_DrawMain             = 0x0E0FA0; // 0x100E0FA0 (__thiscall void(Terrain*))
+constexpr uintptr_t kCallSite_Terrain_DrawFinal      = 0x0E1739; // 0x100E1739 -> 0x100DBCE0
+constexpr uintptr_t kFn_Terrain_DrawFinal            = 0x0DBCE0; // 0x100DBCE0 (__thiscall void(Terrain*))
+constexpr uintptr_t kPatch_Terrain_DrawMainTex0      = 0x0E139F; // 0x100E139F (6A 00 50 FF 52 18)
+constexpr uintptr_t kPatch_Terrain_DrawFinalTex0     = 0x0DBE2F; // 0x100DBE2F (6A 00 50 FF 52 18)
+constexpr uintptr_t kPatch_Terrain_DrawFinalTex5     = 0x0DBE40; // 0x100DBE40 (6A 00 50 FF 52 18)
+constexpr uintptr_t kFn_QuadPatch_Draw               = 0x18C000; // 0x1018C000
+constexpr uintptr_t kPatch_QuadPatch_DrawScaleUV     = 0x18C08B; // 0x1018C08B (D9 1C 24 FF 52 24)
+constexpr uintptr_t kPatch_QuadPatch_DrawColorLight  = 0x18C0F4; // 0x1018C0F4 (8D 55 C4 52 FF 50 18)
+constexpr uintptr_t kFn_QuadPatch_DrawFinal          = 0x18CAF0; // 0x1018CAF0
+constexpr uintptr_t kPatch_QuadPatch_DrawFinalScale  = 0x18CB77; // 0x1018CB77 (D9 1C 24 FF 52 24)
+constexpr uintptr_t kPatch_QuadPatch_DrawFinalColor  = 0x18CBE0; // 0x1018CBE0 (8D 55 98 52 FF 50 18)
+constexpr uintptr_t kFn_XpGetStaticLightsObj         = 0x0EF360; // 0x100EF360 (mov eax, [ecx+0xB8])
+constexpr uintptr_t kFn_XpGetDynLightsObj            = 0x0EF370; // 0x100EF370 (mov eax, [ecx+0xB4])
+constexpr uintptr_t kFn_XpGetDynLightsVec            = 0x190340; // 0x10190340 (lea eax, [ecx+0x1C])
+constexpr uintptr_t kFn_XpGetStaticLightsVec         = 0x190F80; // 0x10190F80 (lea eax, [ecx+0x18])
+constexpr uintptr_t kGlobal_TerrainDynLightsEnabled  = 0x239214; // 0x10239214 (uint32_t)
+constexpr uintptr_t kGlobal_TerrainSkipAlphaReset    = 0x2592C8; // 0x102592C8 (uint32_t)
+constexpr uintptr_t kGlobal_TerrainLightMgrXp        = 0x259B20; // 0x10259B20 (object base)
+
 } // namespace renddx9
 
 } // namespace proffsets

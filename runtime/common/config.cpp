@@ -41,6 +41,7 @@ void applyKeyValue(Config& cfg, const std::string& rawKey, const std::string& ra
     else if (k == "light_fast" || k == "1b_light") cfg.optLightFast = parseBool(v);
     else if (k == "static_inv" || k == "1b_inv") cfg.optStaticInv = parseBool(v);
     else if (k == "rashader" || k == "1c") cfg.optRaShader = parseBool(v);
+    else if (k == "terrain" || k == "terrain_opt" || k == "w8_terrain") cfg.optTerrain = parseBool(v);
     else if (k == "mt_cull" || k == "2a") cfg.mtCullPrep = parseBool(v);
     else if (k == "mt_enqueue" || k == "2b") cfg.mtEnqueue = parseBool(v);
     else if (k == "mt_overlap" || k == "2c") cfg.mtOverlap = parseBool(v);
