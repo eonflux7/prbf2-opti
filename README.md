@@ -32,7 +32,7 @@ Measured on real 100-player multiplayer `.bf2demo` combat windows via the zero-o
 
 The easiest way to install, configure, update, or cleanly uninstall the runtime DLLs on **Windows** or **Linux (Wine/Proton)** is **PR Opti Manager** (`manager/`):
 
-1. Download `pr-opti-manager-windows-x64.exe` or `pr-opti-manager-linux-x64` from the [GitHub Releases](https://github.com/prbf2-opti/prbf2-opti/releases) page (or build locally with `bash manager/build.sh`).
+1. Download `pr-opti-manager-windows-x64.exe` or `pr-opti-manager-linux-x64` from the [GitHub Releases](https://github.com/eonflux7/prbf2-opti/releases) page (or build locally with `bash manager/build.sh`).
 2. Point the manager at your Project Reality installation directory (`PRBF2.exe`).
 3. Install **PR Opti** (`pr_opti.dll` + thread-safe `Memory.dll` + `d3d9.dll` loader) and/or **PR QoL** (`pr_qol.dll`) independently.
    - Stock `Memory.dll` is automatically backed up to `.pr_opti_backup/Memory.dll.stock` and restored on uninstall.

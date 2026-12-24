@@ -1,9 +1,9 @@
 pub const APP_NAME: &str = "PR Opti Manager";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Default GitHub repo slug (`owner/repo`). Update the owner once published on GitHub.
+/// Default GitHub repo slug (`owner/repo`).
 /// Can be overridden at runtime via `PR_OPTI_REPO`, `PR_OPTI_MANIFEST_URL`, CLI flags, or Settings.
-pub const DEFAULT_GITHUB_REPO: &str = "prbf2-opti/prbf2-opti";
+pub const DEFAULT_GITHUB_REPO: &str = "eonflux7/prbf2-opti";
 
 pub const MANIFEST_ASSET_NAME: &str = "manifest.json";
 pub const STATE_FILE_NAME: &str = ".pr_opti_state.json";

@@ -45,7 +45,7 @@ def main() -> int:
     ap.add_argument("--version", default="", help="PR Opti runtime version without leading v (default: read runtime/VERSION)")
     ap.add_argument("--qol-version", default="", help="PR QoL runtime version without leading v (default: read runtime/pr_qol/VERSION)")
     ap.add_argument("--manager-version", default="", help="Manager version without leading v (default: read manager/Cargo.toml)")
-    ap.add_argument("--repo", default="prbf2-opti/prbf2-opti", help="GitHub owner/repo slug")
+    ap.add_argument("--repo", default="eonflux7/prbf2-opti", help="GitHub owner/repo slug")
     ap.add_argument("--runtime-dir", default="runtime/build", help="Directory containing built DLLs")
     ap.add_argument("--manager-dist", default="manager/dist", help="Directory containing built manager binaries")
     ap.add_argument("--out", default="dist/release", help="Output directory for release assets")
