@@ -3,14 +3,14 @@
 Documentation is organized across three areas:
 
 ## Architecture & Implementation (`docs/architecture/`)
-- [runtime_cpu_optimization.md](architecture/runtime_cpu_optimization.md) — **Runtime CPU optimization & targeted multithreading (`pr_opti.dll` + `Memory.dll`)** — measured per-subsystem CPU profiles, Tier 1 algorithmic fixes, Tier 2 worker-thread culling/enqueue/OverGrowth/overlap, Wave 3–5 frametime stability passes, and OpenBF2 porting guide.
+- [runtime_cpu_optimization.md](architecture/runtime_cpu_optimization.md) — **Runtime CPU optimization & targeted multithreading (`pr_opti.dll` v1.1.0 + `Memory.dll`)** — measured per-subsystem CPU profiles, Tier 1 algorithmic fixes & direct `RaShader` constant coalescing / fused `drawWalkNear`, Tier 2 lock-free hybrid-spin worker-thread culling/enqueue/OverGrowth/overlap, Wave 3–6 frametime & zero-rebuild `sim_opt` passes, and OpenBF2 porting guide.
 - [load_time_optimization.md](architecture/load_time_optimization.md) — **Load-time & benchmark fast-forward architecture (`L1`–`L8`)** — measured 80.0 s → 26.0 s (`3.1×`) retail load reduction across GameSpy bypass, shader `.cfx` caching, O(1) archive/console/HUD caches, and parallel ZIP DDS prefetch.
-- [pr_qol.md](architecture/pr_qol.md) — **Client-side QoL & verified retail PR bugfix DLL (`pr_qol.dll`)** — `rhooks.dll` coexistence audit, Raw Input, dropped-tap/deadzone/joystick fixes, network compensation & UDP socket tuning, hybrid frame pacer, 4km–8km double-precision WVP/1P weapon fixes, retail bugfixes, USA/ADS optics scaling, and full `pr_qol.ini` reference.
+- [pr_qol.md](architecture/pr_qol.md) — **Client-side QoL & verified retail PR bugfix DLL (`pr_qol.dll` v0.3.0 + OpenAL Soft 1.25.2)** — `rhooks.dll` coexistence policy and subsystem-by-subsystem breakdown covering Input & Aiming, Network & Remote Interpolation, Frame Pacing & Display Latency, Graphics Clarity & 4km–8km Precision, Audio Fidelity & OpenAL Soft 1.25.2, Verified Retail Bugfixes, Window & Desktop Ergonomics, and full `pr_qol.ini` reference.
 - [offline_toolchain.md](architecture/offline_toolchain.md) — **Mod-wide offline asset optimization toolchain (`offline/`)** — 7 safety invariants, 14 implemented passes across M1–M3 & Wave C, C++20 `pybind11` (`meshoptimizer` + `rgbcx` + SAH BSP) native accelerator, and automated `verify` gate.
 
 ## Benchmarks & Profiling (`docs/benchmarks/`)
 - [benchmark_results.md](benchmarks/benchmark_results.md) — **Measured retail `PRBF2.exe` v1.9.0.1 A/B results** — Wave 5 8-map 1440p60 100-player battle 3-way benchmarks, load-time progression, dense-area & pilot offline results, and empirical safety guardrails.
-- [benchmark_harness.md](benchmarks/benchmark_harness.md) — **Steam Proton automated timedemo & 32-bit `d3d9.dll` metrics/CTAB/CPU profiler harness guide** (`bench/prbench.py`, `bench/analyze_demo.py`, `bench/hook/`).
+- [benchmark_harness.md](benchmarks/benchmark_harness.md) — **Wine 11.23 (`wineserver-prfix`, optional `--proton`) automated timedemo & 32-bit `d3d9.dll` metrics/CTAB/CPU profiler harness guide** (`bench/prbench.py`, `bench/analyze_demo.py`, `bench/hook/`).
 
 ## Forensic Audits & Research (`docs/research/`)
 - [audio_graphics_qol.md](research/audio_graphics_qol.md) — Forensic binary audit of retail `RendDX9.dll` 2×/4× anisotropy caps, long-session `GlobalTime`, `SkinnedMesh`/`pr_opti` 4km worker WVP precision, Creative `BF2OpenAL.dll` vs OpenAL Soft hot-plug, `BfSound` Doppler spikes, and already-patched MSAA depth-stencil leak.

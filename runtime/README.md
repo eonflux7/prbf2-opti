@@ -8,8 +8,9 @@ All hooks are **100% client-side** (CPU, rendering, load-time, input, and verifi
 - **`common/`** — ABI-agnostic C++17 primitives (`thread_pool`, `frame_arena`, `config`) shared between retail hooks and future OpenBF2 ports.
 - **`memory_dll/`** — Drop-in thread-safe `Memory.dll` replacement eliminating Refractor 2's main-thread-only `ChunkPools` cross-thread free abort (prerequisite for Tier 2 multithreading).
 - **`loader/`** — Minimal zero-overhead `d3d9.dll` loader shim that forwards Direct3D9 calls (or chains `d3d9_chain.dll` for DXVK/ReShade) and auto-loads sibling `pr_opti.dll` and `pr_qol.dll`.
-- **`pr_opti/`** — Retail `pr_opti.dll` implementing Tier 1 algorithmic fixes, Tier 2 worker-thread culling/enqueue/OverGrowth/overlap, Wave 3–5 frametime stability passes, and `L1`–`L8` load-time optimizations, plus shared retail RVAs (`include/pr_offsets.h`). See [docs/architecture/runtime_cpu_optimization.md](../docs/architecture/runtime_cpu_optimization.md) and [docs/architecture/load_time_optimization.md](../docs/architecture/load_time_optimization.md).
-- **`pr_qol/`** — Standalone `pr_qol.dll` implementing Raw Input, dropped-tap/deadzone/joystick fixes, `setConnectionType` net-interp & UDP socket fixes, hybrid frame pacer, large-map double-precision WVP/1P-weapon fixes, verified retail PR bugfixes, and opt-in ergonomics (including USA/focal-length ADS & optic sensitivity scaling). See [docs/architecture/pr_qol.md](../docs/architecture/pr_qol.md) and [`pr_qol/pr_qol.ini`](pr_qol/pr_qol.ini).
+- **`pr_opti/`** — Retail `pr_opti.dll` (`v1.1.0`) implementing Tier 1 algorithmic fixes, direct D3D9 `RaShader` binding & constant coalescing, Tier 2 lock-free hybrid-spin worker-thread culling/enqueue/OverGrowth/overlap, Wave 3–6 frametime & zero-rebuild `sim_opt` passes, and `L1`–`L8` load-time optimizations, plus shared retail RVAs (`include/pr_offsets.h`). See [docs/architecture/runtime_cpu_optimization.md](../docs/architecture/runtime_cpu_optimization.md) and [docs/architecture/load_time_optimization.md](../docs/architecture/load_time_optimization.md).
+- **`pr_qol/`** — Standalone `pr_qol.dll` (`v0.3.0`) organized across Input & Aiming, Network & Remote Interpolation, Frame Pacing & Latency, Graphics Clarity & 4km–8km Precision (16× AF, MSAA ATOC, 2048–4096 px stabilized shadows, double-precision WVP), Audio Fidelity (render-rate 3D listener, voice cap lift, OpenAL Soft HRTF/limiter), verified retail PR bugfixes, and ergonomics. See [docs/architecture/pr_qol.md](../docs/architecture/pr_qol.md) and [`pr_qol/pr_qol.ini`](pr_qol/pr_qol.ini).
+- **`openal/`** — Reproducible 32-bit Windows **OpenAL Soft 1.25.2** build (`build_openal.sh`) emitting `BF2OpenAL.dll` with EAX 3.0/5.0, embedded Default HRTF, static runtime, and two LGPL-documented BF2/PR compatibility patches.
 - **`openbf2/`** — Clean C++ source-port roadmap for contributing Tier 1 & Tier 2 optimizations directly into OpenBF2.
 
 ## Building
@@ -18,6 +19,11 @@ All hooks are **100% client-side** (CPU, rendering, load-time, input, and verifi
 bash runtime/build.sh
 # Outputs in runtime/build/:
 #   pr_opti.dll, pr_qol.dll, Memory.dll, d3d9.dll, version.txt, qol_version.txt
+
+# Optional: build patched OpenAL Soft 1.25.2 BF2OpenAL.dll (requires CMake, Ninja, MinGW POSIX threads)
+bash runtime/openal/build_openal.sh
+# Outputs in runtime/build/:
+#   BF2OpenAL.dll, OpenAL-Soft-COPYING.txt, OpenAL-Soft-NOTICE.txt
 ```
 
 Uses `i686-w64-mingw32-g++` natively if installed, or automatically falls back to the `localhost/prbench-mingw:latest` container built from [`bench/hook/Containerfile`](../bench/hook/Containerfile).

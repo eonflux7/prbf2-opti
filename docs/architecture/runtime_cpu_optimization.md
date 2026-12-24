@@ -1,8 +1,8 @@
-# Runtime CPU Optimization & Targeted Multithreading (`pr_opti.dll` & OpenBF2)
+# Runtime CPU Optimization & Targeted Multithreading (`pr_opti.dll` v1.1.0 & OpenBF2)
 
-Evidence-based architecture for boosting real-battle CPU frame rates in **Project Reality: BF2** (`PRBF2.exe` + `RendDX9.dll`, Refractor 2) — shipped today as client-side `runtime/pr_opti/pr_opti.dll` + thread-safe `runtime/memory_dll/Memory.dll`, with direct 1:1 portability to **OpenBF2** (`runtime/openbf2/`).
+Evidence-based architecture for boosting real-battle CPU frame rates and frametime smoothness in **Project Reality: BF2** (`PRBF2.exe` + `RendDX9.dll`, Refractor 2) — shipped today as client-side `runtime/pr_opti/pr_opti.dll` + thread-safe `runtime/memory_dll/Memory.dll`, with direct 1:1 portability to **OpenBF2** (`runtime/openbf2/`).
 
-Every priority, cost estimate, and threading boundary below is grounded in live per-subsystem CPU hook profiles from retail `PRBF2.exe` + `RendDX9.dll` (`bench/hook/src/cpu_profiler.cpp`) and direct OpenBF2 source inspection.
+Every priority, cost estimate, and threading boundary below is grounded in live per-subsystem CPU hook profiles from retail `PRBF2.exe` + `RendDX9.dll` (`bench/hook/src/cpu_profiler.cpp`), disassembly verification, and direct OpenBF2 source inspection.
 
 ---
 
@@ -16,14 +16,15 @@ Every priority, cost estimate, and threading boundary below is grounded in live 
   1. `ObjectDrawer::enqueue` (`StaticMesh::drawVanilla`, `BundledMesh::draw`, `SkinnedMesh::draw`) — **0.97–3.27 ms** *(pure CPU math + queue insertion, zero D3D9 draw calls)*.
   2. `RenderQueues::flushWorld` (`RaShader::applyParameterSet` + `ID3DXEffect` binders + `DrawIndexedPrimitive`) — **1.38–4.85 ms**.
   3. `ObjectDrawer::cullPrep` (frustum query, virtual-call sort, `O(N²)` occluder culling, distance update) — **0.69–2.58 ms** *(runs inside `Renderer::renderFrame()` before `BeginScene()`, zero D3D9 draw calls)*.
-- **Measured retail impact (Wave 5, 1440p High, 8 real 100-player battle maps):**
-  - **`pr_opti.dll` alone (unmodified retail maps & servers):** **+86% to +202% Avg FPS** (1.9×–3.0×) on CPU-bound maps (e.g. `omaha_beach` `63.5 → 157.7 FPS`, `fallujah_west` `82.5 → 204.7 FPS`, `donbas` `118.7 → 358.9 FPS`), with zero map or netcode changes. Full table in [benchmark_results.md](../benchmarks/benchmark_results.md).
+- **Measured retail impact (Wave 5 & Wave 6, real 100-player battle maps):**
+  - **Wave 5 baseline (`pr_opti.dll` alone, 1440p60 High, 8 maps):** **+86% to +202% Avg FPS** (1.9×–3.0×) on CPU-bound maps (e.g. `omaha_beach` `63.5 → 157.7 FPS`, `fallujah_west` `82.5 → 204.7 FPS`, `donbas` `118.7 → 358.9 FPS`), with zero map or netcode changes. Full table in [benchmark_results.md](../benchmarks/benchmark_results.md).
+  - **Wave 6 (`v1.1.0`, frametime smoothness, zero-gap `RaShader` coalescing & zero-rebuild `sim_opt`):** **+14.7% to +19.2% 1% low FPS** (`ParticleMgr::draw` peak spike `5.27 → 0.80 ms`), **-23.3% to -43.4% D3D9 constant upload calls**, **-96.4% to -99.996% `ID3DXEffect` fallback ops**, **-99.97% `ObjectMgr` tree rebuilds** (`3,569 → 1` Omaha, `2,461 → 1` Donbas), and **-12.8% to -18.7% `sim_opt` tick time**.
 
 ---
 
 ## 2. Measured Real-Battle CPU Baseline
 
-Measured with `bench/prbench.py timedemo --no-overlay --cpu-profile` (1280×720 windowed, GE-Proton10-34, `< 0.1%` profiler overhead: `78.8` vs `78.9 FPS` on Omaha Opti):
+Measured with `bench/prbench.py timedemo --no-overlay --cpu-profile` (1280×720 windowed, `< 0.1%` profiler overhead: `78.8` vs `78.9 FPS` on Omaha Opti):
 
 ### 2.1 Category Rollup (Self-Time per Frame)
 
@@ -64,7 +65,7 @@ BF2Engine::mainLoop()  [Code/BF2/Game/Main/BF2Engine.cpp]
 │   ├─ frameInterpolator->update(ticks)
 │   └─ GameClient::update(ticks, 1/30)
 │       ├─ receive(dt) -> stepWorld(dt) (objectMgr->updateObjects, physicsNodeMgr->update, ...)
-│       ├─ g_bfSound->update(...)
+│       ├─ g_bfSound->update(...)                                  (dispatched to AsyncLane)
 │       └─ transmit(...)
 ├─ pythonHost()->update() / frameEventManager->processEvents(dt)
 ├─ objectManager->updateObjectsInGrid()
@@ -73,19 +74,21 @@ BF2Engine::mainLoop()  [Code/BF2/Game/Main/BF2Engine.cpp]
 ├─ frameInterpolator->interpolate(...)
 └─ BF2Render::render() -> Renderer::renderFrame()
     ├─ [PRE-BeginScene — PURE CPU]
-    │   ├─ ObjectDrawer::updateVisible() + ObjectDrawer::draw()   (cullPrep)
+    │   ├─ ObjectDrawer::updateVisible() + ObjectDrawer::draw()   (cullPrep — parallel)
     │   ├─ SkyDome / Weather / Rain / Undergrowth / LightManager::update
-    │   ├─ ParticleSystemManager::update(dt) / DecalManager / HudManager / EnvMapManager
+    │   ├─ ParticleSystemManager::update(dt)                      (dispatched to AsyncLane)
+    │   └─ DecalManager / HudManager / EnvMapManager
     ├─ BeginScene()
     ├─ LightManager::renderShadowMaps()
-    ├─ ObjectDrawer::slot_0x18()                                  (enqueue — PURE CPU)
+    ├─ ObjectDrawer::slot_0x18()                                  (enqueue — parallel + merge)
     │   └─ StaticMesh::drawVanilla / BundledMesh::draw / SkinnedMesh::draw -> RenderQueues
-    ├─ Terrain::worldBegin() -> OverGrowth::render()
-    ├─ RenderQueues::flushWorldPass()                             (D3D9 submit)
+    ├─ Terrain::worldBegin() -> OverGrowth::render()              (SSE2 parallel cull + merge)
+    ├─ RenderQueues::flushWorldPass()                             (fused direct RaShader submit)
     ├─ Undergrowth::render() / Terrain::worldEnd() / Roads / SkyDome / Decals
-    ├─ Transparent Queues + ParticleSystemManager::onPathDraw()
+    ├─ Transparent Queues + [Join ParticleMgr] -> ParticleSystemManager::onPathDraw()
     ├─ PostProduction / HUD / Nametags
-    └─ EndScene() -> Present()
+    ├─ EndScene() -> Present()
+    └─ GeometryStreamTick -> [Join BfSound AsyncLane]
 ```
 
 ---
@@ -96,34 +99,36 @@ BF2Engine::mainLoop()  [Code/BF2/Game/Main/BF2Engine.cpp]
 - Retail `Memory.dll` allocates main-thread blocks from unsynchronized `ChunkPools` (`pooled = 1`) and **fatally aborts** if any worker thread ever calls `bf_free` on main-thread memory.
 - `runtime/memory_dll/` replaces `Memory.dll` with a clean 32-export ABI-compatible thread-safe allocator, unblocking all Tier 2 worker-thread optimizations with zero STL-ABI risk.
 
-### Tier 1 — Single-Threaded Algorithmic Fixes (`runtime/pr_opti/`)
-1. **Phase 1A (`object_drawer_opt.cpp` — `ObjectDrawer::cullPrep`):**
-   - Replaces `O(N²)` occluder vector erasure with single-pass `O(N)` compaction.
-   - Replaces virtual-call `std::sort` comparisons with pre-extracted `uint32_t` key sorting.
-   - Flattens per-frame occluder plane storage into reused contiguous buffers and hoists view-matrix lookups out of distance loops.
-2. **Phase 1B (`light_mgr_opt.cpp` — `LightManager` & Mesh Enqueue Fast Paths):**
+### Tier 1 — Single-Threaded Algorithmic Fixes & Direct D3D9 Binding (`runtime/pr_opti/`)
+1. **Object Culling & Visibility (`object_drawer_opt.cpp`):**
+   - Replaces `O(N²)` occluder vector erasure with single-pass `O(N)` compaction and flattens per-frame occluder plane storage into reused contiguous buffers.
+   - Replaces virtual-call `std::sort` comparisons with pre-extracted `uint32_t` key sorting and accelerates spatial queries via `FlatBinTree`.
+   - Optimizes `hookVisualDistanceUpdate`: hoists view-matrix lookups, defers `std::sqrt(distSq)` until `objectHandleVisualUpdate` is actually invoked, prefetches `cur[4]`, and avoids per-object `qpcNow()` overhead.
+2. **LightManager & Fast Enqueue Paths (`light_mgr_opt.cpp`, `enqueue_opt.cpp`):**
    - Short-circuits `gatherLightsForGeometry` when `visibleLights` is empty.
-   - Adds 4-way height-probe caching, fast `SimpleShadowMap` sampling, and fast `BundledMesh` enqueue.
-3. **Phase 1C / 1E / 1F (`ra_shader_opt.cpp` — Direct D3D9 `RaShader` Bypass):**
-   - Resolves `ID3DXEffect` parameter handles to VS/PS constant registers and sampler stages via `ID3DXConstantTable`.
-   - Bypasses `ID3DXEffect` per-draw parameter binders (`SetVector`/`SetMatrix`/`CommitChanges`) for StaticMesh, OverGrowth, BundledMesh, SkinnedMesh, and Road shaders using direct `IDirect3DDevice9::SetVertexShaderConstantF` / `SetPixelShaderConstantF` / `SetTexture` with dirty-shadow tracking and `O(N)` `RenderQueue::drawWalkNear` / coalesced `drawWalkDefault`.
+   - Adds 4-way height-probe caching with per-frame cap, fast `SimpleShadowMap` sampling, fast `BundledMesh` enqueue, and `_mm_prefetch` lookahead in `classifySet`.
+3. **Direct D3D9 `RaShader` Bypass & Fused Draw Walk (`ra_shader_opt.cpp`):**
+   - Resolves `ID3DXEffect` parameter handles to VS/PS constant registers and sampler stages via `ID3DXConstantTable`, bypassing `ID3DXEffect` per-draw parameter binders (`SetVector`/`SetMatrix`/`CommitChanges`) for StaticMesh, OverGrowth (including shadowed/pointlight `#define` wrappers), BundledMesh, SkinnedMesh, Road, and 3D Water (`RaShaderWaterBase.fx`) shaders.
+   - **Compile-time register sorting & zero-gap `VsSpanCoalescer` (Wave 6):** Sorts `directTemplateOps` and `directConstOps` by ascending `vsReg`, uses SSE `transpose4x4` / `transpose4x3`, and coalesces strictly contiguous VS spans on the stack (e.g. STM `WVP(c0..c3) + World(c4..c6)`, trunk `c0..c9`, leaf `c0..c8`) into single `SetVertexShaderConstantF` calls with zero gap bytes uploaded to DXVK — cutting D3D9 constant calls `-23.3%` on Omaha (`-8.08M` calls) and `-43.4%` on Donbas (`-5.04M` calls) while eliminating `-96.4%` to `-99.996%` of `effectFallbackOps`.
+   - **Fused `RenderQueue::drawWalkNear` (Wave 6):** Hoists 6 material DIP fields once per material bucket, eliminates per-entry virtual `ApplyInstance`/`Draw` dispatch and redundant `items[idx] = nullptr` writes (reconstructing remaining buckets only if stream-bind fails), and prefetches the next entry + `objectParameters`.
+4. **Zero-Rebuild Simulation & Frame Stability (`sim_opt.cpp`, `frame_opt.cpp`):**
+   - **Flat `ObjectMgr::updateObjects` + Deferred Mid-Adds (Wave 5 & 6):** Mirrors the RB-tree into a flat cache-friendly array with incremental add/remove. Defers mid-tick smaller-ID `hookAddObjectToUpdate` inserts via `g_pendingMidAdds` until right after the tick completes, eliminating full 2,300-node tree rebuilds (`rebuilds: 3,569 → 1` Omaha, `2,461 → 1` Donbas).
+   - **Dormant `EffectBundle` & Dry-Land Water-Check Skip (Wave 5 & 6):** Skips dormant `EffectBundle` ticks and verified dry-land water checks (`ebCanBeDormant == 2` when `tmpl[0x3F0] == 0`) with position caching and live reparent metadata refresh — cutting `ebActiveCall` `-42.6%` on Omaha and `-62.0%` on Donbas (`sim_opt` `-12.8%` to `-18.7%`).
+   - **Flat `PhysicsNodeMgr`, Fast `FrameInterp::update` & Wave 3/4 Frame Passes:** Accelerates `SpriteParticlePrep`, distance-adaptive 3P soldier animation throttling, `Skeleton::executeAnimations`, sleeping-ragdoll skipping, `gasClouds` / `geomStreamTick`, and defaults `optDeferredShaders = false` (eliminating 10–25 ms first-encounter `flushWorld` compile hitches).
 
 ### Tier 2 — Targeted Worker-Thread Parallelization (`runtime/common/thread_pool.cpp`, `frame_arena.h`)
 **All Direct3D 9 device calls remain strictly on the main thread.**
-1. **Phase 2A (`object_drawer_opt.cpp`):** Parallel grid culling and occluder sphere/box testing across worker threads with deterministic main-thread compaction.
-2. **Phase 2B (`enqueue_opt.cpp`):** Parallel `ObjectDrawer::enqueue` across `StaticMesh`, `BundledMesh`, and `SkinnedMesh` using thread-local `FrameArena` bump pools, per-worker queue append buffers, active `WindAffector` sphere snapshots, and deterministic main-thread queue merge before `flushWorldPass()`.
-3. **Phase 2C (`overlap_opt.cpp`):** Overlaps independent pre-`BeginScene` `ParticleSystemManager::update` and `BfSound::update` work asynchronously with main-thread culling.
-4. **Phase 2D (`overgrowth_opt.cpp`):** Parallel `OverGrowth::render` cell culling, distance fading, and `StaticMesh` queueing reusing the Phase 2B thread-local queue merge.
-
-### Waves 3–5 — Frametime Stability & Secondary Hotspots (`frame_opt.cpp`, `sim_opt.cpp`)
-- **Wave 3:** `FlatBinTree` spatial index acceleration, `SpriteParticlePrep` fast path, distance-adaptive 3P soldier animation throttling, `Skeleton::executeAnimations`, sleeping-ragdoll skipping, `gasClouds` / `geomStreamTick` optimization.
-- **Wave 4:** RagDoll LOD/throttle, fast `SimpleShadowMap`, fast `BundledMesh` enqueue.
-- **Wave 5 (`optSimOpt`):** Flat `ObjectMgr::updateObjects` + dormant `EffectBundle` skip, height-probe cap, flat `PhysicsNodeMgr` iteration, fast `FrameInterp::update`, and `optDeferredShaders = false` default (eliminating 10–25 ms first-encounter `flushWorld` compile hitches).
+1. **Lock-Free Hybrid-Spin `ThreadPool` & `AsyncLane` (Wave 6):** Replaces condition-variable wakeups with atomic generation counters, brief `_mm_pause()` spin (~35 µs) before Win32 SRW/CV sleep, and `THREAD_PRIORITY_ABOVE_NORMAL` workers — cutting OS wake jitter and slashing `ParticleMgr::draw` peak spikes (`5.27 → 0.80 ms`).
+2. **Parallel `ObjectDrawer::cullPrep` (`object_drawer_opt.cpp`):** Parallel grid culling and occluder sphere/box testing across worker threads with deterministic main-thread compaction.
+3. **Parallel `ObjectDrawer::enqueue` (`enqueue_opt.cpp`):** Parallel `StaticMesh`, `BundledMesh`, and `SkinnedMesh` queue preparation using thread-local `FrameArena` bump pools, per-worker queue append buffers, active `WindAffector` sphere snapshots, optional 64-bit camera-relative double-precision WVP (cooperating with `pr_qol.dll` for 4km–8km maps), and deterministic main-thread queue merge before `flushWorldPass()`.
+4. **Parallel `OverGrowth::render` (`overgrowth_opt.cpp`):** 6-plane SSE2 `frustumContainsSphereSSE`, pre-`fdiv` distance rejection, worker-offloaded LOD `ratio`/`sqrt`/`lodFadeState` updates, `closeDistFade == 0` full-3D mesh fix, and parallel `StaticMesh` queueing reusing the thread-local queue merge.
+5. **Async `ParticleMgr` & End-of-Frame `BfSound` Overlap (`overlap_opt.cpp`, `frame_opt.cpp`):** Runs `ParticleSystemManager::update` asynchronously until `ParticleMgr::draw`, and runs `BfSound::update` on an `AsyncLane` whose join is deferred all the way to `hookGeomStreamTick` right after `Present()`, giving audio the entire render + present budget to finish off-thread.
 
 ```text
-Main Thread:   [Sim/World] -> [ObjectDrawer::cullPrep] -> [Barrier] -> [BeginScene + ShadowMaps] -> [Merge Queues] -> [Direct RaShader flushWorld] -> [Present]
-Worker 1..N:                  [cullPrep slices]           [Join]       [Parallel enqueue + OverGrowth prep]           [idle]
-Worker Aux:                   [Async ParticleMgr::update + BfSound::update]
+Main Thread:   [Sim/World] -> [cullPrep] -> [BeginScene+Shadows] -> [Merge] -> [Fused RaShader flushWorld] -> [Join PSM + Draw] -> [Present] -> [Join Audio]
+Worker 1..N:                  [cullPrep]    [Parallel enqueue + OverGrowth SSE cull/fade]                     [idle]
+AsyncLane:     [BfSound::update -----------------------------------------------------------------------------------------------------------------> complete]
+               [ParticleMgr::update ------------------------------------------------------------------------> complete]
 ```
 
 ---
@@ -132,12 +137,12 @@ Worker Aux:                   [Async ParticleMgr::update + BfSound::update]
 
 | Subsystem | Why Not Multithread |
 |---|---|
-| `GameClient::stepWorld` / `ObjectMgr::updateObjects` | Deep cross-object mutation, weak pointers, deferred destroy lists, deterministic network prediction order. Attacked via single-threaded Wave 5 flat iteration (`sim_opt.cpp`) instead. |
+| `GameClient::stepWorld` / `ObjectMgr::updateObjects` | Deep cross-object mutation, weak pointers, deferred destroy lists, deterministic network prediction order. Attacked via single-threaded flat zero-rebuild iteration + dormant skips (`sim_opt.cpp`) instead. |
 | `Game::updateWorldCollision` / `PhysicsNodeMgr` | Shared spatial grid & collision response caches; too small on the client to justify synchronization overhead. |
-| D3D9 device calls in `RenderQueues::flushWorld` | `IDirect3DDevice9` is inherently single-threaded (`D3DCREATE_MULTITHREADED` adds a global lock and hurts FPS). Attacked via direct `RaShader` D3D9 register binding + offline `static-batch` instead. |
+| D3D9 device calls in `RenderQueues::flushWorld` | `IDirect3DDevice9` is inherently single-threaded (`D3DCREATE_MULTITHREADED` adds a global lock and hurts FPS). Attacked via direct `RaShader` zero-gap coalescing + fused `drawWalkNear` + offline `static-batch` instead. |
 
 ---
 
 ## 6. Configuration (`pr_opti.ini`) & OpenBF2 Porting
 
-All passes are individually toggleable via `pr_opti.ini` (matching `runtime/common/config.h`) or `PR_OPTI_FLAGS` (e.g. `cull=1,mt_cull=1,mt_enqueue=1,threads=4`). For direct C++ source integration into OpenBF2, see [`runtime/openbf2/README.md`](../../runtime/openbf2/README.md).
+All passes are individually toggleable via `pr_opti.ini` (matching [`runtime/common/config.h`](../../runtime/common/config.h)) or `PR_OPTI_FLAGS` (e.g. `cull=1,sim=1,rashader=1,mt_cull=1,mt_enq=1,mt_ovl=1,mt_og=1,threads=4`), and `L1`–`L8` load-time optimizations are documented in [load_time_optimization.md](load_time_optimization.md). For direct C++ source integration into OpenBF2, see [`runtime/openbf2/README.md`](../../runtime/openbf2/README.md).
