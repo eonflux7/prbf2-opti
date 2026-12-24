@@ -673,6 +673,7 @@ def seed_video_profile(rt: WineRuntime, width: int, height: int, quality: str = 
         docs_root.mkdir(parents=True, exist_ok=True)
 
     q = 3 if quality == "high" else (2 if quality == "medium" else 1)
+    scheme = 2 if quality == "high" else (1 if quality == "medium" else 0)
     video_con = (
         f"VideoSettings.setTerrainQuality {q}\r\n"
         f"VideoSettings.setGeometryQuality {q}\r\n"
@@ -685,7 +686,17 @@ def seed_video_profile(rt: WineRuntime, width: int, height: int, quality: str = 
         f"VideoSettings.setResolution {width}x{height}@60Hz\r\n"
         f"VideoSettings.setAntialiasing Off\r\n"
         f"VideoSettings.setViewDistanceScale 1\r\n"
-        f"VideoSettings.setVideoOptionScheme {q}\r\n"
+        f"VideoSettings.setVideoOptionScheme {scheme}\r\n"
+    )
+    launcher_con = (
+        "LauncherSettings.setFullscreen 0\r\n"
+        "LauncherSettings.setVSync 0\r\n"
+        "LauncherSettings.setNoLods 0\r\n"
+        "LauncherSettings.useAdvancedShaders 1\r\n"
+        "LauncherSettings.setStaticsLodScale 1.0\r\n"
+        "LauncherSettings.setOvergrowthLodScale 1.0\r\n"
+        "LauncherSettings.setOvergrowthLodFade 0\r\n"
+        "LauncherSettings.hwMouseEnabled 0\r\n"
     )
     global_con = (
         'GlobalSettings.setDefaultUser "0001"\r\n'
@@ -706,6 +717,7 @@ def seed_video_profile(rt: WineRuntime, width: int, height: int, quality: str = 
             slot_dir.mkdir(parents=True, exist_ok=True)
             vfile = slot_dir / "Video.con"
             vfile.write_text(video_con, encoding="ascii")
+            (slot_dir / "Launcher.con").write_text(launcher_con, encoding="ascii")
             if slot == "0001":
                 (slot_dir / "Profile.con").write_text(profile_con, encoding="ascii")
             # Remove minimal General.con if previously seeded: a stub General.con with
@@ -1602,8 +1614,8 @@ def add_common_launch_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--staging", default=None, help="Staged optimization directory (creates mods/pr_opti overlay)")
     p.add_argument("--label", default="run", help="Output label under bench/results/<label>/")
     p.add_argument("--baseline", default=None, help="Baseline prbench_summary.json for live ImGui delta display")
-    p.add_argument("--width", type=int, default=1280, help="Window/render width")
-    p.add_argument("--height", type=int, default=720, help="Window/render height")
+    p.add_argument("--width", type=int, default=1920, help="Window/render width (default: 1920)")
+    p.add_argument("--height", type=int, default=1080, help="Window/render height (default: 1080)")
     p.add_argument("--fullscreen", action="store_true", help="Launch fullscreen (default windowed)")
     p.add_argument("--quality", choices=("low", "medium", "high"), default="high", help="Seeded Video.con preset")
     p.add_argument("--no-sound", action="store_true", help="Pass +noSound 1 (warning: skips PRBF2 native rhooks.dll init!)")
