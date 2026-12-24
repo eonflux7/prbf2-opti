@@ -1886,7 +1886,8 @@ void __attribute__((thiscall)) hookRagDollUpdateInstances(void* self, uint32_t s
                   [](const RagSortEntry& a, const RagSortEntry& b) { return a.key < b.key; });
     }
 
-    const float maxClientMs = (g_ragClientMaxMsPtr && *g_ragClientMaxMsPtr) ? **g_ragClientMaxMsPtr : 1.0f;
+    const float rawMaxMs = (g_ragClientMaxMsPtr && *g_ragClientMaxMsPtr) ? **g_ragClientMaxMsPtr : 1.0f;
+    const float maxClientMs = (rawMaxMs > 0.35f) ? rawMaxMs : 0.35f;
     const int64_t deadline = sortFromViewer
         ? (qpcNow() + static_cast<int64_t>(static_cast<double>(maxClientMs) * static_cast<double>(qpcFreq()) * 0.001))
         : 0;
@@ -1903,33 +1904,34 @@ void __attribute__((thiscall)) hookRagDollUpdateInstances(void* self, uint32_t s
         }
 
         const bool awake = (rag[0x1D] != 0);
-        uint32_t stride = awake ? 1u : 4u;
+        uint32_t stride = awake ? 1u : 6u;
         const bool behind = (e.dotRaw < 0.0f) && (e.dotRaw * e.dotRaw > 0.04f * e.distSq);
         bool useFastMode2 = false;
         if (e.distSq >= 200.0f * 200.0f) {
             stride = awake ? 5u : 30u;
             useFastMode2 = true;
         } else if (e.distSq >= 110.0f * 110.0f || (behind && e.distSq >= 20.0f * 20.0f)) {
-            stride = awake ? 3u : 12u;
+            stride = awake ? 3u : 20u;
             useFastMode2 = true;
         } else if (e.distSq >= 45.0f * 45.0f) {
-            stride = awake ? 2u : 6u;
+            stride = awake ? 2u : 10u;
             useFastMode2 = true;
         }
 
         float effDt = dt;
+        RagThrottleSlot& slot = lookupRagThrottleSlot(rag, frame);
+        const uint32_t prevLastFrame = slot.lastFrame;
+        const bool wasSameRag = (slot.rag == rag);
+        const uint32_t prevAge = (wasSameRag && frame >= prevLastFrame) ? (frame - prevLastFrame) : stride;
+        slot.seenFrame = frame;
         if (stride <= 1u) {
-            RagThrottleSlot& slot = lookupRagThrottleSlot(rag, frame);
             if (slot.rag == rag && slot.accumDt > 0.0f) {
                 effDt += slot.accumDt;
                 slot.accumDt = 0.0f;
             }
             slot.rag = rag;
             slot.lastFrame = frame;
-            slot.seenFrame = frame;
         } else {
-            RagThrottleSlot& slot = lookupRagThrottleSlot(rag, frame);
-            slot.seenFrame = frame;
             if (slot.rag != rag || frame < slot.lastFrame) {
                 slot.rag = rag;
                 slot.lastFrame = frame;
@@ -1950,36 +1952,44 @@ void __attribute__((thiscall)) hookRagDollUpdateInstances(void* self, uint32_t s
             }
         }
 
+        int32_t mode = useFastMode2 ? 2 : ((awakeSeen > 2) ? 1 : 0);
+        if (qpcNow() > deadline) {
+            if (!awake && prevAge < stride * 2u) {
+                slot.accumDt = effDt;
+                if (wasSameRag) slot.lastFrame = prevLastFrame;
+                ++g_statRagSkipSleep;
+                continue;
+            }
+            if (awakeSeen >= 2 && e.distSq >= 25.0f * 25.0f &&
+                prevAge < std::max<uint32_t>(stride, 2u) * 2u) {
+                slot.accumDt = effDt;
+                if (wasSameRag) slot.lastFrame = prevLastFrame;
+                ++g_statRagSkipAwake;
+                continue;
+            }
+            mode = 2; // Force fast collision LOD (skips capsule-vs-mesh) past deadline
+        }
+
         if (awake) {
             if (effDt > 0.05f) effDt = 0.05f;
-            // When throttled, cap m_stepAccumulator (+0x4C) so RagDoll::update executes at most
-            // 1 physics substep per wakeup while still draining m_sleepTimer at 100% real time.
-            if (stride > 1u) {
-                const float baseStep = (g_ragDtPtr && *g_ragDtPtr && **g_ragDtPtr > 0.001f) ? (**g_ragDtPtr * 1.5f) : 0.025f;
-                float& acc = *reinterpret_cast<float*>(rag + 0x4C);
-                if (acc + effDt >= 1.95f * baseStep) {
-                    const float target = baseStep * 1.05f - effDt;
-                    acc = (target > 0.0f) ? target : 0.0f;
-                }
+            // Cap m_stepAccumulator (+0x4C) for ALL awake ragdolls (including stride==1) so a frame
+            // hitch or leftover accumulator executes at most 1 physics substep per frame while
+            // still draining m_sleepTimer at 100% real time.
+            const float ragDt = (g_ragDtPtr && *g_ragDtPtr && **g_ragDtPtr > 0.001f) ? **g_ragDtPtr : 0.01667f;
+            const float baseStep = (mode == 0) ? ragDt : (ragDt * 1.5f);
+            float& acc = *reinterpret_cast<float*>(rag + 0x4C);
+            if (acc + effDt >= 1.95f * baseStep) {
+                const float target = baseStep * 1.05f - effDt;
+                acc = (target > 0.0f) ? target : 0.0f;
             }
             ++g_statRagRunAwake;
+            ++awakeSeen;
         } else {
             if (effDt > 0.5f) effDt = 0.5f;
             ++g_statRagRunSleep;
         }
 
-        if (useFastMode2) {
-            *reinterpret_cast<int32_t*>(rag + 0x58) = 2; // BF2 built-in fast collision LOD (skips capsule-vs-mesh)
-        } else {
-            if (awakeSeen > 2) {
-                *reinterpret_cast<int32_t*>(rag + 0x58) = 1;
-            }
-            if (rag[0x61] != 0 && qpcNow() > deadline) {
-                *reinterpret_cast<int32_t*>(rag + 0x58) = 2;
-            }
-        }
-        if (awake) ++awakeSeen;
-
+        *reinterpret_cast<int32_t*>(rag + 0x58) = mode;
         g_fnRagDollUpdate(rag, effDt);
     }
 }

@@ -646,8 +646,65 @@ void __attribute__((thiscall)) hookUpdateObjects(void* objMgr, float dt, uint32_
     om[0x30] = 0; // m_isUpdatingObjects = false
     if (!g_pendingMidAdds.empty()) {
         if (!g_flatDirty) {
-            for (const auto& pa : g_pendingMidAdds) {
-                insertSortedFlatEntry(pa.first, pa.second);
+            if (g_pendingMidAdds.size() == 1u) {
+                insertSortedFlatEntry(g_pendingMidAdds[0].first, g_pendingMidAdds[0].second);
+            } else {
+                // Batch-sort & merge in O(N + M) with a single rebuildNonEbIndices().
+                std::stable_sort(g_pendingMidAdds.begin(), g_pendingMidAdds.end(),
+                                 [](const std::pair<uint32_t, void*>& a,
+                                    const std::pair<uint32_t, void*>& b) {
+                                     return a.first < b.first;
+                                 });
+                // Deduplicate keeping latest obj per ID.
+                size_t uniq = 0;
+                for (size_t i = 0; i < g_pendingMidAdds.size(); ++i) {
+                    if (uniq > 0 && g_pendingMidAdds[uniq - 1].first == g_pendingMidAdds[i].first) {
+                        g_pendingMidAdds[uniq - 1].second = g_pendingMidAdds[i].second;
+                    } else {
+                        g_pendingMidAdds[uniq++] = g_pendingMidAdds[i];
+                    }
+                }
+                g_pendingMidAdds.resize(uniq);
+
+                static std::vector<HotUpdateEntry> mergeBuf;
+                mergeBuf.clear();
+                if (mergeBuf.capacity() < g_flatUpdate.size() + uniq) {
+                    mergeBuf.reserve(g_flatUpdate.size() + uniq + 64u);
+                }
+
+                size_t fi = 0, pi = 0;
+                const size_t fn = g_flatUpdate.size();
+                while (fi < fn && pi < uniq) {
+                    const uint32_t fid = g_flatUpdate[fi].id;
+                    const uint32_t pid = g_pendingMidAdds[pi].first;
+                    if (fid < pid) {
+                        mergeBuf.push_back(g_flatUpdate[fi++]);
+                    } else if (fid == pid) {
+                        const uint32_t reuseMetaIdx = g_flatUpdate[fi].metaIdx;
+                        if (g_flatUpdate[fi].obj == nullptr) {
+                            ++g_flatLiveCount;
+                            if (g_flatTombstones > 0) --g_flatTombstones;
+                        }
+                        mergeBuf.push_back(buildFlatEntry(pid, g_pendingMidAdds[pi].second, reuseMetaIdx));
+                        ++g_statUpdIncAdd;
+                        ++fi;
+                        ++pi;
+                    } else {
+                        mergeBuf.push_back(buildFlatEntry(pid, g_pendingMidAdds[pi].second));
+                        ++g_flatLiveCount;
+                        ++g_statUpdIncAdd;
+                        ++pi;
+                    }
+                }
+                while (fi < fn) mergeBuf.push_back(g_flatUpdate[fi++]);
+                while (pi < uniq) {
+                    mergeBuf.push_back(buildFlatEntry(g_pendingMidAdds[pi].first, g_pendingMidAdds[pi].second));
+                    ++g_flatLiveCount;
+                    ++g_statUpdIncAdd;
+                    ++pi;
+                }
+                g_flatUpdate.swap(mergeBuf);
+                rebuildNonEbIndices();
             }
         }
         g_pendingMidAdds.clear();

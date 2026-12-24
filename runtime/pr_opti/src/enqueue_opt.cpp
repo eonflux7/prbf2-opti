@@ -194,7 +194,13 @@ struct WindAffectorSphere {
     float radiusSq;
 };
 
+struct DynamicLightSphere {
+    float x, y, z;
+    float radius;
+};
+
 constexpr uint32_t kMaxWindAffectors = 32u;
+constexpr uint32_t kMaxDynamicLights = 32u;
 
 struct FrameSnapshot {
     bool valid = false;
@@ -268,6 +274,10 @@ struct FrameSnapshot {
     bool tooManyWindAffectors = false;
     WindAffectorSphere windAffectors[kMaxWindAffectors]{};
 
+    uint32_t dynLightCount = 0;
+    bool forceAllDynamicLights = false;
+    DynamicLightSphere dynLights[kMaxDynamicLights]{};
+
     void* transparencyQueue = nullptr;
     uint8_t** poolEntries = nullptr;
 };
@@ -306,8 +316,42 @@ struct PendingQueueItem {
     void* desiredLightMap; // IDirect3DBaseTexture9* (COM swap on main thread)
 };
 
+inline bool sphereIntersectsAnyDynamicLight(const FrameSnapshot& snap,
+                                            const Vec3& pos, float radius) {
+    if (snap.forceAllDynamicLights) return true;
+    const uint32_t n = snap.dynLightCount;
+    if (n == 0u) return false;
+    for (uint32_t i = 0; i < n; ++i) {
+        const DynamicLightSphere& l = snap.dynLights[i];
+        const float sumR = l.radius + radius + 0.05f;
+        const float dx = pos.x - l.x;
+        const float dy = pos.y - l.y;
+        const float dz = pos.z - l.z;
+        if (dx * dx + dy * dy + dz * dz <= sumR * sumR) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Conservative exact retail sphere test matching LightManager::gatherLightsForGeometry (0x100F1EB0):
+// returns false immediately when no dynamic lights are visible this frame.
+inline bool geometryIntersectsDynamicLight(const FrameSnapshot& snap, void* geom) {
+    if (snap.forceAllDynamicLights) return true;
+    if (snap.dynLightCount == 0u) return false;
+    if (!geom) return true;
+    using FnGetMat4Ptr = const Mat4* (__attribute__((thiscall)) *)(void*);
+    using FnGetFloat   = float (__attribute__((thiscall)) *)(void*);
+    void** gVt = vtblOf(geom);
+    const Mat4* m = reinterpret_cast<FnGetMat4Ptr>(gVt[0x48 / 4])(geom);
+    if (!m) return true;
+    const float rad = reinterpret_cast<FnGetFloat>(gVt[0x44 / 4])(geom);
+    const Vec3 pos{m->m[12], m->m[13], m->m[14]};
+    return sphereIntersectsAnyDynamicLight(snap, pos, rad);
+}
+
 constexpr uint32_t kPoolChunkSize = 32u;
-constexpr uint32_t kShaderCacheMask = 63u;
+constexpr uint32_t kShaderCacheMask = 255u;
 
 struct ShaderLookupEntry {
     uint32_t key = 0xFFFFFFFFu;
@@ -332,7 +376,7 @@ struct alignas(64) WorkerScratch {
     }
 
     inline void* lookupStaticShader(uint32_t key) {
-        ShaderLookupEntry& e = staticShaderCache[((key ^ (key >> 16) ^ (key >> 7)) * 2654435761u >> 26) & kShaderCacheMask];
+        ShaderLookupEntry& e = staticShaderCache[((key ^ (key >> 16) ^ (key >> 7)) * 2654435761u >> 24) & kShaderCacheMask];
         if (e.key == key) return e.shader;
         AcquireSRWLockExclusive(&g_shaderLookupLock);
         void* s = g_findShaderBits(key);
@@ -343,7 +387,7 @@ struct alignas(64) WorkerScratch {
     }
 
     inline void* lookupSkinnedShader(uint32_t key) {
-        ShaderLookupEntry& e = skinnedShaderCache[(key * 2654435761u >> 26) & kShaderCacheMask];
+        ShaderLookupEntry& e = skinnedShaderCache[(key * 2654435761u >> 24) & kShaderCacheMask];
         if (e.key == key) return e.shader;
         AcquireSRWLockExclusive(&g_shaderLookupLock);
         void* s = g_skinnedFindShaderBits(key);
@@ -398,6 +442,9 @@ uint64_t g_statExtFallback = 0;
 uint64_t g_statExtFbWind = 0;
 uint64_t g_statExtFbLm = 0;
 uint64_t g_statExtFbLod = 0;
+uint64_t g_statDynLightFrames = 0;
+uint64_t g_statDynLightKeptFast = 0;
+uint64_t g_statDynLightHitFb = 0;
 
 // ---------------------------------------------------------------------------
 // Spatial-temporal height-probe cache for SkinnedMesh & BundledMesh
@@ -1280,7 +1327,36 @@ bool captureFrameSnapshot(FrameSnapshot& snap,
 
     snap.transparencyQueue = rqTable->slots[1];
     const auto& visibleLights = cfieldAt<VC71Vector<void*>>(lightMgr, 0x1D0);
-    outNoDynamicLights = visibleLights.empty();
+    snap.dynLightCount = 0u;
+    snap.forceAllDynamicLights = false;
+    if (!visibleLights.empty()) {
+        const size_t nLights = visibleLights.size();
+        if (nLights > kMaxDynamicLights) {
+            snap.forceAllDynamicLights = true;
+        } else {
+            using FnGetFloat   = float (__attribute__((thiscall)) *)(void*);
+            using FnGetVec3Ptr = const Vec3* (__attribute__((thiscall)) *)(void*);
+            for (size_t i = 0; i < nLights; ++i) {
+                void* light = visibleLights.first[i];
+                if (!light) {
+                    snap.forceAllDynamicLights = true;
+                    break;
+                }
+                void** lVt = vtblOf(light);
+                const float r = reinterpret_cast<FnGetFloat>(lVt[0x90 / 4])(light);
+                const Vec3* p = reinterpret_cast<FnGetVec3Ptr>(lVt[0x68 / 4])(light);
+                if (!p) {
+                    snap.forceAllDynamicLights = true;
+                    break;
+                }
+                snap.dynLights[snap.dynLightCount++] = DynamicLightSphere{p->x, p->y, p->z, r};
+            }
+            if (snap.forceAllDynamicLights) {
+                snap.dynLightCount = 0u;
+            }
+        }
+    }
+    outNoDynamicLights = !snap.forceAllDynamicLights && (snap.dynLightCount == 0u);
 
     // BundledMesh snapshot fields (Wave 4D)
     void* bmStateMgr = g_bmStateMgrPtr ? *g_bmStateMgrPtr : nullptr;
@@ -1301,7 +1377,6 @@ bool captureFrameSnapshot(FrameSnapshot& snap,
 
 inline bool isStaticMeshEligibleForFastPath(uint8_t* sm,
                                             const FrameSnapshot& snap,
-                                            bool noDynamicLights,
                                             uint32_t& outMatCount,
                                             bool* outWindOk = nullptr,
                                             bool* outLmOk = nullptr) {
@@ -1316,7 +1391,7 @@ inline bool isStaticMeshEligibleForFastPath(uint8_t* sm,
     if (outWindOk) *outWindOk = windOk;
     if (outLmOk) *outLmOk = lmOk;
 
-    bool canFast = noDynamicLights && snap.smrEnabled && tmpl != nullptr &&
+    bool canFast = snap.smrEnabled && tmpl != nullptr &&
                    cfieldAt<void*>(tmpl, 0x154) != nullptr &&
                    cfieldAt<uint8_t>(tmpl, 0x29C) == 0 && // !isRoad
                    cfieldAt<uint8_t>(tmpl, 0x2A4) == 0 && // !isWater
@@ -1332,6 +1407,15 @@ inline bool isStaticMeshEligibleForFastPath(uint8_t* sm,
         void* owner = cfieldAt<void*>(sm, 0x330);
         if (owner && reinterpret_cast<FnGetBool>(vtblOf(owner)[0x12C / 4])(owner)) {
             canFast = false;
+        }
+    }
+
+    if (canFast && (snap.forceAllDynamicLights || snap.dynLightCount > 0u)) {
+        if (geometryIntersectsDynamicLight(snap, sm)) {
+            ++g_statDynLightHitFb;
+            canFast = false;
+        } else {
+            ++g_statDynLightKeptFast;
         }
     }
 
@@ -1433,12 +1517,19 @@ bool dispatchStaticAndSkinnedBatch(FrameSnapshot& snap,
 // redundant m_lights/m_lightRecords clears & memsets, duplicate configureAlpha, std::pow when
 // factor==1.0, and BundledMeshTemplate shader map lookups. Returns false to fall back to retail.
 bool tryFastBundledMeshDraw(uint8_t* bm, const FrameSnapshot& snap, RenderEntryPoolRaw* pool,
-                            bool noDynamicLights, uint32_t& probesThisFrame) {
-    if (!noDynamicLights || !snap.bmEnabled || snap.skmExpansionPack || snap.skmFlag69C ||
+                            uint32_t& probesThisFrame) {
+    if (!snap.bmEnabled || snap.skmExpansionPack || snap.skmFlag69C ||
         !snap.bmQualityMasksFirst || snap.bmQualityMasksCount == 0u ||
         !g_bmUpdateLod || !g_bmUpdateHeight || !g_bmTmplGetShader ||
         !snap.fnSampleShadow || !snap.fnSampleShadowIO) {
         return false;
+    }
+    if (snap.forceAllDynamicLights || snap.dynLightCount > 0u) {
+        if (geometryIntersectsDynamicLight(snap, bm)) {
+            ++g_statDynLightHitFb;
+            return false;
+        }
+        ++g_statDynLightKeptFast;
     }
 
     uint8_t* tmpl = cfieldAt<uint8_t*>(bm, 0x258);
@@ -1793,8 +1884,11 @@ void __attribute__((thiscall)) hookObjectDrawerEnqueue(ObjectDrawerRaw* self, fl
     using FnGetPtr  = void* (__attribute__((thiscall)) *)(void*);
     const uint32_t skmLightDebugMode = *reinterpret_cast<const uint32_t*>(
         g_rendBase + proffsets::renddx9::kGlobal_SkmLightDebugMode);
+    if (!noDynamicLights) {
+        ++g_statDynLightFrames;
+    }
     const bool allowSkinnedFast =
-        noDynamicLights && (snap.frameOrdinal > 5) && snap.skmEnabled && snap.skmLitPath &&
+        (snap.frameOrdinal > 5) && snap.skmEnabled && snap.skmLitPath &&
         !snap.skmFlag69C && skmLightDebugMode == 0 &&
         snap.skmQualityMasksFirst != nullptr && g_skinnedFindShaderBits != nullptr &&
         snap.fnSampleShadow != nullptr && snap.fnSampleShadowIO != nullptr;
@@ -1839,7 +1933,7 @@ void __attribute__((thiscall)) hookObjectDrawerEnqueue(ObjectDrawerRaw* self, fl
                 if (vptr == g_vtableStaticMesh) {
                     uint8_t* sm = static_cast<uint8_t*>(geom);
                     uint32_t matCount = 0;
-                    if (isStaticMeshEligibleForFastPath(sm, snap, noDynamicLights, matCount)) {
+                    if (isStaticMeshEligibleForFastPath(sm, snap, matCount)) {
                         maxPooledEntries += matCount;
                         g_staticBatch.push_back(sm);
                     } else {
@@ -1867,41 +1961,52 @@ void __attribute__((thiscall)) hookObjectDrawerEnqueue(ObjectDrawerRaw* self, fl
                                 isLocal1P = (root == snap.localPlayer1PRoot);
                             }
                             if (!isLocal1P) {
-                                // Finalize template bounds on main thread to avoid any dirty-bit race across shared templates.
-                                uint8_t* skTmpl = cfieldAt<uint8_t*>(skm, 0x58);
-                                if (skTmpl) {
-                                    uint32_t gIdx = cfieldAt<uint32_t>(skm, 0x3C);
-                                    uint8_t* geomsBase = cfieldAt<uint8_t*>(skTmpl, 0xE0);
-                                    if (geomsBase) {
-                                        uint8_t* lod0 = cfieldAt<uint8_t*>(geomsBase + (gIdx << 5), 0x04);
-                                        if (lod0 && cfieldAt<uint8_t>(lod0, 0x20) != 0 && g_meshBoundsFinalize) {
-                                            g_meshBoundsFinalize(reinterpret_cast<LocalBoundingBoxRaw*>(lod0));
+                                bool hitDynLight = false;
+                                if (snap.forceAllDynamicLights || snap.dynLightCount > 0u) {
+                                    if (geometryIntersectsDynamicLight(snap, skm)) {
+                                        ++g_statDynLightHitFb;
+                                        hitDynLight = true;
+                                    } else {
+                                        ++g_statDynLightKeptFast;
+                                    }
+                                }
+                                if (!hitDynLight) {
+                                    // Finalize template bounds on main thread to avoid any dirty-bit race across shared templates.
+                                    uint8_t* skTmpl = cfieldAt<uint8_t*>(skm, 0x58);
+                                    if (skTmpl) {
+                                        uint32_t gIdx = cfieldAt<uint32_t>(skm, 0x3C);
+                                        uint8_t* geomsBase = cfieldAt<uint8_t*>(skTmpl, 0xE0);
+                                        if (geomsBase) {
+                                            uint8_t* lod0 = cfieldAt<uint8_t*>(geomsBase + (gIdx << 5), 0x04);
+                                            if (lod0 && cfieldAt<uint8_t>(lod0, 0x20) != 0 && g_meshBoundsFinalize) {
+                                                g_meshBoundsFinalize(reinterpret_cast<LocalBoundingBoxRaw*>(lod0));
+                                            }
                                         }
                                     }
-                                }
-                                // Run throttled height probe on main thread only when due (time-based + amortized)
-                                const bool isNew = (cfieldAt<uint32_t>(skm, 0x20) == 0);
-                                if (shouldRunHeightProbe(skm, snap.frameOrdinal, snap.skmPostTime,
-                                                         xform->m[12], xform->m[13], xform->m[14],
-                                                         isNew, probesThisFrame)) {
-                                    if (g_skinnedUpdateHeight) {
-                                        const int64_t th0 = g_logEnabled ? qpcNow() : 0;
-                                        g_skinnedUpdateHeight(skm);
-                                        if (g_logEnabled) g_ticksHeightProbe += (qpcNow() - th0);
+                                    // Run throttled height probe on main thread only when due (time-based + amortized)
+                                    const bool isNew = (cfieldAt<uint32_t>(skm, 0x20) == 0);
+                                    if (shouldRunHeightProbe(skm, snap.frameOrdinal, snap.skmPostTime,
+                                                             xform->m[12], xform->m[13], xform->m[14],
+                                                             isNew, probesThisFrame)) {
+                                        if (g_skinnedUpdateHeight) {
+                                            const int64_t th0 = g_logEnabled ? qpcNow() : 0;
+                                            g_skinnedUpdateHeight(skm);
+                                            if (g_logEnabled) g_ticksHeightProbe += (qpcNow() - th0);
+                                        }
                                     }
-                                }
-                                // Check dynamic shadow-caster status on main thread (safe owner/parent deref)
-                                uint8_t isCaster = 0;
-                                if (reinterpret_cast<FnGetBool>(vtblOf(skm)[0xA8 / 4])(skm) != 0) {
-                                    const uint32_t casterFrame = static_cast<uint32_t>(
-                                        reinterpret_cast<uintptr_t>(reinterpret_cast<FnGetPtr>(vtblOf(skm)[0xB0 / 4])(skm)));
-                                    if (casterFrame == snap.frameOrdinal) {
-                                        isCaster = 1;
+                                    // Check dynamic shadow-caster status on main thread (safe owner/parent deref)
+                                    uint8_t isCaster = 0;
+                                    if (reinterpret_cast<FnGetBool>(vtblOf(skm)[0xA8 / 4])(skm) != 0) {
+                                        const uint32_t casterFrame = static_cast<uint32_t>(
+                                            reinterpret_cast<uintptr_t>(reinterpret_cast<FnGetPtr>(vtblOf(skm)[0xB0 / 4])(skm)));
+                                        if (casterFrame == snap.frameOrdinal) {
+                                            isCaster = 1;
+                                        }
                                     }
+                                    maxPooledEntries += 4u; // kSkinnedMeshPalettes == 4 max materials per LOD
+                                    g_skinnedBatch.push_back(SkinnedWorkItem{skm, isCaster});
+                                    queuedFastSkinned = true;
                                 }
-                                maxPooledEntries += 4u; // kSkinnedMeshPalettes == 4 max materials per LOD
-                                g_skinnedBatch.push_back(SkinnedWorkItem{skm, isCaster});
-                                queuedFastSkinned = true;
                             }
                         }
                     }
@@ -1989,7 +2094,7 @@ void __attribute__((thiscall)) hookObjectDrawerEnqueue(ObjectDrawerRaw* self, fl
         if (kind == 2) {
             // BundledMesh: fast main-thread enqueue (Wave 4D), falling back cleanly to retail draw.
             auto* bm = static_cast<uint8_t*>(geom);
-            if (tryFastBundledMeshDraw(bm, snap, pool, noDynamicLights, probesThisFrame)) {
+            if (tryFastBundledMeshDraw(bm, snap, pool, probesThisFrame)) {
                 ++g_statBmFast;
             } else {
                 const Mat4* const* parts = cfieldAt<const Mat4* const*>(bm, 0x25C);
@@ -2153,7 +2258,16 @@ bool enqueueStaticMeshBatch(void* const* geometries, uint32_t count, void* rende
     if (snap.valid && snap.frameOrdinal == curFrameOrd &&
         snap.lightMgr == lightMgr && snap.transparencyQueue == rqTable->slots[1] &&
         renderView != nullptr && (renderView == snap.mainView || renderView == snap.viewDup)) {
-        noDynamicLights = cfieldAt<VC71Vector<void*>>(lightMgr, 0x1D0).empty();
+        const auto& visibleLights = cfieldAt<VC71Vector<void*>>(lightMgr, 0x1D0);
+        if (visibleLights.empty()) {
+            snap.dynLightCount = 0u;
+            snap.forceAllDynamicLights = false;
+        } else if (snap.dynLightCount == 0u && !snap.forceAllDynamicLights) {
+            if (!captureFrameSnapshot(snap, rendererBase, renderer, rqTable, smr, lightMgr, noDynamicLights)) {
+                snap.valid = false;
+                return false;
+            }
+        }
     } else {
         if (!captureFrameSnapshot(snap, rendererBase, renderer, rqTable, smr, lightMgr, noDynamicLights)) {
             snap.valid = false;
@@ -2174,7 +2288,7 @@ bool enqueueStaticMeshBatch(void* const* geometries, uint32_t count, void* rende
             uint32_t matCount = 0;
             bool windOk = true;
             bool lmOk = true;
-            if (isStaticMeshEligibleForFastPath(sm, snap, noDynamicLights, matCount, &windOk, &lmOk)) {
+            if (isStaticMeshEligibleForFastPath(sm, snap, matCount, &windOk, &lmOk)) {
                 maxStaticEntries += matCount;
                 g_staticBatch.push_back(sm);
             } else {
@@ -2269,6 +2383,12 @@ void logEnqueueStats(LogFn logFn) {
               static_cast<unsigned long long>(g_statExtFbWind),
               static_cast<unsigned long long>(g_statExtFbLm),
               static_cast<unsigned long long>(g_statExtFbLod));
+    }
+    if (g_statDynLightFrames > 0) {
+        logFn("enqueue dynLights: frames=%llu keptFast=%llu hitFb=%llu",
+              static_cast<unsigned long long>(g_statDynLightFrames),
+              static_cast<unsigned long long>(g_statDynLightKeptFast),
+              static_cast<unsigned long long>(g_statDynLightHitFb));
     }
 }
 
