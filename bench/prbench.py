@@ -185,6 +185,7 @@ def prepare_runtime(
     staging_dir: Path | None,
     demo_layer: tuple[str, int] | None = None,
     opt_dll: Path | None = None,
+    qol_dll: Path | None = None,
     memory_dll: Path | None = None,
 ) -> tuple[Path, str]:
     """
@@ -250,6 +251,15 @@ def prepare_runtime(
         _link_or_copy(opt_dll.resolve(), opt_dst, copy=True)
     elif opt_dst.exists() or opt_dst.is_symlink():
         opt_dst.unlink()
+
+    # Optional companion client QoL DLL (loaded by d3d9.dll via PRBENCH_QOL_DLL)
+    qol_dst = RUNTIME_DIR / "pr_qol.dll"
+    if qol_dll is not None:
+        if not qol_dll.is_file():
+            raise FileNotFoundError(f"Runtime QoL DLL not found: {qol_dll}")
+        _link_or_copy(qol_dll.resolve(), qol_dst, copy=True)
+    elif qol_dst.exists() or qol_dst.is_symlink():
+        qol_dst.unlink()
 
     # Mods dir (always keep retail mods/pr read-only via symlink)
     mods_dst = RUNTIME_DIR / "mods"
@@ -476,6 +486,7 @@ def launch_prbf2(
 
     staging = Path(args.staging).expanduser() if args.staging else None
     opt_dll = Path(args.opt_dll).expanduser() if getattr(args, "opt_dll", None) else None
+    qol_dll = Path(args.qol_dll).expanduser() if getattr(args, "qol_dll", None) else None
     memory_dll = Path(args.memory_dll).expanduser() if getattr(args, "memory_dll", None) else None
     demo_layer = getattr(args, "_demo_layer", None)
     exe_path, mod_path = prepare_runtime(
@@ -484,6 +495,7 @@ def launch_prbf2(
         staging_dir=staging,
         demo_layer=demo_layer,
         opt_dll=opt_dll,
+        qol_dll=qol_dll,
         memory_dll=memory_dll,
     )
 
@@ -520,6 +532,11 @@ def launch_prbf2(
     opt_flags = getattr(args, "opt_flags", None)
     if opt_flags:
         env["PR_OPTI_FLAGS"] = opt_flags
+    if qol_dll is not None:
+        env["PRBENCH_QOL_DLL"] = to_wine_path(RUNTIME_DIR / "pr_qol.dll")
+    qol_flags = getattr(args, "qol_flags", None)
+    if qol_flags:
+        env["PR_QOL_FLAGS"] = qol_flags
     env["PRBENCH_AUTO_JOIN"] = "1" if getattr(args, "auto_join", False) else "0"
     hide_hud = getattr(args, "hide_hud", None)
     if hide_hud is None:
@@ -1299,8 +1316,10 @@ def add_common_launch_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--cpu-profile", action="store_true", help="Enable per-subsystem CPU hook profiler (PRBF2.exe + RendDX9.dll)")
     p.add_argument("--load-profile", action="store_true", help="Enable startup & map-load phase timing profiler")
     p.add_argument("--opt-dll", default=None, help="Path to 32-bit runtime optimization DLL (e.g. runtime/build/pr_opti.dll)")
+    p.add_argument("--qol-dll", default=None, help="Path to 32-bit client QoL DLL (e.g. runtime/build/pr_qol.dll)")
     p.add_argument("--memory-dll", default=None, help="Path to drop-in replacement 32-bit Memory.dll")
     p.add_argument("--opt-flags", default=None, help="PR_OPTI_FLAGS string passed to runtime optimization DLL")
+    p.add_argument("--qol-flags", default=None, help="PR_QOL_FLAGS string passed to client QoL DLL")
     p.add_argument("--no-auto-record", action="store_true", help="Wait for F9 to start recording")
     p.add_argument("--warmup-frames", type=int, default=30, help="3D frames skipped before recording")
     p.add_argument("--max-frames", type=int, default=0, help="Auto-exit after recording N 3D frames (0 = manual exit)")

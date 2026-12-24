@@ -383,12 +383,23 @@ void Overlay::render(IDirect3DDevice9* realDev) {
             autoJoin_ = false;
         } else if (!autoJoinLoadReady_) {
             const FrameRecord& lf = metrics_->lastFrame();
-            if (lf.uniqueTextures >= 17 || lf.frameIndex >= 1) {
+            static bool s_sawLoadBar = false;
+            static int s_idleStreak = 0;
+            if (lf.frameIndex == 0) {
+                s_sawLoadBar = false;
+                s_idleStreak = 0;
+            }
+            if (lf.uniqueTextures >= 17) {
+                s_sawLoadBar = true;
+                autoJoinSawLoad_ = true;
+            } else if (lf.frameIndex >= 1) {
                 autoJoinSawLoad_ = true;
             }
-            static int s_idleStreak = 0;
-            if (lf.frameIndex == 0) s_idleStreak = 0;
-            if (autoJoinSawLoad_ && lf.frameIndex >= 5 && lf.uniqueTextures <= 16 && lf.fps > 400.0) {
+            // Wait for progress bar (utex>=17) to clear (utex<=16). Works even when pr_qol's
+            // frame pacer caps menu/unfocused FPS below 400 FPS.
+            const bool loadBarCleared = s_sawLoadBar && lf.uniqueTextures <= 16 && lf.fps >= 15.0;
+            const bool uncappedIdle = autoJoinSawLoad_ && lf.uniqueTextures <= 16 && lf.fps > 400.0;
+            if (lf.frameIndex >= 5 && (loadBarCleared || uncappedIdle)) {
                 ++s_idleStreak;
             } else {
                 s_idleStreak = 0;

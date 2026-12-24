@@ -14,6 +14,7 @@ namespace {
 HMODULE g_selfModule = nullptr;
 HMODULE g_realD3D9 = nullptr;
 HMODULE g_optDll = nullptr;
+HMODULE g_qolDll = nullptr;
 bool g_optDllAttempted = false;
 HANDLE g_assertThread = nullptr;
 std::atomic<bool> g_stopAssertThread{false};
@@ -130,6 +131,13 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID /*lpvReserved*/)
             g_assertThread = nullptr;
         }
         prbench::flushActiveMetricsOnExit();
+        HMODULE qolMod = g_qolDll ? g_qolDll : g_optDll;
+        if (qolMod) {
+            using FnShutdown = void(WINAPI*)();
+            auto pQolShutdown = reinterpret_cast<FnShutdown>(
+                reinterpret_cast<void*>(GetProcAddress(qolMod, "PrQol_Shutdown")));
+            if (pQolShutdown) pQolShutdown();
+        }
     }
     return TRUE;
 }
@@ -139,13 +147,28 @@ extern "C" {
 void loadOptDllOnce() {
     if (g_optDllAttempted) return;
     g_optDllAttempted = true;
+    using FnInit = int(WINAPI*)();
     const char* optPath = std::getenv("PRBENCH_OPT_DLL");
-    if (!optPath || optPath[0] == '\0') return;
-    g_optDll = LoadLibraryA(optPath);
-    if (g_optDll) {
-        using FnPrOptiInit = int(WINAPI*)();
-        auto pInit = reinterpret_cast<FnPrOptiInit>(GetProcAddress(g_optDll, "PrOpti_Init"));
-        if (pInit) pInit();
+    if (optPath && optPath[0] != '\0') {
+        g_optDll = LoadLibraryA(optPath);
+        if (g_optDll) {
+            auto pInit = reinterpret_cast<FnInit>(
+                reinterpret_cast<void*>(GetProcAddress(g_optDll, "PrOpti_Init")));
+            if (!pInit) {
+                pInit = reinterpret_cast<FnInit>(
+                    reinterpret_cast<void*>(GetProcAddress(g_optDll, "PrQol_Init")));
+            }
+            if (pInit) pInit();
+        }
+    }
+    const char* qolPath = std::getenv("PRBENCH_QOL_DLL");
+    if (qolPath && qolPath[0] != '\0') {
+        g_qolDll = LoadLibraryA(qolPath);
+        if (g_qolDll) {
+            auto pQolInit = reinterpret_cast<FnInit>(
+                reinterpret_cast<void*>(GetProcAddress(g_qolDll, "PrQol_Init")));
+            if (pQolInit) pQolInit();
+        }
     }
 }
 
