@@ -568,6 +568,21 @@ constexpr uintptr_t kPatch_Renderer_RenderAheadDef = 0x02DD4C; // 0x1002DD4C (c7
 constexpr uintptr_t kFn_Renderer_SetRenderAhead    = 0x033580; // 0x10033580 (__thiscall void(Renderer*, uint32_t))
 constexpr uintptr_t kRenderer_RenderAheadLimitOff  = 0x5B8;    // uint32_t m_renderAheadLimit
 
+// Dynamic shadow map scaling & world-space texel-grid stabilization (verified in retail RendDX9.dll)
+constexpr uintptr_t kFn_LightMgr_CreateShadowRes   = 0x0F2AB0; // 0x100F2AB0 (__thiscall bool(LightManager*))
+constexpr uintptr_t kPatch_LightMgr_ShadowCap1     = 0x0F2AE9; // 0x100F2AE9 (3d 00 08 00 00 -> cmp eax, 2048)
+constexpr uintptr_t kPatch_LightMgr_ShadowCap2     = 0x0F2AF2; // 0x100F2AF2 (bf 00 08 00 00 -> mov edi, 2048)
+constexpr uintptr_t kFn_LightMgr_CalcDirMat        = 0x1628A0; // 0x101628A0 (__cdecl void(), writes 0x102609C8)
+constexpr uintptr_t kCallSite_LightMgr_CalcDirMat  = 0x165666; // 0x10165666 (e8 35 d2 ff ff -> call 0x101628A0)
+constexpr uintptr_t kGlobal_TsmSunDir              = 0x26061C; // 0x1026061C (float[3] sun direction)
+constexpr uintptr_t kGlobal_TsmShadowMatrix        = 0x2609C8; // 0x102609C8 (float[16] directional shadow Mat4)
+constexpr uintptr_t kLightMgr_ShadowMapSizeOff     = 0x204;    // int shadowMapSize (default 1024)
+constexpr uintptr_t kLightMgr_ShadowTileSizeOff    = 0x208;    // int shadowTileSize (default 256)
+constexpr uintptr_t kLightMgr_ShadowDistanceOff    = 0x214;    // float shadowDistance (default 40.0f)
+constexpr uintptr_t kLightMgr_CameraFrustumOff     = 0x460;    // Frustum cameraFrustum
+constexpr uintptr_t kLightMgr_DeviceOff            = 0x908;    // IDirect3DDevice9* device
+constexpr uintptr_t kLightMgr_ShadowMapModeOff     = 0x910;    // uint32_t shadowMapMode (0=NV depth, 1=R32F color)
+
 } // namespace renddx9
 
 } // namespace proffsets

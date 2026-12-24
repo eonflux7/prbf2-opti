@@ -1387,6 +1387,32 @@ impl ManagerApp {
                         }
                     });
             });
+            ui.horizontal(|ui| {
+                ui.label("Dynamic shadow map resolution (shadow_map_size; stock PR is 1024px):");
+                let sm_label = match self.qol_cfg.shadow_map_size {
+                    0 => "Stock (1024px)".to_string(),
+                    1024 => "1024px".to_string(),
+                    2048 => "2048px (Recommended)".to_string(),
+                    4096 => "4096px (Ultra)".to_string(),
+                    n => format!("{}px", n),
+                };
+                egui::ComboBox::from_id_salt("qol_shadow_res_combo")
+                    .selected_text(sm_label)
+                    .show_ui(ui, |ui| {
+                        for (val, label) in [
+                            (0, "Stock (1024px)"),
+                            (2048, "2048px (Recommended)"),
+                            (4096, "4096px (Ultra)"),
+                        ] {
+                            changed |= ui
+                                .selectable_value(&mut self.qol_cfg.shadow_map_size, val, label)
+                                .changed();
+                        }
+                    });
+            });
+            changed |= ui
+                .checkbox(&mut self.qol_cfg.shadow_stabilize, "World-space texel-grid snapped sun shadows — eliminates shimmering/crawling (shadow_stabilize)")
+                .changed();
             changed |= ui
                 .checkbox(&mut self.qol_cfg.fix_audio_doppler, "Audio Doppler teleport & supersonic velocity spike clamp (fix_audio_doppler)")
                 .changed();

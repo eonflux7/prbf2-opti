@@ -45,6 +45,8 @@ pub struct PrQolConfig {
     pub fix_first_spawn_kit: bool,
     pub fix_large_map_jitter: bool,
     pub anisotropy: i32, // 0 = vanilla (2x/4x), 2..=16 = forced world AF
+    pub shadow_map_size: i32, // 0 = stock 1024; 1024/2048/4096 = dynamic shadow map resolution
+    pub shadow_stabilize: bool, // world-space texel-grid snapped sun shadow projection
     pub fix_audio_doppler: bool,
     pub audio_hotplug: bool,
 
@@ -112,6 +114,8 @@ impl PrQolConfig {
             fix_first_spawn_kit: true,
             fix_large_map_jitter: true,
             anisotropy: 16,
+            shadow_map_size: 2048,
+            shadow_stabilize: true,
             fix_audio_doppler: true,
             audio_hotplug: true,
             flash_on_load: true,
@@ -139,6 +143,8 @@ impl PrQolConfig {
         c.loading_volume = 1.0;
         c.earplugs_key = 0;
         c.anisotropy = 0;
+        c.shadow_map_size = 0;
+        c.shadow_stabilize = false;
         c.ultrawide_fov = false;
         c.zoom_sens_scale = false;
         c.zoom_sens_coeff = 0.0;
@@ -246,6 +252,20 @@ impl PrQolConfig {
                         cfg.anisotropy = n.clamp(0, 16);
                     }
                 }
+                "shadow_map_size" => {
+                    if let Ok(n) = v.parse::<i32>() {
+                        cfg.shadow_map_size = if n <= 0 {
+                            0
+                        } else if n <= 1024 {
+                            1024
+                        } else if n <= 2048 {
+                            2048
+                        } else {
+                            4096
+                        };
+                    }
+                }
+                "shadow_stabilize" => cfg.shadow_stabilize = parse_bool(v),
                 "fix_audio_doppler" => cfg.fix_audio_doppler = parse_bool(v),
                 "audio_hotplug" => cfg.audio_hotplug = parse_bool(v),
                 "flash_on_load" => cfg.flash_on_load = parse_bool(v),
@@ -361,6 +381,17 @@ impl PrQolConfig {
         out.push_str(&format!("fix_first_spawn_kit = {}\n", b(self.fix_first_spawn_kit)));
         out.push_str(&format!("fix_large_map_jitter = {}\n", b(self.fix_large_map_jitter)));
         out.push_str(&format!("anisotropy = {}\n", self.anisotropy.clamp(0, 16)));
+        let sm = if self.shadow_map_size <= 0 {
+            0
+        } else if self.shadow_map_size <= 1024 {
+            1024
+        } else if self.shadow_map_size <= 2048 {
+            2048
+        } else {
+            4096
+        };
+        out.push_str(&format!("shadow_map_size = {}\n", sm));
+        out.push_str(&format!("shadow_stabilize = {}\n", b(self.shadow_stabilize)));
         out.push_str(&format!("fix_audio_doppler = {}\n", b(self.fix_audio_doppler)));
         out.push_str(&format!("audio_hotplug = {}\n\n", b(self.audio_hotplug)));
 

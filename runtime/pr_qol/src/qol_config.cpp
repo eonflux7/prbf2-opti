@@ -117,6 +117,19 @@ void applyKeyValue(QolConfig& cfg, const std::string& rawKey, const std::string&
     else if (k == "anisotropy") {
         cfg.anisotropy = std::clamp(parseInt(v, cfg.anisotropy), 0, 16);
     }
+    else if (k == "shadow_map_size") {
+        int req = parseInt(v, cfg.shadowMapSize);
+        if (req <= 0) {
+            cfg.shadowMapSize = 0;
+        } else if (req <= 1024) {
+            cfg.shadowMapSize = 1024;
+        } else if (req <= 2048) {
+            cfg.shadowMapSize = 2048;
+        } else {
+            cfg.shadowMapSize = 4096;
+        }
+    }
+    else if (k == "shadow_stabilize") cfg.shadowStabilize = parseBool(v);
     else if (k == "fix_audio_doppler") cfg.fixAudioDoppler = parseBool(v);
     else if (k == "audio_hotplug") cfg.audioHotplug = parseBool(v);
     else if (k == "flash_on_load") cfg.flashOnLoad = parseBool(v);
