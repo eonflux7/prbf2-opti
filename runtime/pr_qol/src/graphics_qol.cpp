@@ -26,13 +26,14 @@ IDirect3DDevice9* g_probedDevice = nullptr;
 uint32_t g_effectiveAniso = 0;
 
 // Render-thread shadow state per sampler stage (StateManager only runs on main D3D9 thread)
-uint32_t g_wantMin[kMaxSamplerStages] = {};
-uint32_t g_wantMip[kMaxSamplerStages] = {};
-uint32_t g_hwMin[kMaxSamplerStages]   = {};
-uint32_t g_hwAniso[kMaxSamplerStages] = {};
+uint32_t g_wantMin[kMaxSamplerStages]   = {};
+uint32_t g_wantMip[kMaxSamplerStages]   = {};
+uint32_t g_wantAddrU[kMaxSamplerStages] = {};
+uint32_t g_wantAddrV[kMaxSamplerStages] = {};
 
 std::atomic<uint64_t> g_anisoClampsLifted{0};
 std::atomic<uint64_t> g_trilinearUpgrades{0};
+std::atomic<uint64_t> g_anisoWrites{0};
 
 // Shadow map scaling & world-space texel-grid stabilization state
 using CreateShadowResFn = bool(__thiscall*)(void* self);
@@ -51,11 +52,23 @@ std::atomic<uint64_t> g_shadowSnapFallbacks{0};
 
 void resetShadowState() {
     for (uint32_t i = 0; i < kMaxSamplerStages; ++i) {
-        g_wantMin[i] = 0xFFFFFFFFu;
-        g_wantMip[i] = 0xFFFFFFFFu;
-        g_hwMin[i]   = 0xFFFFFFFFu;
-        g_hwAniso[i] = 0xFFFFFFFFu;
+        g_wantMin[i]   = D3DTEXF_POINT;
+        g_wantMip[i]   = D3DTEXF_NONE;
+        g_wantAddrU[i] = D3DTADDRESS_WRAP;
+        g_wantAddrV[i] = D3DTADDRESS_WRAP;
     }
+}
+
+bool shouldPromoteLinearToAniso(uint32_t stage) {
+    // Only promote trilinear (MIN=LINEAR && MIP=LINEAR) world samplers that are not
+    // CLAMP+CLAMP. Shadow maps (SampleShadowMap / SampleShadowOccluderMap in RaCommon.fxh
+    // and BundledMesh.fx), LUTs, hemimaps, and 2D screen overlays use CLAMP+CLAMP + LINEAR;
+    // tiled world textures (RaShaderLeaf, RaShaderTrunkOG, SkinnedMesh, BundledMesh diffuse,
+    // StaticMesh, Terrain detail, Roads) use WRAP, while RaShaderBM/Terrain/STM/Road on High
+    // already pass MINFILTER=ANISOTROPIC explicitly.
+    return g_wantMin[stage] == D3DTEXF_LINEAR &&
+           g_wantMip[stage] == D3DTEXF_LINEAR &&
+           !(g_wantAddrU[stage] == D3DTADDRESS_CLAMP && g_wantAddrV[stage] == D3DTADDRESS_CLAMP);
 }
 
 void ensureDeviceCaps(IDirect3DDevice9* dev) {
@@ -103,30 +116,35 @@ void __fastcall hookSamplerIssue(void* samplerBlock, void* /*edx*/, uint32_t typ
         return;
     }
 
+    // IMPORTANT: Never skip SetSamplerState via a local hardware-state cache!
+    // PRBF2.exe calls IDirect3DDevice9::Reset() on the SAME device pointer during
+    // startup (switching boot X8R8G8B8 -> user Video.con A8R8G8B8) and on Alt-Tab /
+    // resolution changes. Reset() wipes D3D9 device sampler states back to defaults
+    // (MAXANISOTROPY=1) without changing `dev`. StateManager already deduplicates
+    // redundant changes before calling SamplerBlock::issue and flushes defaults via
+    // onResetDevice() (0x10026C20), so forwarding directly is both cheap and 100%
+    // immune to Device::Reset().
     if (type == D3DSAMP_MAXANISOTROPY) {
         if (value < effAniso) {
             g_anisoClampsLifted.fetch_add(1, std::memory_order_relaxed);
         }
-        if (g_hwAniso[stage] != effAniso) {
-            dev->SetSamplerState(stage, D3DSAMP_MAXANISOTROPY, effAniso);
-            g_hwAniso[stage] = effAniso;
-        }
+        dev->SetSamplerState(stage, D3DSAMP_MAXANISOTROPY, effAniso);
+        g_anisoWrites.fetch_add(1, std::memory_order_relaxed);
         return;
     }
 
     if (type == D3DSAMP_MINFILTER) {
         g_wantMin[stage] = value;
         uint32_t outMin = value;
-        if (value == D3DTEXF_LINEAR && g_wantMip[stage] == D3DTEXF_LINEAR) {
+        if (shouldPromoteLinearToAniso(stage)) {
             outMin = D3DTEXF_ANISOTROPIC;
             g_trilinearUpgrades.fetch_add(1, std::memory_order_relaxed);
         }
-        if (outMin == D3DTEXF_ANISOTROPIC && g_hwAniso[stage] != effAniso) {
+        if (outMin == D3DTEXF_ANISOTROPIC) {
             dev->SetSamplerState(stage, D3DSAMP_MAXANISOTROPY, effAniso);
-            g_hwAniso[stage] = effAniso;
+            g_anisoWrites.fetch_add(1, std::memory_order_relaxed);
         }
         dev->SetSamplerState(stage, D3DSAMP_MINFILTER, outMin);
-        g_hwMin[stage] = outMin;
         return;
     }
 
@@ -134,18 +152,35 @@ void __fastcall hookSamplerIssue(void* samplerBlock, void* /*edx*/, uint32_t typ
         g_wantMip[stage] = value;
         dev->SetSamplerState(stage, D3DSAMP_MIPFILTER, value);
         if (g_wantMin[stage] == D3DTEXF_LINEAR) {
-            const uint32_t desiredMin = (value == D3DTEXF_LINEAR) ? D3DTEXF_ANISOTROPIC : D3DTEXF_LINEAR;
-            if (g_hwMin[stage] != desiredMin) {
-                if (desiredMin == D3DTEXF_ANISOTROPIC) {
-                    if (g_hwAniso[stage] != effAniso) {
-                        dev->SetSamplerState(stage, D3DSAMP_MAXANISOTROPY, effAniso);
-                        g_hwAniso[stage] = effAniso;
-                    }
-                    g_trilinearUpgrades.fetch_add(1, std::memory_order_relaxed);
-                }
-                dev->SetSamplerState(stage, D3DSAMP_MINFILTER, desiredMin);
-                g_hwMin[stage] = desiredMin;
+            const uint32_t desiredMin = shouldPromoteLinearToAniso(stage)
+                                            ? D3DTEXF_ANISOTROPIC
+                                            : D3DTEXF_LINEAR;
+            if (desiredMin == D3DTEXF_ANISOTROPIC) {
+                dev->SetSamplerState(stage, D3DSAMP_MAXANISOTROPY, effAniso);
+                g_anisoWrites.fetch_add(1, std::memory_order_relaxed);
+                g_trilinearUpgrades.fetch_add(1, std::memory_order_relaxed);
             }
+            dev->SetSamplerState(stage, D3DSAMP_MINFILTER, desiredMin);
+        }
+        return;
+    }
+
+    if (type == D3DSAMP_ADDRESSU || type == D3DSAMP_ADDRESSV) {
+        if (type == D3DSAMP_ADDRESSU) {
+            g_wantAddrU[stage] = value;
+        } else {
+            g_wantAddrV[stage] = value;
+        }
+        dev->SetSamplerState(stage, static_cast<D3DSAMPLERSTATETYPE>(type), value);
+        if (g_wantMin[stage] == D3DTEXF_LINEAR && g_wantMip[stage] == D3DTEXF_LINEAR) {
+            const uint32_t desiredMin = shouldPromoteLinearToAniso(stage)
+                                            ? D3DTEXF_ANISOTROPIC
+                                            : D3DTEXF_LINEAR;
+            if (desiredMin == D3DTEXF_ANISOTROPIC) {
+                dev->SetSamplerState(stage, D3DSAMP_MAXANISOTROPY, effAniso);
+                g_anisoWrites.fetch_add(1, std::memory_order_relaxed);
+            }
+            dev->SetSamplerState(stage, D3DSAMP_MINFILTER, desiredMin);
         }
         return;
     }
@@ -488,8 +523,9 @@ void installGraphicsQol(uintptr_t rendBase, const QolConfig& cfg, LogFn logFn) {
 void logGraphicsQolStats(LogFn logFn) {
     if (!logFn) return;
     if (g_requestedAniso >= 2) {
-        logFn("graphics_stats: aniso_effective=%ux aniso_clamps_lifted=%llu trilinear_upgrades=%llu",
+        logFn("graphics_stats: aniso_effective=%ux aniso_writes=%llu aniso_clamps_lifted=%llu trilinear_upgrades=%llu",
               g_effectiveAniso,
+              static_cast<unsigned long long>(g_anisoWrites.load(std::memory_order_relaxed)),
               static_cast<unsigned long long>(g_anisoClampsLifted.load(std::memory_order_relaxed)),
               static_cast<unsigned long long>(g_trilinearUpgrades.load(std::memory_order_relaxed)));
     }
