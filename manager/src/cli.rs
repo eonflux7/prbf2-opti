@@ -46,6 +46,8 @@ pub fn maybe_run_cli(args: &[String]) -> CliOutcome {
     let mut purge_config = false;
     let mut opti_only = false;
     let mut qol_only = false;
+    let mut openal_only = false;
+    let mut with_openal = false;
 
     let mut i = 2;
     while i < args.len() {
@@ -84,6 +86,8 @@ pub fn maybe_run_cli(args: &[String]) -> CliOutcome {
             "--purge-config" => purge_config = true,
             "--opti-only" => opti_only = true,
             "--qol-only" => qol_only = true,
+            "--openal-only" => openal_only = true,
+            "--with-openal" => with_openal = true,
             other => {
                 eprintln!("Unknown flag '{}'", other);
                 return CliOutcome::Exit(2);
@@ -203,9 +207,10 @@ pub fn maybe_run_cli(args: &[String]) -> CliOutcome {
             if let Some(h) = &report.check.renddx9_sha256 {
                 println!("  RendDX9.dll sha256: {}", short_hash(h));
             }
-            println!("PR Opti: {:?}", report.opti_health);
-            println!("PR QoL:  {:?}", report.qol_health);
-            println!("Overall: {:?}", report.health);
+            println!("PR Opti:     {:?}", report.opti_health);
+            println!("PR QoL:      {:?}", report.qol_health);
+            println!("OpenAL Soft: {:?}", report.openal_health);
+            println!("Overall:     {:?}", report.health);
             match report.health {
                 InstallHealth::InvalidDirectory => CliOutcome::Exit(1),
                 _ => CliOutcome::Exit(0),
@@ -226,14 +231,28 @@ pub fn maybe_run_cli(args: &[String]) -> CliOutcome {
                     return CliOutcome::Exit(1);
                 }
             };
-            let components = if opti_only && !qol_only {
-                InstallComponents::OPTI_ONLY
+            let components = if openal_only && !opti_only && !qol_only {
+                InstallComponents::OPENAL_ONLY
+            } else if opti_only && !qol_only {
+                InstallComponents {
+                    opti: true,
+                    qol: false,
+                    openal: with_openal,
+                }
             } else if qol_only && !opti_only {
-                InstallComponents::QOL_ONLY
+                InstallComponents {
+                    opti: false,
+                    qol: true,
+                    openal: with_openal,
+                }
             } else {
                 InstallComponents {
                     opti: true,
                     qol: payload.dll_bytes.contains_key(crate::constants::DLL_PR_QOL),
+                    openal: with_openal
+                        && payload
+                            .dll_bytes
+                            .contains_key(crate::constants::DLL_BF2_OPENAL),
                 }
             };
             match install_components(
@@ -256,12 +275,14 @@ pub fn maybe_run_cli(args: &[String]) -> CliOutcome {
             }
         }
         "uninstall" => {
-            let components = if opti_only && !qol_only {
+            let components = if openal_only && !opti_only && !qol_only {
+                InstallComponents::OPENAL_ONLY
+            } else if opti_only && !qol_only {
                 InstallComponents::OPTI_ONLY
             } else if qol_only && !opti_only {
                 InstallComponents::QOL_ONLY
             } else {
-                InstallComponents::BOTH
+                InstallComponents::ALL
             };
             match uninstall_components(&game_dir, components, purge_config) {
                 Ok(lines) => {
@@ -301,6 +322,8 @@ OPTIONS:
   --bundle <zip>          Install from a local pr-opti-runtime-*.zip bundle
   --opti-only             Install/update/uninstall PR Opti (pr_opti.dll + Memory.dll) only
   --qol-only              Install/update/uninstall PR QoL (pr_qol.dll) only
+  --openal-only           Install/update/uninstall OpenAL Soft (BF2OpenAL.dll) only
+  --with-openal           Include OpenAL Soft (BF2OpenAL.dll) when installing PR Opti/QoL
   --allow-unverified      Allow installing onto unverified PRBF2.exe / RendDX9.dll
   --purge-config          (uninstall) Also remove .ini and .log files for uninstalled component(s)
   -h, --help              Show this help message

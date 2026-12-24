@@ -5,8 +5,9 @@ use std::sync::mpsc::{self, Receiver, Sender};
 
 use crate::config_ini::{ConfigPreset, PrOptiConfig};
 use crate::constants::{
-    github_releases_page_url, APP_NAME, APP_VERSION, DLL_D3D9, DLL_D3D9_CHAIN, DLL_MEMORY,
-    DLL_PR_OPTI, DLL_PR_QOL, INI_FILE_NAME, LOG_FILE_NAME, QOL_INI_FILE_NAME, QOL_LOG_FILE_NAME,
+    github_releases_page_url, APP_NAME, APP_VERSION, DLL_BF2_OPENAL, DLL_D3D9, DLL_D3D9_CHAIN,
+    DLL_MEMORY, DLL_PR_OPTI, DLL_PR_QOL, INI_FILE_NAME, LOG_FILE_NAME, QOL_INI_FILE_NAME,
+    QOL_LOG_FILE_NAME,
 };
 use crate::qol_ini::{PrQolConfig, QolPreset};
 use crate::detect::discover_pr_installs;
@@ -630,6 +631,11 @@ impl ManagerApp {
                 .as_ref()
                 .map(|m| m.effective_qol_version().is_some())
                 .unwrap_or(true);
+            let openal_available = self
+                .manifest
+                .as_ref()
+                .map(|m| m.runtime.files.contains_key(DLL_BF2_OPENAL))
+                .unwrap_or(false);
 
             let opti_health = self
                 .report
@@ -640,6 +646,11 @@ impl ManagerApp {
                 .report
                 .as_ref()
                 .map(|r| r.qol_health.clone())
+                .unwrap_or(ComponentHealth::NotInstalled);
+            let openal_health = self
+                .report
+                .as_ref()
+                .map(|r| r.openal_health.clone())
                 .unwrap_or(ComponentHealth::NotInstalled);
 
             let format_comp = |h: &ComponentHealth| -> (String, Color32, &'static str, bool) {
@@ -761,6 +772,49 @@ impl ManagerApp {
                     });
                 });
 
+                ui.add_space(6.0);
+
+                // Component 3: OpenAL Soft 3D Audio + HRTF (BF2OpenAL.dll)
+                let (oal_txt, oal_col, oal_btn, oal_installed) = format_comp(&openal_health);
+                card_frame(Color32::from_rgb(27, 32, 39)).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new("OpenAL Soft 3D Audio + HRTF (Optional)")
+                                    .size(13.5)
+                                    .strong()
+                                    .color(Color32::from_rgb(230, 236, 245)),
+                            );
+                            ui.label(
+                                RichText::new("BF2OpenAL.dll (OpenAL Soft 1.25.2 + EAX 3.0/5.0 + HRTF + Hot-Plug; backs up stock Creative DLL)")
+                                    .size(11.5)
+                                    .color(Color32::from_rgb(145, 156, 172)),
+                            );
+                            let status_line = if !oal_installed && !openal_available {
+                                "Not in current release source (build runtime/openal/build_openal.sh for local install)".to_string()
+                            } else {
+                                oal_txt
+                            };
+                            ui.label(RichText::new(status_line).size(12.0).color(oal_col));
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add_enabled(can_act && oal_installed, egui::Button::new("Restore Stock"))
+                                .clicked()
+                            {
+                                self.trigger_uninstall(InstallComponents::OPENAL_ONLY);
+                            }
+                            let btn = egui::Button::new(
+                                RichText::new(oal_btn).strong().color(Color32::WHITE),
+                            )
+                            .fill(Color32::from_rgb(122, 92, 180));
+                            if ui.add_enabled(can_act && openal_available, btn).clicked() {
+                                self.trigger_install(InstallComponents::OPENAL_ONLY);
+                            }
+                        });
+                    });
+                });
+
                 if let Some(rep) = &self.report {
                     if rep.check.d3d9_chain_present {
                         ui.add_space(4.0);
@@ -783,7 +837,7 @@ impl ManagerApp {
                 }
 
                 ui.add_space(8.0);
-                let any_installed = opti_installed || qol_installed;
+                let any_installed = opti_installed || qol_installed || oal_installed;
                 ui.horizontal(|ui| {
                     let both_btn = egui::Button::new(
                         RichText::new("Install / Update Both")
@@ -806,7 +860,7 @@ impl ManagerApp {
                         .add_enabled(can_act && any_installed, uninstall_all_btn)
                         .clicked()
                     {
-                        self.trigger_uninstall(InstallComponents::BOTH);
+                        self.trigger_uninstall(InstallComponents::ALL);
                     }
                 });
 
@@ -1419,6 +1473,47 @@ impl ManagerApp {
             changed |= ui
                 .checkbox(&mut self.qol_cfg.audio_hotplug, "Audio output hot-plug monitor & OpenAL Soft device reopen (audio_hotplug)")
                 .changed();
+            ui.horizontal(|ui| {
+                ui.label("OpenAL Soft binaural HRTF 3D audio (audio_hrtf; requires OpenAL Soft BF2OpenAL.dll):");
+                let hrtf_label = match self.qol_cfg.audio_hrtf {
+                    0 => "Auto / alsoft.ini",
+                    1 => "On — Headphones (Recommended)",
+                    2 => "Off — Speakers",
+                    _ => "Auto / alsoft.ini",
+                };
+                egui::ComboBox::from_id_salt("qol_audio_hrtf_combo")
+                    .selected_text(hrtf_label)
+                    .show_ui(ui, |ui| {
+                        for (val, label) in [
+                            (0, "Auto / alsoft.ini"),
+                            (1, "On — Headphones (Recommended)"),
+                            (2, "Off — Speakers"),
+                        ] {
+                            changed |= ui
+                                .selectable_value(&mut self.qol_cfg.audio_hrtf, val, label)
+                                .changed();
+                        }
+                    });
+            });
+            changed |= ui
+                .checkbox(&mut self.qol_cfg.audio_limiter, "OpenAL Soft output peak limiter — prevents artillery/explosion clipping (audio_limiter)")
+                .changed();
+            if let Some(rep) = &self.report {
+                if rep.check.valid_dir {
+                    let (oal_msg, oal_color) = if rep.check.bf2openal_is_openal_soft {
+                        (
+                            "Detected OpenAL Soft BF2OpenAL.dll — HRTF, EAX 3.0/5.0, peak limiter & live hot-plug active.",
+                            Color32::from_rgb(100, 210, 140),
+                        )
+                    } else {
+                        (
+                            "Detected stock Creative 2005 BF2OpenAL.dll — install OpenAL Soft on the Install tab to enable HRTF & limiter.",
+                            Color32::from_rgb(185, 195, 210),
+                        )
+                    };
+                    ui.label(RichText::new(oal_msg).size(11.5).color(oal_color));
+                }
+            }
         });
 
         ui.add_space(8.0);
@@ -1530,10 +1625,11 @@ impl ManagerApp {
                     .num_columns(2)
                     .spacing([16.0, 4.0])
                     .show(ui, |ui| {
-                        let rows: [(&str, Option<&str>); 6] = [
+                        let rows: [(&str, Option<&str>); 7] = [
                             ("PRBF2.exe", rep.check.prbf2_exe_sha256.as_deref()),
                             ("RendDX9.dll", rep.check.renddx9_sha256.as_deref()),
                             (DLL_MEMORY, rep.check.memory_dll_sha256.as_deref()),
+                            (DLL_BF2_OPENAL, rep.check.bf2openal_dll_sha256.as_deref()),
                             (DLL_PR_OPTI, rep.check.pr_opti_dll_sha256.as_deref()),
                             (DLL_PR_QOL, rep.check.pr_qol_dll_sha256.as_deref()),
                             (DLL_D3D9, rep.check.d3d9_dll_sha256.as_deref()),
@@ -1544,6 +1640,10 @@ impl ManagerApp {
                                 Some(hash) => {
                                     let suffix = if name == DLL_MEMORY && rep.check.is_stock_memory_dll {
                                         " (stock retail)"
+                                    } else if name == DLL_BF2_OPENAL && rep.check.is_stock_bf2openal_dll {
+                                        " (stock Creative 2005)"
+                                    } else if name == DLL_BF2_OPENAL && rep.check.bf2openal_is_openal_soft {
+                                        " (OpenAL Soft)"
                                     } else {
                                         ""
                                     };

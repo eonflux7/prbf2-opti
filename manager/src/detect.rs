@@ -3,7 +3,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::constants::{
-    DLL_D3D9, DLL_D3D9_CHAIN, DLL_MEMORY, DLL_PR_OPTI, DLL_PR_QOL, KNOWN_GAME_VERSIONS,
+    DLL_BF2_OPENAL, DLL_D3D9, DLL_D3D9_CHAIN, DLL_MEMORY, DLL_PR_OPTI, DLL_PR_QOL,
+    KNOWN_GAME_VERSIONS,
 };
 use crate::hash::sha256_file;
 use crate::manifest::CompatibleTarget;
@@ -19,6 +20,9 @@ pub struct GameBinaryCheck {
     pub d3d9_dll_sha256: Option<String>,
     pub d3d9_is_propti_loader: bool,
     pub d3d9_chain_present: bool,
+    pub bf2openal_dll_sha256: Option<String>,
+    pub is_stock_bf2openal_dll: bool,
+    pub bf2openal_is_openal_soft: bool,
     pub matched_version_label: Option<String>,
     pub is_stock_memory_dll: bool,
 }
@@ -74,6 +78,16 @@ pub fn inspect_game_dir(dir: &Path, extra_targets: &[CompatibleTarget]) -> GameB
         .as_deref()
         .is_some_and(is_propti_d3d9_loader_file);
     let d3d9_chain_present = find_file_ci(dir, DLL_D3D9_CHAIN).is_some();
+    let bf2openal_path = find_file_ci(dir, DLL_BF2_OPENAL);
+    let bf2openal_dll_sha256 = bf2openal_path.as_deref().and_then(|p| sha256_file(p).ok());
+    let is_stock_bf2openal_dll = bf2openal_dll_sha256.as_deref().is_some_and(|h| {
+        KNOWN_GAME_VERSIONS
+            .iter()
+            .any(|v| v.stock_bf2openal_dll_sha256.eq_ignore_ascii_case(h))
+    });
+    let bf2openal_is_openal_soft = bf2openal_path
+        .as_deref()
+        .is_some_and(is_openal_soft_file);
 
     let mut matched_version_label = None;
     if let (Some(exe_h), Some(rend_h)) = (&prbf2_exe_sha256, &renddx9_sha256) {
@@ -113,6 +127,9 @@ pub fn inspect_game_dir(dir: &Path, extra_targets: &[CompatibleTarget]) -> GameB
         d3d9_dll_sha256,
         d3d9_is_propti_loader,
         d3d9_chain_present,
+        bf2openal_dll_sha256,
+        is_stock_bf2openal_dll,
+        bf2openal_is_openal_soft,
         matched_version_label,
         is_stock_memory_dll,
     }
@@ -124,6 +141,14 @@ pub fn is_propti_d3d9_loader_file(path: &Path) -> bool {
         return false;
     };
     bytes_contain(&bytes, b"PR_OPTI_REAL_D3D9") || bytes_contain(&bytes, b"PrOpti_Init")
+}
+
+/// Detect whether `BF2OpenAL.dll` is OpenAL Soft (exports `alcResetDeviceSOFT` / `ALC_SOFT_HRTF`).
+pub fn is_openal_soft_file(path: &Path) -> bool {
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    bytes_contain(&bytes, b"alcResetDeviceSOFT") || bytes_contain(&bytes, b"ALC_SOFT_HRTF")
 }
 
 fn bytes_contain(haystack: &[u8], needle: &[u8]) -> bool {

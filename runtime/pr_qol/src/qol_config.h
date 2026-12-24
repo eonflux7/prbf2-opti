@@ -50,6 +50,8 @@ struct QolConfig {
     bool shadowStabilize = true;   // world-space texel-grid snapped sun shadow projection (eliminates crawling/shimmering)
     bool fixAudioDoppler = true;   // clamp/zero impossible listener velocity spikes on spawn/teleport/deathcam
     bool audioHotplug = true;      // IMMNotificationClient default-device switch recovery + alcReopenDeviceSOFT
+    int audioHrtf = 1;             // OpenAL Soft HRTF mode: 0 = auto/alsoft.ini, 1 = on (headphones), 2 = off (speakers)
+    bool audioLimiter = true;      // OpenAL Soft output peak limiter (prevents artillery/explosion clipping)
 
     // Phase 5: Alt-Tab & opt-in ergonomics
     bool flashOnLoad = true;

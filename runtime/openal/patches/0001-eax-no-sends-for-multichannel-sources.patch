@@ -1,0 +1,31 @@
+OpenBF2 / PR-Opti change to OpenAL Soft 1.25.2.
+
+Under EAX, a source whose buffers are not mono gets no auxiliary (effect)
+sends. Creative's OpenAL, which Battlefield 2 shipped as BF2OpenAL.dll, never
+fed a source whose buffer format is anything other than 16-bit mono to the EAX
+environment; Battlefield 2's stereo menu music and stereo ambient beds
+therefore stayed dry while the listener's EAX room was an indoor one.
+Unchanged: mono sources, the direct path, and every program that never makes
+an EAX call.
+
+This change is licensed under the same terms as OpenAL Soft (GNU Library
+General Public License, version 2 or any later version).
+
+--- a/al/source.cpp
++++ b/al/source.cpp
+@@ -280,6 +280,15 @@
+     });
+     if(!props->Send[0].Slot && context->mDefaultSlot)
+         props->Send[0].Slot = context->mDefaultSlot->mSlot;
++#if ALSOFT_EAX
++    /* Match Creative's retail BF2OpenAL.dll: multi-channel (stereo) sources
++     * never route into EAX auxiliary reverb slots, keeping menu music and
++     * stereo ambient beds dry indoors.
++     */
++    if(context->hasEax() && voice->mFmtChannels != FmtMono)
++        std::ranges::for_each(props->Send, [](VoiceProps::SendData &send) noexcept
++        { send.Slot = nullptr; });
++#endif
+ 
+     /* Set the new container for updating internal parameters. */
+     props = voice->mUpdate.exchange(props, std::memory_order_acq_rel);

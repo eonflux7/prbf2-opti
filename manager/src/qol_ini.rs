@@ -49,6 +49,8 @@ pub struct PrQolConfig {
     pub shadow_stabilize: bool, // world-space texel-grid snapped sun shadow projection
     pub fix_audio_doppler: bool,
     pub audio_hotplug: bool,
+    pub audio_hrtf: i32, // 0 = auto/alsoft.ini, 1 = on (headphones), 2 = off (speakers)
+    pub audio_limiter: bool,
 
     // Phase 5: Alt-Tab & opt-in ergonomics
     pub flash_on_load: bool,
@@ -118,6 +120,8 @@ impl PrQolConfig {
             shadow_stabilize: true,
             fix_audio_doppler: true,
             audio_hotplug: true,
+            audio_hrtf: 1,
+            audio_limiter: true,
             flash_on_load: true,
             unfocused_volume: 1.0,
             loading_volume: 1.0,
@@ -145,6 +149,8 @@ impl PrQolConfig {
         c.anisotropy = 0;
         c.shadow_map_size = 0;
         c.shadow_stabilize = false;
+        c.audio_hrtf = 0;
+        c.audio_limiter = false;
         c.ultrawide_fov = false;
         c.zoom_sens_scale = false;
         c.zoom_sens_coeff = 0.0;
@@ -268,6 +274,10 @@ impl PrQolConfig {
                 "shadow_stabilize" => cfg.shadow_stabilize = parse_bool(v),
                 "fix_audio_doppler" => cfg.fix_audio_doppler = parse_bool(v),
                 "audio_hotplug" => cfg.audio_hotplug = parse_bool(v),
+                "audio_hrtf" => {
+                    cfg.audio_hrtf = parse_audio_hrtf(v, cfg.audio_hrtf);
+                }
+                "audio_limiter" => cfg.audio_limiter = parse_bool(v),
                 "flash_on_load" => cfg.flash_on_load = parse_bool(v),
                 "unfocused_volume" => {
                     if let Ok(f) = v.parse::<f32>() {
@@ -393,7 +403,9 @@ impl PrQolConfig {
         out.push_str(&format!("shadow_map_size = {}\n", sm));
         out.push_str(&format!("shadow_stabilize = {}\n", b(self.shadow_stabilize)));
         out.push_str(&format!("fix_audio_doppler = {}\n", b(self.fix_audio_doppler)));
-        out.push_str(&format!("audio_hotplug = {}\n\n", b(self.audio_hotplug)));
+        out.push_str(&format!("audio_hotplug = {}\n", b(self.audio_hotplug)));
+        out.push_str(&format!("audio_hrtf = {}\n", self.audio_hrtf.clamp(0, 2)));
+        out.push_str(&format!("audio_limiter = {}\n\n", b(self.audio_limiter)));
 
         out.push_str("; Phase 5: Alt-Tab & opt-in ergonomics\n");
         out.push_str(&format!("flash_on_load = {}\n", b(self.flash_on_load)));
@@ -449,6 +461,15 @@ fn parse_bool(v: &str) -> bool {
         v.trim().to_ascii_lowercase().as_str(),
         "1" | "true" | "yes" | "on"
     )
+}
+
+fn parse_audio_hrtf(v: &str, fallback: i32) -> i32 {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "0" | "auto" | "default" => 0,
+        "1" | "on" | "true" | "yes" | "hrtf" | "headphones" => 1,
+        "2" | "off" | "false" | "no" | "speakers" | "disabled" => 2,
+        _ => fallback,
+    }
 }
 
 fn parse_virtual_key(v: &str, fallback: i32) -> i32 {
@@ -512,6 +533,8 @@ mod tests {
         cfg.anisotropy = 8;
         cfg.fix_audio_doppler = false;
         cfg.audio_hotplug = false;
+        cfg.audio_hrtf = 2;
+        cfg.audio_limiter = true;
         cfg.unfocused_volume = 0.25;
         cfg.loading_volume = 0.40;
         cfg.earplugs_key = 0x77;

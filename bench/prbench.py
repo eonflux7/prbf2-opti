@@ -363,6 +363,7 @@ def prepare_runtime(
     opt_dll: Path | None = None,
     qol_dll: Path | None = None,
     memory_dll: Path | None = None,
+    openal_dll: Path | None = None,
 ) -> tuple[Path, str]:
     """
     Build non-destructive bench/runtime/ mirroring pr_root without touching pr_root.
@@ -418,6 +419,17 @@ def prepare_runtime(
         retail_mem = pr_root / "Memory.dll"
         if retail_mem.exists() and (not mem_dst.is_symlink() or os.readlink(mem_dst) != str(retail_mem)):
             _link_or_copy(retail_mem, mem_dst, copy=False)
+
+    # Optional drop-in OpenAL Soft BF2OpenAL.dll override (restores retail symlink when omitted)
+    oal_dst = RUNTIME_DIR / "BF2OpenAL.dll"
+    if openal_dll is not None:
+        if not openal_dll.is_file():
+            raise FileNotFoundError(f"Custom BF2OpenAL.dll not found: {openal_dll}")
+        _link_or_copy(openal_dll.resolve(), oal_dst, copy=True)
+    else:
+        retail_oal = pr_root / "BF2OpenAL.dll"
+        if retail_oal.exists() and (not oal_dst.is_symlink() or os.readlink(oal_dst) != str(retail_oal)):
+            _link_or_copy(retail_oal, oal_dst, copy=False)
 
     # Optional companion runtime optimization DLL (loaded by d3d9.dll via PRBENCH_OPT_DLL)
     opt_dst = RUNTIME_DIR / "pr_opti.dll"
@@ -698,6 +710,22 @@ def seed_video_profile(rt: WineRuntime, width: int, height: int, quality: str = 
         "LauncherSettings.setOvergrowthLodFade 0\r\n"
         "LauncherSettings.hwMouseEnabled 0\r\n"
     )
+    audio_con = (
+        "AudioSettings.setVoipEnabled 0\r\n"
+        "AudioSettings.setVoipPlaybackVolume 1\r\n"
+        "AudioSettings.setVoipCaptureVolume 1\r\n"
+        "AudioSettings.setVoipCaptureThreshold 0.1\r\n"
+        "AudioSettings.setVoipBoostEnabled 0\r\n"
+        "AudioSettings.setVoipUsePushToTalk 1\r\n"
+        'AudioSettings.setProvider "hardware"\r\n'
+        'AudioSettings.setSoundQuality "High"\r\n'
+        "AudioSettings.setEffectsVolume 0.3\r\n"
+        "AudioSettings.setMusicVolume 0.3\r\n"
+        "AudioSettings.setHelpVoiceVolume 1\r\n"
+        "AudioSettings.setEnglishOnlyVoices 0\r\n"
+        "AudioSettings.setEnableEAX 1\r\n"
+        "AudioSettings.setForceNumberOfVoices 128\r\n"
+    )
     global_con = (
         'GlobalSettings.setDefaultUser "0001"\r\n'
         'GlobalSettings.setNamePrefix ""\r\n'
@@ -718,8 +746,8 @@ def seed_video_profile(rt: WineRuntime, width: int, height: int, quality: str = 
             vfile = slot_dir / "Video.con"
             vfile.write_text(video_con, encoding="ascii")
             (slot_dir / "Launcher.con").write_text(launcher_con, encoding="ascii")
-            if slot == "0001":
-                (slot_dir / "Profile.con").write_text(profile_con, encoding="ascii")
+            (slot_dir / "Audio.con").write_text(audio_con, encoding="ascii")
+            (slot_dir / "Profile.con").write_text(profile_con, encoding="ascii")
             # Remove minimal General.con if previously seeded: a stub General.con with
             # GeneralSettings.setAutoReady 1 causes PRBF2.exe to exit with code 5 after load.
             gen_file = slot_dir / "General.con"
@@ -742,6 +770,7 @@ def launch_prbf2(
     opt_dll = Path(args.opt_dll).expanduser() if getattr(args, "opt_dll", None) else None
     qol_dll = Path(args.qol_dll).expanduser() if getattr(args, "qol_dll", None) else None
     memory_dll = Path(args.memory_dll).expanduser() if getattr(args, "memory_dll", None) else None
+    openal_dll = Path(args.openal_dll).expanduser() if getattr(args, "openal_dll", None) else None
     demo_layer = getattr(args, "_demo_layer", None)
     exe_path, mod_path = prepare_runtime(
         pr_root,
@@ -751,6 +780,7 @@ def launch_prbf2(
         opt_dll=opt_dll,
         qol_dll=qol_dll,
         memory_dll=memory_dll,
+        openal_dll=openal_dll,
     )
 
     rt.ensure_initialized(wined3d=bool(args.wined3d))
@@ -953,6 +983,8 @@ def cmd_run(args: argparse.Namespace) -> int:
     ]
     if args.player_name:
         extra += ["+playerName", args.player_name]
+    if getattr(args, "max_frames", 0) > 0:
+        args.auto_join = True
     return launch_prbf2(args, extra, default_overlay=True)
 
 
@@ -1631,6 +1663,7 @@ def add_common_launch_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--opt-dll", default=None, help="Path to 32-bit runtime optimization DLL (e.g. runtime/build/pr_opti.dll)")
     p.add_argument("--qol-dll", default=None, help="Path to 32-bit client QoL DLL (e.g. runtime/build/pr_qol.dll)")
     p.add_argument("--memory-dll", default=None, help="Path to drop-in replacement 32-bit Memory.dll")
+    p.add_argument("--openal-dll", default=None, help="Path to drop-in OpenAL Soft 32-bit BF2OpenAL.dll")
     p.add_argument("--opt-flags", default=None, help="PR_OPTI_FLAGS string passed to runtime optimization DLL")
     p.add_argument("--qol-flags", default=None, help="PR_QOL_FLAGS string passed to client QoL DLL")
     p.add_argument("--no-auto-record", action="store_true", help="Wait for F9 to start recording")

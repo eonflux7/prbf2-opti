@@ -13,6 +13,8 @@ import tomllib
 import zipfile
 
 MANAGED_DLLS = ("pr_opti.dll", "pr_qol.dll", "Memory.dll", "d3d9.dll")
+OPTIONAL_DLLS = ("BF2OpenAL.dll",)
+OPTIONAL_TEXT_FILES = ("OpenAL-Soft-COPYING.txt", "OpenAL-Soft-NOTICE.txt")
 
 # Verified retail PR:BF2 v1.9.0.1 binary hashes
 DEFAULT_COMPATIBLE_TARGETS = [
@@ -87,12 +89,24 @@ def main() -> int:
         if not p.is_file():
             raise SystemExit(f"Missing runtime DLL: {p}")
         dll_hashes[dll] = sha256_file(p)
+    bundled_optional: list[str] = []
+    for dll in OPTIONAL_DLLS:
+        p = runtime_dir / dll
+        if p.is_file():
+            dll_hashes[dll] = sha256_file(p)
+            bundled_optional.append(dll)
 
     zip_name = f"pr-opti-runtime-{tag}.zip"
     zip_path = out_dir / zip_name
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
         for dll in MANAGED_DLLS:
             zf.write(runtime_dir / dll, arcname=dll)
+        for dll in bundled_optional:
+            zf.write(runtime_dir / dll, arcname=dll)
+        for extra in OPTIONAL_TEXT_FILES:
+            ep = runtime_dir / extra
+            if ep.is_file():
+                zf.write(ep, arcname=extra)
     zip_sha = sha256_file(zip_path)
 
     manager_section: dict[str, dict[str, str]] = {}

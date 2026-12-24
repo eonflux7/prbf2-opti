@@ -1,0 +1,43 @@
+PR-Opti retail BF2Audio.dll compatibility change to OpenAL Soft 1.25.2.
+
+Retail BF2Audio.dll (OpenALSample::releaseBuffers, RVA 0x12B50) stops a
+streaming source with alSourceStop() and immediately queries
+AL_BUFFERS_PROCESSED and calls alSourceUnqueueBuffers() without clearing
+AL_LOOPING = AL_FALSE first. Creative's 2005 BF2OpenAL.dll reported all
+queued buffers of a stopped source as processed and allowed unqueueing them
+even while AL_LOOPING remained set.
+
+Without this change, OpenAL Soft reports 0 processed buffers and rejects
+alSourceUnqueueBuffers() with AL_INVALID_VALUE ("Unqueueing from looping
+source"), leaving the loop block queued so short horn taps, helicopter
+engine shutdowns, and minigun wind-downs replay an extra loop block before
+playing their outro.
+
+Restricting this strictly to sources already in AL_STOPPED preserves standard
+OpenAL 1.1 behavior for all playing/paused looping sources while keeping
+retail BF2Audio.dll 100% untouched (no inline hooks in BF2Audio.dll, full
+coexistence with rhooks.dll).
+
+This change is licensed under the same terms as OpenAL Soft (GNU Library
+General Public License, version 2 or any later version).
+
+--- a/al/source.cpp
++++ b/al/source.cpp
+@@ -2429,7 +2429,7 @@
+             /* Buffers on a looping source are in a perpetual state of PENDING,
+              * so don't report any as PROCESSED.
+              */
+-            if(!Source->mLooping && Source->mSourceType == AL_STREAMING
++            if((!Source->mLooping || Source->mState == AL_STOPPED) && Source->mSourceType == AL_STREAMING
+                 && Source->mState != AL_INITIAL)
+             {
+                 const auto Current = std::invoke([Source,Context]() -> const VoiceBufferItem*
+@@ -3573,7 +3573,7 @@
+     auto const source = LookupSource(context, src);
+     if(source->mSourceType != AL_STREAMING)
+         context->throw_error(AL_INVALID_VALUE, "Unqueueing from a non-streaming source {}", src);
+-    if(source->mLooping)
++    if(source->mLooping && source->mState != AL_STOPPED)
+         context->throw_error(AL_INVALID_VALUE, "Unqueueing from looping source {}", src);
+ 
+     /* Make sure enough buffers have been processed to unqueue. */
