@@ -752,7 +752,28 @@ bool Overlay::captureScreenshotBmp(IDirect3DDevice9* realDev, const std::string&
         return false;
     }
 
-    hr = realDev->GetRenderTargetData(backBuf, sysSurf);
+    IDirect3DSurface9* srcSurf = backBuf;
+    IDirect3DSurface9* resolveSurf = nullptr;
+    if (desc.MultiSampleType != D3DMULTISAMPLE_NONE) {
+        HRESULT rhr = realDev->CreateRenderTarget(
+            desc.Width, desc.Height, desc.Format, D3DMULTISAMPLE_NONE, 0, FALSE, &resolveSurf, nullptr);
+        if (FAILED(rhr) || !resolveSurf) {
+            sysSurf->Release();
+            backBuf->Release();
+            return false;
+        }
+        rhr = realDev->StretchRect(backBuf, nullptr, resolveSurf, nullptr, D3DTEXF_NONE);
+        if (FAILED(rhr)) {
+            resolveSurf->Release();
+            sysSurf->Release();
+            backBuf->Release();
+            return false;
+        }
+        srcSurf = resolveSurf;
+    }
+
+    hr = realDev->GetRenderTargetData(srcSurf, sysSurf);
+    if (resolveSurf) resolveSurf->Release();
     backBuf->Release();
     if (FAILED(hr)) {
         sysSurf->Release();

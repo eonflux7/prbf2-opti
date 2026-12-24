@@ -21,6 +21,10 @@ uintptr_t g_rendBase = 0;
 void** g_rendererBasePtr = nullptr;
 LogFn g_logFn = nullptr;
 uint32_t g_requestedAniso = 0;
+float g_anisoLodBias = 0.0f;
+uint32_t g_lodBiasDword = 0;
+bool g_hasLodBias = false;
+bool g_msaaAtocRequested = false;
 
 IDirect3DDevice9* g_probedDevice = nullptr;
 uint32_t g_effectiveAniso = 0;
@@ -31,9 +35,33 @@ uint32_t g_wantMip[kMaxSamplerStages]   = {};
 uint32_t g_wantAddrU[kMaxSamplerStages] = {};
 uint32_t g_wantAddrV[kMaxSamplerStages] = {};
 
+// Render-thread shadow state for MSAA Alpha-to-Coverage on alpha-tested world cutouts
+bool g_rsZWrite = true;
+bool g_rsAlphaTest = false;
+bool g_rsAlphaBlend = false;
+uint32_t g_rsAlphaRef = 0;
+uint32_t g_rsColorWrite = 0x0Fu;
+bool g_engineAtoc = false;
+bool g_injectedAtoc = false;
+bool g_loggedAtocActive = false;
+
+using OnResetDeviceFn = void(__thiscall*)(void* self);
+using RenderStateIssueFn = void(__thiscall*)(void* rsBlock, uint32_t state, uint32_t value);
+using IsNvidiaFn = bool(__thiscall*)(void* gpuInfo);
+using IsMsaaActiveFn = bool(__thiscall*)(void* rendBase);
+
+OnResetDeviceFn g_origOnResetDevice = nullptr;
+RenderStateIssueFn g_origRenderStateIssue = nullptr;
+IsNvidiaFn g_origIsNvidia = nullptr;
+IsMsaaActiveFn g_isMsaaActiveFn = nullptr;
+
 std::atomic<uint64_t> g_anisoClampsLifted{0};
 std::atomic<uint64_t> g_trilinearUpgrades{0};
 std::atomic<uint64_t> g_anisoWrites{0};
+std::atomic<uint64_t> g_lodBiasWrites{0};
+std::atomic<uint64_t> g_deviceResets{0};
+std::atomic<uint64_t> g_atocVendorFixes{0};
+std::atomic<uint64_t> g_atocCutoutEnables{0};
 
 // Shadow map scaling & world-space texel-grid stabilization state
 using CreateShadowResFn = bool(__thiscall*)(void* self);
@@ -57,6 +85,13 @@ void resetShadowState() {
         g_wantAddrU[i] = D3DTADDRESS_WRAP;
         g_wantAddrV[i] = D3DTADDRESS_WRAP;
     }
+    g_rsZWrite = true;
+    g_rsAlphaTest = false;
+    g_rsAlphaBlend = false;
+    g_rsAlphaRef = 0;
+    g_rsColorWrite = 0x0Fu;
+    g_engineAtoc = false;
+    g_injectedAtoc = false;
 }
 
 bool shouldPromoteLinearToAniso(uint32_t stage) {
@@ -69,6 +104,118 @@ bool shouldPromoteLinearToAniso(uint32_t stage) {
     return g_wantMin[stage] == D3DTEXF_LINEAR &&
            g_wantMip[stage] == D3DTEXF_LINEAR &&
            !(g_wantAddrU[stage] == D3DTADDRESS_CLAMP && g_wantAddrV[stage] == D3DTADDRESS_CLAMP);
+}
+
+bool isWorldAfStage(uint32_t stage) {
+    if (g_wantAddrU[stage] == D3DTADDRESS_CLAMP && g_wantAddrV[stage] == D3DTADDRESS_CLAMP) {
+        return false;
+    }
+    return g_wantMin[stage] == D3DTEXF_ANISOTROPIC ||
+           (g_wantMin[stage] == D3DTEXF_LINEAR && g_wantMip[stage] == D3DTEXF_LINEAR);
+}
+
+void syncLodBiasForStage(IDirect3DDevice9* dev, uint32_t stage) {
+    if (!g_hasLodBias || !dev) return;
+    const uint32_t desired = isWorldAfStage(stage) ? g_lodBiasDword : 0u;
+    dev->SetSamplerState(stage, D3DSAMP_MIPMAPLODBIAS, desired);
+    if (desired != 0u) {
+        g_lodBiasWrites.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void __fastcall hookStateMgrOnResetDevice(void* self, void* /*edx*/) {
+    resetShadowState();
+    g_deviceResets.fetch_add(1, std::memory_order_relaxed);
+    if (g_origOnResetDevice) {
+        g_origOnResetDevice(self);
+    }
+}
+
+bool __fastcall hookIsAtocAdaptiveTessY(void* gpuInfo, void* /*edx*/) {
+    // Retail RendDX9.dll checks CheckDeviceFormat('ATOC') first (which succeeds on modern
+    // AMD, Intel, and DXVK GPUs, setting g_atocRS = D3DRS_ADAPTIVETESS_Y = 0xB5), but then
+    // EffectManager (0x10023D29 & 0x10034158) calls isNVIDIA() instead of checking g_atocRS.
+    // On AMD/Intel GPUs this emits `#define Alpha2Mask PointSize` with value 'ATOC', breaking
+    // shader ATOC. Return true whenever RendDX9 actually selected D3DRS_ADAPTIVETESS_Y.
+    if (g_rendBase) {
+        const uint32_t atocRs = *reinterpret_cast<const uint32_t*>(
+            g_rendBase + proffsets::renddx9::kGlobal_AtocRenderState);
+        if (atocRs == D3DRS_ADAPTIVETESS_Y) {
+            g_atocVendorFixes.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+    }
+    return g_origIsNvidia ? g_origIsNvidia(gpuInfo) : false;
+}
+
+void __fastcall hookRenderStateIssue(void* rsBlock, void* /*edx*/, uint32_t state, uint32_t value) {
+    if (!g_origRenderStateIssue) return;
+    g_origRenderStateIssue(rsBlock, state, value);
+
+    if (!g_msaaAtocRequested || !g_rendBase) return;
+
+    const uint32_t atocRs = *reinterpret_cast<const uint32_t*>(
+        g_rendBase + proffsets::renddx9::kGlobal_AtocRenderState);
+    if (atocRs == 0) return;
+
+    const uint32_t atocEnable = *reinterpret_cast<const uint32_t*>(
+        g_rendBase + proffsets::renddx9::kGlobal_AtocEnableVal);
+    const uint32_t atocDisable = *reinterpret_cast<const uint32_t*>(
+        g_rendBase + proffsets::renddx9::kGlobal_AtocDisableVal);
+
+    if (state == atocRs) {
+        g_engineAtoc = (value == atocEnable && atocEnable != atocDisable);
+        if (g_engineAtoc) {
+            g_injectedAtoc = false;
+        }
+        return;
+    }
+
+    switch (state) {
+        case D3DRS_ZWRITEENABLE:     g_rsZWrite = (value != 0); break;
+        case D3DRS_ALPHATESTENABLE:  g_rsAlphaTest = (value != 0); break;
+        case D3DRS_ALPHAREF:         g_rsAlphaRef = value; break;
+        case D3DRS_ALPHABLENDENABLE: g_rsAlphaBlend = (value != 0); break;
+        case D3DRS_COLORWRITEENABLE: g_rsColorWrite = value; break;
+        default: return;
+    }
+
+    // Enable hardware Alpha-to-Coverage on opaque alpha-tested world cutouts
+    // (StaticMesh / BundledMesh chain-link fences, barbed wire, camo nets, grates)
+    // when MSAA is active. Strictly excludes:
+    //  - shadow map passes (ColorWriteEnable == 0 or AlphaRef == 0)
+    //  - transparent/blended passes (smoke, glass, water, decals, pointlight: AlphaBlendEnable == 1)
+    //  - 2D UI/HUD (ZWriteEnable == 0 or AlphaBlendEnable == 1)
+    //  - OverGrowth / Undergrowth where the engine already manages ATOC (g_engineAtoc == true)
+    const bool wantInject = !g_engineAtoc &&
+                            g_rsAlphaTest &&
+                            !g_rsAlphaBlend &&
+                            g_rsZWrite &&
+                            (g_rsColorWrite != 0u) &&
+                            (g_rsAlphaRef >= 16u);
+
+    if (wantInject == g_injectedAtoc) return;
+
+    if (wantInject) {
+        if (!g_rendererBasePtr || !*g_rendererBasePtr || !g_isMsaaActiveFn) return;
+        auto* rendBaseObj = static_cast<uint8_t*>(*g_rendererBasePtr);
+        const bool supportsAtoc = (*reinterpret_cast<const uint8_t*>(
+            rendBaseObj + proffsets::renddx9::kRendBase_SupportsAtocOff) != 0);
+        if (!supportsAtoc || !g_isMsaaActiveFn(rendBaseObj) || atocEnable == atocDisable) {
+            return;
+        }
+        g_injectedAtoc = true;
+        g_origRenderStateIssue(rsBlock, atocRs, atocEnable);
+        g_atocCutoutEnables.fetch_add(1, std::memory_order_relaxed);
+        if (g_logFn && !g_loggedAtocActive) {
+            g_loggedAtocActive = true;
+            g_logFn("msaa_atoc: active for world cutouts (rs=0x%X enable=0x%X disable=0x%X)",
+                    atocRs, atocEnable, atocDisable);
+        }
+    } else {
+        g_injectedAtoc = false;
+        g_origRenderStateIssue(rsBlock, atocRs, atocDisable);
+    }
 }
 
 void ensureDeviceCaps(IDirect3DDevice9* dev) {
@@ -133,6 +280,16 @@ void __fastcall hookSamplerIssue(void* samplerBlock, void* /*edx*/, uint32_t typ
         return;
     }
 
+    if (type == D3DSAMP_MIPMAPLODBIAS) {
+        if (g_hasLodBias && isWorldAfStage(stage)) {
+            dev->SetSamplerState(stage, D3DSAMP_MIPMAPLODBIAS, g_lodBiasDword);
+            g_lodBiasWrites.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        dev->SetSamplerState(stage, D3DSAMP_MIPMAPLODBIAS, value);
+        return;
+    }
+
     if (type == D3DSAMP_MINFILTER) {
         g_wantMin[stage] = value;
         uint32_t outMin = value;
@@ -145,6 +302,7 @@ void __fastcall hookSamplerIssue(void* samplerBlock, void* /*edx*/, uint32_t typ
             g_anisoWrites.fetch_add(1, std::memory_order_relaxed);
         }
         dev->SetSamplerState(stage, D3DSAMP_MINFILTER, outMin);
+        syncLodBiasForStage(dev, stage);
         return;
     }
 
@@ -162,6 +320,7 @@ void __fastcall hookSamplerIssue(void* samplerBlock, void* /*edx*/, uint32_t typ
             }
             dev->SetSamplerState(stage, D3DSAMP_MINFILTER, desiredMin);
         }
+        syncLodBiasForStage(dev, stage);
         return;
     }
 
@@ -182,6 +341,7 @@ void __fastcall hookSamplerIssue(void* samplerBlock, void* /*edx*/, uint32_t typ
             }
             dev->SetSamplerState(stage, D3DSAMP_MINFILTER, desiredMin);
         }
+        syncLodBiasForStage(dev, stage);
         return;
     }
 
@@ -495,10 +655,32 @@ void installGraphicsQol(uintptr_t rendBase, const QolConfig& cfg, LogFn logFn) {
     g_rendBase = rendBase;
     if (!rendBase) return;
 
+    g_rendererBasePtr = reinterpret_cast<void**>(rendBase + proffsets::renddx9::kGlobal_RendererBase);
+    g_isMsaaActiveFn = reinterpret_cast<IsMsaaActiveFn>(rendBase + proffsets::renddx9::kFn_RendBase_IsMultisampleActive);
+    resetShadowState();
+
+    const bool needStateResetHook = (cfg.anisotropy >= 2) || cfg.msaaAtoc;
+    if (needStateResetHook) {
+        // StateManager::onResetDevice (0x10026C20): 55 8b ec 83 ec 08 53 56 8b f1 (10 bytes)
+        static const uint8_t kResetPrologue[10] = {
+            0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x08, 0x53, 0x56, 0x8B, 0xF1
+        };
+        void* resetTarget = reinterpret_cast<void*>(rendBase + proffsets::renddx9::kFn_StateMgr_OnResetDevice);
+        void* tramp = installDetour(resetTarget,
+                                    reinterpret_cast<const void*>(&hookStateMgrOnResetDevice),
+                                    kResetPrologue, sizeof(kResetPrologue));
+        if (tramp) {
+            g_origOnResetDevice = reinterpret_cast<OnResetDeviceFn>(tramp);
+        } else if (logFn) {
+            logFn("graphics: StateManager::onResetDevice prologue mismatch at %p", resetTarget);
+        }
+    }
+
     if (cfg.anisotropy >= 2) {
         g_requestedAniso = static_cast<uint32_t>(std::clamp(cfg.anisotropy, 2, 16));
-        g_rendererBasePtr = reinterpret_cast<void**>(rendBase + proffsets::renddx9::kGlobal_RendererBase);
-        resetShadowState();
+        g_anisoLodBias = std::clamp(cfg.anisoLodBias, -1.0f, 0.0f);
+        g_hasLodBias = (g_anisoLodBias < -0.001f);
+        std::memcpy(&g_lodBiasDword, &g_anisoLodBias, sizeof(g_lodBiasDword));
 
         // Verify 10027b70: 55 8b ec a1 <rendBase+0x23b970> 8b 89 28 01 00 00
         const uint32_t expectedBaseGlobal = static_cast<uint32_t>(rendBase + proffsets::renddx9::kGlobal_RendererBase);
@@ -513,7 +695,39 @@ void installGraphicsQol(uintptr_t rendBase, const QolConfig& cfg, LogFn logFn) {
         } else if (!patchJump(target, reinterpret_cast<const void*>(&hookSamplerIssue), 8)) {
             if (logFn) logFn("anisotropy: failed to patch %p", target);
         } else if (logFn) {
-            logFn("anisotropy: installed %ux sampler override at %p", g_requestedAniso, target);
+            logFn("anisotropy: installed %ux sampler override at %p (lod_bias=%.2f reset_hook=%d)",
+                  g_requestedAniso, target, g_anisoLodBias, g_origOnResetDevice ? 1 : 0);
+        }
+    }
+
+    if (cfg.msaaAtoc) {
+        g_msaaAtocRequested = true;
+        g_origIsNvidia = reinterpret_cast<IsNvidiaFn>(rendBase + proffsets::renddx9::kFn_GpuInfo_IsNvidia);
+
+        // 1) Fix AMD/Intel ATOC shader-macro vendor mismatch at 0x10023D29 & 0x10034158
+        static const uint8_t kVendorCall1[5] = { 0xE8, 0x92, 0xD4, 0xFD, 0xFF };
+        static const uint8_t kVendorCall2[5] = { 0xE8, 0x63, 0xD0, 0xFC, 0xFF };
+        void* vc1 = reinterpret_cast<void*>(rendBase + proffsets::renddx9::kCallSite_AtocVendorCheck1);
+        void* vc2 = reinterpret_cast<void*>(rendBase + proffsets::renddx9::kCallSite_AtocVendorCheck2);
+        bool vc1Ok = verifyBytes(vc1, kVendorCall1, sizeof(kVendorCall1)) &&
+                     patchCall(vc1, reinterpret_cast<const void*>(&hookIsAtocAdaptiveTessY));
+        bool vc2Ok = verifyBytes(vc2, kVendorCall2, sizeof(kVendorCall2)) &&
+                     patchCall(vc2, reinterpret_cast<const void*>(&hookIsAtocAdaptiveTessY));
+
+        // 2) Detour StateManager::renderStateIssue (0x10027A40): 55 8b ec 53 57 8b 7d 08 (8 bytes)
+        static const uint8_t kRsPrologue[8] = {
+            0x55, 0x8B, 0xEC, 0x53, 0x57, 0x8B, 0x7D, 0x08
+        };
+        void* rsTarget = reinterpret_cast<void*>(rendBase + proffsets::renddx9::kFn_StateMgr_RenderStateIssue);
+        void* rsTramp = installDetour(rsTarget,
+                                      reinterpret_cast<const void*>(&hookRenderStateIssue),
+                                      kRsPrologue, sizeof(kRsPrologue));
+        if (rsTramp) {
+            g_origRenderStateIssue = reinterpret_cast<RenderStateIssueFn>(rsTramp);
+        }
+        if (logFn) {
+            logFn("msaa_atoc: installed (vendor_fix=%d/%d cutout_hook=%d)",
+                  vc1Ok ? 1 : 0, vc2Ok ? 1 : 0, rsTramp ? 1 : 0);
         }
     }
 
@@ -522,12 +736,16 @@ void installGraphicsQol(uintptr_t rendBase, const QolConfig& cfg, LogFn logFn) {
 
 void logGraphicsQolStats(LogFn logFn) {
     if (!logFn) return;
-    if (g_requestedAniso >= 2) {
-        logFn("graphics_stats: aniso_effective=%ux aniso_writes=%llu aniso_clamps_lifted=%llu trilinear_upgrades=%llu",
+    if (g_requestedAniso >= 2 || g_msaaAtocRequested) {
+        logFn("graphics_stats: aniso_effective=%ux aniso_writes=%llu aniso_clamps_lifted=%llu trilinear_upgrades=%llu lod_bias_writes=%llu device_resets=%llu atoc_vendor_fixes=%llu atoc_cutout_enables=%llu",
               g_effectiveAniso,
               static_cast<unsigned long long>(g_anisoWrites.load(std::memory_order_relaxed)),
               static_cast<unsigned long long>(g_anisoClampsLifted.load(std::memory_order_relaxed)),
-              static_cast<unsigned long long>(g_trilinearUpgrades.load(std::memory_order_relaxed)));
+              static_cast<unsigned long long>(g_trilinearUpgrades.load(std::memory_order_relaxed)),
+              static_cast<unsigned long long>(g_lodBiasWrites.load(std::memory_order_relaxed)),
+              static_cast<unsigned long long>(g_deviceResets.load(std::memory_order_relaxed)),
+              static_cast<unsigned long long>(g_atocVendorFixes.load(std::memory_order_relaxed)),
+              static_cast<unsigned long long>(g_atocCutoutEnables.load(std::memory_order_relaxed)));
     }
     if (g_requestedShadowSize > 0 || g_shadowStabilizeActive) {
         logFn("shadow_stats: effective_size=%d res_creates=%llu stabilized_frames=%llu fallbacks=%llu",

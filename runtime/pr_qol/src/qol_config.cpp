@@ -117,6 +117,10 @@ void applyKeyValue(QolConfig& cfg, const std::string& rawKey, const std::string&
     else if (k == "anisotropy") {
         cfg.anisotropy = std::clamp(parseInt(v, cfg.anisotropy), 0, 16);
     }
+    else if (k == "aniso_lod_bias") {
+        cfg.anisoLodBias = std::clamp(parseFloat(v, cfg.anisoLodBias), -1.0f, 0.0f);
+    }
+    else if (k == "msaa_atoc") cfg.msaaAtoc = parseBool(v);
     else if (k == "shadow_map_size") {
         int req = parseInt(v, cfg.shadowMapSize);
         if (req <= 0) {

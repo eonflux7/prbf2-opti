@@ -39,6 +39,7 @@ ViewPrecisionSlot g_viewSlots[kViewSlots];
 std::atomic<uint32_t> g_nextSlot{0};
 
 std::atomic<uint64_t> g_wvpCamRelHits{0};
+std::atomic<uint64_t> g_wvpStackCopyHits{0};
 std::atomic<uint64_t> g_wvCamRelHits{0};
 std::atomic<uint64_t> g_bmCamRelBatches{0};
 std::atomic<uint64_t> g_bmCamRelDraws{0};
@@ -285,6 +286,39 @@ Mat4f* __fastcall hookMat4Mult(Mat4f* out, void* /*edx*/, const Mat4f* a, const 
             g_wvCamRelHits.fetch_add(1, std::memory_order_relaxed);
         }
         return out;
+    }
+
+    // Fallback value-match for callers that copy RenderView::getViewProjectionMatrixPtr()
+    // onto the local stack before calling Mat4::mult (e.g., RoadCompiledRenderer 0x10145143).
+    const bool isAffineA = (a->m[3] == 0.0f && a->m[7] == 0.0f &&
+                            a->m[11] == 0.0f && a->m[15] == 1.0f);
+    if (isAffineA) {
+        for (int i = 0; i < kViewSlots; ++i) {
+            const ViewPrecisionSlot& slot = g_viewSlots[i];
+            uint32_t s1 = slot.seq.load(std::memory_order_acquire);
+            if ((s1 & 1u) != 0 || !slot.viewProjPtr) continue;
+
+            if (b->m[15] != slot.viewProjF.m[15] || b->m[14] != slot.viewProjF.m[14]) continue;
+            if (std::memcmp(b, &slot.viewProjF, sizeof(Mat4f)) != 0) continue;
+
+            double camPos[3] = {slot.camPos[0], slot.camPos[1], slot.camPos[2]};
+            Mat4d invRotD = slot.invViewRot;
+            Mat4d projD = slot.proj;
+
+            uint32_t s2 = slot.seq.load(std::memory_order_acquire);
+            if (s1 != s2) continue;
+
+            Mat4d aD{}, wvD{}, wvpD{};
+            mat4fToD(*a, aD);
+            aD.m[12] -= camPos[0];
+            aD.m[13] -= camPos[1];
+            aD.m[14] -= camPos[2];
+            mulMat4d(aD, invRotD, wvD);
+            mulMat4d(wvD, projD, wvpD);
+            mat4dToF(wvpD, *out);
+            g_wvpStackCopyHits.fetch_add(1, std::memory_order_relaxed);
+            return out;
+        }
     }
 
     // General aliasing-safe double-precision 4x4 matrix multiply
@@ -803,8 +837,9 @@ void installPrecisionQol(uintptr_t exeBase, uintptr_t rendBase, const QolConfig&
 
 void logPrecisionQolStats(LogFn logFn) {
     if (!logFn) return;
-    logFn("precision_stats: cam_rel_wvp=%llu cam_rel_wv=%llu bm_batches=%llu bm_draws=%llu weapon1p_unquant=%llu",
+    logFn("precision_stats: cam_rel_wvp=%llu cam_rel_wvp_copy=%llu cam_rel_wv=%llu bm_batches=%llu bm_draws=%llu weapon1p_unquant=%llu",
           static_cast<unsigned long long>(g_wvpCamRelHits.load(std::memory_order_relaxed)),
+          static_cast<unsigned long long>(g_wvpStackCopyHits.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(g_wvCamRelHits.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(g_bmCamRelBatches.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(g_bmCamRelDraws.load(std::memory_order_relaxed)),

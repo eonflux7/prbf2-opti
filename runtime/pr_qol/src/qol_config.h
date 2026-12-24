@@ -46,6 +46,8 @@ struct QolConfig {
     bool fixFirstSpawnKit = true;
     bool fixLargeMapJitter = true; // double-precision camera-relative WorldViewProj for 4km/8km borders
     int anisotropy = 16;           // 0 = vanilla (2x terrain/static, 4x bundled/road); 2..16 = forced world AF
+    float anisoLodBias = 0.0f;     // [-1.0, 0.0]; opt-in negative mipmap LOD bias on world AF samplers (0.0 = stock)
+    bool msaaAtoc = true;          // fix AMD/Intel ATOC vendor bug + enable MSAA Alpha-to-Coverage on alpha-tested fences/wires/cutouts
     int shadowMapSize = 2048;      // 0 = stock 1024; 1024/2048/4096 = dynamic shadow map resolution (clamped to GPU max)
     bool shadowStabilize = true;   // world-space texel-grid snapped sun shadow projection (eliminates crawling/shimmering)
     bool fixAudioDoppler = true;     // clamp/zero impossible listener velocity spikes on spawn/teleport/deathcam

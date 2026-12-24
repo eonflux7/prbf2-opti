@@ -676,7 +676,7 @@ def detect_default_layer(pr_root: Path, map_name: str) -> tuple[str, int]:
         return best
 
 
-def seed_video_profile(rt: WineRuntime, width: int, height: int, quality: str = "high") -> None:
+def seed_video_profile(rt: WineRuntime, width: int, height: int, quality: str = "high", aa: str = "Off") -> None:
     """Seed deterministic PR:BF2 profile + graphics settings (VSync OFF, fixed quality) in the isolated prefix."""
     docs_root = rt.user_docs_dir
     if rt.mode == "wine":
@@ -696,7 +696,7 @@ def seed_video_profile(rt: WineRuntime, width: int, height: int, quality: str = 
         f"VideoSettings.setTextureQuality {q}\r\n"
         f"VideoSettings.setTextureFilteringQuality {q}\r\n"
         f"VideoSettings.setResolution {width}x{height}@60Hz\r\n"
-        f"VideoSettings.setAntialiasing Off\r\n"
+        f"VideoSettings.setAntialiasing {aa}\r\n"
         f"VideoSettings.setViewDistanceScale 1\r\n"
         f"VideoSettings.setVideoOptionScheme {scheme}\r\n"
     )
@@ -784,7 +784,7 @@ def launch_prbf2(
     )
 
     rt.ensure_initialized(wined3d=bool(args.wined3d))
-    seed_video_profile(rt, args.width, args.height, quality=args.quality)
+    seed_video_profile(rt, args.width, args.height, quality=args.quality, aa=args.aa)
 
     out_dir = RESULTS_DIR / args.label
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -929,7 +929,7 @@ def launch_prbf2(
                 fifo_path.unlink()
 
     # Seed profile if this was the very first prefix initialization
-    seed_video_profile(rt, args.width, args.height, quality=args.quality)
+    seed_video_profile(rt, args.width, args.height, quality=args.quality, aa=args.aa)
 
     summary_path = out_dir / "prbench_summary.json"
     if summary_path.is_file():
@@ -1650,6 +1650,7 @@ def add_common_launch_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--height", type=int, default=1080, help="Window/render height (default: 1080)")
     p.add_argument("--fullscreen", action="store_true", help="Launch fullscreen (default windowed)")
     p.add_argument("--quality", choices=("low", "medium", "high"), default="high", help="Seeded Video.con preset")
+    p.add_argument("--aa", choices=("Off", "2Samples", "4Samples", "8Samples"), default="Off", help="Seeded Video.con antialiasing (default Off)")
     p.add_argument("--no-sound", action="store_true", help="Pass +noSound 1 (warning: skips PRBF2 native rhooks.dll init!)")
     p.add_argument("--no-hook", action="store_true", help="Run without d3d9.dll metrics hook")
     p.add_argument("--overlay", dest="overlay", action="store_true", default=None, help="Force ImGui overlay ON")

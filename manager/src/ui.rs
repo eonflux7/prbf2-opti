@@ -1461,6 +1461,17 @@ impl ManagerApp {
                         }
                     });
             });
+            if self.qol_cfg.anisotropy >= 2 {
+                ui.horizontal(|ui| {
+                    ui.label("  World texture mipmap LOD bias (aniso_lod_bias; 0.00 = stock, -0.25..-0.50 = crisper):");
+                    changed |= ui
+                        .add(egui::Slider::new(&mut self.qol_cfg.aniso_lod_bias, -1.0..=0.0).fixed_decimals(2))
+                        .changed();
+                });
+            }
+            changed |= ui
+                .checkbox(&mut self.qol_cfg.msaa_atoc, "MSAA Alpha-to-Coverage for fences/wires/cutouts & AMD/Intel ATOC fix (msaa_atoc)")
+                .changed();
             ui.horizontal(|ui| {
                 ui.label("Dynamic shadow map resolution (shadow_map_size; stock PR is 1024px):");
                 let sm_label = match self.qol_cfg.shadow_map_size {

@@ -45,6 +45,8 @@ pub struct PrQolConfig {
     pub fix_first_spawn_kit: bool,
     pub fix_large_map_jitter: bool,
     pub anisotropy: i32, // 0 = vanilla (2x/4x), 2..=16 = forced world AF
+    pub aniso_lod_bias: f32, // -1.0..=0.0; opt-in world AF mipmap LOD bias (0.0 = stock)
+    pub msaa_atoc: bool, // AMD/Intel ATOC vendor fix + MSAA Alpha-to-Coverage on fences/wires/cutouts
     pub shadow_map_size: i32, // 0 = stock 1024; 1024/2048/4096 = dynamic shadow map resolution
     pub shadow_stabilize: bool, // world-space texel-grid snapped sun shadow projection
     pub fix_audio_doppler: bool,
@@ -119,6 +121,8 @@ impl PrQolConfig {
             fix_first_spawn_kit: true,
             fix_large_map_jitter: true,
             anisotropy: 16,
+            aniso_lod_bias: 0.0,
+            msaa_atoc: true,
             shadow_map_size: 2048,
             shadow_stabilize: true,
             fix_audio_doppler: true,
@@ -153,6 +157,8 @@ impl PrQolConfig {
         c.loading_volume = 1.0;
         c.earplugs_key = 0;
         c.anisotropy = 0;
+        c.aniso_lod_bias = 0.0;
+        c.msaa_atoc = false;
         c.shadow_map_size = 0;
         c.shadow_stabilize = false;
         c.audio_render_listener = false;
@@ -267,6 +273,12 @@ impl PrQolConfig {
                         cfg.anisotropy = n.clamp(0, 16);
                     }
                 }
+                "aniso_lod_bias" => {
+                    if let Ok(f) = v.parse::<f32>() {
+                        cfg.aniso_lod_bias = f.clamp(-1.0, 0.0);
+                    }
+                }
+                "msaa_atoc" => cfg.msaa_atoc = parse_bool(v),
                 "shadow_map_size" => {
                     if let Ok(n) = v.parse::<i32>() {
                         cfg.shadow_map_size = if n <= 0 {
@@ -411,6 +423,11 @@ impl PrQolConfig {
         out.push_str(&format!("fix_first_spawn_kit = {}\n", b(self.fix_first_spawn_kit)));
         out.push_str(&format!("fix_large_map_jitter = {}\n", b(self.fix_large_map_jitter)));
         out.push_str(&format!("anisotropy = {}\n", self.anisotropy.clamp(0, 16)));
+        out.push_str(&format!(
+            "aniso_lod_bias = {:.2}\n",
+            self.aniso_lod_bias.clamp(-1.0, 0.0)
+        ));
+        out.push_str(&format!("msaa_atoc = {}\n", b(self.msaa_atoc)));
         let sm = if self.shadow_map_size <= 0 {
             0
         } else if self.shadow_map_size <= 1024 {
@@ -567,6 +584,8 @@ mod tests {
         cfg.fix_joystick_freeze = false;
         cfg.fix_global_time_precision = false;
         cfg.anisotropy = 8;
+        cfg.aniso_lod_bias = -0.35;
+        cfg.msaa_atoc = true;
         cfg.fix_audio_doppler = false;
         cfg.audio_hotplug = false;
         cfg.audio_render_listener = true;
