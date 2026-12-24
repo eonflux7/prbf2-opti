@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Runtime CPU/renderer optimization DLLs, client-side QoL DLL, cross-platform Rust+egui manager, offline asset optimization toolchain, and automated Proton benchmark harness for **Project Reality: BF2** (Refractor 2), targeting 100% compatibility with unmodified retail `PRBF2.exe` + `RendDX9.dll` (and direct portability to OpenBF2).
+Runtime CPU/renderer optimization DLLs, client-side QoL DLL, cross-platform Rust+egui manager, offline asset optimization toolchain, and automated Wine 11.23 benchmark & launch harness for **Project Reality: BF2** (Refractor 2), targeting 100% compatibility with unmodified retail `PRBF2.exe` + `RendDX9.dll` (and direct portability to OpenBF2).
 
 ## Environment & Paths
 - **Retail PR:BF2 data (READ-ONLY):** Configure via `PRBF2_DIR=/path/to/prbf2/mods/pr` (`--pr-dir`) and `PRBENCH_PR_ROOT=/path/to/prbf2` (`--pr-root`) — **never mutate retail files in place**; all offline passes write non-destructively to `--out staging/...`.
@@ -15,7 +15,7 @@ Runtime CPU/renderer optimization DLLs, client-side QoL DLL, cross-platform Rust
 - `manager/` — Lightweight Windows + Linux Rust + `egui` GUI & headless CLI installer/updater/configurator (`PR Opti Manager`), `build.sh`, and `scripts/package_release.py`.
 - `offline/` — Offline asset optimization toolchain:
   - `cli.py` (`list`, 14 passes, `verify`, `build-all`), `core/` (`config.py`, `archive.py`, `con_parser.py`, `meshopt_bridge.py`, `orchestrator.py`, binary I/O modules), `passes/` (M1/M2/M3/Wave C), `verify/` (`validator.py`), `native/` (`_prnative` C++20 accelerator), `tests/` (`unittest` suite).
-- `bench/` — Retail `PRBF2.exe` Steam Proton benchmark & ImGui profiling harness (`prbench.py`, `analyze_demo.py`, `hook/` measurement-only 32-bit `d3d9.dll` proxy with CTAB shader attribution, 66-scope CPU profiler & load profiler + `build.sh`, `demos/`, `waypoints/`).
+- `bench/` — Retail `PRBF2.exe` Wine 11.23 (`wineserver-prfix`) benchmark, launch & ImGui profiling harness (`prbench.py`, `analyze_demo.py`, `hook/` measurement-only 32-bit `d3d9.dll` proxy with CTAB shader attribution, 66-scope CPU profiler & load profiler + `build.sh`, `demos/`, `waypoints/`).
 - `research/` — Standalone exploratory analysis/audit scripts (`audit_all_maps.py`, `bf2_mesh_parser.py`, `simulate_static_batching.py`, `render_showcase.py`, etc.).
 - `docs/` — Organized into `docs/architecture/` (`runtime_cpu_optimization.md`, `load_time_optimization.md`, `pr_qol.md`, `offline_toolchain.md`), `docs/benchmarks/` (`benchmark_harness.md`, `benchmark_results.md`), and `docs/research/` (QoL/input/optics audits, 85-map audit, `fallujah_west` deep dives), indexed by `docs/README.md`.
 
@@ -45,8 +45,8 @@ python3 bench/prbench.py compare bench/results/base/prbench_summary.json bench/r
    - `OvergrowthAtlas.tai`: all adopted `_lod` textures must live on **page 0** (`overgrowthatlas0.dds`).
    - `GhostManager`: hard `1,024` permanent/dynamic ghost limit.
 6. **Pilot-first verification:** Test every milestone on the pilot set (`fallujah_west`, `operation_soul_rebel`, `fields_of_kassel`, `the_falklands`, `burning_sands`) before running `--maps all`.
-7. **Proton benchmark harness (`bench/`, details in [docs/benchmarks/benchmark_harness.md](docs/benchmarks/benchmark_harness.md)):**
-   - Dedicated prefix: `~/.local/share/pr-bench/compatdata` (`GE-Proton10-34`). Never pass `+noSound 1`, always run windowed (`+fullscreen 0`), and never seed a stub `General.con` with `GeneralSettings.setAutoReady 1` (causes exit code `5`).
+7. **Wine 11.23 benchmark & launch harness (`bench/`, details in [docs/benchmarks/benchmark_harness.md](docs/benchmarks/benchmark_harness.md)):**
+   - Default runner: `/usr/bin/wine` (**Wine 11.23 Staging**) + `WINESERVER=~/.local/bin/wineserver-prfix` with isolated bench prefix `~/.local/share/pr-bench/winepfx` (synced with `~/.wine` DXVK `d3d9.dll` + native DX9 DLLs, and isolated `Documents`); optional `--proton` fallback. Never pass `+noSound 1`, always run windowed (`+fullscreen 0`), and never seed a stub `General.con` with `GeneralSettings.setAutoReady 1` (causes exit code `5`).
    - `.bf2cam` tracks are zlib-compressed **36-byte** `<Ii4f3f` records (`tick, mode=0, quat, pos`) with `demo.syncCameraAndDemo 0` and `qz * qx * qy` Euler order.
-   - Always rebuild `d3d9.dll` via `bash bench/hook/build.sh` (header-timestamp aware) and `runtime/` DLLs via `bash runtime/build.sh`; clean up aborted runs with `wineserver -k`.
+   - Always rebuild `d3d9.dll` via `bash bench/hook/build.sh` (header-timestamp aware) and `runtime/` DLLs via `bash runtime/build.sh`; clean up aborted runs with `python3 bench/prbench.py kill`.
 8. **Git hygiene:** Commit all tracked changes cleanly after every turn with a concise, descriptive commit message.

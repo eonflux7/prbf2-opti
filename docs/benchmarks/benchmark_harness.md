@@ -1,16 +1,17 @@
-# PR:BF2 Steam Proton Benchmark & ImGui Profiling Harness (`bench/`)
+# PR:BF2 Wine 11.23 Benchmark & Launch Harness (`bench/`)
 
-Automated, hands-free performance benchmarking and live profiling harness running **unmodified retail `PRBF2.exe` + `RendDX9.dll` + `rhooks.dll`** under Steam Proton (`GE-Proton10-34`), without mutating your retail PR:BF2 installation.
+Automated, hands-free performance benchmarking, live profiling, and game launching harness running **unmodified retail `PRBF2.exe` + `RendDX9.dll` + `rhooks.dll`** under **Wine 11.23 (`Staging`) + custom `wineserver-prfix`** (with optional `--proton` fallback), without mutating your retail PR:BF2 installation.
 
-Set `PRBENCH_PR_ROOT=/path/to/prbf2` (or pass `--pr-root /path/to/prbf2`) to point the harness at your read-only retail PR:BF2 root directory.
+`PRBENCH_PR_ROOT` auto-detects `/run/media/$USER/ssd1/games/prbf2` (or `~/games/pr/game`), or can be overridden via `PRBENCH_PR_ROOT=/path/to/prbf2` / `--pr-root /path/to/prbf2`.
 
 ## Architecture
 
-- **`bench/prbench.py`** — Orchestrator CLI (`build`, `run`, `record-demo`, `gen-cam`, `timedemo`, `compare`, `clean`).
+- **`bench/prbench.py`** — Unified orchestrator CLI (`build`, `play`, `run`, `record-demo`, `gen-cam`, `timedemo`, `compare`, `kill`, `clean`).
+  - Defaults to `/usr/bin/wine` (**Wine 11.23**) + `WINESERVER=~/.local/bin/wineserver-prfix` (auto-detected, overridable via `--wine`, `--wineserver`, `PRBENCH_WINE`, `PRBENCH_WINESERVER`, or `--proton` for Steam Proton fallback).
   - Mirrors read-only retail PR:BF2 into `bench/runtime/` via symlinks (copying `PRBF2.exe`, `PRBF2_w32ded.exe`, `RendDX9.dll`, `rhooks.dll`, and `d3d9.dll` so Wine app-dir lookup resolves cleanly).
   - Stages optimization overlays into `bench/runtime/mods/pr_opti` when `--staging <dir>` is passed (zero-copy symlinks overriding only modified files).
-  - Auto-extracts native 32-bit `d3dx9_24.dll`, `d3dx9_43.dll`, and `d3dcompiler_43.dll` from `~/.cache/winetricks/directx9/directx_Jun2010_redist.exe` via `cabextract` into `pfx/drive_c/windows/syswow64/` if missing or Wine stubs.
-  - Seeds deterministic `Video.con` / `Profile.con` / `Global.con` in a dedicated Proton prefix (`~/.local/share/pr-bench/compatdata`).
+  - Bootstraps an isolated Wine 11.23 bench prefix (`~/.local/share/pr-bench/winepfx`) synced with the same DXVK 32-bit `d3d9.dll` and native `d3dx9_24.dll`, `d3dx9_43.dll`, `d3dcompiler_43.dll` as `~/.wine` (falling back to `~/.cache/winetricks/directx9/directx_Jun2010_redist.exe` via `cabextract`), and unlinks `Documents` from `~/Documents` so seeded `Video.con`/`Profile.con` never touch your live PR profile.
+  - Provides `play` to launch live PR (`PRLauncher.exe`, or `--direct` for `PRBF2.exe`) against `~/.wine` and `~/games/pr/mount.sh` using the exact same Wine 11.23 + `wineserver-prfix` stack.
 - **`bench/analyze_demo.py`** — Parses real multiplayer `.bf2demo` recordings to locate peak-action combat hotzones and emits deterministic slow-pan `.bf2cam` tracks + `*_hotzone.json` specs.
 - **`bench/hook/`** — Measurement-only 32-bit `d3d9.dll` COM proxy (`IDirect3D9`, `IDirect3DDevice9`, `IDirect3DSwapChain9`) + ImGui overlay:
   - Built with `bash bench/hook/build.sh` natively (`i686-w64-mingw32-g++`) or inside `localhost/prbench-mingw:latest` (`bench/hook/Containerfile`).
@@ -57,8 +58,14 @@ python3 bench/prbench.py compare \
   bench/results/ab_base/prbench_summary.json \
   bench/results/ab_opti/prbench_summary.json
 
+# Launch live PR:BF2 (PRLauncher) on ~/.wine via Wine 11.23 + wineserver-prfix
+python3 bench/prbench.py play
+
 # Interactive run with live ImGui HUD
 python3 bench/prbench.py run --map fallujah_west --gamemode gpm_insurgency --max-players 64 --label live
+
+# Kill any stray wineserver in the isolated bench prefix
+python3 bench/prbench.py kill
 ```
 
 ## Profiling & Runtime A/B Flags
@@ -70,7 +77,7 @@ python3 bench/prbench.py run --map fallujah_west --gamemode gpm_insurgency --max
 - **`--memory-dll <path>`**: Stages a drop-in replacement `Memory.dll` (e.g. `runtime/build/Memory.dll`) into `bench/runtime/` without modifying retail files.
 - **`--opt-flags <str>`** (`PR_OPTI_FLAGS`): Passes feature toggle flags (e.g. `cull=1,mt_cull=1`) to `pr_opti.dll` so individual passes can be A/B isolated from one build.
 
-## Verified OpenBF2 & Proton Invariants
+## Verified OpenBF2 & Wine 11.23 Invariants
 
 1. **Never pass `+noSound 1` to `PRBF2.exe`:** Skipping `BF2Audio.dll` init skips PR's native `rhooks.dll` load and triggers a fatal HUD assert.
 2. **Always run windowed (`+fullscreen 0`):** Avoids Wine/Wayland `xf86vm_free_modes` crashes.
@@ -78,9 +85,8 @@ python3 bench/prbench.py run --map fallujah_west --gamemode gpm_insurgency --max
 4. **Loading-screen auto-join:** `LoadGameLogic` ignores `WM_LBUTTONDOWN` and polls DirectInput. The harness handles post-load auto-join directly via `LoadGameLogic::isDone` / `MenuEvent(15)` (with `SendInput` fallback).
 5. **`.bf2cam` binary layout (`DemoSpectatorCamera.cpp`):** Zlib-compressed stream of **36-byte** little-endian records (`<Ii4f3f`: `uint32 tick`, `int32 mode` where `0 = Mode_FreeFlying`, `Quat(x,y,z,w)`, `Vec3(x,y,z)`). Always use `demo.syncCameraAndDemo 0` for waypoint tracks and `qz * qx * qy` Euler order for a level horizon.
 6. **Map default-faction layer for `record-demo`:** `detect_default_layer()` auto-picks a safe layer matching `init.con` to avoid `Template id ... not found` mismatches.
-7. **Native DX9 shader compilers:** Retail `RendDX9.dll` needs native `d3dx9_24.dll`, `d3dx9_43.dll`, and `d3dcompiler_43.dll` (`WINEDLLOVERRIDES="d3d9=n,b;d3dx9_24=n,b;d3dx9_43=n,b;d3dcompiler_43=n,b"`). First launch populates the ~23 MB shader cache.
-8. **Process cleanup:** If aborting a run manually, kill leftover Wine children with:
+7. **DXVK & native DX9 shader compilers:** Retail `RendDX9.dll` needs DXVK `d3d9.dll` plus native `d3dx9_24.dll`, `d3dx9_43.dll`, and `d3dcompiler_43.dll` (`WINEDLLOVERRIDES="d3d9=n,b;d3dx9_24=n,b;d3dx9_43=n,b;d3dcompiler_43=n,b"`). First launch populates the ~23 MB shader cache.
+8. **Process cleanup:** If aborting a run manually, kill leftover Wine children in the bench prefix with:
    ```bash
-   WINEPREFIX="$HOME/.local/share/pr-bench/compatdata/pfx" \
-     "$HOME/.local/share/Steam/compatibilitytools.d/GE-Proton10-34/files/bin/wineserver" -k
+   python3 bench/prbench.py kill
    ```

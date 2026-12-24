@@ -18,8 +18,9 @@ pub fn discover_wine_prefixes() -> Vec<PathBuf> {
     };
 
     let direct_candidates = [
-        home.join(".local/share/pr-bench/compatdata/pfx"),
         home.join(".wine"),
+        home.join(".local/share/pr-bench/winepfx"),
+        home.join(".local/share/pr-bench/compatdata/pfx"),
     ];
     for p in direct_candidates {
         if p.join("user.reg").is_file() {

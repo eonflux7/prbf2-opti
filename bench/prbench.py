@@ -1,23 +1,28 @@
 #!/usr/bin/env python3
 """
-PR:BF2 Proton Benchmark Harness & A/B Comparison Tool (prbench).
+PR:BF2 Unified Wine 11.23 Benchmark & Launch Harness (prbench).
 
 Runs unmodified 32-bit retail PRBF2.exe + RendDX9.dll + rhooks.dll directly via
-Steam Proton (bypassing PRLauncher and menus), with our 32-bit d3d9.dll ImGui
-performance metrics proxy hook and non-destructive overlay staging.
+system Wine 11.23 + custom wineserver-prfix (with optional --proton fallback),
+with our 32-bit d3d9.dll ImGui performance metrics proxy hook and
+non-destructive overlay staging.
 
 Usage examples:
   python3 bench/prbench.py build
+  python3 bench/prbench.py play
   python3 bench/prbench.py run --map fallujah_west
   python3 bench/prbench.py run --map fallujah_west --label baseline --no-overlay --max-frames 300
   python3 bench/prbench.py run --map fallujah_west --staging staging --label opti_m1 --baseline bench/results/baseline/prbench_summary.json
-  python3 bench/prbench.py timedemo --demo bench/demos/fallujah.bf2demo --cam bench/demos/fallujah.bf2cam --label td_base
+  python3 bench/prbench.py timedemo --demo bench/demos/fallujah_west_ins64.bf2demo --cam bench/demos/fallujah_west.bf2cam --label td_base
   python3 bench/prbench.py compare bench/results/baseline/prbench_summary.json bench/results/opti_m1/prbench_summary.json
+  python3 bench/prbench.py kill
 """
 
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
+import getpass
 import json
 import math
 import os
@@ -37,9 +42,31 @@ BUILD_DLL = BENCH_DIR / "build" / "d3d9.dll"
 RUNTIME_DIR = BENCH_DIR / "runtime"
 RESULTS_DIR = BENCH_DIR / "results"
 
-DEFAULT_PR_ROOT = Path(os.environ.get("PRBENCH_PR_ROOT") or os.environ.get("PRBF2_ROOT") or "prbf2")
+
+def _detect_default_pr_root() -> Path:
+    for env_key in ("PRBENCH_PR_ROOT", "PRBF2_ROOT"):
+        val = os.environ.get(env_key)
+        if val:
+            return Path(val).expanduser()
+    for cand in (
+        Path("/run/media") / getpass.getuser() / "ssd1" / "games" / "prbf2",
+        Path.home() / "games" / "pr" / "game",
+    ):
+        if (cand / "PRBF2.exe").is_file():
+            return cand
+    return Path("prbf2")
+
+
+DEFAULT_PR_ROOT = _detect_default_pr_root()
 DEFAULT_STEAM_ROOT = Path.home() / ".local" / "share" / "Steam"
-DEFAULT_COMPATDATA = Path.home() / ".local" / "share" / "pr-bench" / "compatdata"
+DEFAULT_WINEPREFIX = Path(
+    os.environ.get("PRBENCH_WINEPREFIX")
+    or (Path.home() / ".local" / "share" / "pr-bench" / "winepfx")
+)
+DEFAULT_WINESERVER_PRFIX = Path.home() / ".local" / "bin" / "wineserver-prfix"
+DEFAULT_LIVE_WINEPREFIX = Path.home() / ".wine"
+DEFAULT_LIVE_MOUNT_SH = Path.home() / "games" / "pr" / "mount.sh"
+DEFAULT_LIVE_GAME_DIR = Path.home() / "games" / "pr" / "game"
 
 
 def to_wine_path(p: Path) -> str:
@@ -60,10 +87,14 @@ def find_proton(override: str | None = None) -> Path:
         return find_proton(env_proton)
 
     candidates: list[Path] = []
-    compat_d = DEFAULT_STEAM_ROOT / "compatibilitytools.d"
-    if compat_d.is_dir():
-        candidates.extend(sorted(compat_d.glob("GE-Proton*/proton"), reverse=True))
-        candidates.extend(sorted(compat_d.glob("Proton*/proton"), reverse=True))
+    for compat_d in (
+        DEFAULT_STEAM_ROOT / "compatibilitytools.d",
+        Path("/usr/share/steam/compatibilitytools.d"),
+    ):
+        if compat_d.is_dir():
+            candidates.extend(sorted(compat_d.glob("proton-cachyos*/proton"), reverse=True))
+            candidates.extend(sorted(compat_d.glob("GE-Proton*/proton"), reverse=True))
+            candidates.extend(sorted(compat_d.glob("Proton*/proton"), reverse=True))
     steam_common = DEFAULT_STEAM_ROOT / "steamapps" / "common"
     if steam_common.is_dir():
         candidates.extend(sorted(steam_common.glob("Proton*/proton"), reverse=True))
@@ -72,8 +103,153 @@ def find_proton(override: str | None = None) -> Path:
         if c.is_file():
             return c
     raise FileNotFoundError(
-        "No Steam Proton installation found. Pass --proton /path/to/GE-Proton/proton "
+        "No Steam Proton installation found. Pass --proton /path/to/proton "
         "or set PRBENCH_PROTON."
+    )
+
+
+def find_wine(override: str | None = None) -> Path:
+    cand = override or os.environ.get("PRBENCH_WINE")
+    if cand:
+        p = Path(cand).expanduser()
+        if p.is_file():
+            return p
+        resolved = shutil.which(cand)
+        if resolved:
+            return Path(resolved)
+        raise FileNotFoundError(f"Wine executable not found: {cand}")
+    for p in (Path("/usr/bin/wine"),):
+        if p.is_file():
+            return p
+    resolved = shutil.which("wine")
+    if resolved:
+        return Path(resolved)
+    raise FileNotFoundError("Wine executable not found. Install wine or pass --wine / --proton.")
+
+
+def find_wineserver(override: str | None = None, wine_bin: Path | None = None) -> Path | None:
+    cand = override or os.environ.get("PRBENCH_WINESERVER")
+    if cand:
+        p = Path(cand).expanduser()
+        if p.is_file():
+            return p
+        resolved = shutil.which(cand)
+        if resolved:
+            return Path(resolved)
+        raise FileNotFoundError(f"wineserver executable not found: {cand}")
+    if DEFAULT_WINESERVER_PRFIX.is_file():
+        return DEFAULT_WINESERVER_PRFIX
+    if wine_bin is not None:
+        sibling = wine_bin.parent / "wineserver"
+        if sibling.is_file():
+            return sibling
+    resolved = shutil.which("wineserver")
+    return Path(resolved) if resolved else None
+
+
+@dataclass
+class WineRuntime:
+    mode: str  # "wine" or "proton"
+    runner: Path
+    wineserver: Path | None
+    prefix_root: Path
+
+    @property
+    def pfx_dir(self) -> Path:
+        return (self.prefix_root / "pfx") if self.mode == "proton" else self.prefix_root
+
+    @property
+    def syswow64(self) -> Path:
+        return self.pfx_dir / "drive_c" / "windows" / "syswow64"
+
+    @property
+    def user_docs_dir(self) -> Path:
+        user = "steamuser" if self.mode == "proton" else getpass.getuser()
+        return self.pfx_dir / "drive_c" / "users" / user / "Documents"
+
+    def base_env(self) -> dict[str, str]:
+        env = os.environ.copy()
+        if "WINEDEBUG" not in env:
+            env["WINEDEBUG"] = "-all"
+        if self.mode == "proton":
+            env["STEAM_COMPAT_CLIENT_INSTALL_PATH"] = str(DEFAULT_STEAM_ROOT)
+            env["STEAM_COMPAT_DATA_PATH"] = str(self.prefix_root)
+            env["SteamAppId"] = "0"
+            env["SteamGameId"] = "0"
+            env.pop("WINEPREFIX", None)
+            env.pop("WINESERVER", None)
+        else:
+            env["WINEPREFIX"] = str(self.pfx_dir)
+            if self.wineserver is not None:
+                env["WINESERVER"] = str(self.wineserver)
+        return env
+
+    def build_cmd(self, exe_path: Path, extra_args: list[str]) -> list[str]:
+        if self.mode == "proton":
+            return [str(self.runner), "run", str(exe_path), *extra_args]
+        return [str(self.runner), str(exe_path), *extra_args]
+
+    def kill_wineserver(self) -> None:
+        if self.wineserver is None or not self.wineserver.is_file():
+            return
+        ws_env = os.environ.copy()
+        ws_env["WINEPREFIX"] = str(self.pfx_dir)
+        subprocess.run(
+            [str(self.wineserver), "-k"],
+            env=ws_env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+    def ensure_initialized(self, wined3d: bool = False) -> None:
+        self.prefix_root.mkdir(parents=True, exist_ok=True)
+        if self.mode == "wine":
+            if not (self.pfx_dir / "system.reg").is_file() or not self.syswow64.is_dir():
+                print(f"[prbench] Initializing Wine prefix -> {self.pfx_dir} ...")
+                init_env = self.base_env()
+                # Skip Mono/Gecko download prompts during headless prefix bootstrap.
+                init_env["WINEDLLOVERRIDES"] = "mscoree,mshtml="
+                wineboot = self.runner.parent / "wineboot"
+                if wineboot.is_file():
+                    subprocess.run([str(wineboot), "--init"], env=init_env, check=True)
+                else:
+                    subprocess.run([str(self.runner), "wineboot", "--init"], env=init_env, check=True)
+                if self.wineserver is not None and self.wineserver.is_file():
+                    subprocess.run([str(self.wineserver), "-w"], env=init_env, check=False)
+            ensure_isolated_docs_dir(self.user_docs_dir)
+            ensure_dxvk_d3d9(self.pfx_dir, wined3d=wined3d)
+        ensure_native_dx9_dlls(self.pfx_dir)
+
+
+def resolve_runtime(args: argparse.Namespace) -> WineRuntime:
+    proton_arg = getattr(args, "proton", None)
+    env_proton = os.environ.get("PRBENCH_PROTON")
+    use_proton = bool(proton_arg or env_proton)
+
+    prefix_arg = getattr(args, "prefix", None)
+    compat_arg = getattr(args, "compatdata", None)
+
+    if use_proton:
+        proton = find_proton(proton_arg)
+        ws = proton.parent / "files" / "bin" / "wineserver"
+        prefix_root = Path(
+            compat_arg or prefix_arg or (Path.home() / ".local" / "share" / "pr-bench" / "compatdata")
+        ).expanduser().resolve()
+        return WineRuntime(
+            mode="proton",
+            runner=proton,
+            wineserver=ws if ws.is_file() else None,
+            prefix_root=prefix_root,
+        )
+
+    wine_bin = find_wine(getattr(args, "wine", None))
+    ws_bin = find_wineserver(getattr(args, "wineserver", None), wine_bin=wine_bin)
+    prefix_root = Path(prefix_arg or compat_arg or DEFAULT_WINEPREFIX).expanduser().resolve()
+    return WineRuntime(
+        mode="wine",
+        runner=wine_bin,
+        wineserver=ws_bin,
+        prefix_root=prefix_root,
     )
 
 
@@ -316,18 +492,83 @@ DX9_NATIVE_DLLS = (
     ("d3dx9_43.dll", "Jun2010_d3dx9_43_x86.cab"),
     ("d3dcompiler_43.dll", "Jun2010_D3DCompiler_43_x86.cab"),
 )
+DXVK_D3D9_MIN_BYTES = 2_000_000
 
 
-def ensure_native_dx9_dlls(compatdata: Path) -> None:
-    """Auto-extract native 32-bit d3dx9/d3dcompiler DLLs into syswow64 if missing or Wine stubs."""
-    syswow64 = compatdata / "pfx" / "drive_c" / "windows" / "syswow64"
+def ensure_isolated_docs_dir(docs_dir: Path) -> None:
+    """Replace Wine's default symlink to ~/Documents with a real isolated directory."""
+    docs_dir.parent.mkdir(parents=True, exist_ok=True)
+    if docs_dir.is_symlink():
+        docs_dir.unlink()
+    docs_dir.mkdir(parents=True, exist_ok=True)
+
+
+def _find_dxvk_d3d9_source() -> Path | None:
+    candidates = [
+        DEFAULT_LIVE_WINEPREFIX / "drive_c" / "windows" / "syswow64" / "d3d9.dll",
+        Path("/usr/share/dxvk/x32/d3d9.dll"),
+        Path("/usr/lib32/dxvk/d3d9.dll"),
+    ]
+    for c in candidates:
+        if c.is_file() and c.stat().st_size >= DXVK_D3D9_MIN_BYTES:
+            return c
+    return None
+
+
+def ensure_dxvk_d3d9(pfx_dir: Path, wined3d: bool = False) -> None:
+    """Keep bench prefix syswow64/d3d9.dll in sync with live DXVK (or Wine builtin for --wined3d)."""
+    syswow64 = pfx_dir / "drive_c" / "windows" / "syswow64"
     if not syswow64.is_dir():
         return
+    dst = syswow64 / "d3d9.dll"
+    builtin_bak = syswow64 / "d3d9.dll.winebuiltin"
+    dxvk_bak = syswow64 / "d3d9.dll.dxvk"
+
+    # Preserve Wine's original builtin stub once before installing DXVK over it.
+    if dst.is_file() and dst.stat().st_size < DXVK_D3D9_MIN_BYTES and not builtin_bak.is_file():
+        shutil.copy2(dst, builtin_bak)
+
+    if wined3d:
+        if builtin_bak.is_file():
+            if not dst.is_file() or dst.stat().st_size >= DXVK_D3D9_MIN_BYTES:
+                shutil.copy2(builtin_bak, dst)
+        return
+
+    src = dxvk_bak if (dxvk_bak.is_file() and dxvk_bak.stat().st_size >= DXVK_D3D9_MIN_BYTES) else _find_dxvk_d3d9_source()
+    if src is None:
+        if not dst.is_file() or dst.stat().st_size < DXVK_D3D9_MIN_BYTES:
+            print("[prbench] WARN: DXVK 32-bit d3d9.dll not found in ~/.wine or /usr/share/dxvk; falling back to WineD3D.")
+        return
+
+    if src != dxvk_bak and (not dxvk_bak.is_file() or dxvk_bak.stat().st_size != src.stat().st_size):
+        shutil.copy2(src, dxvk_bak)
+
+    if not dst.is_file() or dst.stat().st_size != src.stat().st_size:
+        shutil.copy2(src, dst)
+        print(f"[prbench] Installed DXVK d3d9.dll ({dst.stat().st_size:,} bytes) -> {dst}")
+
+
+def ensure_native_dx9_dlls(pfx_dir: Path) -> None:
+    """Ensure native 32-bit d3dx9/d3dcompiler DLLs exist in syswow64 (copy from ~/.wine or extract redist)."""
+    syswow64 = pfx_dir / "drive_c" / "windows" / "syswow64"
+    if not syswow64.is_dir():
+        return
+
+    live_syswow64 = DEFAULT_LIVE_WINEPREFIX / "drive_c" / "windows" / "syswow64"
+
     # Native Jun2010/Feb2005 DLLs are ~1.9-2.2 MB; Wine builtin stubs are smaller (~0.3-1.1 MB).
-    missing = [
-        (dll, cab) for dll, cab in DX9_NATIVE_DLLS
-        if not (syswow64 / dll).is_file() or (syswow64 / dll).stat().st_size < 1_500_000
-    ]
+    missing: list[tuple[str, str]] = []
+    for dll, cab in DX9_NATIVE_DLLS:
+        dst = syswow64 / dll
+        if dst.is_file() and dst.stat().st_size >= 1_500_000:
+            continue
+        live_src = live_syswow64 / dll
+        if live_src.is_file() and live_src.stat().st_size >= 1_500_000 and live_src.resolve() != dst.resolve():
+            shutil.copy2(live_src, dst)
+            print(f"[prbench] Synced native {dll} ({dst.stat().st_size:,} bytes) from ~/.wine -> {dst}")
+            continue
+        missing.append((dll, cab))
+
     if not missing:
         return
     if not DX9_REDIST_DEFAULT.is_file():
@@ -423,10 +664,13 @@ def detect_default_layer(pr_root: Path, map_name: str) -> tuple[str, int]:
         return best
 
 
-def seed_video_profile(compatdata: Path, width: int, height: int, quality: str = "high") -> None:
-    """Seed deterministic PR:BF2 profile + graphics settings (VSync OFF, fixed quality) in the Proton prefix."""
-    docs_root = compatdata / "pfx" / "drive_c" / "users" / "steamuser" / "Documents"
-    docs_root.mkdir(parents=True, exist_ok=True)
+def seed_video_profile(rt: WineRuntime, width: int, height: int, quality: str = "high") -> None:
+    """Seed deterministic PR:BF2 profile + graphics settings (VSync OFF, fixed quality) in the isolated prefix."""
+    docs_root = rt.user_docs_dir
+    if rt.mode == "wine":
+        ensure_isolated_docs_dir(docs_root)
+    else:
+        docs_root.mkdir(parents=True, exist_ok=True)
 
     q = 3 if quality == "high" else (2 if quality == "medium" else 1)
     video_con = (
@@ -479,10 +723,8 @@ def launch_prbf2(
     extra_game_args: list[str],
     default_overlay: bool,
 ) -> int:
-    proton = find_proton(args.proton)
+    rt = resolve_runtime(args)
     pr_root = Path(args.pr_root).expanduser().resolve()
-    compatdata = Path(args.compatdata).expanduser().resolve()
-    compatdata.mkdir(parents=True, exist_ok=True)
 
     staging = Path(args.staging).expanduser() if args.staging else None
     opt_dll = Path(args.opt_dll).expanduser() if getattr(args, "opt_dll", None) else None
@@ -499,23 +741,25 @@ def launch_prbf2(
         memory_dll=memory_dll,
     )
 
-    ensure_native_dx9_dlls(compatdata)
-    seed_video_profile(compatdata, args.width, args.height, quality=args.quality)
+    rt.ensure_initialized(wined3d=bool(args.wined3d))
+    seed_video_profile(rt, args.width, args.height, quality=args.quality)
 
     out_dir = RESULTS_DIR / args.label
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    env = os.environ.copy()
-    env["STEAM_COMPAT_CLIENT_INSTALL_PATH"] = str(DEFAULT_STEAM_ROOT)
-    env["STEAM_COMPAT_DATA_PATH"] = str(compatdata)
-    env["SteamAppId"] = "0"
-    env["SteamGameId"] = "0"
+    env = rt.base_env()
     overrides = ["d3dx9_24=n,b", "d3dx9_43=n,b", "d3dcompiler_43=n,b"]
-    if not args.no_hook:
-        overrides.insert(0, "d3d9=n,b")
+    if rt.mode == "wine":
+        if args.wined3d and args.no_hook:
+            overrides.insert(0, "d3d9=b")
+        else:
+            overrides.insert(0, "d3d9=n,b")
+    else:
+        if not args.no_hook:
+            overrides.insert(0, "d3d9=n,b")
+        if args.wined3d:
+            env["PROTON_USE_WINED3D"] = "1"
     env["WINEDLLOVERRIDES"] = ";".join(overrides)
-    if args.wined3d:
-        env["PROTON_USE_WINED3D"] = "1"
     if args.dxvk_hud:
         env["DXVK_HUD"] = args.dxvk_hud
 
@@ -604,10 +848,7 @@ def launch_prbf2(
         ffmpeg_proc = subprocess.Popen(ffmpeg_cmd)
         env["PRBENCH_VIDEO_OUT"] = to_wine_path(fifo_path)
 
-    game_cmd = [
-        str(proton),
-        "run",
-        str(exe_path),
+    game_args = [
         "+modPath", mod_path,
         "+multi", "1",
         "+restart", "1",
@@ -616,11 +857,14 @@ def launch_prbf2(
         "+szy", str(args.height),
     ]
     if args.no_sound:
-        game_cmd += ["+noSound", "1"]
-    game_cmd += extra_game_args
+        game_args += ["+noSound", "1"]
+    game_args += extra_game_args
+    game_cmd = rt.build_cmd(exe_path, game_args)
 
-    print(f"[prbench] Proton  : {proton}")
-    print(f"[prbench] Prefix  : {compatdata}")
+    print(f"[prbench] Runner  : {rt.mode} ({rt.runner})")
+    if rt.wineserver is not None:
+        print(f"[prbench] Server  : {rt.wineserver}")
+    print(f"[prbench] Prefix  : {rt.pfx_dir}")
     print(f"[prbench] ModPath : {mod_path}")
     print(f"[prbench] Output  : {out_dir}")
     print(f"[prbench] Overlay : {'ON' if overlay_on else 'OFF (zero-overhead)'}")
@@ -643,7 +887,7 @@ def launch_prbf2(
                 fifo_path.unlink()
 
     # Seed profile if this was the very first prefix initialization
-    seed_video_profile(compatdata, args.width, args.height, quality=args.quality)
+    seed_video_profile(rt, args.width, args.height, quality=args.quality)
 
     summary_path = out_dir / "prbench_summary.json"
     if summary_path.is_file():
@@ -1059,10 +1303,9 @@ def pad_demo_keepalives(demo_path: Path, max_gap_ticks: int = 30) -> int:
 
 def cmd_record_demo(args: argparse.Namespace) -> int:
     """Record a genuine .bf2demo for any map headlessly via PRBF2_w32ded.exe (sv.autoRecord 1)."""
-    proton = find_proton(args.proton)
+    rt = resolve_runtime(args)
     pr_root = Path(args.pr_root).expanduser().resolve()
-    compatdata = Path(args.compatdata).expanduser().resolve()
-    compatdata.mkdir(parents=True, exist_ok=True)
+    rt.ensure_initialized(wined3d=False)
     prepare_runtime(pr_root, use_hook=False, staging_dir=None)
 
     # AutoRecorder writes to <modPath>/demos/auto_*.bf2demo. Use a writable overlay mod
@@ -1206,22 +1449,18 @@ def cmd_record_demo(args: argparse.Namespace) -> int:
         encoding="ascii",
     )
 
-    env = os.environ.copy()
-    env["STEAM_COMPAT_CLIENT_INSTALL_PATH"] = str(DEFAULT_STEAM_ROOT)
-    env["STEAM_COMPAT_DATA_PATH"] = str(compatdata)
-    env["SteamAppId"] = "0"
-    env["SteamGameId"] = "0"
+    env = rt.base_env()
 
     ded_exe = RUNTIME_DIR / "PRBF2_w32ded.exe"
-    cmd = [
-        str(proton),
-        "run",
-        str(ded_exe),
-        "+modPath", "mods/pr_rec",
-        "+dedicated", "1",
-        "+noStatusMonitor", "1",
-    ]
-    print(f"[prbench] Recording headless .bf2demo for {args.map} via PRBF2_w32ded.exe ...")
+    cmd = rt.build_cmd(
+        ded_exe,
+        [
+            "+modPath", "mods/pr_rec",
+            "+dedicated", "1",
+            "+noStatusMonitor", "1",
+        ],
+    )
+    print(f"[prbench] Recording headless .bf2demo for {args.map} via PRBF2_w32ded.exe ({rt.mode}) ...")
     proc = subprocess.Popen(
         cmd,
         cwd=str(RUNTIME_DIR),
@@ -1268,11 +1507,7 @@ def cmd_record_demo(args: argparse.Namespace) -> int:
                 except Exception:
                     proc.kill()
         # Ensure no stray PRBF2_w32ded.exe wine children survive in the prefix
-        wineserver = proton.parent / "files" / "bin" / "wineserver"
-        if wineserver.is_file():
-            ws_env = env.copy()
-            ws_env["WINEPREFIX"] = str(compatdata / "pfx")
-            subprocess.run([str(wineserver), "-k"], env=ws_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        rt.kill_wineserver()
 
     if not found or not found.is_file():
         print("[prbench] ERROR: No .bf2demo file was created by PRBF2_w32ded.exe.")
@@ -1287,17 +1522,83 @@ def cmd_record_demo(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_play(args: argparse.Namespace) -> int:
+    """Launch live PR:BF2 (PRLauncher.exe or direct PRBF2.exe) on ~/.wine with Wine 11.23 + wineserver-prfix."""
+    if not args.no_mount and DEFAULT_LIVE_MOUNT_SH.is_file():
+        subprocess.run(["bash", str(DEFAULT_LIVE_MOUNT_SH)], check=True)
+
+    wine_bin = find_wine(args.wine)
+    ws_bin = find_wineserver(args.wineserver, wine_bin=wine_bin)
+    live_pfx = Path(args.prefix or DEFAULT_LIVE_WINEPREFIX).expanduser().resolve()
+
+    game_dir = Path(args.game_dir).expanduser().resolve() if args.game_dir else (
+        live_pfx / "drive_c" / "Program Files (x86)" / "Project Reality" / "Project Reality BF2"
+    )
+    if not game_dir.is_dir() and DEFAULT_LIVE_GAME_DIR.is_dir():
+        game_dir = DEFAULT_LIVE_GAME_DIR
+
+    env = os.environ.copy()
+    env["WINEPREFIX"] = str(live_pfx)
+    if "WINEDEBUG" not in env:
+        env["WINEDEBUG"] = "-all"
+    env["WINEDLLOVERRIDES"] = "d3d9=n,b"
+    if ws_bin is not None:
+        env["WINESERVER"] = str(ws_bin)
+        # Ensure stock wineserver isn't holding the live prefix socket, then pre-warm wineserver-prfix
+        stock_ws = shutil.which("wineserver")
+        if stock_ws and Path(stock_ws).resolve() != ws_bin.resolve():
+            subprocess.run([stock_ws, "-k"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run([str(ws_bin), "-p=120"], env=env, check=False)
+
+    if args.direct:
+        target = game_dir / "PRBF2.exe"
+        extra = ["+modPath", "mods/pr", "+multi", "1", "+restart", "1", *args.extra_args]
+    else:
+        target = game_dir / "mods" / "pr" / "bin" / "PRLauncher.exe"
+        extra = list(args.extra_args)
+
+    if not target.is_file():
+        raise FileNotFoundError(f"Executable not found: {target}")
+
+    cmd = [str(wine_bin), str(target), *extra]
+    print(f"[prbench] Live PR : {wine_bin} (wineserver={ws_bin})")
+    print(f"[prbench] Prefix  : {live_pfx}")
+    print(f"[prbench] GameDir : {game_dir}")
+    print(f"[prbench] Launch  : {' '.join(cmd)}")
+    return subprocess.run(cmd, cwd=str(game_dir), env=env).returncode
+
+
+def cmd_kill(args: argparse.Namespace) -> int:
+    rt = resolve_runtime(args)
+    rt.kill_wineserver()
+    print(f"[prbench] Killed wineserver for prefix {rt.pfx_dir} ({rt.wineserver})")
+    return 0
+
+
 def cmd_clean(args: argparse.Namespace) -> int:
     if RUNTIME_DIR.exists():
         shutil.rmtree(RUNTIME_DIR)
         print(f"[prbench] Removed {RUNTIME_DIR}")
+    if getattr(args, "wipe_prefix", False):
+        rt = resolve_runtime(args)
+        rt.kill_wineserver()
+        if rt.prefix_root.exists():
+            shutil.rmtree(rt.prefix_root)
+            print(f"[prbench] Removed prefix {rt.prefix_root}")
     return 0
+
+
+def add_runtime_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--wine", default=None, help="Path to Wine binary (default: /usr/bin/wine, Wine 11.23)")
+    p.add_argument("--wineserver", default=None, help=f"Path to wineserver (default: {DEFAULT_WINESERVER_PRFIX} if present)")
+    p.add_argument("--prefix", default=None, help=f"Isolated bench WINEPREFIX (default: {DEFAULT_WINEPREFIX})")
+    p.add_argument("--proton", default=None, help="Optional Steam Proton fallback binary/folder (disables default Wine 11.23 mode)")
+    p.add_argument("--compatdata", default=None, help="Legacy alias for --prefix (or Proton compatdata dir when using --proton)")
 
 
 def add_common_launch_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--pr-root", default=str(DEFAULT_PR_ROOT), help="Read-only retail PR:BF2 install dir")
-    p.add_argument("--proton", default=None, help="Path to Steam Proton binary or folder")
-    p.add_argument("--compatdata", default=str(DEFAULT_COMPATDATA), help="Dedicated Proton compatdata prefix")
+    add_runtime_args(p)
     p.add_argument("--staging", default=None, help="Staged optimization directory (creates mods/pr_opti overlay)")
     p.add_argument("--label", default="run", help="Output label under bench/results/<label>/")
     p.add_argument("--baseline", default=None, help="Baseline prbench_summary.json for live ImGui delta display")
@@ -1330,13 +1631,23 @@ def add_common_launch_args(p: argparse.ArgumentParser) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="PR:BF2 Steam Proton Benchmark Harness")
+    parser = argparse.ArgumentParser(description="PR:BF2 Unified Wine 11.23 Benchmark & Launch Harness")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_build = sub.add_parser("build", help="Compile 32-bit d3d9.dll ImGui metrics proxy")
     p_build.set_defaults(func=cmd_build)
 
-    p_run = sub.add_parser("run", help="Launch PRBF2.exe directly into a map via Proton")
+    p_play = sub.add_parser("play", help="Launch live PR:BF2 (PRLauncher.exe or --direct PRBF2.exe) on ~/.wine via Wine 11.23 + wineserver-prfix")
+    p_play.add_argument("--wine", default=None, help="Path to Wine binary (default: /usr/bin/wine)")
+    p_play.add_argument("--wineserver", default=None, help=f"Path to wineserver (default: {DEFAULT_WINESERVER_PRFIX})")
+    p_play.add_argument("--prefix", default=None, help=f"Live WINEPREFIX (default: {DEFAULT_LIVE_WINEPREFIX})")
+    p_play.add_argument("--game-dir", default=None, help="Live game directory (default: ~/.wine PR install / ~/games/pr/game)")
+    p_play.add_argument("--direct", action="store_true", help="Launch PRBF2.exe directly instead of PRLauncher.exe")
+    p_play.add_argument("--no-mount", action="store_true", help="Skip running ~/games/pr/mount.sh before launch")
+    p_play.add_argument("extra_args", nargs="*", help="Extra arguments forwarded to PRLauncher.exe / PRBF2.exe")
+    p_play.set_defaults(func=cmd_play)
+
+    p_run = sub.add_parser("run", help="Launch isolated PRBF2.exe directly into a map with metrics overlay")
     add_common_launch_args(p_run)
     p_run.add_argument("--map", default="fallujah_west", help="Level folder name (e.g. fallujah_west)")
     p_run.add_argument("--gamemode", default="gpm_cq", help="Game mode (default gpm_cq)")
@@ -1381,11 +1692,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_rec.add_argument("--out", default=None, help="Output .bf2demo path (default bench/demos/<map>.bf2demo)")
     p_rec.add_argument("--staging", default=None, help="Optional staged optimization directory to record demo against")
     p_rec.add_argument("--pr-root", default=str(DEFAULT_PR_ROOT), help="Read-only retail PR:BF2 install dir")
-    p_rec.add_argument("--proton", default=None, help="Path to Steam Proton binary or folder")
-    p_rec.add_argument("--compatdata", default=str(DEFAULT_COMPATDATA), help="Dedicated Proton compatdata prefix")
+    add_runtime_args(p_rec)
     p_rec.set_defaults(func=cmd_record_demo)
 
-    p_cln = sub.add_parser("clean", help="Remove temporary bench/runtime shadow directory")
+    p_kill = sub.add_parser("kill", help="Kill stray wineserver processes in the bench prefix")
+    add_runtime_args(p_kill)
+    p_kill.set_defaults(func=cmd_kill)
+
+    p_cln = sub.add_parser("clean", help="Remove temporary bench/runtime shadow directory (and optionally --prefix)")
+    p_cln.add_argument("--prefix", dest="wipe_prefix", action="store_true", help="Also delete the isolated bench Wine prefix")
+    p_cln.add_argument("--wine", default=None, help=argparse.SUPPRESS)
+    p_cln.add_argument("--wineserver", default=None, help=argparse.SUPPRESS)
+    p_cln.add_argument("--proton", default=None, help=argparse.SUPPRESS)
+    p_cln.add_argument("--compatdata", default=None, help=argparse.SUPPRESS)
     p_cln.set_defaults(func=cmd_clean)
 
     return parser
