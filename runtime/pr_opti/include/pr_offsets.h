@@ -189,6 +189,7 @@ constexpr uintptr_t kGlobal_ConsoleObjects      = 0x578DA0; // 0x00978DA0
 constexpr uintptr_t kGlobal_ActiveConsole       = 0x60390C; // 0x00A0390C
 constexpr uintptr_t kFn_ConsoleObj_Get          = 0x0C3D60; // 0x004C3D60 (ConsoleObjects::getConsoleObject)
 constexpr uintptr_t kIat_Vc71Str_Ctor           = 0x47F31C; // MSVCP71!basic_string()
+constexpr uintptr_t kIat_Vc71Str_CtorCStr       = 0x47F46C; // MSVCP71!basic_string(const char*)
 constexpr uintptr_t kIat_Vc71Str_Dtor           = 0x47F228; // MSVCP71!~basic_string()
 constexpr uintptr_t kIat_Vc71Str_AssignCStr     = 0x47F388; // MSVCP71!operator=(const char*)
 constexpr uintptr_t kIat_Vc71Str_AppendStr      = 0x47F1F0; // MSVCP71!operator+=(const string&)
@@ -213,6 +214,30 @@ constexpr uintptr_t kVtable_NameTreeObjEntry    = 0x54ECE0; // 0x0094ECE0
 constexpr uintptr_t kVtableSlot_Ref2_Close      = 0x535454; // 0x00935454 (Ref2System::close)
 constexpr uintptr_t kVtableSlot_Ref2_LoadTex    = 0x53549C; // 0x0093549C (Ref2System::loadTexture)
 constexpr uintptr_t kVtableSlot_Ref2_ReleaseTex = 0x5354A0; // 0x009354A0 (Ref2System::releaseTexture)
+
+// Wave 8C: H1-H4 per-frame Ref2System/BF2HudManager/SplitNode/CullNode RVAs (PRBF2.exe)
+constexpr uintptr_t kVtable_Ref2System          = 0x535410; // 0x00935410 (+0xB0 preRender, +0xB4 postRender, +0xB8 preUpdate)
+constexpr uintptr_t kFn_Ref2_PreRender          = 0x3AE6B0; // 0x007AE6B0
+constexpr uintptr_t kFn_Ref2_PostRender         = 0x3AD3B0; // 0x007AD3B0
+constexpr uintptr_t kFn_Ref2_PreUpdate          = 0x3AD8B0; // 0x007AD8B0
+constexpr uintptr_t kFn_Ref2_PreRenderHelper1   = 0x3AD450; // 0x007AD450
+constexpr uintptr_t kFn_Ref2_PreRenderHelper2   = 0x3AD6D0; // 0x007AD6D0
+constexpr uintptr_t kGlobal_ClassManager        = 0x5FF960; // 0x009FF960
+constexpr uintptr_t kStr_QuadDrawer             = 0x535270; // 0x00935270 ("QuadDrawer")
+constexpr uintptr_t kVtable_HudInfoLayer        = 0x49E968; // 0x0089E968 (+0x1B7 ShowRankUpIcon, +0x1B8 ShowMedalIcon, +0x1C4 IngameHelpShow)
+constexpr uintptr_t kFn_HudVars_GetBool         = 0x385D70; // 0x00785D70
+constexpr uintptr_t kVtable_HudVariables        = 0x530F08; // 0x00930F08
+constexpr uintptr_t kPatch_HudMgr_BoolSite1     = 0x3561CB; // 0x007561CB ("ShowRankUpIcon", +0x1B7)
+constexpr uintptr_t kPatch_HudMgr_BoolSite2     = 0x35622F; // 0x0075622F ("ShowMedalIcon", +0x1B8)
+constexpr uintptr_t kPatch_HudMgr_BoolSite3     = 0x356293; // 0x00756293 ("IngameHelpShow", +0x1C4)
+constexpr uintptr_t kPatch_HudMgr_BoolSite4     = 0x35642F; // 0x0075642F ("IngameHelpShow", +0x1C4)
+constexpr uintptr_t kVtable_Bf2SplitNode        = 0x5377D0; // 0x009377D0 (+0x54 render, +0x58 update)
+constexpr uintptr_t kVtable_SplitNode           = 0x54DF58; // 0x0094DF58 (+0x54 render=0x4358F0, +0x58 update=0x435940)
+constexpr uintptr_t kFn_SplitNode_Render        = 0x4358F0; // 0x008358F0
+constexpr uintptr_t kFn_SplitNode_Update        = 0x435940; // 0x00835940
+constexpr uintptr_t kVtable_Bf2CullNode         = 0x5386C8; // 0x009386C8 (+0x54 render=0x435DF0, +0x58 update=0x3CDFF0)
+constexpr uintptr_t kVtable_CullNode            = 0x538600; // 0x00938600 (+0x54 render=0x435DF0, +0x58 update=0x435ED0)
+constexpr uintptr_t kVtable_ShowCond            = 0x54B168; // 0x0094B168 (+0x5C eval=0x42DEC0, bool* at +0x08)
 
 // Wave 4A: RagDollTemplate::updateInstances (client cosmetic ragdoll sort & throttle)
 constexpr uintptr_t kCallSite_RagDoll_UpdInstances = 0x00D2AE; // 0x0040D2AE

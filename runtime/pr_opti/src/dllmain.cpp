@@ -97,7 +97,7 @@ void initOnce() {
 #define PR_OPTI_VERSION_STR "1.1.0"
 #endif
 
-    logLine("loaded: version=%s enabled=%d cull=%d sim=%d light_fast=%d rashader=%d terrain=%d mt_cull=%d mt_enq=%d mt_ovl=%d mt_og=%d l1_gsi=%d l2a=%d l2b=%d l2c=%d l5=%d l6=%d l7=%d l8=%d threads=%d",
+    logLine("loaded: version=%s enabled=%d cull=%d sim=%d light_fast=%d rashader=%d terrain=%d hud_render=%d mt_cull=%d mt_enq=%d mt_ovl=%d mt_og=%d l1_gsi=%d l2a=%d l2b=%d l2c=%d l5=%d l6=%d l7=%d l8=%d threads=%d",
             PR_OPTI_VERSION_STR,
             g_cfg.enabled ? 1 : 0,
             g_cfg.optCullPrep ? 1 : 0,
@@ -105,6 +105,7 @@ void initOnce() {
             g_cfg.optLightFast ? 1 : 0,
             g_cfg.optRaShader ? 1 : 0,
             g_cfg.optTerrain ? 1 : 0,
+            g_cfg.optFastHudRender ? 1 : 0,
             g_cfg.mtCullPrep ? 1 : 0,
             g_cfg.mtEnqueue ? 1 : 0,
             g_cfg.mtOverlap ? 1 : 0,

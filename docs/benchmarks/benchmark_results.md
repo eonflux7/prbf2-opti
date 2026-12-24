@@ -152,3 +152,53 @@ Measured apples-to-apples with `--fps 60 --opt-dll runtime/build/pr_opti.dll --q
 - **`frame_opt` / `sim_opt` / `overlap_opt`:** `skelExec` `slerp` calls **`578K → 166K` (`-71.3%`)** Omaha / **`239K → 60K` (`-75.0%`)** Donbas; `spritePrep` **`100.1 → 85.2 ms`** Omaha / **`48.8 → 34.1 ms`** Donbas; `geomStream` runs **`545 → 277`** Omaha / **`557 → 232`** Donbas; `FrameInterp::update` **`0.080 → 0.059 ms` (`-26.4%`)**; `FrameInterp::interpolate` **`0.075 → 0.059 ms` (`-21.4%`)**; `BF2Engine::updateInput` **`0.026 → 0.007 ms` (`-73.6%`)**; `visDist` **`0.271 → 0.231 ms`** Omaha / **`0.078 → 0.062 ms`** Donbas.
 - **`CpuProfiler` chaining (`b3d9c9e`):** `Renderer::geomStreamTick` now chains cleanly (`hooks=66`), isolating `0.131–0.143 ms/f` (`max 4.58 ms`) out of `Renderer::renderFrame` self-time (`0.335 → 0.182 ms`).
 - **Remaining noted follow-ups:** `UserData` on `bmhasuvanimation*` verified as `block=1 kind=0 regSet=2 c78[28] k=5 1x112 excl=1` (`4,159` commits on Omaha); `drawWalkNear` Omaha `w7c` (`3263 ms`) vs `w7b2` (`3216 ms`) worth a focused `psTmp`/copy check if squeezing further; `ragDoll` `runS` on Omaha (`19.9K → 21.7K`) vs Donbas (`9.2K → 6.7K`).
+
+## 7. Wave 8 Fullstack Progression & `--cpu-profile` Deltas (`1920×1080`, Wine 11.23, `pr_opti.dll + pr_qol.dll`, 1,800 Frames)
+
+Measured apples-to-apples with `--fps 60 --opt-dll runtime/build/pr_opti.dll --qol-dll runtime/build/pr_qol.dll` (and `--fps 30 --cpu-profile` for per-scope CPU attribution).
+
+### Fullstack Progression (`w7c → w8c`)
+
+| Map (100p Battle) | Stage | Avg FPS | 1% Low FPS | 0.1% Low FPS | Frame (ms) | p99 (ms) | CPU Submit (ms) | GPU (ms) | Avg DCs | Avg Tris |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`omaha_beach`** *(AAS 64)* | `w7c_omaha` *(baseline)* | 172.7 | 126.8 | 92.0 | 5.79 | 7.89 | 3.66 | 3.01 | 4,193 | 780.2K |
+| | **Wave 8A** *(`eed2199`)* | 167.8 | 120.8 | 96.0 | 5.96 | 8.28 | 3.79 | 3.10 | 4,189 | 779.6K |
+| | **Wave 8B2** *(`a88b452`)* | 171.6 | 121.2 | 87.7 | 5.83 | 8.25 | 3.66 | 3.09 | 4,188 | 779.5K |
+| | **Wave 8C** *(final)* | 167.0 | 112.1 | 91.7 | 5.99 | 8.92 | 3.79 | 3.19 | 4,191 | 780.2K |
+| **`donbas`** *(AAS 64)* | `w7c_donbas` *(baseline)* | 347.4 | 210.2 | 180.4 | 2.88 | 4.76 | 1.65 | 1.40 | 1,861 | 712.9K |
+| | **Wave 8A** *(`eed2199`)* | 347.5 | 205.9 | 187.1 | 2.88 | 4.86 | 1.63 | 1.41 | 1,861 | 712.9K |
+| | **Wave 8B2** *(`a88b452`)* | 346.9 | 209.5 | 176.3 | 2.88 | 4.77 | 1.63 | 1.39 | 1,861 | 712.9K |
+| | **Wave 8C** *(final)* | **352.0 (+1.3%)** | **210.3** | **182.0** | **2.84** | **4.75** | **1.59 (-3.6%)** | **1.39** | 1,862 | 712.9K |
+
+*(Note: `w8a_omaha` / `w8c_omaha` `--fps 60` runs experienced ~3.9–4.6% host CPU clock slowdown visible in untouched `L6 fastExec` (`5852 → 5992–6119 ms`) and GPU (`3.01 → 3.19 ms`), whereas `w8c_omaha_cpu` improved cleanly over `w7c_omaha_cpu`.)*
+
+### `--cpu-profile` Comparison (`--fps 30`, `hooks=66`, `1,800` frames)
+
+| Scope | Omaha `w7c_cpu → w8c_cpu` | Delta | Donbas `w7c_cpu → w8c_cpu` | Delta |
+| :--- | ---: | ---: | ---: | ---: |
+| **Avg FPS / Frame ms** | **151.4 → 157.2 (+3.8%)** / 6.606 → 6.361 | **-0.245 ms** | 279.2 → 275.4 / 3.581 → 3.631 | +0.050 ms |
+| **CPU Submit (ms)** | **3.635 → 3.500** | **-0.135 ms (-3.7%)** | **1.697 → 1.686** | **-0.011 ms (-0.6%)** |
+| `RenderQueues::flushWorld` | **1.7478 → 1.6882 ms** | **-0.0596 ms (-3.4%)** | 0.4727 → 0.4880 ms | +0.0153 ms |
+| `OverGrowth::render` | **0.1654 → 0.1490 ms** | **-0.0164 ms (-9.9%)** | **0.3981 → 0.3450 ms** | **-0.0531 ms (-13.3%)** |
+| `Terrain::worldBegin` | **0.1854 → 0.1783 ms** | **-0.0071 ms (-3.8%)** | 0.1362 → 0.1513 ms | +0.0151 ms |
+| `Terrain::worldEnd` | **0.1042 → 0.0983 ms** | **-0.0059 ms (-5.7%)** | 0.0628 → 0.0641 ms | +0.0013 ms |
+| `HudMgr::framePrep` | **0.1026 → 0.0975 ms** | **-0.0051 ms (-5.0%)** | **0.0873 → 0.0858 ms** | **-0.0015 ms (-1.7%)** |
+| `HudMgr::render` | **0.1442 → 0.1376 ms** | **-0.0066 ms (-4.6%)** | **0.1068 → 0.1041 ms** | **-0.0027 ms (-2.5%)** |
+| `RagDoll::update` | **0.1975 → 0.1938 ms** | **-0.0037 ms (-1.9%)** | **0.1305 → 0.1254 ms** | **-0.0051 ms (-3.9%)** |
+| `ObjectDrawer::cullPrep` | **0.5829 → 0.5577 ms** | **-0.0252 ms (-4.3%)** | 0.1213 → 0.1239 ms | +0.0026 ms |
+| `ObjectDrawer::enqueue` | **0.4408 → 0.4268 ms** | **-0.0140 ms (-3.2%)** | 0.0695 → 0.0717 ms | +0.0022 ms |
+
+*(Note: `w8c_donbas_cpu` showed ~3–5% host clock variance in untouched scopes: `ObjectMgr::updateObjects` `0.2921 → 0.3079 ms`, `PhysicsNodeMgr::update` `0.1271 → 0.1371 ms`, `BF2Engine::updateInput` `0.0038 → 0.0214 ms`.)*
+
+### Key Wave 8 Telemetry & Safety Verifications
+- **`OverGrowth::update` replacement + parallel `lowLodDiff` (`eed2199`, `a88b452`):** Retail `OverGrowth::ctor` sets `+0xD5` (`updateBeforeRender = 1`) permanently, so the no-scroll fast path never ran before Wave 8. Replacing retail `OverGrowth::update` (`0x1015F5E0`) eliminated per-frame dead/duplicate `std::vector` heap allocs, hoisted `objectTemplate->vptr[+0x70]()`, skipped `isBoundsOccluded` when `occluders == 0`, and parallelized read-only `cellLowLodMatchesExact` across workers:
+  - Donbas: `OverGrowth` **`0.343 → 0.297 ms` (`-13.4%`)**, `cells` **`0.178 → 0.130 ms` (`-27.0%`)** (`base=0.007 lod=0.100 cull=0.002 rnd=0.004 reb=530`), exact instance parity (`6124.9 / 595.4 / 858.6`).
+  - Omaha: `OverGrowth` **`0.174 → 0.164–0.169 ms`**, `cells` **`0.062 → 0.053–0.054 ms`** (`reb=61`), exact instance parity (`1220.7 / 189.9 / 321.4`).
+- **`RaShader` `UserData` (`HolderKind::Bytes`) & `FusedMat4Pair` SSE2 codegen (`eed2199`):** Verified all 4 `bmhasuvanimation*` variants use `memberKlass=3` (`D3DXPC_MATRIX_COLUMNS`, `memberElems=7`, `vsTranspose=1`, `c78[28]`). Eliminated **100% of remaining `effectFallbackOps` and `commitRun`s** (`4,159 → 0` Omaha, `1 → 0` Donbas). Replaced `std::memcpy` with inline SSE2 copies and eliminated duplicate 64B reload/re-transpose when `psCount2 == 4 && vsCount2 == 3`.
+- **`ragDoll` cache thrashing fix (`eed2199`):** Expanded `g_ragThrottleCache` from `64×2` (128 slots) to `256×4` (1,024 slots) with `(rag >> 4) * 2654435761u >> 24` mixing. Eliminated thrashing variance completely: Omaha `runS` **`21,749 → 8,490–8,528` (`-61.0%`)**, Donbas `runS` **`6,698 → 2,857–2,867` (`-57.2%`)**.
+- **`terrain_opt` (`a88b452`):**
+  - T2 (`Effect::setTechnique`) initially hit a shared-`ID3DXEffect` mismatch between `Sky/Post` and `QuadDrawer`; fixed by ground-truth checking `ID3DXEffect::GetCurrentTechnique` (`+0xEC`) on cache hit and fast-calling `ID3DXEffect::SetTechnique` (`+0xE8`) when mismatched (`techFastSet=2,178` Omaha / `2,227` Donbas = 1×/frame, restoring 100% `Sky/Post` `1.0 DC / 4.0 tris` and `Unknown` parity on both maps!). Final stats: `techSkip=29,857` Omaha / `13,903` Donbas.
+  - T3 (per-patch `m_hTexLayer[0/5]`, `m_hScaleBaseUV`, `m_hColorLightTex` dedup): `paramSkip=172,854 / 141,719` (`54.9%`) Omaha, `62,016 / 62,108` (`50.0%`) Donbas.
+  - T1 (`drawDetailPass` empty-lights skip) logs `detailSkip=0` because PR:BF2 runs `Terrain::drawMaskLights` (`0x100DEC10`), which already early-outs when lights are empty.
+- **`hud_render` H1–H4 + PR `rhooks.dll` safety audit:** Read-only scan of `/run/media/eon/ssd1/games/prbf2/rhooks.dll` confirmed zero hook conflicts (it reads `0x007AD489` inside `0x007AD450` and registers vars on `g_HudInfoLayer`/`g_HudManager`). Added `patchSlotExpected` guards on all hooked `Ref2System`/`SplitNode` vtable slots and switched counters to plain `uint64_t` with loop-local accumulators. Telemetry: `H1=1/1 H2=2/2(close=1) H3=4/4 H4=4/4`, `quadHit=4,357` Omaha / `4,455` Donbas (100%), `boolSkip=2,179` / `2,228` (100%), `updCullSkip=58,832` / `60,154`, `rndCullSkip=257,121` / `262,902`, `preUpdSkip=1` (safe fallback when input/timer active). Full 100% parity verified across every subsystem on both maps.
+- **Note on next remaining `OverGrowth` opportunity:** On Donbas, `lod=0.100 ms` inside `OverGrowth::update` (`lowLodDiff`) is still ~77% of `cells=0.130 ms` because it runs a separate pass over the ~6,125 instances before `ogCullWorkerSlice`; fusing `lowLodDiff` into `ogCullWorkerSlice` (or throttling when camera moved `< ε` with no patch change) could reclaim most of the remaining `0.100 ms/f`.
