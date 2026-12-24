@@ -46,7 +46,7 @@ const ACCENT_GREEN: Color32 = Color32::from_rgb(76, 194, 128);
 const ACCENT_RED: Color32 = Color32::from_rgb(224, 96, 96);
 const ACCENT_SLATE: Color32 = Color32::from_rgb(112, 134, 164);
 
-const RIGHT_CONTROL_W: f32 = 220.0;
+const RIGHT_CONTROL_W: f32 = 204.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Tab {
@@ -1827,7 +1827,7 @@ impl ManagerApp {
                             RIGHT_CONTROL_W,
                             |ui| {
                                 egui::ComboBox::from_id_salt("qol_aniso_combo")
-                                    .width(200.0)
+                                    .width(RIGHT_CONTROL_W)
                                     .selected_text(af_label)
                                     .show_ui(ui, |ui| {
                                         for (val, label) in [
@@ -1885,7 +1885,7 @@ impl ManagerApp {
                             RIGHT_CONTROL_W,
                             |ui| {
                                 egui::ComboBox::from_id_salt("qol_shadow_res_combo")
-                                    .width(200.0)
+                                    .width(RIGHT_CONTROL_W)
                                     .selected_text(sm_label)
                                     .show_ui(ui, |ui| {
                                         for (val, label) in [
@@ -1983,7 +1983,7 @@ impl ManagerApp {
                             RIGHT_CONTROL_W,
                             |ui| {
                                 egui::ComboBox::from_id_salt("qol_render_ahead_combo")
-                                    .width(200.0)
+                                    .width(RIGHT_CONTROL_W)
                                     .selected_text(ra_label)
                                     .show_ui(ui, |ui| {
                                         changed |= ui
@@ -2043,51 +2043,42 @@ impl ManagerApp {
                                         .fill(Color32::from_rgb(44, 34, 62))
                                         .rounding(Rounding::same(5.0))
                                         .stroke(Stroke::new(1.0_f32, Color32::from_rgb(98, 76, 146)))
-                                        .inner_margin(egui::Margin::symmetric(10.0, 7.0))
+                                        .inner_margin(egui::Margin::symmetric(12.0, 9.0))
                                         .show(ui, |ui| {
                                             ui.set_width(ui.available_width());
-                                            ui.horizontal(|ui| {
-                                                let lw =
-                                                    (ui.available_width() - 108.0).max(160.0);
-                                                ui.allocate_ui_with_layout(
-                                                    Vec2::new(lw, 0.0),
-                                                    egui::Layout::top_down(egui::Align::LEFT),
-                                                    |ui| {
-                                                        ui.set_min_width(lw);
-                                                        ui.set_max_width(lw);
-                                                        ui.add(
-                                                            egui::Label::new(
-                                                                RichText::new("Stock Creative 2005 BF2OpenAL.dll detected — install OpenAL Soft on the Install tab to enable HRTF & peak limiter.")
+                                            two_column_row(
+                                                ui,
+                                                96.0,
+                                                12.0,
+                                                |ui| {
+                                                    ui.add_space(4.0);
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new("Stock Creative 2005 BF2OpenAL.dll detected — install OpenAL Soft on the Install tab to enable HRTF & peak limiter.")
+                                                                .size(11.5)
+                                                                .color(Color32::from_rgb(214, 198, 248)),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                },
+                                                |ui| {
+                                                    if ui
+                                                        .add(
+                                                            egui::Button::new(
+                                                                RichText::new("Open Install")
                                                                     .size(11.5)
-                                                                    .color(Color32::from_rgb(214, 198, 248)),
+                                                                    .strong()
+                                                                    .color(Color32::WHITE),
                                                             )
-                                                            .wrap(),
-                                                        );
-                                                    },
-                                                );
-                                                ui.with_layout(
-                                                    egui::Layout::right_to_left(
-                                                        egui::Align::Center,
-                                                    ),
-                                                    |ui| {
-                                                        if ui
-                                                            .add(
-                                                                egui::Button::new(
-                                                                    RichText::new("Open Install")
-                                                                        .size(11.5)
-                                                                        .strong()
-                                                                        .color(Color32::WHITE),
-                                                                )
-                                                                .fill(ACCENT_PURPLE)
-                                                                .min_size(Vec2::new(96.0, 26.0)),
-                                                            )
-                                                            .clicked()
-                                                        {
-                                                            switch_to_install = true;
-                                                        }
-                                                    },
-                                                );
-                                            });
+                                                            .fill(ACCENT_PURPLE)
+                                                            .min_size(Vec2::new(96.0, 26.0)),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        switch_to_install = true;
+                                                    }
+                                                },
+                                            );
                                         });
                                 }
                                 ui.add_space(8.0);
@@ -2108,7 +2099,7 @@ impl ManagerApp {
                             RIGHT_CONTROL_W,
                             |ui| {
                                 egui::ComboBox::from_id_salt("qol_audio_hrtf_combo")
-                                    .width(200.0)
+                                    .width(RIGHT_CONTROL_W)
                                     .selected_text(hrtf_label)
                                     .show_ui(ui, |ui| {
                                         for (val, label) in [
@@ -2143,7 +2134,7 @@ impl ManagerApp {
                             RIGHT_CONTROL_W,
                             |ui| {
                                 egui::ComboBox::from_id_salt("qol_audio_max_voices_combo")
-                                    .width(200.0)
+                                    .width(RIGHT_CONTROL_W)
                                     .selected_text(mv_label)
                                     .show_ui(ui, |ui| {
                                         for (val, label) in [
@@ -2255,7 +2246,7 @@ impl ManagerApp {
                             RIGHT_CONTROL_W,
                             |ui| {
                                 egui::ComboBox::from_id_salt("qol_earplugs_key_combo")
-                                    .width(200.0)
+                                    .width(RIGHT_CONTROL_W)
                                     .selected_text(ep_label)
                                     .show_ui(ui, |ui| {
                                         for (vk, label) in [
@@ -3082,33 +3073,51 @@ fn subtle_divider(ui: &mut egui::Ui) {
 }
 
 fn row_spacer(ui: &mut egui::Ui) {
-    ui.add_space(5.0);
+    ui.add_space(6.0);
+    let rect = ui.available_rect_before_wrap();
+    let y = rect.top();
+    ui.painter().line_segment(
+        [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
+        Stroke::new(1.0_f32, Color32::from_rgb(35, 42, 54)),
+    );
+    ui.allocate_space(Vec2::new(ui.available_width(), 1.0));
+    ui.add_space(6.0);
 }
 
 fn pill_tag(ui: &mut egui::Ui, text: &str, bg: Color32, fg: Color32) {
-    ui.scope(|ui| {
-        ui.spacing_mut().interact_size.y = 0.0;
-        egui::Frame::none()
-            .fill(bg)
-            .rounding(Rounding::same(4.0))
-            .inner_margin(egui::Margin::symmetric(6.0, 2.0))
-            .show(ui, |ui| {
-                ui.label(RichText::new(text).size(11.0).color(fg));
-            });
-    });
+    let font_id = egui::FontId::proportional(11.0);
+    let galley = ui
+        .ctx()
+        .fonts(|f| f.layout_no_wrap(text.to_string(), font_id, fg));
+    let desired = galley.size() + Vec2::new(12.0, 4.0);
+    let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        p.rect_filled(rect, Rounding::same(4.0), bg);
+        let text_pos = egui::pos2(
+            rect.left() + 6.0,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        p.galley(text_pos, galley, fg);
+    }
 }
 
 fn status_pill(ui: &mut egui::Ui, text: &str, bg: Color32, fg: Color32) {
-    ui.scope(|ui| {
-        ui.spacing_mut().interact_size.y = 0.0;
-        egui::Frame::none()
-            .fill(bg)
-            .rounding(Rounding::same(10.0))
-            .inner_margin(egui::Margin::symmetric(8.0, 2.0))
-            .show(ui, |ui| {
-                ui.label(RichText::new(text).size(11.0).strong().color(fg));
-            });
-    });
+    let font_id = egui::FontId::proportional(11.0);
+    let galley = ui
+        .ctx()
+        .fonts(|f| f.layout_no_wrap(text.to_string(), font_id, fg));
+    let desired = galley.size() + Vec2::new(16.0, 5.0);
+    let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        p.rect_filled(rect, Rounding::same(desired.y * 0.5), bg);
+        let text_pos = egui::pos2(
+            rect.left() + 8.0,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        p.galley(text_pos, galley, fg);
+    }
 }
 
 fn ini_key_chip(ui: &mut egui::Ui, key: &str) {
@@ -3198,6 +3207,53 @@ fn format_comp_status(
     }
 }
 
+fn two_column_row(
+    ui: &mut egui::Ui,
+    right_w: f32,
+    gap: f32,
+    add_left: impl FnOnce(&mut egui::Ui),
+    add_right: impl FnOnce(&mut egui::Ui),
+) {
+    let avail_w = ui.available_width();
+    let left_w = (avail_w - right_w - gap).max(160.0);
+    let start_pos = ui.cursor().min;
+
+    // 1. Left column placed directly at start_pos (zero phantom vertical padding)
+    let left_resp = ui.allocate_new_ui(
+        egui::UiBuilder::new()
+            .max_rect(egui::Rect::from_min_max(
+                start_pos,
+                egui::pos2(start_pos.x + left_w, ui.max_rect().bottom().max(start_pos.y + 2000.0)),
+            ))
+            .layout(egui::Layout::top_down(egui::Align::LEFT)),
+        |ui| {
+            ui.set_width(left_w);
+            add_left(ui);
+        },
+    );
+    let left_h = left_resp.response.rect.height();
+
+    // 2. Right column vertically centered against the rendered left column
+    let row_h = left_h.max(26.0);
+    let right_rect = egui::Rect::from_min_size(
+        egui::pos2(start_pos.x + left_w + gap, start_pos.y),
+        Vec2::new(right_w, row_h),
+    );
+    let right_resp = ui.allocate_new_ui(
+        egui::UiBuilder::new()
+            .max_rect(right_rect)
+            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+        |ui| {
+            add_right(ui);
+        },
+    );
+    let final_h = left_h.max(right_resp.response.rect.height());
+    ui.advance_cursor_after_rect(egui::Rect::from_min_size(
+        start_pos,
+        Vec2::new(avail_w, final_h),
+    ));
+}
+
 #[allow(clippy::too_many_arguments)]
 fn component_row(
     ui: &mut egui::Ui,
@@ -3219,25 +3275,21 @@ fn component_row(
         .fill(BG_SUBCARD)
         .rounding(Rounding::same(6.0))
         .stroke(Stroke::new(1.0_f32, Color32::from_rgb(42, 50, 64)))
-        .inner_margin(egui::Margin::symmetric(12.0, 10.0))
+        .inner_margin(egui::Margin::symmetric(14.0, 12.0))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            let buttons_w = 196.0;
-            let left_w = (ui.available_width() - buttons_w - 14.0).max(180.0);
+            let buttons_w = 192.0;
 
-            ui.horizontal(|ui| {
-                // Left column: fixed min+max width so right-side buttons always align flush right
-                ui.allocate_ui_with_layout(
-                    Vec2::new(left_w, 0.0),
-                    egui::Layout::top_down(egui::Align::LEFT),
-                    |ui| {
-                        ui.set_min_width(left_w);
-                        ui.set_max_width(left_w);
-                        ui.horizontal_wrapped(|ui| {
-                            let (dot, _) = ui.allocate_exact_size(
-                                Vec2::new(7.0, 7.0),
-                                egui::Sense::hover(),
-                            );
+            two_column_row(
+                ui,
+                buttons_w,
+                16.0,
+                |ui| {
+                    ui.scope(|ui| {
+                        ui.spacing_mut().interact_size.y = 0.0;
+                        ui.horizontal(|ui| {
+                            let (dot, _) =
+                                ui.allocate_exact_size(Vec2::new(8.0, 16.0), egui::Sense::hover());
                             ui.painter().circle_filled(dot.center(), 3.5, accent);
                             ui.label(
                                 RichText::new(title)
@@ -3247,39 +3299,79 @@ fn component_row(
                             );
                             status_pill(ui, status_text, status_bg, status_fg);
                         });
-                        ui.add_space(3.0);
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(desc).size(11.5).color(TEXT_MUTED),
-                            )
-                            .wrap(),
-                        );
-                    },
-                );
-
-                // Right column: fixed-width action buttons
-                ui.allocate_ui_with_layout(
-                    Vec2::new(buttons_w, 0.0),
-                    egui::Layout::right_to_left(egui::Align::Center),
-                    |ui| {
-                        ui.set_min_width(buttons_w);
-                        let sec_btn =
-                            egui::Button::new(secondary_label).min_size(Vec2::new(96.0, 28.0));
-                        if ui.add_enabled(secondary_enabled, sec_btn).clicked() {
-                            *out_secondary = true;
-                        }
-                        let pri_btn = egui::Button::new(
-                            RichText::new(primary_label).strong().color(Color32::WHITE),
-                        )
-                        .fill(primary_fill)
-                        .min_size(Vec2::new(86.0, 28.0));
-                        if ui.add_enabled(primary_enabled, pri_btn).clicked() {
-                            *out_primary = true;
-                        }
-                    },
-                );
-            });
+                    });
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::Label::new(RichText::new(desc).size(11.5).color(TEXT_MUTED)).wrap(),
+                    );
+                },
+                |ui| {
+                    let sec_btn =
+                        egui::Button::new(secondary_label).min_size(Vec2::new(96.0, 28.0));
+                    if ui.add_enabled(secondary_enabled, sec_btn).clicked() {
+                        *out_secondary = true;
+                    }
+                    let pri_btn = egui::Button::new(
+                        RichText::new(primary_label).strong().color(Color32::WHITE),
+                    )
+                    .fill(primary_fill)
+                    .min_size(Vec2::new(88.0, 28.0));
+                    if ui.add_enabled(primary_enabled, pri_btn).clicked() {
+                        *out_primary = true;
+                    }
+                },
+            );
         });
+}
+
+fn toggle_switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
+    let desired_size = Vec2::new(38.0, 20.0);
+    let (rect, mut response) = ui.allocate_exact_size(desired_size, egui::Sense::click());
+    if response.clicked() {
+        *on = !*on;
+        response.mark_changed();
+    }
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), *on, "")
+    });
+    if ui.is_rect_visible(rect) {
+        let how_on = ui.ctx().animate_bool_responsive(response.id, *on);
+        let radius = rect.height() * 0.5;
+        let bg = if !ui.is_enabled() {
+            Color32::from_rgb(34, 40, 50)
+        } else if *on {
+            if response.hovered() {
+                Color32::from_rgb(66, 142, 232)
+            } else {
+                ACCENT_BLUE
+            }
+        } else if response.hovered() {
+            Color32::from_rgb(60, 72, 90)
+        } else {
+            Color32::from_rgb(44, 53, 68)
+        };
+        let border = if *on && ui.is_enabled() {
+            Color32::from_rgb(86, 158, 240)
+        } else {
+            BORDER_STRONG
+        };
+        let p = ui.painter();
+        p.rect(
+            rect,
+            Rounding::same(radius),
+            bg,
+            Stroke::new(1.0_f32, border),
+        );
+        let knob_x = egui::lerp((rect.left() + radius)..=(rect.right() - radius), how_on);
+        let knob_center = egui::pos2(knob_x, rect.center().y);
+        let knob_col = if ui.is_enabled() {
+            Color32::from_rgb(244, 247, 252)
+        } else {
+            Color32::from_rgb(130, 140, 155)
+        };
+        p.circle_filled(knob_center, radius - 3.0, knob_col);
+    }
+    response
 }
 
 fn setting_toggle(
@@ -3290,35 +3382,8 @@ fn setting_toggle(
     ini_key: &str,
 ) -> bool {
     let mut changed = false;
-    ui.vertical(|ui| {
-        ui.set_width(ui.available_width());
-        ui.horizontal_wrapped(|ui| {
-            changed |= ui
-                .checkbox(
-                    value,
-                    RichText::new(title).size(13.0).color(TEXT_PRIMARY),
-                )
-                .changed();
-            ini_key_chip(ui, ini_key);
-        });
-        if !desc.is_empty() {
-            egui::Frame::none()
-                .inner_margin(egui::Margin {
-                    left: 24.0,
-                    right: 8.0,
-                    top: 0.0,
-                    bottom: 0.0,
-                })
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(desc).size(11.5).color(TEXT_MUTED),
-                        )
-                        .wrap(),
-                    );
-                });
-        }
+    setting_row_with_control(ui, title, desc, ini_key, RIGHT_CONTROL_W, |ui| {
+        changed |= toggle_switch(ui, value).changed();
     });
     changed
 }
@@ -3331,39 +3396,27 @@ fn setting_row_with_control(
     control_width: f32,
     add_control: impl FnOnce(&mut egui::Ui),
 ) {
-    let total_w = ui.available_width();
-    let left_w = (total_w - control_width - 14.0).max(180.0);
-
-    ui.horizontal(|ui| {
-        ui.allocate_ui_with_layout(
-            Vec2::new(left_w, 0.0),
-            egui::Layout::top_down(egui::Align::LEFT),
-            |ui| {
-                ui.set_min_width(left_w);
-                ui.set_max_width(left_w);
+    two_column_row(
+        ui,
+        control_width,
+        16.0,
+        |ui| {
+            ui.scope(|ui| {
+                ui.spacing_mut().interact_size.y = 0.0;
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(title).size(13.0).color(TEXT_PRIMARY));
                     ini_key_chip(ui, ini_key);
                 });
-                if !desc.is_empty() {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(desc).size(11.5).color(TEXT_MUTED),
-                        )
-                        .wrap(),
-                    );
-                }
-            },
-        );
-        ui.allocate_ui_with_layout(
-            Vec2::new(control_width, 0.0),
-            egui::Layout::right_to_left(egui::Align::Center),
-            |ui| {
-                ui.set_min_width(control_width);
-                add_control(ui);
-            },
-        );
-    });
+            });
+            if !desc.is_empty() {
+                ui.add_space(2.0);
+                ui.add(
+                    egui::Label::new(RichText::new(desc).size(11.5).color(TEXT_MUTED)).wrap(),
+                );
+            }
+        },
+        add_control,
+    );
 }
 
 fn setting_slider_i32(
@@ -3377,14 +3430,17 @@ fn setting_slider_i32(
 ) -> bool {
     let mut changed = false;
     setting_row_with_control(ui, title, desc, ini_key, RIGHT_CONTROL_W, |ui| {
-        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-            ui.spacing_mut().slider_width = 136.0;
-            let mut slider = egui::Slider::new(value, range);
-            if !suffix.is_empty() {
-                slider = slider.suffix(suffix);
-            }
-            changed |= ui.add(slider).changed();
-        });
+        let val_w = 60.0;
+        let mut dv = egui::DragValue::new(value).range(range.clone());
+        if !suffix.is_empty() {
+            dv = dv.suffix(suffix);
+        }
+        changed |= ui.add_sized([val_w, 22.0], dv).changed();
+        let track_w = ui.available_width().max(40.0);
+        ui.spacing_mut().slider_width = track_w;
+        changed |= ui
+            .add(egui::Slider::new(value, range).show_value(false))
+            .changed();
     });
     changed
 }
@@ -3399,12 +3455,17 @@ fn setting_slider_f32(
 ) -> bool {
     let mut changed = false;
     setting_row_with_control(ui, title, desc, ini_key, RIGHT_CONTROL_W, |ui| {
-        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-            ui.spacing_mut().slider_width = 136.0;
-            changed |= ui
-                .add(egui::Slider::new(value, range).fixed_decimals(2))
-                .changed();
-        });
+        let val_w = 60.0;
+        let dv = egui::DragValue::new(value)
+            .range(range.clone())
+            .speed(0.01)
+            .fixed_decimals(2);
+        changed |= ui.add_sized([val_w, 22.0], dv).changed();
+        let track_w = ui.available_width().max(40.0);
+        ui.spacing_mut().slider_width = track_w;
+        changed |= ui
+            .add(egui::Slider::new(value, range).show_value(false))
+            .changed();
     });
     changed
 }
