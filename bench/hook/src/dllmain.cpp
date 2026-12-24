@@ -115,7 +115,7 @@ bool loadRealD3D9() {
 
 } // namespace
 
-BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID /*lpvReserved*/) {
+BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
     if (fdwReason == DLL_PROCESS_ATTACH) {
         g_selfModule = hinstDLL;
         DisableThreadLibraryCalls(hinstDLL);
@@ -133,10 +133,11 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID /*lpvReserved*/)
         prbench::flushActiveMetricsOnExit();
         HMODULE qolMod = g_qolDll ? g_qolDll : g_optDll;
         if (qolMod) {
-            using FnShutdown = void(WINAPI*)();
-            auto pQolShutdown = reinterpret_cast<FnShutdown>(
-                reinterpret_cast<void*>(GetProcAddress(qolMod, "PrQol_Shutdown")));
-            if (pQolShutdown) pQolShutdown();
+            using FnVoid = void(WINAPI*)();
+            const char* fnName = (lpvReserved == nullptr) ? "PrQol_Shutdown" : "PrQol_FlushStats";
+            auto pQolFn = reinterpret_cast<FnVoid>(
+                reinterpret_cast<void*>(GetProcAddress(qolMod, fnName)));
+            if (pQolFn) pQolFn();
         }
     }
     return TRUE;

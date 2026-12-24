@@ -167,7 +167,7 @@ void __fastcall updateWaterCycleHelper(void* terrainPtr) {
 
 bool applyWaterSnapFix(uintptr_t rendBase, LogFn logFn) {
     // 100dc1ac: 8b 0d <relocated rendBase+0x23DDBC> ... +0x4D: e9 a0 00 00 00
-    uint32_t expectedWaterGlobal = static_cast<uint32_t>(rendBase + 0x23DDBC);
+    uint32_t expectedWaterGlobal = static_cast<uint32_t>(rendBase + proffsets::renddx9::kGlobal_RaShaderConstants);
     uint8_t kExpectedHead[6] = {0x8B, 0x0D, 0, 0, 0, 0};
     std::memcpy(kExpectedHead + 2, &expectedWaterGlobal, 4);
     static const uint8_t kExpectedJump[5] = {0xE9, 0xA0, 0x00, 0x00, 0x00};
@@ -208,7 +208,7 @@ bool applyWaterSnapFix(uintptr_t rendBase, LogFn logFn) {
 bool applyWaterRingGuardFix(uintptr_t rendBase, LogFn logFn) {
     // 100dccc8: 8b 86 30 07 00 00 (mov eax, [esi+0x730])
     static const uint8_t kExpected[6] = {0x8B, 0x86, 0x30, 0x07, 0x00, 0x00};
-    uint8_t* site = reinterpret_cast<uint8_t*>(rendBase + 0x0DCCC8);
+    uint8_t* site = reinterpret_cast<uint8_t*>(rendBase + proffsets::renddx9::kPatch_Terrain_DrawWaterCell);
     if (!verifyBytes(site, kExpected, sizeof(kExpected))) {
         if (logFn) logFn("fix_water_ring_guard: byte mismatch at %p", site);
         return false;
@@ -310,6 +310,18 @@ bool isSafeLogoUrl(const Vc71String* s) {
         unsigned char c = static_cast<unsigned char>(p[i]);
         if (c < 0x20 || c == 0x7F || c == '\\') return false;
         if (c == '.' && (i + 1) < s->size && p[i + 1] == '.') return false;
+        if (c == '%') {
+            if ((i + 3) <= s->size &&
+                p[i + 1] == '5' && std::tolower(static_cast<unsigned char>(p[i + 2])) == 'c') {
+                return false;
+            }
+            if ((i + 6) <= s->size &&
+                p[i + 1] == '2' && std::tolower(static_cast<unsigned char>(p[i + 2])) == 'e' &&
+                p[i + 3] == '%' &&
+                p[i + 4] == '2' && std::tolower(static_cast<unsigned char>(p[i + 5])) == 'e') {
+                return false;
+            }
+        }
     }
     return true;
 }
@@ -399,8 +411,8 @@ void installBugfixQol(uintptr_t exeBase, uintptr_t rendBase, const QolConfig& cf
                 logFn("fix_video_fallback: already patched in retail PR RendDX9.dll; skipping");
             }
         }
-        if (cfg.fixGlobalTimePrecision || cfg.fixWaterSnap) {
-            if (cfg.fixGlobalTimePrecision) applyGlobalTimePrecisionFix(rendBase, logFn);
+        if (cfg.fixGlobalTimePrecision) {
+            applyGlobalTimePrecisionFix(rendBase, logFn);
         }
         if (cfg.fixWaterSnap) applyWaterSnapFix(rendBase, logFn);
         // Always enable water ring guard if either fix_water_ring_guard or ultrawide_fov is active

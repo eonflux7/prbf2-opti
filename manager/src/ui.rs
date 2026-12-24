@@ -1511,6 +1511,22 @@ impl ManagerApp {
                         "Bypasses redundant wrapper indirection during renderer shader constant uploads.",
                         "rashader",
                     );
+                    row_spacer(ui);
+                    changed |= setting_toggle(
+                        ui,
+                        &mut self.ini_cfg.terrain,
+                        "Terrain drawDetailPass & effect param dedup",
+                        "Caches terrain effect techniques and deduplicates redundant parameter uploads.",
+                        "terrain",
+                    );
+                    row_spacer(ui);
+                    changed |= setting_toggle(
+                        ui,
+                        &mut self.ini_cfg.hud_render,
+                        "Fast HUD & split/cull node rendering",
+                        "Optimizes per-frame Ref2, HudManager, SplitNode, and CullNode render paths.",
+                        "hud_render",
+                    );
                 },
             );
 
@@ -2118,6 +2134,19 @@ impl ManagerApp {
                                     });
                             },
                         );
+
+                        if self.qol_cfg.audio_hrtf != 2 {
+                            row_spacer(ui);
+                            changed |= setting_slider_i32(
+                                ui,
+                                &mut self.qol_cfg.audio_hrtf_id,
+                                -1..=64,
+                                "HRTF profile ID",
+                                "-1 = default / alsoft.ini; 0–64 = specific OpenAL Soft ALC_HRTF_ID_SOFT index.",
+                                "audio_hrtf_id",
+                                "",
+                            );
+                        }
 
                         row_spacer(ui);
                         let mv_label = match self.qol_cfg.audio_max_voices {

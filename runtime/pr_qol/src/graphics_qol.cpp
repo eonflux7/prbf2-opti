@@ -188,9 +188,7 @@ void __fastcall hookRenderStateIssue(void* rsBlock, void* /*edx*/, uint32_t stat
 
     if (state == atocRs) {
         g_engineAtoc = (value == atocEnable && atocEnable != atocDisable);
-        if (g_engineAtoc) {
-            g_injectedAtoc = false;
-        }
+        g_injectedAtoc = false;
         return;
     }
 

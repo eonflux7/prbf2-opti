@@ -349,16 +349,6 @@ float __fastcall hookSoldierMouseLookMod(void* soldier, void* /*edx*/) {
     return finalMod;
 }
 
-bool patchRel32Call(void* callSite, const uint8_t* expected5, const void* target) {
-    if (!verifyBytes(callSite, expected5, 5)) return false;
-    uint8_t patch[5];
-    patch[0] = 0xE8;
-    const int32_t rel = static_cast<int32_t>(
-        reinterpret_cast<intptr_t>(target) - (reinterpret_cast<intptr_t>(callSite) + 5));
-    std::memcpy(patch + 1, &rel, 4);
-    return writeBytes(callSite, patch, 5);
-}
-
 // Intercepts ONLY the local 30 Hz input packing call in GameClient::sampleInput (0x005C0361 ->
 // PlayerAction::set 0x005BC890). Retail PR scales axes by 2048.0f and truncates toward zero via
 // _ftol2, losing 20%-100% of slow micro-tracking deltas on high-DPI / low-sens / high-zoom optics
@@ -427,7 +417,7 @@ void __fastcall hookSampleInputActionSet(void* actionPtr, void* /*edx*/, const v
 
 void __fastcall hookMousePeakXYAxis(void* thisPtr, void* /*edx*/, float* outX, float* outY) {
     if (!isRawMouseRegistered()) {
-        g_origMousePeakXY(thisPtr, outX, outY);
+        if (g_origMousePeakXY) g_origMousePeakXY(thisPtr, outX, outY);
         return;
     }
 
@@ -485,7 +475,7 @@ void __fastcall hookMousePeakXYAxis(void* thisPtr, void* /*edx*/, float* outX, f
 
 void __fastcall hookMouseUpdate(void* thisPtr, void* /*edx*/, float dt) {
     if (!isRawMouseRegistered()) {
-        g_origMouseUpdate(thisPtr, dt);
+        if (g_origMouseUpdate) g_origMouseUpdate(thisPtr, dt);
         return;
     }
 
@@ -537,6 +527,7 @@ void __fastcall hookMouseUpdate(void* thisPtr, void* /*edx*/, float dt) {
 
         g_sampleTimeMs += static_cast<double>(dt) * 1000.0;
 
+        EnterCriticalSection(&g_rawCs);
         size_t consumed = 0;
         while (consumed < g_sampleQueue.size()) {
             const RawEvent& ev = g_sampleQueue[consumed];
@@ -573,6 +564,7 @@ void __fastcall hookMouseUpdate(void* thisPtr, void* /*edx*/, float dt) {
             g_sampleQueue.erase(g_sampleQueue.begin(),
                                 g_sampleQueue.begin() + static_cast<ptrdiff_t>(consumed));
         }
+        LeaveCriticalSection(&g_rawCs);
 
         if (g_fixDroppedTaps) {
             // If a button was deferred-released on this tick AND freshly pressed again
@@ -721,13 +713,15 @@ void __fastcall hookKeyboardUpdate(void* thisPtr, void* /*edx*/, float dt) {
         }
 
         if (!listEmpty) {
+            bool haveFirstTs = false;
             DWORD firstTs = 0;
             DWORD boundary = 0;
             int guard = 0;
             for (KbdListNode* node = head->next;
                  node && node != head && guard < 2048;
                  node = node->next, ++guard) {
-                if (!firstTs) {
+                if (!haveFirstTs) {
+                    haveFirstTs = true;
                     firstTs = node->ev.dwTimeStamp;
                     boundary = firstTs - static_cast<DWORD>(static_cast<int32_t>(static_cast<double>(dt) * -1000.0));
                 }
@@ -798,6 +792,8 @@ void __fastcall hookKeyboardUpdate(void* thisPtr, void* /*edx*/, float dt) {
         if (hr == kDIERR_INPUTLOST) {
             fnListClear(self + 0x0C);
             std::memset(self + 0x18, 0, 256);
+            std::memset(g_deferredKeyUp, 0, sizeof(g_deferredKeyUp));
+            g_deferredKeyUpCount = 0;
             if (fnAcquire(diDev) != kDI_OK) return;
             continue;
         }
@@ -852,27 +848,33 @@ void installInputQol(uintptr_t exeBase, uintptr_t rendBase, const QolConfig& cfg
         // Hook MouseDevice::update (0x006D8570: 55 8B EC 51 53 56)
         static const uint8_t kMouseUpdExpected[6] = {0x55, 0x8B, 0xEC, 0x51, 0x53, 0x56};
         void* mouseUpdTarget = reinterpret_cast<void*>(exeBase + proffsets::exe::kFn_MouseDevice_Update);
-        void* mouseUpdTramp = installDetour(mouseUpdTarget,
-                                            reinterpret_cast<const void*>(&hookMouseUpdate),
-                                            kMouseUpdExpected, sizeof(kMouseUpdExpected));
 
         // Hook MouseDevice::peakXYAxis (0x006D8200: 55 8B EC 53 8B 5D 08)
         static const uint8_t kMousePeakExpected[7] = {0x55, 0x8B, 0xEC, 0x53, 0x8B, 0x5D, 0x08};
         void* mousePeakTarget = reinterpret_cast<void*>(exeBase + proffsets::exe::kFn_MouseDevice_PeakXYAxis);
-        void* mousePeakTramp = installDetour(mousePeakTarget,
-                                             reinterpret_cast<const void*>(&hookMousePeakXYAxis),
-                                             kMousePeakExpected, sizeof(kMousePeakExpected));
 
-        if (mouseUpdTramp && mousePeakTramp) {
-            g_origMouseUpdate = reinterpret_cast<FnMouseUpdate>(mouseUpdTramp);
-            g_origMousePeakXY = reinterpret_cast<FnMousePeakXY>(mousePeakTramp);
-            registerRawInputCallback(&onRawInput);
-            registerFocusCallback(&onFocusChanged);
-            focusRegistered = true;
-            requestRawMouseRegistration();
-            if (logFn) {
-                logFn("raw_input: hooks installed (update=%p peakXY=%p zoom_sens=%d dropped_taps=%d)",
-                      mouseUpdTarget, mousePeakTarget, cfg.zoomSensScale ? 1 : 0, cfg.fixDroppedTaps ? 1 : 0);
+        if (verifyBytes(mouseUpdTarget, kMouseUpdExpected, sizeof(kMouseUpdExpected)) &&
+            verifyBytes(mousePeakTarget, kMousePeakExpected, sizeof(kMousePeakExpected))) {
+            void* mouseUpdTramp = installDetour(mouseUpdTarget,
+                                                reinterpret_cast<const void*>(&hookMouseUpdate),
+                                                kMouseUpdExpected, sizeof(kMouseUpdExpected));
+            void* mousePeakTramp = installDetour(mousePeakTarget,
+                                                 reinterpret_cast<const void*>(&hookMousePeakXYAxis),
+                                                 kMousePeakExpected, sizeof(kMousePeakExpected));
+            if (mouseUpdTramp) g_origMouseUpdate = reinterpret_cast<FnMouseUpdate>(mouseUpdTramp);
+            if (mousePeakTramp) g_origMousePeakXY = reinterpret_cast<FnMousePeakXY>(mousePeakTramp);
+
+            if (mouseUpdTramp && mousePeakTramp) {
+                registerRawInputCallback(&onRawInput);
+                registerFocusCallback(&onFocusChanged);
+                focusRegistered = true;
+                requestRawMouseRegistration();
+                if (logFn) {
+                    logFn("raw_input: hooks installed (update=%p peakXY=%p zoom_sens=%d dropped_taps=%d)",
+                          mouseUpdTarget, mousePeakTarget, cfg.zoomSensScale ? 1 : 0, cfg.fixDroppedTaps ? 1 : 0);
+                }
+            } else {
+                if (logFn) logFn("raw_input: failed to install MouseDevice detours");
             }
         } else {
             if (logFn) logFn("raw_input: prologue mismatch on MouseDevice hooks");
@@ -945,8 +947,8 @@ void installInputQol(uintptr_t exeBase, uintptr_t rendBase, const QolConfig& cfg
             exeBase + proffsets::exe::kFn_PlayerAction_Set);
         static const uint8_t kCallActSetExpected[5] = {0xE8, 0x2A, 0xC5, 0xFF, 0xFF};
         void* actSetSite = reinterpret_cast<void*>(exeBase + proffsets::exe::kCallSite_SampleInput_ActSet);
-        bool okAct = patchRel32Call(actSetSite, kCallActSetExpected,
-                                    reinterpret_cast<const void*>(&hookSampleInputActionSet));
+        bool okAct = verifyBytes(actSetSite, kCallActSetExpected, sizeof(kCallActSetExpected)) &&
+                     patchCall(actSetSite, reinterpret_cast<const void*>(&hookSampleInputActionSet));
         if (okAct && !focusRegistered) {
             registerFocusCallback(&onFocusChanged);
             focusRegistered = true;
@@ -965,10 +967,10 @@ void installInputQol(uintptr_t exeBase, uintptr_t rendBase, const QolConfig& cfg
         static const uint8_t kCallInputExpected[5]  = {0xE8, 0x20, 0x7F, 0xFF, 0xFF};
         void* incCamSite = reinterpret_cast<void*>(exeBase + proffsets::exe::kCallSite_Soldier_IncCam_Mod);
         void* inputSite  = reinterpret_cast<void*>(exeBase + proffsets::exe::kCallSite_Soldier_Input_Mod);
-        bool okInc = patchRel32Call(incCamSite, kCallIncCamExpected,
-                                    reinterpret_cast<const void*>(&hookSoldierMouseLookMod));
-        bool okInp = patchRel32Call(inputSite, kCallInputExpected,
-                                    reinterpret_cast<const void*>(&hookSoldierMouseLookMod));
+        bool okInc = verifyBytes(incCamSite, kCallIncCamExpected, sizeof(kCallIncCamExpected)) &&
+                     patchCall(incCamSite, reinterpret_cast<const void*>(&hookSoldierMouseLookMod));
+        bool okInp = verifyBytes(inputSite, kCallInputExpected, sizeof(kCallInputExpected)) &&
+                     patchCall(inputSite, reinterpret_cast<const void*>(&hookSoldierMouseLookMod));
         if (logFn) {
             logFn("zoom_sens_scale: installed incCam=%d input=%d (usa=%d coeff=%.2f ads=%.2f)",
                   okInc ? 1 : 0, okInp ? 1 : 0, cfg.zoomSensScale ? 1 : 0,

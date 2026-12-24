@@ -202,3 +202,45 @@ Measured apples-to-apples with `--fps 60 --opt-dll runtime/build/pr_opti.dll --q
   - T1 (`drawDetailPass` empty-lights skip) logs `detailSkip=0` because PR:BF2 runs `Terrain::drawMaskLights` (`0x100DEC10`), which already early-outs when lights are empty.
 - **`hud_render` H1–H4 + PR `rhooks.dll` safety audit:** Read-only scan of `/run/media/eon/ssd1/games/prbf2/rhooks.dll` confirmed zero hook conflicts (it reads `0x007AD489` inside `0x007AD450` and registers vars on `g_HudInfoLayer`/`g_HudManager`). Added `patchSlotExpected` guards on all hooked `Ref2System`/`SplitNode` vtable slots and switched counters to plain `uint64_t` with loop-local accumulators. Telemetry: `H1=1/1 H2=2/2(close=1) H3=4/4 H4=4/4`, `quadHit=4,357` Omaha / `4,455` Donbas (100%), `boolSkip=2,179` / `2,228` (100%), `updCullSkip=58,832` / `60,154`, `rndCullSkip=257,121` / `262,902`, `preUpdSkip=1` (safe fallback when input/timer active). Full 100% parity verified across every subsystem on both maps.
 - **Note on next remaining `OverGrowth` opportunity:** On Donbas, `lod=0.100 ms` inside `OverGrowth::update` (`lowLodDiff`) is still ~77% of `cells=0.130 ms` because it runs a separate pass over the ~6,125 instances before `ogCullWorkerSlice`; fusing `lowLodDiff` into `ogCullWorkerSlice` (or throttling when camera moved `< ε` with no patch change) could reclaim most of the remaining `0.100 ms/f`.
+
+---
+
+## 8. Post-Wave-8 Runtime Audit, Hardening & Refactor (`1920×1080`, Wine 11.23, `pr_opti.dll + pr_qol.dll`, 1,800 Frames)
+
+4-stage correctness, lifecycle, cross-DLL safety, dead-code pruning, and utility consolidation pass across `runtime/` + `bench/hook/` + `manager/` (**-1,250+ net LOC** removed from `runtime/pr_opti/src/` via shared `timing.h`, `pr_patch.h`, and `pr_vc71.h`).
+
+### Verified Progression (`w8c → ref_s4c`, `--fps 60`)
+
+| Map (100p Battle) | Stage | Avg FPS | 1% Low FPS | 0.1% Low FPS | Frame (ms) | CPU Submit (ms) | GPU (ms) | Avg DCs | Avg Tris |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`omaha_beach`** *(AAS 64)* | `w8c_omaha` *(pre-audit)* | 167.0 | 112.1 | 91.7 | 5.99 | 3.79 | 3.19 | 4,191 | 780.2K |
+| | `ref_s1_omaha` *(Stage 1)* | 171.8 | 112.6 | — | 5.82 | 3.71 | 3.08 | 4,189 | 779.6K |
+| | `ref_s2_omaha` *(Stage 2)* | 176.6 | 124.2 | — | 5.66 | 3.59 | 3.00 | 4,188 | 779.5K |
+| | **`ref_s4c_omaha`** *(final)* | **170.7** | **116.7** | 77.3 | **5.86** | **3.72** | **3.07** | 4,189 | 779.6K |
+| **`donbas`** *(AAS 64)* | `w8c_donbas` *(pre-audit)* | 352.0 | 210.3 | 182.0 | 2.84 | 1.59 | 1.39 | 1,862 | 712.9K |
+| | `ref_s1_donbas` *(Stage 1)* | 353.3 | 206.1 | 130.1 | 2.83 | 1.61 | 1.39 | 1,861 | 712.9K |
+| | `ref_s2_donbas` *(Stage 2)* | 357.8 | 208.9 | 132.1 | 2.79 | 1.59 | 1.39 | 1,861 | 712.9K |
+| | **`ref_s4c_donbas`** *(final)* | **352.1** | **214.9** | **192.9** | **2.84** | **1.60** | **1.38** | 1,861 | 712.9K |
+
+*(All subsystem/shader draw-call & triangle counts match `w8c` within normal dynamic `ShadowMap` timedemo jitter: `70.6–73.4` Omaha / `5.3–6.2` Donbas; zero errors/prologue mismatches across both `pr_opti.log` and `pr_qol.log`.)*
+
+### Key Bugs Fixed & Hardening Completed
+- **Stage 1 (`2fb3c61`) — Concurrency, memory & crash safety:**
+  - Fixed stationary exponential `cell->fade` decay in `overgrowth_opt.cpp` (save/restore base `cell->fade` around `render()`), added div-by-zero guards, null checks on `fullGeom`/`lodGeom`, and patch-pointer dedup before parallel `ogCullWorkerSlice`.
+  - Removed zero-hit (`pcoSlp=0.0`) dangling-ancestor PCO UAF check in `sim_opt.cpp`; added server/null guards in `hookPhysUpdate`, null `tmpl` guard in `hookFrameInterpObject`, `effDt` clamp in `hookSoldierUpdateAnimSystems`, bounds/null checks in `sampleBoneAnimFast` / `quatToMatFast` / `hookSpriteParticlePrep`.
+  - Raised `object_drawer_opt.cpp` `kMaxGridWorkers` `8 → 17` (eliminating `threads=8..16` heap race), invalidated `FlatBinCache` on locked mutations, fixed `QuadMirror` SRW lock lifetime, added `hookBuildOccluders` bounds checks and `buildFlatBinRec` depth cap.
+  - Bounded `enqueue_opt.cpp` `bmQualityMasks`, locked `g_findShaderBits` cache misses, added `< 0.0` fade clamps, pool growth forward-progress guards, and tightened `g_cachedSnap` reuse check.
+  - Hardened `file_index_opt.cpp` unmount ordering with re-entrancy-safe `SRWLOCK` + `g_looseEpoch`, `tex_prefetch_opt.cpp` `g_pathToJob` locking + `compSize` cap + `vSkip` clamp + EOCD check, `hud_opt.cpp` release-all-keys & prepend `insert_or_assign`, `thread_pool.cpp` timeout UAF/dense workerIdx/re-entrant `parallelFor`, `memory_dll.cpp` `DLL_THREAD_DETACH` `ThreadCache` leak + tag/heap guards, `d3d9_loader.cpp` wedge/hijack guards, and `dllmain.cpp` `logLine()` lock + `InitOnceExecuteOnce`.
+- **Stage 2 (`d902216`) — Lifecycle resets & retail-verified hook guards:**
+  - Added `lifecycle.h` (`notifyLevelReset()` / `notifyDeviceReset()`) wired to `StateManager::onResetDevice` **vtable slot** (`0x1DFE9C`, zero collision with `pr_qol`'s body detour at `0x026C20`; verified `reset_hook=1`, `device_resets=1`), `hookDeleteAllRegisteredObjects`, and `hookUnmountAll`.
+  - Verified all expected retail RVAs against `PRBF2.exe` / `RendDX9.dll` (correcting `kPatch_Terrain_DrawWaterCell` `0x0DCCA1 → 0x0DCCC8` and `kPatch_VideoOpt_DynOptCrash` `0x00FAA4 → 0x00FAA0`), added `patchSlotExpected` / two-phase validate-before-patch guards on `LightManager`, `FileManager`, `OldConsole`, `NameTree*`, `Ref2*`, `Terrain::worldBegin`, `RaShader`, `terrain_opt`, and `load_opt`, flipped `terrain_opt` `g_stubPage` from RWX to RX, and added `LightManager` shadow telemetry (`sampleShadow=358.4K / sampleShadowIO=354.7K` Omaha, `84.0K / 83.4K` Donbas).
+  - Fixed `DirectOp::debugName` dangling pointer, `PassPlan::effect` validation, null `blocks[op.blockIdx]` checks, and pre-pass `CommitChanges()` ordering in `ra_shader_opt.cpp` (gated behind `hasTemplateBytesOp` / `hasConstBytesOp` in Stage 4C so non-`UserData` draws skip the pre-pass completely).
+- **Stage 3 — Dead-code pruning, hot-path cleanup & shared headers:**
+  - Extracted shared `runtime/common/timing.h` (single process-wide `InitOnceExecuteOnce` TSC calibration, eliminating 3× 1 ms startup spins), `runtime/pr_opti/include/pr_patch.h`, and `runtime/pr_opti/include/pr_vc71.h`; removed duplicate `RagDoll` aliases and moved hardcoded RVAs into `pr_offsets.h`.
+  - Pruned zero-ROI `terrain_opt` T1 (`drawDetailPass`, `detailSkip=0`), `hud_opt` H1 (`preUpdate`, `preUpdSkip=1`) and dead `updCullFast` branch, `ra_shader_opt` zero-hit `Dedup*` fallback variants and `UserData compiled` log spam, plus dead globals/branches across `object_drawer_opt`, `enqueue_opt`, `overgrowth_opt`, `sim_opt`, `frame_opt`, and `overlap_opt`.
+  - Hoisted `canUseFastRaSlots()` outside `drawWalkNear` bucket loop (~855K redundant checks/run saved on Omaha), inlined `g_lightMgrAttached` fast check, gated telemetry `qpcNow()` behind `cfg.logEnabled`, removed duplicate `isActive(co)` virtual call in `console_opt.cpp` (note: negative-caching `nullptr` in `g_coCache` regressed dynamic `.con` registration by 452K calls / +5.3 s and was immediately reverted, restoring `L6` `fastExec=1,691,612` / `5,757 ms`).
+- **Stage 4 — `pr_qol.dll` hardening, cross-DLL shutdown safety & `manager/` sync:**
+  - Serialized cross-thread `alListenerfv` calls between `pr_opti`'s `g_soundLane` and the main thread via `g_listenerCommitLock` + sequence guard; added `g_bfSoundOpening` barrier in `hookBfSoundOpen`, `SRWLOCK` on `EndpointChangeClient::lastDeviceId_`, and `WAIT_OBJECT_0`-guarded handle/CS teardown in `audio_qol.cpp` and `ergonomics_qol.cpp`.
+  - Fixed `precision_qol.cpp` stale projection fields on `RenderView` slot eviction, `graphics_qol.cpp` `g_injectedAtoc` reset, `input_qol.cpp` two-phase MouseDevice verification + `g_rawCs` around `g_sampleQueue` + `kDIERR_INPUTLOST` deferred-key reset, `window_hook.cpp` redundant `forceReRegister`, `net_qol.cpp` `InitOnceExecuteOnce` resolvers + `count == 0` guard, and `bugfixes_qol.cpp` percent-encoded traversal filter.
+  - Exported idempotent `PrQol_FlushStats()` from `pr_qol.dll` and updated `bench/hook/src/dllmain.cpp` so `lpvReserved != nullptr` exits flush stats without joining COM threads under the OS loader lock.
+  - Hardened `config.cpp` (dynamic line read, UTF-8 BOM, inline comments, `strtol` for `threads`, removed dead `optStaticInv`), synced `manager/` (`terrain`, `hud_render`, `audio_hrtf_id`, BOM/inline comments; `cargo test` **13/13** passing), and improved `runtime/build.sh` (`zlib/*.h` + `.def` staleness checks, `-msse2 -mfpmath=sse`, safe parameterized env vars). `offline/tests`: **31 passed, 18 skipped**.

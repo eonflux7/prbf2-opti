@@ -151,7 +151,7 @@ LRESULT CALLBACK hookWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         g_appFocused.store(true, std::memory_order_release);
         LRESULT res = g_origWndProc(hwnd, msg, wParam, lParam);
         if (hwnd && g_wantRawMouse.load(std::memory_order_relaxed)) {
-            ensureRawMouseRegisteredInternal(hwnd, true);
+            ensureRawMouseRegisteredInternal(hwnd, false);
             g_focusGainEpoch.fetch_add(1, std::memory_order_release);
         }
         return res;

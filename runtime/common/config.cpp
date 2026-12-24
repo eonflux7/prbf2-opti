@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -39,7 +40,6 @@ void applyKeyValue(Config& cfg, const std::string& rawKey, const std::string& ra
     else if (k == "cull" || k == "cull_prep" || k == "1a") cfg.optCullPrep = parseBool(v);
     else if (k == "sim" || k == "sim_opt" || k == "w5") cfg.optSimOpt = parseBool(v);
     else if (k == "light_fast" || k == "1b_light") cfg.optLightFast = parseBool(v);
-    else if (k == "static_inv" || k == "1b_inv") cfg.optStaticInv = parseBool(v);
     else if (k == "rashader" || k == "1c") cfg.optRaShader = parseBool(v);
     else if (k == "terrain" || k == "terrain_opt" || k == "w8_terrain") cfg.optTerrain = parseBool(v);
     else if (k == "hud_render" || k == "fast_hud_render" || k == "w8_hud") cfg.optFastHudRender = parseBool(v);
@@ -56,8 +56,12 @@ void applyKeyValue(Config& cfg, const std::string& rawKey, const std::string& ra
     else if (k == "tex_prefetch" || k == "l7") cfg.optTexPrefetch = parseBool(v);
     else if (k == "fast_hud_init" || k == "l8") cfg.optFastHudInit = parseBool(v);
     else if (k == "threads" || k == "workers") {
-        int n = std::atoi(v.c_str());
-        cfg.workerThreads = std::clamp(n, 0, 16);
+        errno = 0;
+        char* end = nullptr;
+        long n = std::strtol(v.c_str(), &end, 10);
+        if (end != v.c_str() && *end == '\0' && errno == 0) {
+            cfg.workerThreads = static_cast<int>(std::clamp(n, 0L, 16L));
+        }
     }
 }
 
@@ -77,14 +81,38 @@ void parseFlagString(Config& cfg, const char* flags) {
     }
 }
 
+bool readLine(std::FILE* fp, std::string& out) {
+    out.clear();
+    char buf[512];
+    bool gotAny = false;
+    while (std::fgets(buf, sizeof(buf), fp)) {
+        gotAny = true;
+        out.append(buf);
+        if (!out.empty() && out.back() == '\n') break;
+    }
+    return gotAny;
+}
+
 void parseIniFile(Config& cfg, const char* iniPath) {
     if (!iniPath || !iniPath[0]) return;
     std::FILE* fp = std::fopen(iniPath, "rb");
     if (!fp) return;
-    char line[512];
-    while (std::fgets(line, sizeof(line), fp)) {
+    bool firstLine = true;
+    std::string line;
+    while (readLine(fp, line)) {
+        if (firstLine) {
+            firstLine = false;
+            if (line.size() >= 3 &&
+                static_cast<unsigned char>(line[0]) == 0xEF &&
+                static_cast<unsigned char>(line[1]) == 0xBB &&
+                static_cast<unsigned char>(line[2]) == 0xBF) {
+                line.erase(0, 3);
+            }
+        }
+        size_t comment = line.find_first_of(";#");
+        if (comment != std::string::npos) line.resize(comment);
         std::string s = trim(line);
-        if (s.empty() || s[0] == '#' || s[0] == ';' || s[0] == '[') continue;
+        if (s.empty() || s[0] == '[') continue;
         size_t eq = s.find('=');
         if (eq != std::string::npos) {
             applyKeyValue(cfg, s.substr(0, eq), s.substr(eq + 1));

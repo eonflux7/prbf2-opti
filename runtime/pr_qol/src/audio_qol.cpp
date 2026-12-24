@@ -104,6 +104,7 @@ float g_prevPos[3]   = {0.0f, 0.0f, 0.0f};
 
 // Render-rate 3D listener orientation smoothing state (guarded by g_listenerLock)
 SRWLOCK g_listenerLock = SRWLOCK_INIT;
+uint64_t g_listenerNextSeq = 0;
 int64_t g_qpcFreq      = 1;
 bool    g_simPoseValid = false;
 Mat4f   g_simPose{};
@@ -113,6 +114,26 @@ Mat4f   g_renPose{};
 int64_t g_renPoseQpc   = 0;
 float   g_lastAppliedOrient[6] = {0.0f, 0.0f, -1.0f, 0.0f, 1.0f, 0.0f};
 bool    g_orientIsIdentity     = true;
+
+// Cross-thread alListenerfv serialization (prevents pr_opti g_soundLane vs main thread race)
+SRWLOCK  g_listenerCommitLock = SRWLOCK_INIT;
+uint64_t g_lastCommittedSeq   = 0;
+
+// Guards OpenAL Soft watcher/reopen & listener commits against BfSound::open teardown/recreation
+std::atomic<bool> g_bfSoundOpening{false};
+std::atomic<bool> g_audioMonitorStop{false};
+
+struct ScopedAtomicFlag {
+    std::atomic<bool>& flag;
+    explicit ScopedAtomicFlag(std::atomic<bool>& f) : flag(f) {
+        flag.store(true, std::memory_order_release);
+    }
+    ~ScopedAtomicFlag() {
+        flag.store(false, std::memory_order_release);
+    }
+    ScopedAtomicFlag(const ScopedAtomicFlag&) = delete;
+    ScopedAtomicFlag& operator=(const ScopedAtomicFlag&) = delete;
+};
 
 // Cached OpenAL listener dispatch pointers (updated under g_listenerLock, invalidated across BfSound::open)
 FnAlcGetCurrentContext g_cachedGetCtx     = nullptr;
@@ -335,6 +356,7 @@ void setCachedListenerDispatch(FnAlcGetCurrentContext fnGetCtx, FnAlListenerfv f
 struct PendingListenerCommit {
     bool valid = false;
     bool isReset = false;
+    uint64_t seq = 0;
     FnAlcGetCurrentContext fnGetCtx = nullptr;
     FnAlListenerfv fnListenerfv = nullptr;
     float orient[6] = {};
@@ -423,6 +445,7 @@ void applyDeltaListenerOrientationLocked(int64_t nowQpc, PendingListenerCommit& 
         g_orientIsIdentity = true;
         out.valid = true;
         out.isReset = true;
+        out.seq = ++g_listenerNextSeq;
         out.fnGetCtx = g_cachedGetCtx;
         out.fnListenerfv = g_cachedListenerfv;
         std::memcpy(out.orient, kIdentityOrient, sizeof(kIdentityOrient));
@@ -441,6 +464,7 @@ void applyDeltaListenerOrientationLocked(int64_t nowQpc, PendingListenerCommit& 
     g_orientIsIdentity = false;
     out.valid = true;
     out.isReset = false;
+    out.seq = ++g_listenerNextSeq;
     out.fnGetCtx = g_cachedGetCtx;
     out.fnListenerfv = g_cachedListenerfv;
     std::memcpy(out.orient, orient, sizeof(orient));
@@ -448,15 +472,28 @@ void applyDeltaListenerOrientationLocked(int64_t nowQpc, PendingListenerCommit& 
 
 void commitDeltaListenerOrientation(const PendingListenerCommit& c) {
     if (!c.valid || !c.fnGetCtx || !c.fnListenerfv) return;
-    if (!c.fnGetCtx()) {
-        // Context was not current; force the next update to retry committing.
+    auto forceRetry = []() {
         AcquireSRWLockExclusive(&g_listenerLock);
         g_lastAppliedOrient[0] = 99.0f;
         g_orientIsIdentity = false;
         ReleaseSRWLockExclusive(&g_listenerLock);
+    };
+
+    AcquireSRWLockExclusive(&g_listenerCommitLock);
+    if (c.seq < g_lastCommittedSeq) {
+        ReleaseSRWLockExclusive(&g_listenerCommitLock);
+        return;
+    }
+    if (g_bfSoundOpening.load(std::memory_order_acquire) || !c.fnGetCtx()) {
+        ReleaseSRWLockExclusive(&g_listenerCommitLock);
+        // Device opening or context not current; force the next update to retry committing.
+        forceRetry();
         return;
     }
     c.fnListenerfv(kAlOrientation, c.orient);
+    g_lastCommittedSeq = c.seq;
+    ReleaseSRWLockExclusive(&g_listenerCommitLock);
+
     if (c.isReset) {
         g_renderListenerResets.fetch_add(1, std::memory_order_relaxed);
     } else {
@@ -498,9 +535,13 @@ int buildOpenAlSoftAttribs(const OpenAlDeviceHandle& h, int* attribs, int maxAtt
 //    (startup or provider switch in Options). Degrades cleanly on stock Creative.
 // ---------------------------------------------------------------------------
 void syncOpenAlSoftDevice(bool forceReset) {
-    if (!g_openalCsInit) return;
+    if (!g_openalCsInit || g_bfSoundOpening.load(std::memory_order_acquire)) return;
 
     EnterCriticalSection(&g_openalCs);
+    if (g_bfSoundOpening.load(std::memory_order_acquire)) {
+        LeaveCriticalSection(&g_openalCs);
+        return;
+    }
 
     OpenAlDeviceHandle h{};
     if (!findActiveOpenAlDevice(h)) {
@@ -634,9 +675,13 @@ void syncOpenAlSoftDevice(bool forceReset) {
 }
 
 bool tryReopenOpenAlSoftDevice() {
-    if (!g_openalCsInit) return false;
+    if (!g_openalCsInit || g_bfSoundOpening.load(std::memory_order_acquire)) return false;
 
     EnterCriticalSection(&g_openalCs);
+    if (g_bfSoundOpening.load(std::memory_order_acquire)) {
+        LeaveCriticalSection(&g_openalCs);
+        return false;
+    }
 
     OpenAlDeviceHandle h{};
     if (!findActiveOpenAlDevice(h)) {
@@ -693,12 +738,20 @@ int __fastcall hookBfSoundOpen(void* thisPtr, void* /*edx*/,
         g_voiceCapLifts.fetch_add(1, std::memory_order_relaxed);
     }
 
-    // Invalidate cached listener dispatch before BF2Audio closes/recreates the OpenAL provider
-    setCachedListenerDispatch(nullptr, nullptr);
-    g_configuredDevice.store(nullptr, std::memory_order_release);
-    g_bootVoiceLiftChecked.store(false, std::memory_order_release);
+    int rc = 0;
+    {
+        ScopedAtomicFlag openingGuard(g_bfSoundOpening);
+        // Drain any in-flight alListenerfv commit before BF2Audio closes/recreates the OpenAL provider
+        AcquireSRWLockExclusive(&g_listenerCommitLock);
+        ReleaseSRWLockExclusive(&g_listenerCommitLock);
 
-    int rc = g_origBfSoundOpen(thisPtr, quality, providerStr, useVoices);
+        // Invalidate cached listener dispatch before BF2Audio closes/recreates the OpenAL provider
+        setCachedListenerDispatch(nullptr, nullptr);
+        g_configuredDevice.store(nullptr, std::memory_order_release);
+        g_bootVoiceLiftChecked.store(false, std::memory_order_release);
+
+        rc = g_origBfSoundOpen(thisPtr, quality, providerStr, useVoices);
+    }
 
     int effVoices = readEffectiveSoundEngineVoices(thisPtr);
     if (effVoices >= 0) {
@@ -927,20 +980,28 @@ public:
                                                      LPCWSTR pwstrDefaultDeviceId) override {
         if (flow != eRender || role != eConsole) return S_OK;
         std::wstring id = pwstrDefaultDeviceId ? std::wstring(pwstrDefaultDeviceId) : std::wstring();
-        if (!id.empty() && id == lastDeviceId_) return S_OK;
+        AcquireSRWLockExclusive(&lastDeviceLock_);
+        if (!id.empty() && id == lastDeviceId_) {
+            ReleaseSRWLockExclusive(&lastDeviceLock_);
+            return S_OK;
+        }
         lastDeviceId_ = id;
+        ReleaseSRWLockExclusive(&lastDeviceLock_);
 
         g_hotplugEvents.fetch_add(1, std::memory_order_relaxed);
         if (g_logFn) {
             g_logFn("audio_hotplug: default render endpoint changed");
         }
-        tryReopenOpenAlSoftDevice();
-        notifyAudioEndpointChanged();
+        if (!g_audioMonitorStop.load(std::memory_order_acquire)) {
+            tryReopenOpenAlSoftDevice();
+            notifyAudioEndpointChanged();
+        }
         return S_OK;
     }
 
 private:
     std::atomic<LONG> refCount_{1};
+    SRWLOCK lastDeviceLock_ = SRWLOCK_INIT;
     std::wstring lastDeviceId_;
 };
 
@@ -971,8 +1032,10 @@ DWORD WINAPI audioMonitorThread(LPVOID) {
     }
 
     // Watch for OpenAL device initialization (main menu / startup / in-game provider changes)
-    while (g_audioMonitorStopEvent) {
-        syncOpenAlSoftDevice(false);
+    while (!g_audioMonitorStop.load(std::memory_order_acquire) && g_audioMonitorStopEvent) {
+        if (!g_bfSoundOpening.load(std::memory_order_acquire)) {
+            syncOpenAlSoftDevice(false);
+        }
         const DWORD waitMs = (g_configuredDevice.load(std::memory_order_acquire) == nullptr) ? 250u : 2000u;
         if (WaitForSingleObject(g_audioMonitorStopEvent, waitMs) != WAIT_TIMEOUT) {
             break;
@@ -1022,6 +1085,7 @@ void installAudioQol(uintptr_t exeBase, uintptr_t rendBase, const QolConfig& cfg
         applyRenderListenerHook(rendBase, logFn);
     }
 
+    g_audioMonitorStop.store(false, std::memory_order_release);
     g_audioMonitorStopEvent = CreateEventA(nullptr, TRUE, FALSE, nullptr);
     if (g_audioMonitorStopEvent) {
         g_audioMonitorThread = CreateThread(nullptr, 0, &audioMonitorThread, nullptr, 0, nullptr);
@@ -1033,21 +1097,27 @@ void installAudioQol(uintptr_t exeBase, uintptr_t rendBase, const QolConfig& cfg
 
 void shutdownAudioQol() {
     setCachedListenerDispatch(nullptr, nullptr);
+    g_audioMonitorStop.store(true, std::memory_order_release);
     if (g_audioMonitorStopEvent) {
         SetEvent(g_audioMonitorStopEvent);
     }
+    bool threadStopped = (g_audioMonitorThread == nullptr);
     if (g_audioMonitorThread) {
-        WaitForSingleObject(g_audioMonitorThread, 500);
-        CloseHandle(g_audioMonitorThread);
-        g_audioMonitorThread = nullptr;
+        if (WaitForSingleObject(g_audioMonitorThread, 500) == WAIT_OBJECT_0) {
+            threadStopped = true;
+            CloseHandle(g_audioMonitorThread);
+            g_audioMonitorThread = nullptr;
+        }
     }
-    if (g_audioMonitorStopEvent) {
-        CloseHandle(g_audioMonitorStopEvent);
-        g_audioMonitorStopEvent = nullptr;
-    }
-    if (g_openalCsInit) {
-        DeleteCriticalSection(&g_openalCs);
-        g_openalCsInit = false;
+    if (threadStopped) {
+        if (g_audioMonitorStopEvent) {
+            CloseHandle(g_audioMonitorStopEvent);
+            g_audioMonitorStopEvent = nullptr;
+        }
+        if (g_openalCsInit) {
+            DeleteCriticalSection(&g_openalCs);
+            g_openalCsInit = false;
+        }
     }
 }
 

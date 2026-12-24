@@ -179,6 +179,12 @@ Mat4f* __fastcall hookGetInverseViewMatrixPtr(void* thisPtr, void* /*edx*/) {
         ViewPrecisionSlot* slot = findOrAllocSlot(thisPtr);
         uint32_t s = slot->seq.load(std::memory_order_relaxed);
         slot->seq.store(s + 1, std::memory_order_release);
+        if (slot->viewPtr != thisPtr) {
+            slot->viewProjPtr = nullptr;
+            slot->proj = {};
+            slot->viewProjF = {};
+            slot->camRelViewProjF = {};
+        }
         slot->viewPtr = thisPtr;
         slot->invViewPtr = invViewF;
         slot->camPos[0] = camPos[0];

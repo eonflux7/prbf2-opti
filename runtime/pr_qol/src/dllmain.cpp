@@ -1,5 +1,6 @@
 #include <windows.h>
 
+#include <atomic>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -21,22 +22,26 @@ namespace {
 
 HMODULE g_self = nullptr;
 prqol::QolConfig g_cfg{};
-bool g_initialized = false;
-bool g_statsLogged = false;
-bool g_shutdownDone = false;
+std::atomic<bool> g_initialized{false};
+std::atomic<bool> g_statsLogged{false};
+std::atomic<bool> g_shutdownDone{false};
+SRWLOCK g_logLock = SRWLOCK_INIT;
 std::string g_logPath;
 
 void logLine(const char* fmt, ...) {
     if (!g_cfg.logEnabled || g_logPath.empty()) return;
+    AcquireSRWLockExclusive(&g_logLock);
     std::FILE* fp = std::fopen(g_logPath.c_str(), "ab");
-    if (!fp) return;
-    std::fprintf(fp, "[pr_qol] ");
-    va_list ap;
-    va_start(ap, fmt);
-    std::vfprintf(fp, fmt, ap);
-    va_end(ap);
-    std::fprintf(fp, "\n");
-    std::fclose(fp);
+    if (fp) {
+        std::fprintf(fp, "[pr_qol] ");
+        va_list ap;
+        va_start(ap, fmt);
+        std::vfprintf(fp, fmt, ap);
+        va_end(ap);
+        std::fprintf(fp, "\n");
+        std::fclose(fp);
+    }
+    ReleaseSRWLockExclusive(&g_logLock);
 }
 
 std::string getModuleDir(HMODULE mod) {
@@ -49,8 +54,7 @@ std::string getModuleDir(HMODULE mod) {
 }
 
 void initOnce() {
-    if (g_initialized) return;
-    g_initialized = true;
+    if (g_initialized.exchange(true, std::memory_order_acq_rel)) return;
 
     std::string dir = getModuleDir(g_self);
     std::string iniPath = dir + "\\pr_qol.ini";
@@ -157,8 +161,8 @@ void initOnce() {
 }
 
 void logAllStatsOnce() {
-    if (!g_initialized || g_statsLogged) return;
-    g_statsLogged = true;
+    if (!g_initialized.load(std::memory_order_acquire)) return;
+    if (g_statsLogged.exchange(true, std::memory_order_acq_rel)) return;
     prqol::logInputQolStats(&logLine);
     prqol::logNetQolStats(&logLine);
     prqol::logFramePacerStats(&logLine);
@@ -170,8 +174,8 @@ void logAllStatsOnce() {
 }
 
 void shutdownOnce() {
-    if (!g_initialized || g_shutdownDone) return;
-    g_shutdownDone = true;
+    if (!g_initialized.load(std::memory_order_acquire)) return;
+    if (g_shutdownDone.exchange(true, std::memory_order_acq_rel)) return;
     logAllStatsOnce();
     prqol::shutdownAudioQol();
     prqol::shutdownErgonomicsQol();
@@ -186,6 +190,10 @@ extern "C" {
 __declspec(dllexport) int WINAPI PrQol_Init() {
     initOnce();
     return g_cfg.enabled ? 1 : 0;
+}
+
+__declspec(dllexport) void WINAPI PrQol_FlushStats() {
+    logAllStatsOnce();
 }
 
 __declspec(dllexport) void WINAPI PrQol_Shutdown() {

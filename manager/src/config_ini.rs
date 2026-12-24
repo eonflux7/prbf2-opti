@@ -12,6 +12,8 @@ pub struct PrOptiConfig {
     pub sim: bool,
     pub light_fast: bool,
     pub rashader: bool,
+    pub terrain: bool,
+    pub hud_render: bool,
 
     // Tier 2 (Worker-thread parallelization; requires thread-safe Memory.dll)
     pub mt_cull: bool,
@@ -57,6 +59,8 @@ impl PrOptiConfig {
             sim: true,
             light_fast: true,
             rashader: true,
+            terrain: true,
+            hud_render: true,
             mt_cull: true,
             mt_enqueue: true,
             mt_overlap: true,
@@ -89,6 +93,8 @@ impl PrOptiConfig {
         c.sim = false;
         c.light_fast = false;
         c.rashader = false;
+        c.terrain = false;
+        c.hud_render = false;
         c
     }
 
@@ -117,13 +123,14 @@ impl PrOptiConfig {
 
     pub fn parse(content: &str) -> Self {
         let mut cfg = Self::recommended();
+        let content = content.strip_prefix('\u{FEFF}').unwrap_or(content);
         for raw_line in content.lines() {
-            let line = raw_line.trim();
-            if line.is_empty()
-                || line.starts_with('#')
-                || line.starts_with(';')
-                || line.starts_with('[')
-            {
+            let line = raw_line
+                .split([';', '#'])
+                .next()
+                .unwrap_or("")
+                .trim();
+            if line.is_empty() || line.starts_with('[') {
                 continue;
             }
             let Some((raw_k, raw_v)) = line.split_once('=') else {
@@ -138,6 +145,8 @@ impl PrOptiConfig {
                 "sim" | "sim_opt" | "w5" => cfg.sim = parse_bool(v),
                 "light_fast" | "1b_light" => cfg.light_fast = parse_bool(v),
                 "rashader" | "1c" => cfg.rashader = parse_bool(v),
+                "terrain" | "terrain_opt" | "w8_terrain" => cfg.terrain = parse_bool(v),
+                "hud_render" | "fast_hud_render" | "w8_hud" => cfg.hud_render = parse_bool(v),
                 "mt_cull" | "2a" => cfg.mt_cull = parse_bool(v),
                 "mt_enqueue" | "2b" => cfg.mt_enqueue = parse_bool(v),
                 "mt_overlap" | "2c" => cfg.mt_overlap = parse_bool(v),
@@ -177,7 +186,9 @@ impl PrOptiConfig {
         out.push_str(&format!("cull={}\n", b(self.cull)));
         out.push_str(&format!("sim={}\n", b(self.sim)));
         out.push_str(&format!("light_fast={}\n", b(self.light_fast)));
-        out.push_str(&format!("rashader={}\n\n", b(self.rashader)));
+        out.push_str(&format!("rashader={}\n", b(self.rashader)));
+        out.push_str(&format!("terrain={}\n", b(self.terrain)));
+        out.push_str(&format!("hud_render={}\n\n", b(self.hud_render)));
 
         out.push_str("# Tier 2: Multi-threaded worker parallelization (requires Memory.dll)\n");
         out.push_str(&format!("mt_cull={}\n", b(self.mt_cull)));
@@ -233,6 +244,8 @@ mod tests {
     #[test]
     fn round_trip_preserves_values_and_extras() {
         let mut cfg = PrOptiConfig::safe_single_thread();
+        cfg.terrain = false;
+        cfg.hud_render = false;
         cfg.threads = 6;
         cfg.deferred_shaders = true;
         cfg.extra_lines.push("custom_flag=42".to_string());
@@ -242,12 +255,35 @@ mod tests {
     }
 
     #[test]
+    fn load_time_only_disables_tier1_including_terrain_and_hud() {
+        let cfg = PrOptiConfig::load_time_only();
+        assert!(!cfg.cull);
+        assert!(!cfg.sim);
+        assert!(!cfg.light_fast);
+        assert!(!cfg.rashader);
+        assert!(!cfg.terrain);
+        assert!(!cfg.hud_render);
+        assert!(cfg.fast_archive_index);
+    }
+
+    #[test]
     fn parses_cpp_aliases() {
-        let parsed = PrOptiConfig::parse("enable=1\n1a=0\n2b=0\nl2c=yes\nworkers=20\n");
+        let parsed = PrOptiConfig::parse(
+            "\u{FEFF}enable=1 # master switch\n1a=0 ; disable cull\nw8_terrain=0 # off\nfast_hud_render=no ; off\n2b=0\nl2c=yes\nworkers=20\n",
+        );
         assert!(parsed.enabled);
         assert!(!parsed.cull);
+        assert!(!parsed.terrain);
+        assert!(!parsed.hud_render);
         assert!(!parsed.mt_enqueue);
         assert!(parsed.deferred_shaders);
         assert_eq!(parsed.threads, 16);
+        assert!(parsed.extra_lines.is_empty());
+    }
+
+    #[test]
+    fn invalid_threads_keeps_default() {
+        let parsed = PrOptiConfig::parse("threads=abc\n");
+        assert_eq!(parsed.threads, 4);
     }
 }

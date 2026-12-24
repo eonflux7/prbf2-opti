@@ -66,7 +66,8 @@ HANDLE g_qosHandle = nullptr;
 FnQosCreateHandle g_fnQosCreateHandle = nullptr;
 FnQosCloseHandle g_fnQosCloseHandle = nullptr;
 FnQosAddSocketToFlow g_fnQosAddSocketToFlow = nullptr;
-bool g_qwaveProbed = false;
+INIT_ONCE g_winsockInitOnce = INIT_ONCE_STATIC_INIT;
+INIT_ONCE g_qwaveInitOnce = INIT_ONCE_STATIC_INIT;
 
 std::atomic<uint32_t> g_setConnCalls{0};
 std::atomic<int> g_lastAppliedType{-1};
@@ -80,8 +81,7 @@ uint64_t g_remoteTurretInterps = 0;
 uint64_t g_remoteTurretExtraps = 0;
 uint64_t g_remoteTurretSeamWraps = 0;
 
-void resolveWinsockFns() {
-    if (g_fnSetSockOpt) return;
+BOOL CALLBACK resolveWinsockOnceCb(PINIT_ONCE, PVOID, PVOID*) {
     HMODULE ws2 = GetModuleHandleA("ws2_32.dll");
     if (!ws2) ws2 = LoadLibraryA("ws2_32.dll");
     if (ws2) {
@@ -97,6 +97,11 @@ void resolveWinsockFns() {
                 reinterpret_cast<void*>(GetProcAddress(ws1, "setsockopt")));
         }
     }
+    return TRUE;
+}
+
+void resolveWinsockFns() {
+    InitOnceExecuteOnce(&g_winsockInitOnce, resolveWinsockOnceCb, nullptr, nullptr);
 }
 
 void __fastcall hookSetConnectionType(void* thisPtr, void* /*edx*/, int connType) {
@@ -175,13 +180,11 @@ bool __fastcall hookUdpSocketCreate(void* thisPtr, void* /*edx*/, bool blocking)
     return ok;
 }
 
-void resolveQwaveFns() {
-    if (g_qwaveProbed) return;
-    g_qwaveProbed = true;
+BOOL CALLBACK resolveQwaveOnceCb(PINIT_ONCE, PVOID, PVOID*) {
     g_qwaveMod = LoadLibraryA("qwave.dll");
     if (!g_qwaveMod) {
         if (g_logFn) g_logFn("net_qos_priority: qwave.dll unavailable on this OS/runtime; skipping");
-        return;
+        return TRUE;
     }
     g_fnQosCreateHandle = reinterpret_cast<FnQosCreateHandle>(
         reinterpret_cast<void*>(GetProcAddress(g_qwaveMod, "QOSCreateHandle")));
@@ -199,6 +202,11 @@ void resolveQwaveFns() {
             }
         }
     }
+    return TRUE;
+}
+
+void resolveQwaveFns() {
+    InitOnceExecuteOnce(&g_qwaveInitOnce, resolveQwaveOnceCb, nullptr, nullptr);
 }
 
 // UDPSocket::connect (0x006AD5C0): attach Windows qWave AudioVideo (WMM AC_VI / DSCP) flow
@@ -311,6 +319,7 @@ void __fastcall hookRotBundlePredict(void* netObjThis, void* /*edx*/, float now)
     };
 
     const uint32_t count = *reinterpret_cast<const uint32_t*>(esi - 0x18);
+    if (count == 0) return;
     const uint32_t tail = *reinterpret_cast<const uint32_t*>(esi - 0x10) & 3u;
     const float interpMs = static_cast<float>(*reinterpret_cast<const uint32_t*>(
         netMgr + proffsets::exe::kNetMgr_InterpTimeOff));

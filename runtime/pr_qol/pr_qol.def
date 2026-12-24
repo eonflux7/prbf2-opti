@@ -1,6 +1,7 @@
 LIBRARY pr_qol
 EXPORTS
     PrQol_Init
+    PrQol_FlushStats
     PrQol_Shutdown
     PrQol_Version
     PrQol_GetRaFastLoopBridge

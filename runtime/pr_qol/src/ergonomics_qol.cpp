@@ -347,12 +347,15 @@ void notifyAudioEndpointChanged() {
 void shutdownErgonomicsQol() {
     g_stopAudioThread.store(true, std::memory_order_release);
     signalAudioWorker();
+    bool threadStopped = (g_audioThread == nullptr);
     if (g_audioThread) {
-        WaitForSingleObject(g_audioThread, 500);
-        CloseHandle(g_audioThread);
-        g_audioThread = nullptr;
+        if (WaitForSingleObject(g_audioThread, 500) == WAIT_OBJECT_0) {
+            threadStopped = true;
+            CloseHandle(g_audioThread);
+            g_audioThread = nullptr;
+        }
     }
-    if (g_audioEvent) {
+    if (threadStopped && g_audioEvent) {
         CloseHandle(g_audioEvent);
         g_audioEvent = nullptr;
     }
