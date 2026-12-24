@@ -717,6 +717,7 @@ pub fn install_components(
     Ok(log)
 }
 
+#[allow(dead_code)]
 pub fn uninstall_runtime(game_dir: &Path, purge_config_and_log: bool) -> Result<Vec<String>, String> {
     uninstall_components(game_dir, InstallComponents::ALL, purge_config_and_log)
 }

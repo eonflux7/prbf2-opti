@@ -277,11 +277,15 @@ impl ManagerApp {
         let allow_unverified = self.prefs.allow_unverified_game;
         let cached_manifest = self.manifest.clone();
 
-        let label = match (components.opti, components.qol) {
-            (true, true) => "Installing PR Opti + PR QoL...",
-            (true, false) => "Installing PR Opti...",
-            (false, true) => "Installing PR QoL...",
-            (false, false) => return,
+        let label = match (components.opti, components.qol, components.openal) {
+            (true, true, true) => "Installing PR Opti + PR QoL + OpenAL Soft...",
+            (true, true, false) => "Installing PR Opti + PR QoL...",
+            (true, false, true) => "Installing PR Opti + OpenAL Soft...",
+            (true, false, false) => "Installing PR Opti...",
+            (false, true, true) => "Installing PR QoL + OpenAL Soft...",
+            (false, true, false) => "Installing PR QoL...",
+            (false, false, true) => "Installing OpenAL Soft (BF2OpenAL.dll)...",
+            (false, false, false) => return,
         };
         self.busy = Some(label.to_string());
         let tx = self.tx.clone();
@@ -310,11 +314,15 @@ impl ManagerApp {
         }
         let game_dir = self.game_dir_path();
         let purge = self.purge_config_on_uninstall;
-        let label = match (components.opti, components.qol) {
-            (true, true) => "Uninstalling PR Opti + PR QoL & restoring stock files...",
-            (true, false) => "Uninstalling PR Opti & restoring stock Memory.dll...",
-            (false, true) => "Uninstalling PR QoL...",
-            (false, false) => return,
+        let label = match (components.opti, components.qol, components.openal) {
+            (true, true, true) => "Uninstalling all components & restoring stock files...",
+            (true, true, false) => "Uninstalling PR Opti + PR QoL & restoring stock files...",
+            (true, false, true) => "Uninstalling PR Opti + OpenAL Soft & restoring stock DLLs...",
+            (true, false, false) => "Uninstalling PR Opti & restoring stock Memory.dll...",
+            (false, true, true) => "Uninstalling PR QoL + OpenAL Soft...",
+            (false, true, false) => "Uninstalling PR QoL...",
+            (false, false, true) => "Restoring stock Creative BF2OpenAL.dll...",
+            (false, false, false) => return,
         };
         self.busy = Some(label.to_string());
         let tx = self.tx.clone();
@@ -839,18 +847,27 @@ impl ManagerApp {
                 ui.add_space(8.0);
                 let any_installed = opti_installed || qol_installed || oal_installed;
                 ui.horizontal(|ui| {
-                    let both_btn = egui::Button::new(
-                        RichText::new("Install / Update Both")
+                    let all_label = if openal_available {
+                        "Install / Update All"
+                    } else {
+                        "Install / Update Both"
+                    };
+                    let all_btn = egui::Button::new(
+                        RichText::new(all_label)
                             .strong()
                             .color(Color32::WHITE),
                     )
                     .fill(Color32::from_rgb(46, 118, 200))
                     .min_size(Vec2::new(155.0, 30.0));
                     if ui
-                        .add_enabled(can_act && qol_available, both_btn)
+                        .add_enabled(can_act && qol_available, all_btn)
                         .clicked()
                     {
-                        self.trigger_install(InstallComponents::BOTH);
+                        self.trigger_install(if openal_available {
+                            InstallComponents::ALL
+                        } else {
+                            InstallComponents::BOTH
+                        });
                     }
 
                     ui.add_space(6.0);
@@ -1004,11 +1021,14 @@ impl ManagerApp {
                 ui.add_space(6.0);
                 ui.separator();
                 ui.horizontal(|ui| {
-                    let avail_text = if let Some(qv) = m.effective_qol_version() {
-                        format!("Available: PR Opti v{}  |  PR QoL v{}", m.version, qv)
-                    } else {
-                        format!("Available: PR Opti v{}", m.version)
-                    };
+                    let mut parts = vec![format!("PR Opti v{}", m.version)];
+                    if let Some(qv) = m.effective_qol_version() {
+                        parts.push(format!("PR QoL v{}", qv));
+                    }
+                    if m.runtime.files.contains_key(DLL_BF2_OPENAL) {
+                        parts.push("OpenAL Soft v1.25.2".to_string());
+                    }
+                    let avail_text = format!("Available: {}", parts.join("  |  "));
                     ui.label(
                         RichText::new(avail_text)
                             .strong()
