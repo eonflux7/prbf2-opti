@@ -2,7 +2,7 @@
 
 Client-side 32-bit Windows quality-of-life & verified retail bugfix DLL for **Project Reality: BF2 v1.9.0.1** (`PRBF2.exe` + `RendDX9.dll`), shipped as a standalone sibling DLL alongside `pr_opti.dll` and auto-loaded by `runtime/loader/d3d9.dll`.
 
-Every target RVA, patch boundary, and coexistence constraint below was verified directly against retail `PRBF2.exe` (`v1.9.0.1`), `RendDX9.dll`, `rhooks.dll`, and OpenBF2 reference source. Deep forensic audits live in [input_network_latency_qol.md](../research/input_network_latency_qol.md) and [mouse_sensitivity_and_optics.md](../research/mouse_sensitivity_and_optics.md).
+Every target RVA, patch boundary, and coexistence constraint below was verified directly against retail `PRBF2.exe` (`v1.9.0.1`), `RendDX9.dll`, `BF2OpenAL.dll`, `rhooks.dll`, and OpenBF2 reference source. Deep forensic audits live in [audio_graphics_qol.md](../research/audio_graphics_qol.md), [input_network_latency_qol.md](../research/input_network_latency_qol.md), and [mouse_sensitivity_and_optics.md](../research/mouse_sensitivity_and_optics.md).
 
 ---
 

@@ -13,6 +13,7 @@ Documentation is organized across three areas:
 - [benchmark_harness.md](benchmarks/benchmark_harness.md) — **Steam Proton automated timedemo & 32-bit `d3d9.dll` metrics/CTAB/CPU profiler harness guide** (`bench/prbench.py`, `bench/analyze_demo.py`, `bench/hook/`).
 
 ## Forensic Audits & Research (`docs/research/`)
+- [audio_graphics_qol.md](research/audio_graphics_qol.md) — Forensic binary audit of retail `RendDX9.dll` 2×/4× anisotropy caps, long-session `GlobalTime`, `SkinnedMesh`/`pr_opti` 4km worker WVP precision, Creative `BF2OpenAL.dll` vs OpenAL Soft hot-plug, `BfSound` Doppler spikes, and already-patched MSAA depth-stencil leak.
 - [input_network_latency_qol.md](research/input_network_latency_qol.md) — Forensic binary audit of retail `PRBF2.exe` + `RendDX9.dll` GPU render-ahead/fence spin, sub-33ms dropped taps, UDP socket buffers, long-session interpolation precision, remote soldier rotation, and joystick disconnect freezes.
 - [mouse_sensitivity_and_optics.md](research/mouse_sensitivity_and_optics.md) — Forensic audit of retail mouse scaling, PR's `0x005A61EC` FOV-scaling binary patch, weapon `.tweak` `mouseSpeedMod` distributions, and `pr_qol.dll` USA/ADS design.
 - [prbf2_all_maps_audit.md](research/prbf2_all_maps_audit.md) — Mod-wide 85-map forensic audit (root causes, shared-asset offenders, ranked worst maps).
