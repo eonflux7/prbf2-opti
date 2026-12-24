@@ -67,6 +67,19 @@ bool patchRel32Call(uint8_t* base, uintptr_t callSiteRva, uintptr_t expectedTarg
     return true;
 }
 
+int64_t g_skelQpcFreq = 1;
+
+inline int64_t frameQpcNow() {
+    LARGE_INTEGER li;
+    QueryPerformanceCounter(&li);
+    return li.QuadPart;
+}
+
+inline int32_t fastFloorInt(float x) {
+    const int32_t i = _mm_cvttss_si32(_mm_set_ss(x));
+    return i - (x < static_cast<float>(i) ? 1 : 0);
+}
+
 // ---------------------------------------------------------------------------
 // 1. Player::handleGasClouds once-per-frame active-cloud cache
 // ---------------------------------------------------------------------------
@@ -86,6 +99,7 @@ FnPlayerFloat g_fnHandleBlurryVision = nullptr;
 FnPlayerBool g_fnHasGasCloudImmunity = nullptr;
 void** g_psmGlobalPtr = nullptr;
 void** g_rendererGlobalPtr = nullptr;
+void* g_fnObjGetAbsPos = nullptr;
 
 uint32_t g_lastGasScanFrame = 0xFFFFFFFFu;
 void* g_lastGasVecFirst = nullptr;
@@ -169,8 +183,15 @@ void __attribute__((thiscall)) hookPlayerHandleGasClouds(void* player, float dt)
     void* const veh = *reinterpret_cast<void**>(static_cast<uint8_t*>(weak) + 0x04);
     if (!veh) return;
 
-    using FnGetAbsPos = const Vec3& (__attribute__((thiscall)) *)(void*);
-    const Vec3& here = reinterpret_cast<FnGetAbsPos>(vtblOf(veh)[0x68 / 4])(veh);
+    const auto* vb = static_cast<const uint8_t*>(veh);
+    Vec3 here;
+    if ((*reinterpret_cast<const uint32_t*>(vb + 0x04) & 0x00080000u) == 0u &&
+        g_fnObjGetAbsPos && vtblOf(veh)[0x68 / 4] == g_fnObjGetAbsPos) {
+        here = *reinterpret_cast<const Vec3*>(vb + 0xB8);
+    } else {
+        using FnGetAbsPos = const Vec3& (__attribute__((thiscall)) *)(void*);
+        here = reinterpret_cast<FnGetAbsPos>(vtblOf(veh)[0x68 / 4])(veh);
+    }
 
     for (const GasCloudCached& gc : g_gasClouds) {
         const float dx = gc.pos.x - here.x;
@@ -202,7 +223,7 @@ using FnGeomStreamTick = void (__attribute__((thiscall)) *)(void*);
 FnGeomStreamTick g_origGeomStreamTick = nullptr;
 
 bool g_streamHasLast = false;
-uint32_t g_lastStreamFrame = 0;
+int64_t g_lastStreamQpc = 0;
 float g_lastCamPos[3] = {0.0f, 0.0f, 0.0f};
 float g_lastCamFwd[3] = {0.0f, 0.0f, 1.0f};
 
@@ -215,7 +236,8 @@ void __attribute__((thiscall)) hookGeomStreamTick(void* renderer) {
     onRenderFrameEndOverlapHook();
     if (!renderer) return;
 
-    const uint32_t frame = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(renderer) + 0x104);
+    const int64_t nowQpc = frameQpcNow();
+    const int64_t minIntervalTicks = (g_skelQpcFreq * 60) / 1000;
 
     // Fetch camera transform via Renderer::getRenderViewDup (+0x50) -> getViewMatrixPtr (+0x64)
     using FnGetView = void* (__attribute__((thiscall)) *)(void*);
@@ -223,7 +245,7 @@ void __attribute__((thiscall)) hookGeomStreamTick(void* renderer) {
     void* view = reinterpret_cast<FnGetView>(vtblOf(renderer)[0x50 / 4])(renderer);
     const Mat4* vm = view ? reinterpret_cast<FnGetMat>(vtblOf(view)[0x64 / 4])(view) : nullptr;
 
-    bool shouldRun = !g_streamHasLast || frame < g_lastStreamFrame || (frame - g_lastStreamFrame) >= 4u || !vm;
+    bool shouldRun = !g_streamHasLast || nowQpc < g_lastStreamQpc || (nowQpc - g_lastStreamQpc) >= minIntervalTicks || !vm;
     if (!shouldRun && vm) {
         const float dx = vm->m[12] - g_lastCamPos[0];
         const float dy = vm->m[13] - g_lastCamPos[1];
@@ -241,7 +263,7 @@ void __attribute__((thiscall)) hookGeomStreamTick(void* renderer) {
     }
 
     g_streamHasLast = true;
-    g_lastStreamFrame = frame;
+    g_lastStreamQpc = nowQpc;
     if (vm) {
         g_lastCamPos[0] = vm->m[12];
         g_lastCamPos[1] = vm->m[13];
@@ -296,6 +318,27 @@ uint64_t g_statInterpSkipSame = 0;
 uint64_t g_statInterpTransOnly = 0;
 uint64_t g_statInterpFullSlerp = 0;
 
+struct TmplRotCacheEntry {
+    void* tmpl = nullptr;
+    uint32_t classId = 0;
+    uint8_t isRotBundle = 0;
+};
+TmplRotCacheEntry g_interpRotCache[256]{};
+
+inline const TmplRotCacheEntry& lookupInterpTmplRot(void* tmpl) {
+    const uint32_t idx = (static_cast<uint32_t>(reinterpret_cast<uintptr_t>(tmpl)) >> 4) & 255u;
+    TmplRotCacheEntry& slot = g_interpRotCache[idx];
+    if (slot.tmpl != tmpl) {
+        using FnGetUint  = uint32_t (__attribute__((thiscall)) *)(void*);
+        using FnQueryImp = void* (__attribute__((thiscall)) *)(void*, uint32_t);
+        void** tVt = vtblOf(tmpl);
+        slot.tmpl = tmpl;
+        slot.classId = reinterpret_cast<FnGetUint>(tVt[0x10 / 4])(tmpl);
+        slot.isRotBundle = (reinterpret_cast<FnQueryImp>(tVt[0x4C / 4])(tmpl, g_cidRotBundleTemplate) != nullptr) ? 1u : 0u;
+    }
+    return slot;
+}
+
 inline void pushInterpEntry(FrameInterpRaw* self, void* obj, const Mat4& mat) {
     auto& vec = self->entries;
     if (vec.last && vec.last < vec.end) {
@@ -311,16 +354,15 @@ inline void pushInterpEntry(FrameInterpRaw* self, void* obj, const Mat4& mat) {
 }
 
 void __attribute__((thiscall)) hookFrameInterpObject(FrameInterpRaw* self, void* obj, float fraction) {
-    using FnGetUint  = uint32_t (__attribute__((thiscall)) *)(void*);
-    using FnGetPtr   = void* (__attribute__((thiscall)) *)(void*);
-    using FnQueryImp = void* (__attribute__((thiscall)) *)(void*, uint32_t);
-    using FnGetMat   = const Mat4& (__attribute__((thiscall)) *)(void*);
-    using FnSetMat   = void (__attribute__((thiscall)) *)(void*, const Mat4&);
+    using FnGetPtr = void* (__attribute__((thiscall)) *)(void*);
+    using FnGetMat = const Mat4& (__attribute__((thiscall)) *)(void*);
+    using FnSetMat = void (__attribute__((thiscall)) *)(void*, const Mat4&);
 
     for (void* cur = obj; cur != nullptr; cur = *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(cur) + 0x2C)) {
         const auto* cb = static_cast<const uint8_t*>(cur);
         void* const tmpl = *reinterpret_cast<void* const*>(cb + 0x14);
-        const uint32_t classId = reinterpret_cast<FnGetUint>(vtblOf(tmpl)[0x10 / 4])(tmpl);
+        const TmplRotCacheEntry& tc = lookupInterpTmplRot(tmpl);
+        const uint32_t classId = tc.classId;
         void* const child = reinterpret_cast<FnGetPtr>(vtblOf(cur)[0xEC / 4])(cur);
 
         if (!child &&
@@ -337,7 +379,7 @@ void __attribute__((thiscall)) hookFrameInterpObject(FrameInterpRaw* self, void*
         if (parent) {
             currentTransform = &reinterpret_cast<FnGetMat>(vtblOf(cur)[0xE4 / 4])(cur);
             if (classId != g_cidSoldierTemplate) {
-                eligible = reinterpret_cast<FnQueryImp>(vtblOf(tmpl)[0x4C / 4])(tmpl, g_cidRotBundleTemplate) != nullptr;
+                eligible = (tc.isRotBundle != 0u);
             }
         } else {
             currentTransform = &reinterpret_cast<FnGetMat>(vtblOf(cur)[0x80 / 4])(cur);
@@ -517,19 +559,12 @@ thread_local PreppedStage tl_preppedStages[128];
 using FnCrtRand = int (__cdecl *)();
 FnCrtRand* g_iatRandPtr = nullptr;
 
-int64_t g_skelQpcFreq = 1;
 int64_t g_ticksSkelExec = 0;
 uint64_t g_statSkelExecCalls = 0;
 uint64_t g_statSkelBones = 0;
 uint64_t g_statSkelConstSkip = 0;
 uint64_t g_statSkelNlerp = 0;
 uint64_t g_statSkelFullSlerp = 0;
-
-inline int64_t frameQpcNow() {
-    LARGE_INTEGER li;
-    QueryPerformanceCounter(&li);
-    return li.QuadPart;
-}
 
 inline void computeAnimFrame(const BoneAnimationRaw* anim, float time, DecodedAnimFrame& out) {
     out.anim = anim;
@@ -567,12 +602,11 @@ inline void computeAnimFrame(const BoneAnimationRaw* anim, float time, DecodedAn
         }
     }
     if (fa == -1) {
-        float integral = 0.0f;
-        float f = std::modf(norm, &integral);
-        if (f < 0.0f) f += 1.0f;
+        float f = norm - static_cast<float>(fastFloorInt(norm));
+        if (f >= 1.0f) f = 0.0f;
         const float scaled = f * static_cast<float>(span);
-        frac = std::modf(scaled, &integral);
-        fa = static_cast<int>(integral);
+        fa = fastFloorInt(scaled);
+        frac = scaled - static_cast<float>(fa);
         if (fa >= frameCount) fa = 0;
         fb = fa + 1;
         if (fb >= frameCount) fb = 0;
@@ -580,8 +614,41 @@ inline void computeAnimFrame(const BoneAnimationRaw* anim, float time, DecodedAn
     out.frameA = fa;
     out.frameB = fb;
     out.frac = frac;
-    const uint32_t denom = (1u << (anim->precisionBits & 31u)) - 1u;
-    out.posScale = (denom != 0u) ? (1.0f / static_cast<float>(denom)) : 1.0f;
+    static constexpr float kInvPrecisionMask[32] = {
+        1.0f,
+        1.0f / 1.0f,
+        1.0f / 3.0f,
+        1.0f / 7.0f,
+        1.0f / 15.0f,
+        1.0f / 31.0f,
+        1.0f / 63.0f,
+        1.0f / 127.0f,
+        1.0f / 255.0f,
+        1.0f / 511.0f,
+        1.0f / 1023.0f,
+        1.0f / 2047.0f,
+        1.0f / 4095.0f,
+        1.0f / 8191.0f,
+        1.0f / 16383.0f,
+        1.0f / 32767.0f,
+        1.0f / 65535.0f,
+        1.0f / 131071.0f,
+        1.0f / 262143.0f,
+        1.0f / 524287.0f,
+        1.0f / 1048575.0f,
+        1.0f / 2097151.0f,
+        1.0f / 4194303.0f,
+        1.0f / 8388607.0f,
+        1.0f / 16777215.0f,
+        1.0f / 33554431.0f,
+        1.0f / 67108863.0f,
+        1.0f / 134217727.0f,
+        1.0f / 268435455.0f,
+        1.0f / 536870911.0f,
+        1.0f / 1073741823.0f,
+        1.0f / 2147483647.0f,
+    };
+    out.posScale = kInvPrecisionMask[anim->precisionBits & 31u];
 }
 
 inline int16_t decodeChannelSingle(const uint16_t* stream, int frame, int maxSamples = 0) {
@@ -702,7 +769,7 @@ inline void quatSlerpFast(Quat& out, const Quat& a, const Quat& b, float t) {
         dot = -dot;
         sign = -1.0f;
     }
-    if (dot >= 0.9995f) {
+    if (dot >= 0.98f) {
         const float s0 = 1.0f - t;
         const float s1 = sign * t;
         const float rx = a.x * s0 + b.x * s1;
@@ -928,7 +995,6 @@ inline void pushBoneStageIdx(BoneStagingSlot& slot, float weight, int stageIdx) 
 
 void __attribute__((thiscall)) hookSkeletonExecuteAnimations(SkeletonRaw* skel) {
     if (!skel) return;
-    const int64_t t0 = frameQpcNow();
     ++g_statSkelExecCalls;
 
     const int boneCount = skel->boneCount;
@@ -938,7 +1004,6 @@ void __attribute__((thiscall)) hookSkeletonExecuteAnimations(SkeletonRaw* skel) 
 
     if (boneCount <= 0 || pendingCount == 0u) {
         if (skel->pending.first) skel->pending.last = skel->pending.first;
-        g_ticksSkelExec += (frameQpcNow() - t0);
         return;
     }
 
@@ -1058,8 +1123,6 @@ void __attribute__((thiscall)) hookSkeletonExecuteAnimations(SkeletonRaw* skel) 
         bone.transform.m[14] = accPos.z;
         staging.count = 0;
     }
-
-    g_ticksSkelExec += (frameQpcNow() - t0);
 }
 
 // ---------------------------------------------------------------------------
@@ -1076,33 +1139,49 @@ struct Plane3F {
 
 struct alignas(16) FrustumSseF {
     __m128 nx0, ny0, nz0, d0;
+    __m128 anx0, any0, anz0;
     __m128 nx1, ny1, nz1, d1;
+    __m128 anx1, any1, anz1;
 };
 
 inline FrustumSseF buildFrustumSseF(const Plane3F* p) {
+    const __m128 absMask = _mm_castsi128_ps(_mm_set1_epi32(0x7FFFFFFF));
     FrustumSseF f;
     f.nx0 = _mm_set_ps(p[1].normal.x, p[0].normal.x, p[5].normal.x, p[4].normal.x);
     f.ny0 = _mm_set_ps(p[1].normal.y, p[0].normal.y, p[5].normal.y, p[4].normal.y);
     f.nz0 = _mm_set_ps(p[1].normal.z, p[0].normal.z, p[5].normal.z, p[4].normal.z);
     f.d0  = _mm_set_ps(p[1].d,        p[0].d,        p[5].d,        p[4].d);
+    f.anx0 = _mm_and_ps(f.nx0, absMask);
+    f.any0 = _mm_and_ps(f.ny0, absMask);
+    f.anz0 = _mm_and_ps(f.nz0, absMask);
     f.nx1 = _mm_set_ps(p[3].normal.x, p[2].normal.x, p[3].normal.x, p[2].normal.x);
     f.ny1 = _mm_set_ps(p[3].normal.y, p[2].normal.y, p[3].normal.y, p[2].normal.y);
     f.nz1 = _mm_set_ps(p[3].normal.z, p[2].normal.z, p[3].normal.z, p[2].normal.z);
     f.d1  = _mm_set_ps(p[3].d,        p[2].d,        p[3].d,        p[2].d);
+    f.anx1 = _mm_and_ps(f.nx1, absMask);
+    f.any1 = _mm_and_ps(f.ny1, absMask);
+    f.anz1 = _mm_and_ps(f.nz1, absMask);
     return f;
 }
 
-inline bool frustumInsideSphereSseF(const FrustumSseF& f, float cx, float cy, float cz, float radius) {
+inline bool frustumInsideAabbSseF(const FrustumSseF& f, float cx, float cy, float cz,
+                                  float hx, float hy, float hz) {
     const __m128 px = _mm_set1_ps(cx);
     const __m128 py = _mm_set1_ps(cy);
     const __m128 pz = _mm_set1_ps(cz);
-    const __m128 r  = _mm_set1_ps(radius);
+    const __m128 ex = _mm_set1_ps(hx);
+    const __m128 ey = _mm_set1_ps(hy);
+    const __m128 ez = _mm_set1_ps(hz);
     const __m128 d0 = _mm_add_ps(_mm_add_ps(_mm_mul_ps(f.nx0, px), _mm_mul_ps(f.ny0, py)),
                                  _mm_add_ps(_mm_mul_ps(f.nz0, pz), f.d0));
-    if (_mm_movemask_ps(_mm_cmpnle_ps(d0, r)) != 0) return false;
+    const __m128 r0 = _mm_add_ps(_mm_add_ps(_mm_mul_ps(f.anx0, ex), _mm_mul_ps(f.any0, ey)),
+                                 _mm_mul_ps(f.anz0, ez));
+    if (_mm_movemask_ps(_mm_cmpnle_ps(d0, r0)) != 0) return false;
     const __m128 d1 = _mm_add_ps(_mm_add_ps(_mm_mul_ps(f.nx1, px), _mm_mul_ps(f.ny1, py)),
                                  _mm_add_ps(_mm_mul_ps(f.nz1, pz), f.d1));
-    return _mm_movemask_ps(_mm_cmpnle_ps(d1, r)) == 0;
+    const __m128 r1 = _mm_add_ps(_mm_add_ps(_mm_mul_ps(f.anx1, ex), _mm_mul_ps(f.any1, ey)),
+                                 _mm_mul_ps(f.anz1, ez));
+    return _mm_movemask_ps(_mm_cmpnle_ps(d1, r1)) == 0;
 }
 
 struct ParticleSortItem {
@@ -1134,6 +1213,19 @@ int64_t g_ticksSpritePrep = 0;
 
 void fastSpriteRadixSort(uint8_t** arr, uint32_t n) {
     if (n <= 1u) return;
+    if (n <= 48u) {
+        for (uint32_t i = 1u; i < n; ++i) {
+            uint8_t* p = arr[i];
+            const uint32_t k = *reinterpret_cast<const uint32_t*>(p + 0x14);
+            uint32_t j = i;
+            while (j > 0u && *reinterpret_cast<const uint32_t*>(arr[j - 1u] + 0x14) > k) {
+                arr[j] = arr[j - 1u];
+                --j;
+            }
+            arr[j] = p;
+        }
+        return;
+    }
     if (g_partSortA.size() < n) {
         g_partSortA.resize(n);
         g_partSortB.resize(n);
@@ -1229,6 +1321,9 @@ void fastPrepareSpriteEmitter(uint8_t* self, uint8_t* emit, uint8_t* tmpl,
     constexpr float kRadToLut = 651.8986206054688f;
 
     for (uint32_t i = 0; i < count; ++i) {
+        if (i + 4u < count) {
+            __builtin_prefetch(particles[i + 4u], 0, 1);
+        }
         uint8_t* p = particles[i];
         *reinterpret_cast<uint16_t*>(p + 0x04) = tmplId;
 
@@ -1282,7 +1377,8 @@ void fastPrepareSpriteEmitter(uint8_t* self, uint8_t* emit, uint8_t* tmpl,
                 rot += effDt * (*reinterpret_cast<const float*>(p + 0x7C));
                 // Branchless fmod(rot, 2*pi) preserving IEEE sign of rot
                 if (rot >= kTwoPi || rot <= -kTwoPi) {
-                    rot -= std::trunc(rot * kInvTwoPi) * kTwoPi;
+                    const float q = static_cast<float>(_mm_cvttss_si32(_mm_set_ss(rot * kInvTwoPi)));
+                    rot -= q * kTwoPi;
                 }
             } else {
                 const float vx = *reinterpret_cast<const float*>(p + 0x60) * 0.0010000000474974513f;
@@ -1321,7 +1417,7 @@ void fastPrepareSpriteEmitter(uint8_t* self, uint8_t* emit, uint8_t* tmpl,
             if (numUvFrames > 0u) {
                 const float frameF = *reinterpret_cast<float*>(p + 0x78) + effDt * uvSpeed;
                 *reinterpret_cast<float*>(p + 0x78) = frameF;
-                const int32_t frameI = static_cast<int32_t>(std::floor(frameF));
+                const int32_t frameI = fastFloorInt(frameF);
                 *reinterpret_cast<float*>(p + 0x30) = frameF - static_cast<float>(frameI);
                 const uint32_t curFrame = static_cast<uint32_t>(frameI) % numUvFrames;
                 if (curFrame != (pFlags & 0xFu)) {
@@ -1422,6 +1518,9 @@ void __attribute__((thiscall)) hookSpriteParticlePrep(
     void** emits = emitList->first;
 
     for (uint32_t i = 0; i < nEmit; ++i) {
+        if (i + 4u < nEmit) {
+            __builtin_prefetch(emits[i + 4u], 0, 1);
+        }
         auto* emit = static_cast<uint8_t*>(emits[i]);
         if (reinterpret_cast<FnGetType>(vtblOf(emit)[0x04 / 4])(emit) != 0u) continue;
         if ((emit[0x08] != 0u) != wantFlag) continue;
@@ -1441,8 +1540,7 @@ void __attribute__((thiscall)) hookSpriteParticlePrep(
         const float hx = (maxX - minX) * 0.5f;
         const float hy = (maxY - minY) * 0.5f;
         const float hz = (maxZ - minZ) * 0.5f;
-        const float rad = std::sqrt(hx * hx + hy * hy + hz * hz);
-        if (!frustumInsideSphereSseF(frustumSse, cx, cy, cz, rad)) continue;
+        if (!frustumInsideAabbSseF(frustumSse, cx, cy, cz, hx, hy, hz)) continue;
 
         uint8_t* owner = *reinterpret_cast<uint8_t**>(emit + 0x10);
         if (owner) {
@@ -1672,7 +1770,7 @@ static_assert(offsetof(VC71RagNode, isNil) == 0x15, "VC71RagNode::isNil offset")
 struct RagSortEntry {
     float key;
     float distSq;
-    float dot;
+    float dotRaw;
     uint8_t* rag;
 };
 
@@ -1740,18 +1838,16 @@ void __attribute__((thiscall)) hookRagDollUpdateInstances(void* self, uint32_t s
         ++guard;
         uint8_t* rag = cur->rag;
         if (rag) {
-            if (sortFromViewer) {
+            if (rag[0x60] != 0) {
+                *reinterpret_cast<int32_t*>(rag + 0x58) = 0; // m_updateMode = 0
+            } else if (sortFromViewer) {
                 const float rx = *reinterpret_cast<const float*>(rag + 0x20) - vx;
                 const float ry = *reinterpret_cast<const float*>(rag + 0x24) - vy;
                 const float rz = *reinterpret_cast<const float*>(rag + 0x28) - vz;
                 const float distSq = rx * rx + ry * ry + rz * rz;
-                const float dist = std::sqrt(distSq);
-                float dot = 1.0f;
-                if (dist > 1.1920929e-7f) {
-                    dot = (rx * dxDir + ry * dyDir + rz * dzDir) / dist;
-                }
-                const float key = (dot < 0.0f) ? (dist * 3.0f) : dist;
-                g_ragSortBuf.push_back(RagSortEntry{key, distSq, dot, rag});
+                const float dotRaw = rx * dxDir + ry * dyDir + rz * dzDir;
+                const float key = (dotRaw < 0.0f) ? (9.0f * distSq) : distSq;
+                g_ragSortBuf.push_back(RagSortEntry{key, distSq, dotRaw, rag});
             } else {
                 g_ragSortBuf.push_back(RagSortEntry{static_cast<float>(guard), 0.0f, 1.0f, rag});
             }
@@ -1777,15 +1873,15 @@ void __attribute__((thiscall)) hookRagDollUpdateInstances(void* self, uint32_t s
                   [](const RagSortEntry& a, const RagSortEntry& b) { return a.key < b.key; });
     }
 
-    const int64_t tStart = frameQpcNow();
-    const double ticksToMs = 1000.0 / static_cast<double>(g_skelQpcFreq);
     const float maxClientMs = (g_ragClientMaxMsPtr && *g_ragClientMaxMsPtr) ? **g_ragClientMaxMsPtr : 1.0f;
+    const int64_t deadline = sortFromViewer
+        ? (frameQpcNow() + static_cast<int64_t>(static_cast<double>(maxClientMs) * static_cast<double>(g_skelQpcFreq) * 0.001))
+        : 0;
     int awakeSeen = 0;
 
     for (const RagSortEntry& e : g_ragSortBuf) {
         uint8_t* rag = e.rag;
         *reinterpret_cast<int32_t*>(rag + 0x58) = 0; // m_updateMode = 0
-        if (rag[0x60] != 0) continue;                // m_exited
 
         if (!sortFromViewer) {
             g_fnRagDollUpdate(rag, dt);
@@ -1794,8 +1890,8 @@ void __attribute__((thiscall)) hookRagDollUpdateInstances(void* self, uint32_t s
         }
 
         const bool awake = (rag[0x1D] != 0);
-        uint32_t stride = 1u;
-        const bool behind = (e.dot < -0.2f);
+        uint32_t stride = awake ? 1u : 4u;
+        const bool behind = (e.dotRaw < 0.0f) && (e.dotRaw * e.dotRaw > 0.04f * e.distSq);
         bool useFastMode2 = false;
         if (e.distSq >= 200.0f * 200.0f) {
             stride = awake ? 5u : 30u;
@@ -1861,12 +1957,13 @@ void __attribute__((thiscall)) hookRagDollUpdateInstances(void* self, uint32_t s
 
         if (useFastMode2) {
             *reinterpret_cast<int32_t*>(rag + 0x58) = 2; // BF2 built-in fast collision LOD (skips capsule-vs-mesh)
-        } else if (awakeSeen > 2) {
-            *reinterpret_cast<int32_t*>(rag + 0x58) = 1;
-        }
-        const float elapsedMs = static_cast<float>(static_cast<double>(frameQpcNow() - tStart) * ticksToMs);
-        if (elapsedMs > maxClientMs && rag[0x61] != 0) {
-            *reinterpret_cast<int32_t*>(rag + 0x58) = 2;
+        } else {
+            if (awakeSeen > 2) {
+                *reinterpret_cast<int32_t*>(rag + 0x58) = 1;
+            }
+            if (rag[0x61] != 0 && frameQpcNow() > deadline) {
+                *reinterpret_cast<int32_t*>(rag + 0x58) = 2;
+            }
         }
         if (awake) ++awakeSeen;
 
@@ -1889,6 +1986,7 @@ bool installFrameOptHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Lo
 
     g_psmGlobalPtr = reinterpret_cast<void**>(rendBase + proffsets::renddx9::kGlobal_ParticleManager);
     g_rendererGlobalPtr = reinterpret_cast<void**>(rendBase + proffsets::renddx9::kGlobal_Renderer);
+    g_fnObjGetAbsPos = exeBase + proffsets::exe::kFn_Obj_GetAbsPos;
     g_origHandleGasClouds = reinterpret_cast<FnPlayerFloat>(exeBase + proffsets::exe::kFn_Player_HandleGasClouds);
     g_fnHandleBlurryVision = reinterpret_cast<FnPlayerFloat>(exeBase + proffsets::exe::kFn_Player_HandleBlurryVis);
     g_fnHasGasCloudImmunity = reinterpret_cast<FnPlayerBool>(exeBase + proffsets::exe::kFn_Player_HasGasImmunity);

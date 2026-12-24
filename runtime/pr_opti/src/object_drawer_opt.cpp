@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 #include <emmintrin.h>
+#include <unordered_map>
 #include <vector>
 
 #include "pr_offsets.h"
@@ -304,6 +305,7 @@ void* g_vtableStaticMesh = nullptr;
 void* g_vtableBundledMesh = nullptr;
 void* g_vtableSkinnedMesh = nullptr;
 void* g_vtableBinTreeCuller = nullptr;
+void* g_vtableQuadTreeCuller = nullptr;
 void* g_vtableFlagPredicator = nullptr;
 void* g_vtableExeFlagPredicator = nullptr;
 void* g_fnObjGetAbsPos = nullptr;
@@ -350,16 +352,90 @@ struct FlatBinLeaf {
 };
 static_assert(sizeof(FlatBinLeaf) == 32, "FlatBinLeaf must be 32 bytes");
 
+constexpr uint32_t kMaxFlatExtraLeaves = 128u;
+constexpr uint32_t kMaxFlatTombstones  = 256u;
+constexpr uint32_t kExtraLeafBit       = 0x80000000u;
+
 struct FlatBinCache {
     void* culler = nullptr;
     BinTreeNodeRaw* cachedRoot = nullptr;
     bool dirty = true;
     std::vector<FlatBinNode> nodes;
     std::vector<FlatBinLeaf> leaves;
+    std::vector<FlatBinLeaf> extraLeaves;
+    std::unordered_map<void*, uint32_t> cullerObjToLeaf; // bit 31 => extraLeaves index
+    uint32_t tombstones = 0;
 };
 
 constexpr uint32_t kMaxFlatBinCaches = 8u;
 FlatBinCache g_flatBinCaches[kMaxFlatBinCaches];
+
+// Verified retail QuadTreeCuller vtable & method RVAs (PRBF2.exe + 0x5204F8)
+constexpr uintptr_t kVtable_QuadTreeCuller       = 0x5204F8;
+constexpr int       kSlot_QuadTree_CreateObject  = 0x14 / 4; // slot 5
+constexpr int       kSlot_QuadTree_DestroyObject = 0x20 / 4; // slot 8
+constexpr int       kSlot_QuadTree_Clear         = 0x2C / 4; // slot 11
+constexpr int       kSlot_QuadTree_Dtor          = 0x4C / 4; // slot 19
+constexpr uintptr_t kFn_QuadTree_CreateObject    = 0x32BD10; // 0x0072BD10
+constexpr uintptr_t kFn_QuadTree_DestroyObject   = 0x32BDC0; // 0x0072BDC0
+constexpr uintptr_t kFn_QuadTree_Clear           = 0x32AC30; // 0x0072AC30
+constexpr uintptr_t kFn_QuadTree_Dtor            = 0x32B560; // 0x0072B560
+
+// QuadTreeCuller + 0x08 = uint32_t objectCount; QuadTreeCullerObj + 0x08 = Vec3 pos, +0x14 = obj, +0x18 = float radius
+constexpr uintptr_t kQuadTree_ObjectCountOff     = 0x08;
+
+struct QuadMirrorEntry {
+    void* cullerObj;
+    void* obj;
+};
+
+struct QuadMirror {
+    void* culler = nullptr;
+    std::vector<QuadMirrorEntry> entries;
+    std::unordered_map<void*, uint32_t> objToIdx;
+};
+
+constexpr uint32_t kMaxQuadMirrors = 4u;
+QuadMirror g_quadMirrors[kMaxQuadMirrors];
+SRWLOCK g_quadMirrorLock = SRWLOCK_INIT;
+
+using FnQuadTreeCreate  = void* (__attribute__((thiscall)) *)(void*, const Vec3*, float, void*);
+using FnQuadTreeDestroy = void  (__attribute__((thiscall)) *)(void*, void*);
+using FnQuadTreeVoid    = void  (__attribute__((thiscall)) *)(void*);
+using FnQuadTreeDtor    = void* (__attribute__((thiscall)) *)(void*, uint32_t);
+
+FnQuadTreeCreate  g_origQuadCreate  = nullptr;
+FnQuadTreeDestroy g_origQuadDestroy = nullptr;
+FnQuadTreeVoid    g_origQuadClear   = nullptr;
+FnQuadTreeDtor    g_origQuadDtor    = nullptr;
+bool              g_quadTreeHooksInstalled = false;
+
+uint64_t g_statQuadFast = 0;
+uint64_t g_statQuadFb   = 0;
+
+inline QuadMirror* findQuadMirrorLocked(void* culler) {
+    for (uint32_t i = 0; i < kMaxQuadMirrors; ++i) {
+        if (g_quadMirrors[i].culler == culler) return &g_quadMirrors[i];
+    }
+    return nullptr;
+}
+
+inline QuadMirror* findOrAllocQuadMirrorLocked(void* culler) {
+    QuadMirror* emptySlot = nullptr;
+    for (uint32_t i = 0; i < kMaxQuadMirrors; ++i) {
+        if (g_quadMirrors[i].culler == culler) return &g_quadMirrors[i];
+        if (!emptySlot && g_quadMirrors[i].culler == nullptr) emptySlot = &g_quadMirrors[i];
+    }
+    if (emptySlot) {
+        emptySlot->culler = culler;
+        emptySlot->entries.clear();
+        emptySlot->objToIdx.clear();
+        if (emptySlot->entries.capacity() < 256) emptySlot->entries.reserve(256);
+        if (emptySlot->objToIdx.bucket_count() < 256) emptySlot->objToIdx.reserve(256);
+        return emptySlot;
+    }
+    return nullptr;
+}
 
 struct FlatGridTask {
     uint32_t nodeIdx;
@@ -391,6 +467,17 @@ std::vector<void*> g_btFrustAllScratch;
 uint64_t g_statFlatRebuilds = 0;
 uint64_t g_statFlatFrustCalls = 0;
 
+inline FlatBinCache* findFlatCache(void* culler) {
+    for (uint32_t i = 0; i < kMaxFlatBinCaches; ++i) {
+        if (g_flatBinCaches[i].culler == culler) return &g_flatBinCaches[i];
+    }
+    return nullptr;
+}
+
+inline bool isBinTreeLocked(void* culler) {
+    return culler && *reinterpret_cast<const uint8_t*>(static_cast<const uint8_t*>(culler) + 0xA44) != 0;
+}
+
 inline FlatBinCache* findOrAllocFlatCache(void* culler) {
     FlatBinCache* emptySlot = nullptr;
     for (uint32_t i = 0; i < kMaxFlatBinCaches; ++i) {
@@ -401,6 +488,9 @@ inline FlatBinCache* findOrAllocFlatCache(void* culler) {
         emptySlot->culler = culler;
         emptySlot->cachedRoot = nullptr;
         emptySlot->dirty = true;
+        emptySlot->extraLeaves.clear();
+        emptySlot->cullerObjToLeaf.clear();
+        emptySlot->tombstones = 0;
         return emptySlot;
     }
     return nullptr;
@@ -411,6 +501,9 @@ inline void invalidateFlatCache(void* culler, bool remove) {
         if (g_flatBinCaches[i].culler == culler) {
             g_flatBinCaches[i].dirty = true;
             g_flatBinCaches[i].cachedRoot = nullptr;
+            g_flatBinCaches[i].extraLeaves.clear();
+            g_flatBinCaches[i].cullerObjToLeaf.clear();
+            g_flatBinCaches[i].tombstones = 0;
             if (remove) {
                 g_flatBinCaches[i].nodes.clear();
                 g_flatBinCaches[i].leaves.clear();
@@ -435,6 +528,10 @@ uint64_t g_statGridFallbackCalls = 0;
 
 std::vector<SortEntry> g_sortScratch;
 std::vector<SortEntry> g_sortTmp;
+std::vector<void*> g_visDistCandidates;
+void** g_visDistCandFirst = nullptr;
+size_t g_visDistCandSize = 0;
+bool g_visDistCandValid = false;
 std::vector<Plane3> g_flatPlanes;
 std::vector<OccluderRange> g_flatRanges;
 std::vector<uint8_t> g_hiddenFlags;
@@ -623,6 +720,7 @@ inline uint32_t fastGeomSortKey(void* geom) {
 }
 
 void __attribute__((thiscall)) hookObjectDrawerSort(int /*count*/, void** first, void** last, uint32_t /*comp*/) {
+    g_visDistCandValid = false;
     if (!first || !last || last <= first) return;
     const int64_t t0 = qpcNow();
     const size_t n = static_cast<size_t>(last - first);
@@ -630,14 +728,35 @@ void __attribute__((thiscall)) hookObjectDrawerSort(int /*count*/, void** first,
     g_statSortObjects += n;
     if (n <= 1) return;
 
+    g_visDistCandidates.clear();
     g_sortScratch.resize(n);
     SortEntry* entries = g_sortScratch.data();
     for (size_t i = 0; i < n; ++i) {
+        if (i + 8 < n && first[i + 8]) {
+            _mm_prefetch(static_cast<const char*>(first[i + 8]), _MM_HINT_T0);
+        }
+        if (i + 4 < n && first[i + 4]) {
+            void* pGeom = objectGeometry(first[i + 4]);
+            if (pGeom) {
+                const auto* pBytes = static_cast<const char*>(pGeom);
+                _mm_prefetch(pBytes, _MM_HINT_T0);
+                _mm_prefetch(pBytes + 0x280, _MM_HINT_T0);
+            }
+        }
         void* obj = first[i];
-        void* geom = obj ? objectGeometry(obj) : nullptr;
+        void* geom = nullptr;
+        if (obj) {
+            if ((objectFlags(obj) & 0x00001000u) != 0) {
+                g_visDistCandidates.push_back(obj);
+            }
+            geom = objectGeometry(obj);
+        }
         entries[i].key = geom ? fastGeomSortKey(geom) : 0xFFFFFFFFu;
         entries[i].obj = obj;
     }
+    g_visDistCandFirst = first;
+    g_visDistCandSize = n;
+    g_visDistCandValid = true;
 
     if (n < 128) {
         std::sort(entries, entries + n, [](const SortEntry& a, const SortEntry& b) {
@@ -733,10 +852,14 @@ void __attribute__((thiscall)) hookBuildOccluders(ObjectDrawerRaw* self, VC71Vec
     void** end = objects->last;
 
     for (; cur != end; ++cur) {
+        if (cur + 4 < end && cur[4]) {
+            _mm_prefetch(static_cast<const char*>(cur[4]), _MM_HINT_T0);
+        }
         void* obj = *cur;
         if (!obj) continue;
         void* geom = objectGeometry(obj);
         if (!geom) continue;
+        if (g_vtableStaticMesh && *reinterpret_cast<void**>(geom) != g_vtableStaticMesh) continue;
 
         const int recordCount = geomOccluderRecordCount(geom);
         if (recordCount <= 0) continue;
@@ -964,6 +1087,9 @@ void __attribute__((thiscall)) hookCullObjects(ObjectDrawerRaw* self, VC71Vector
         }
     }
 
+    if (write != count && first == g_visDistCandFirst) {
+        g_visDistCandValid = false;
+    }
     g_statCullHidden += (count - write);
     set->last = first + write;
     self->dword7C += hiddenWithGeom;
@@ -986,26 +1112,9 @@ inline bool hasActiveWeakTarget(const uint8_t* fieldPtr) {
     return *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(ctrl) + 0x04) != nullptr;
 }
 
-inline int soldierThrottleRejectReason(void* obj) {
-    const auto* b = static_cast<const uint8_t*>(obj);
-    // Verified PRBF2.exe Soldier offsets (0x0061F630..0x0061F767, OpenBF2 Soldier.h +0x34 PE delta):
-    // +0x28  m_parent (non-null while attached to a vehicle),
-    // +0x208 m_usedVehicleWeak (WeakPtr::Ctrl*, target at +0x04; current vehicle only),
-    // +0x20C m_refBlock1D8 (last EXITED vehicle from PCO::internalExit — NOT currently seated!),
-    // +0x254 m_ragDoll, +0x2B8 m_characterMode (1 == 3P).
-    if (*reinterpret_cast<const uint32_t*>(b + 0x2B8) != 1u) return 1; // 1P/other mode
-    if (*reinterpret_cast<void* const*>(b + 0x254) != nullptr) return 2; // ragdoll
-    if (*reinterpret_cast<void* const*>(b + 0x28) != nullptr) return 3; // attached to parent/vehicle
-    if (hasActiveWeakTarget(b + 0x208)) return 3; // currently in vehicle
-    return 0;
-}
-
-inline bool isThrottleable3pSoldier(void* obj) {
-    if (!g_vtableSoldier || *reinterpret_cast<void**>(obj) != g_vtableSoldier) return false;
-    return soldierThrottleRejectReason(obj) == 0;
-}
-
 void __attribute__((thiscall)) hookVisualDistanceUpdate(ObjectDrawerRaw* self, VC71Vector<void*>* set, float time) {
+    const bool prevCandValid = g_visDistCandValid;
+    g_visDistCandValid = false;
     if (!self || !set || !g_visualTickPtr) return;
     if (self->byte0C && *g_visualTickPtr != 1) return;
     const int64_t t0 = qpcNow();
@@ -1021,15 +1130,11 @@ void __attribute__((thiscall)) hookVisualDistanceUpdate(ObjectDrawerRaw* self, V
         g_lastCamZ = camZ;
         g_lastCamVisFrame = frame;
 
-        void** cur = set->first;
-        void** end = set->last;
-        for (; cur != end; ++cur) {
-            if (cur + 4 < end && cur[4]) {
-                _mm_prefetch(static_cast<const char*>(cur[4]), _MM_HINT_T0);
-            }
-            void* obj = *cur;
-            if ((objectFlags(obj) & 0x00001000u) == 0) continue;
+        const bool useCandidates = prevCandValid &&
+                                   set->first == g_visDistCandFirst &&
+                                   set->size() == g_visDistCandSize;
 
+        auto processObj = [&](void* obj) {
             const Mat4& objMat = objectVisualAbsoluteTransformation(obj);
             const float dx = camX - objMat.m[12];
             const float dy = camY - objMat.m[13];
@@ -1037,10 +1142,34 @@ void __attribute__((thiscall)) hookVisualDistanceUpdate(ObjectDrawerRaw* self, V
             const float distSq = dx * dx + dy * dy + dz * dz;
 
             const bool isSoldier = (g_vtableSoldier && *reinterpret_cast<void**>(obj) == g_vtableSoldier);
-            if (isSoldier) {
-                markSoldierVisible(obj, frame);
+            if (!isSoldier) {
+                ++g_statVisOthersMain;
+                objectHandleVisualUpdate(obj, time, std::sqrt(distSq));
+                ++g_statVisNonSoldiers;
+                return;
             }
-            if (isSoldier && distSq >= (45.0f * 45.0f) && isThrottleable3pSoldier(obj)) {
+
+            markSoldierVisible(obj, frame);
+
+            // Verified PRBF2.exe Soldier offsets (0x0061F630..0x0061F767, OpenBF2 Soldier.h +0x34 PE delta):
+            // +0x28  m_parent (non-null while attached to a vehicle),
+            // +0x208 m_usedVehicleWeak (WeakPtr::Ctrl*, target at +0x04; current vehicle only),
+            // +0x20C m_refBlock1D8 (last EXITED vehicle from PCO::internalExit — NOT currently seated!),
+            // +0x254 m_ragDoll, +0x2B8 m_characterMode (1 == 3P).
+            const auto* sb = static_cast<const uint8_t*>(obj);
+            const auto* ragDoll = *reinterpret_cast<const uint8_t* const*>(sb + 0x254);
+            const uint32_t charMode = *reinterpret_cast<const uint32_t*>(sb + 0x2B8);
+            int rej = 0;
+            if (charMode != 1u) {
+                rej = 1; // 1P/other mode
+            } else if (ragDoll != nullptr) {
+                rej = 2; // ragdoll
+            } else if (*reinterpret_cast<void* const*>(sb + 0x28) != nullptr ||
+                       hasActiveWeakTarget(sb + 0x208)) {
+                rej = 3; // attached to parent / currently in vehicle
+            }
+
+            if (rej == 0 && distSq >= (45.0f * 45.0f)) {
                 const uint32_t stride = (distSq >= (150.0f * 150.0f)) ? 4u
                                       : (distSq >= (90.0f * 90.0f))   ? 3u
                                                                       : 2u;
@@ -1066,62 +1195,76 @@ void __attribute__((thiscall)) hookVisualDistanceUpdate(ObjectDrawerRaw* self, V
                         ++g_statVisSoldiersSkipped;
                     }
                 }
-            } else {
-                // Sleeping ragdoll fast-skip: once a ragdoll has settled (m_awake == 0) and applied
-                // its final pose to the skeleton, its particles and skeleton bone matrices never change
-                // until wakeUp() sets m_awake = 1 (verified PRBF2.exe: RagDoll +0x1D m_awake, +0x20 m_position).
-                if (isSoldier) {
-                    const auto* sb = static_cast<const uint8_t*>(obj);
-                    const auto* ragDoll = *reinterpret_cast<const uint8_t* const*>(sb + 0x254);
-                    if (ragDoll) {
-                        const uint8_t awake = ragDoll[0x1D];
-                        const float rx = *reinterpret_cast<const float*>(ragDoll + 0x20);
-                        const float ry = *reinterpret_cast<const float*>(ragDoll + 0x24);
-                        const float rz = *reinterpret_cast<const float*>(ragDoll + 0x28);
-                        void* const geom = objectGeometry(obj);
-                        const uint32_t charMode = *reinterpret_cast<const uint32_t*>(sb + 0x2B8);
-                        RagDollVisCacheSlot& rslot = lookupRagDollVisSlot(obj, frame);
-                        rslot.seenFrame = frame;
-                        if (awake == 0 &&
-                            rslot.appliedAsleep != 0 &&
-                            rslot.soldier == obj &&
-                            rslot.ragDoll == ragDoll &&
-                            rslot.geom == geom &&
-                            rslot.charMode == charMode &&
-                            rslot.posX == rx && rslot.posY == ry && rslot.posZ == rz) {
-                            ++g_statVisRagSkipped;
-                            continue;
-                        }
-                        objectHandleVisualUpdate(obj, time, std::sqrt(distSq));
-                        rslot.soldier = obj;
-                        rslot.ragDoll = const_cast<uint8_t*>(ragDoll);
-                        rslot.geom = geom;
-                        rslot.charMode = charMode;
-                        rslot.posX = rx;
-                        rslot.posY = ry;
-                        rslot.posZ = rz;
-                        rslot.appliedAsleep = (awake == 0) ? 1u : 0u;
-                        ++g_statVisOthersMain;
-                        ++g_statVisSoldiersOther;
-                        ++g_statVisSoldOthRag;
-                        continue;
-                    }
+                return;
+            }
+
+            // Sleeping ragdoll fast-skip: once a ragdoll has settled (m_awake == 0) and applied
+            // its final pose to the skeleton, its particles and skeleton bone matrices never change
+            // until wakeUp() sets m_awake = 1 (verified PRBF2.exe: RagDoll +0x1D m_awake, +0x20 m_position).
+            if (ragDoll) {
+                const uint8_t awake = ragDoll[0x1D];
+                const float rx = *reinterpret_cast<const float*>(ragDoll + 0x20);
+                const float ry = *reinterpret_cast<const float*>(ragDoll + 0x24);
+                const float rz = *reinterpret_cast<const float*>(ragDoll + 0x28);
+                void* const geom = objectGeometry(obj);
+                RagDollVisCacheSlot& rslot = lookupRagDollVisSlot(obj, frame);
+                rslot.seenFrame = frame;
+                if (awake == 0 &&
+                    rslot.appliedAsleep != 0 &&
+                    rslot.soldier == obj &&
+                    rslot.ragDoll == ragDoll &&
+                    rslot.geom == geom &&
+                    rslot.charMode == charMode &&
+                    rslot.posX == rx && rslot.posY == ry && rslot.posZ == rz) {
+                    ++g_statVisRagSkipped;
+                    return;
                 }
-                ++g_statVisOthersMain;
                 objectHandleVisualUpdate(obj, time, std::sqrt(distSq));
-                if (isSoldier) {
-                    const int rej = soldierThrottleRejectReason(obj);
-                    if (rej == 0) {
-                        ++g_statVisSoldiersClose;
-                    } else {
-                        ++g_statVisSoldiersOther;
-                        if (rej == 1) ++g_statVisSoldOthMode;
-                        else if (rej == 2) ++g_statVisSoldOthRag;
-                        else ++g_statVisSoldOthVeh;
-                    }
-                } else {
-                    ++g_statVisNonSoldiers;
+                rslot.soldier = obj;
+                rslot.ragDoll = const_cast<uint8_t*>(ragDoll);
+                rslot.geom = geom;
+                rslot.charMode = charMode;
+                rslot.posX = rx;
+                rslot.posY = ry;
+                rslot.posZ = rz;
+                rslot.appliedAsleep = (awake == 0) ? 1u : 0u;
+                ++g_statVisOthersMain;
+                ++g_statVisSoldiersOther;
+                ++g_statVisSoldOthRag;
+                return;
+            }
+
+            ++g_statVisOthersMain;
+            objectHandleVisualUpdate(obj, time, std::sqrt(distSq));
+            if (rej == 0) {
+                ++g_statVisSoldiersClose;
+            } else {
+                ++g_statVisSoldiersOther;
+                if (rej == 1) ++g_statVisSoldOthMode;
+                else if (rej == 2) ++g_statVisSoldOthRag;
+                else ++g_statVisSoldOthVeh;
+            }
+        };
+
+        if (useCandidates) {
+            void** cur = g_visDistCandidates.data();
+            void** end = cur + g_visDistCandidates.size();
+            for (; cur != end; ++cur) {
+                if (cur + 4 < end && cur[4]) {
+                    _mm_prefetch(static_cast<const char*>(cur[4]), _MM_HINT_T0);
                 }
+                processObj(*cur);
+            }
+        } else {
+            void** cur = set->first;
+            void** end = set->last;
+            for (; cur != end; ++cur) {
+                if (cur + 4 < end && cur[4]) {
+                    _mm_prefetch(static_cast<const char*>(cur[4]), _MM_HINT_T0);
+                }
+                void* obj = *cur;
+                if ((objectFlags(obj) & 0x00001000u) == 0) continue;
+                processObj(obj);
             }
         }
     }
@@ -1375,6 +1518,9 @@ struct alignas(16) FusedGridCullCtx {
     const FlatGridTask* flatTasks;
     uint32_t flatTaskCount;
     void* cullerB;
+    const QuadMirrorEntry* quadEntries;
+    uint32_t quadEntryCount;
+    bool useQuadMirror;
 };
 
 inline bool evalPredicate(void* obj, uint32_t flags, const FusedGridCullCtx* ctx) {
@@ -1516,24 +1662,8 @@ void fastCullChild(void* obj, const CullConstsRaw& parentC, const CullConstsRaw&
     }
 }
 
-inline void fastCullRoot(void* obj, bool whollyInside, const FusedGridCullCtx* ctx, std::vector<void*>& out) {
-    const uint32_t flags = objectFlags(obj);
-    if ((flags & 1u) != 0) return;
-    if (!evalPredicate(obj, flags, ctx)) return;
-
-    float visRad = 0.0f;
-    Vec3 pos{};
-    bool hasPos = false;
-    bool hasRad = false;
-
-    if (!whollyInside && ctx->frustumTestEachObject) {
-        visRad = fastObjectVisualBoundingRadius(obj, flags);
-        pos = fastObjectAbsolutePosition(obj, flags);
-        hasRad = true;
-        hasPos = true;
-        if (!frustumInsideSphereSSE(ctx->frustumSse, pos, visRad)) return;
-    }
-
+inline void fastCullRootWithBounds(void* obj, uint32_t flags, const Vec3& pos, float visRad,
+                                   const FusedGridCullCtx* ctx, std::vector<void*>& out) {
     void* const tmpl = objectTemplate(obj);
     const uint32_t classId = tmplClassId(tmpl);
     const bool isPcoOrSoldier = (classId == g_cidPcoTemplate || classId == g_cidSoldierTemplate);
@@ -1544,16 +1674,13 @@ inline void fastCullRoot(void* obj, bool whollyInside, const FusedGridCullCtx* c
     CullConstsRaw c = ctx->baseConsts;
     c.distanceCullConst = isPcoOrSoldier ? ctx->cullConstPcoVal : ctx->cullConstVal;
 
-    float scaledRadius = 0.0f;
     if (geom || hasChildren) {
-        if (!hasRad) visRad = fastObjectVisualBoundingRadius(obj, flags);
         const float cullScale = fastTmplCullRadiusScale(tmpl);
-        scaledRadius = cullScale * visRad;
+        const float scaledRadius = cullScale * visRad;
         const float thr = scaledRadius * 0.8f;
         c.radiusThreshold = thr;
 
         if (geom) {
-            if (!hasPos) pos = fastObjectAbsolutePosition(obj, flags);
             if (thr > scaledRadius) {
                 CullConstsRaw sc = ctx->baseConsts;
                 sc.distanceCullConst = ctx->subCullConstVal;
@@ -1577,6 +1704,29 @@ inline void fastCullRoot(void* obj, bool whollyInside, const FusedGridCullCtx* c
             fastCullChild(ch, c, sc, ctx, out);
         }
     }
+}
+
+inline void fastCullRoot(void* obj, bool whollyInside, const FusedGridCullCtx* ctx, std::vector<void*>& out) {
+    const uint32_t flags = objectFlags(obj);
+    if ((flags & 1u) != 0) return;
+    if (!evalPredicate(obj, flags, ctx)) return;
+
+    float visRad = 0.0f;
+    Vec3 pos{};
+    bool hasPos = false;
+    bool hasRad = false;
+
+    if (!whollyInside && ctx->frustumTestEachObject) {
+        visRad = fastObjectVisualBoundingRadius(obj, flags);
+        pos = fastObjectAbsolutePosition(obj, flags);
+        hasRad = true;
+        hasPos = true;
+        if (!frustumInsideSphereSSE(ctx->frustumSse, pos, visRad)) return;
+    }
+
+    if (!hasRad) visRad = fastObjectVisualBoundingRadius(obj, flags);
+    if (!hasPos) pos = fastObjectAbsolutePosition(obj, flags);
+    fastCullRootWithBounds(obj, flags, pos, visRad, ctx, out);
 }
 
 // Fast leaf cull using pre-packed FlatBinLeaf (eliminates tmpl/pos/visRad cache misses & virtual calls)
@@ -1645,6 +1795,29 @@ inline void fastCullFlatLeaf(const FlatBinLeaf& leaf, bool whollyInside,
     out.push_back(obj);
 }
 
+inline FlatBinLeaf makeFlatBinLeaf(void* obj) {
+    FlatBinLeaf leaf{};
+    leaf.obj = obj;
+    if (obj) {
+        const uint32_t flags = objectFlags(obj);
+        leaf.geom = objectGeometry(obj);
+        leaf.pos = fastObjectAbsolutePosition(obj, flags);
+        leaf.visRad = fastObjectVisualBoundingRadius(obj, flags);
+        void* tmpl = objectTemplate(obj);
+        leaf.cullScale = tmpl ? fastTmplCullRadiusScale(tmpl) : 1.0f;
+        uint32_t bits = 0u;
+        if (tmpl) {
+            const uint32_t cid = tmplClassId(tmpl);
+            if (cid == g_cidPcoTemplate || cid == g_cidSoldierTemplate) bits |= 1u;
+        }
+        void** vt = vtblOf(obj);
+        if (g_fnObjGetAbsPos && vt[0x68 / 4] == g_fnObjGetAbsPos) bits |= 2u;
+        if (g_fnObjGetVisRad && vt[0x90 / 4] == g_fnObjGetVisRad) bits |= 4u;
+        leaf.bits = bits;
+    }
+    return leaf;
+}
+
 uint32_t buildFlatBinRec(BinTreeNodeRaw* raw, FlatBinCache& cache) {
     const uint32_t idx = static_cast<uint32_t>(cache.nodes.size());
     const uint32_t lBegin = static_cast<uint32_t>(cache.leaves.size());
@@ -1660,27 +1833,9 @@ uint32_t buildFlatBinRec(BinTreeNodeRaw* raw, FlatBinCache& cache) {
         cache.nodes.pop_back();
         return buildFlatBinRec(raw->left ? raw->left : raw->right, cache);
     } else {
-        void* obj = raw->object;
-        FlatBinLeaf leaf{};
-        leaf.obj = obj;
-        if (obj) {
-            const uint32_t flags = objectFlags(obj);
-            leaf.geom = objectGeometry(obj);
-            leaf.pos = fastObjectAbsolutePosition(obj, flags);
-            leaf.visRad = fastObjectVisualBoundingRadius(obj, flags);
-            void* tmpl = objectTemplate(obj);
-            leaf.cullScale = tmpl ? fastTmplCullRadiusScale(tmpl) : 1.0f;
-            uint32_t bits = 0u;
-            if (tmpl) {
-                const uint32_t cid = tmplClassId(tmpl);
-                if (cid == g_cidPcoTemplate || cid == g_cidSoldierTemplate) bits |= 1u;
-            }
-            void** vt = vtblOf(obj);
-            if (g_fnObjGetAbsPos && vt[0x68 / 4] == g_fnObjGetAbsPos) bits |= 2u;
-            if (g_fnObjGetVisRad && vt[0x90 / 4] == g_fnObjGetVisRad) bits |= 4u;
-            leaf.bits = bits;
-        }
-        cache.leaves.push_back(leaf);
+        const uint32_t leafIdx = static_cast<uint32_t>(cache.leaves.size());
+        cache.leaves.push_back(makeFlatBinLeaf(raw->object));
+        cache.cullerObjToLeaf[raw] = leafIdx;
         cache.nodes[idx].leafEnd = static_cast<uint32_t>(cache.leaves.size());
     }
     return idx;
@@ -1694,15 +1849,27 @@ FlatBinCache* ensureFlatBinTree(void* culler) {
     if (!root) {
         cache->nodes.clear();
         cache->leaves.clear();
+        cache->extraLeaves.clear();
+        cache->cullerObjToLeaf.clear();
+        cache->tombstones = 0;
         cache->cachedRoot = nullptr;
         cache->dirty = false;
         return cache;
     }
-    if (!cache->dirty && cache->cachedRoot == root) return cache;
+    if (!cache->dirty &&
+        cache->cachedRoot == root &&
+        cache->extraLeaves.size() < kMaxFlatExtraLeaves &&
+        cache->tombstones < kMaxFlatTombstones) {
+        return cache;
+    }
     cache->nodes.clear();
     cache->leaves.clear();
+    cache->extraLeaves.clear();
+    cache->cullerObjToLeaf.clear();
+    cache->tombstones = 0;
     if (cache->nodes.capacity() < 4096) cache->nodes.reserve(16384);
     if (cache->leaves.capacity() < 2048) cache->leaves.reserve(8192);
+    if (cache->cullerObjToLeaf.bucket_count() < 2048) cache->cullerObjToLeaf.reserve(8192);
     buildFlatBinRec(root, *cache);
     cache->cachedRoot = root;
     cache->dirty = false;
@@ -1752,17 +1919,36 @@ void fusedGridWorkerSlice(uint32_t begin, uint32_t end, uint32_t workerIdx, void
 
     for (uint32_t t = begin; t < end; ++t) {
         if (t == 0 && ctx->cullerB) {
-            // Task 0 runs QuadTreeCuller in parallel with FlatBinTree tasks on other workers.
-            ObjectManagerRaw* self = ctx->self;
-            self->rendAllVisibleObjects.last = self->rendAllVisibleObjects.first;
-            self->rendVisibleObjects.last = self->rendVisibleObjects.first;
-            reinterpret_cast<FnCullerGetObjects>(vtblOf(ctx->cullerB)[0x34 / 4])(
-                ctx->cullerB, ctx->frustum, &self->rendVisibleObjects, &self->rendAllVisibleObjects, ctx->predicator);
-            for (void** p = self->rendVisibleObjects.first; p != self->rendVisibleObjects.last; ++p) {
-                fastCullRoot(*p, true, ctx, wOut);
-            }
-            for (void** p = self->rendAllVisibleObjects.first; p != self->rendAllVisibleObjects.last; ++p) {
-                fastCullRoot(*p, false, ctx, wOut);
+            if (ctx->useQuadMirror) {
+                const QuadMirrorEntry* entries = ctx->quadEntries;
+                const uint32_t count = ctx->quadEntryCount;
+                for (uint32_t i = 0; i < count; ++i) {
+                    if (i + 4u < count && entries[i + 4u].obj) {
+                        _mm_prefetch(static_cast<const char*>(entries[i + 4u].obj), _MM_HINT_T0);
+                    }
+                    void* obj = entries[i].obj;
+                    if (!obj) continue;
+                    const uint32_t flags = objectFlags(obj);
+                    if ((flags & 1u) != 0) continue;
+                    if (ctx->predIsFlag && (flags & ctx->predMask) != ctx->predMask) continue;
+                    const float visRad = fastObjectVisualBoundingRadius(obj, flags);
+                    const Vec3& pos = fastObjectAbsolutePosition(obj, flags);
+                    if (!frustumInsideSphereSSE(ctx->frustumSse, pos, visRad)) continue;
+                    fastCullRootWithBounds(obj, flags, pos, visRad, ctx, wOut);
+                }
+            } else {
+                // Task 0 runs QuadTreeCuller in parallel with FlatBinTree tasks on other workers.
+                ObjectManagerRaw* self = ctx->self;
+                self->rendAllVisibleObjects.last = self->rendAllVisibleObjects.first;
+                self->rendVisibleObjects.last = self->rendVisibleObjects.first;
+                reinterpret_cast<FnCullerGetObjects>(vtblOf(ctx->cullerB)[0x34 / 4])(
+                    ctx->cullerB, ctx->frustum, &self->rendVisibleObjects, &self->rendAllVisibleObjects, ctx->predicator);
+                for (void** p = self->rendVisibleObjects.first; p != self->rendVisibleObjects.last; ++p) {
+                    fastCullRoot(*p, true, ctx, wOut);
+                }
+                for (void** p = self->rendAllVisibleObjects.first; p != self->rendAllVisibleObjects.last; ++p) {
+                    fastCullRoot(*p, false, ctx, wOut);
+                }
             }
         } else {
             const uint32_t btIdx = ctx->cullerB ? (t - 1u) : t;
@@ -1846,24 +2032,221 @@ void traverseFlatBinRootOnly(const FlatBinCache& cache, const FrustumSSE& frustu
                              void* predicator, bool predIsFlag, uint32_t predMask,
                              bool frustumTestEachObject, std::vector<void*>& out,
                              uint32_t& partialCount) {
-    if (cache.nodes.empty()) return;
-    traverseFlatBinRootOnlyFrom(0u, cache, frustumSse, predicator, predIsFlag, predMask,
-                                frustumTestEachObject, out, partialCount);
+    if (!cache.nodes.empty()) {
+        traverseFlatBinRootOnlyFrom(0u, cache, frustumSse, predicator, predIsFlag, predMask,
+                                    frustumTestEachObject, out, partialCount);
+    }
+    if (!cache.extraLeaves.empty()) {
+        using FnPred = bool (__attribute__((thiscall)) *)(void*, void*);
+        for (const FlatBinLeaf& leaf : cache.extraLeaves) {
+            void* obj = leaf.obj;
+            if (!obj) continue;
+            const uint32_t flags = objectFlags(obj);
+            if (predicator) {
+                if (predIsFlag) {
+                    if ((flags & predMask) != predMask) continue;
+                } else if (!reinterpret_cast<FnPred>(vtblOf(predicator)[0])(predicator, obj)) {
+                    continue;
+                }
+            }
+            ++partialCount;
+            if (frustumTestEachObject) {
+                void* geom = objectGeometry(obj);
+                const float visRad = (geom == leaf.geom && (flags & 0x00040001u) == 0 && (leaf.bits & 4u))
+                                         ? leaf.visRad : objectVisualBoundingRadius(obj);
+                const Vec3& pos = ((flags & 0x00080000u) == 0 && (leaf.bits & 2u))
+                                      ? leaf.pos : objectAbsolutePosition(obj);
+                if (!frustumInsideSphereSSE(frustumSse, pos, visRad)) continue;
+            }
+            out.push_back(obj);
+        }
+    }
 }
 
-// BinTreeCuller vtable hooks (mutation invalidation + fast FlatBinTree getObjects(Frustum))
+// QuadTreeCuller vtable hooks (flat mobile mirror for cullerB)
+void* __attribute__((thiscall)) hookQuadTreeCreateObject(void* self, const Vec3* pos, float radius, void* obj) {
+    void* ret = g_origQuadCreate(self, pos, radius, obj);
+    if (ret && self) {
+        AcquireSRWLockExclusive(&g_quadMirrorLock);
+        if (QuadMirror* m = findOrAllocQuadMirrorLocked(self)) {
+            auto it = m->objToIdx.find(ret);
+            if (it != m->objToIdx.end()) {
+                m->entries[it->second].obj = obj;
+            } else {
+                const uint32_t idx = static_cast<uint32_t>(m->entries.size());
+                m->entries.push_back(QuadMirrorEntry{ret, obj});
+                m->objToIdx.emplace(ret, idx);
+            }
+        }
+        ReleaseSRWLockExclusive(&g_quadMirrorLock);
+    }
+    return ret;
+}
+
+void __attribute__((thiscall)) hookQuadTreeDestroyObject(void* self, void* cullerObj) {
+    g_origQuadDestroy(self, cullerObj);
+    if (cullerObj && self) {
+        AcquireSRWLockExclusive(&g_quadMirrorLock);
+        if (QuadMirror* m = findQuadMirrorLocked(self)) {
+            auto it = m->objToIdx.find(cullerObj);
+            if (it != m->objToIdx.end()) {
+                const uint32_t idx = it->second;
+                const uint32_t lastIdx = static_cast<uint32_t>(m->entries.size() - 1u);
+                if (idx != lastIdx) {
+                    const QuadMirrorEntry moved = m->entries[lastIdx];
+                    m->entries[idx] = moved;
+                    m->objToIdx[moved.cullerObj] = idx;
+                }
+                m->entries.pop_back();
+                m->objToIdx.erase(it);
+            }
+        }
+        ReleaseSRWLockExclusive(&g_quadMirrorLock);
+    }
+}
+
+void __attribute__((thiscall)) hookQuadTreeClear(void* self) {
+    g_origQuadClear(self);
+    if (self) {
+        AcquireSRWLockExclusive(&g_quadMirrorLock);
+        if (QuadMirror* m = findQuadMirrorLocked(self)) {
+            m->entries.clear();
+            m->objToIdx.clear();
+        }
+        ReleaseSRWLockExclusive(&g_quadMirrorLock);
+    }
+}
+
+void* __attribute__((thiscall)) hookQuadTreeDtor(void* self, uint32_t flags) {
+    if (self) {
+        AcquireSRWLockExclusive(&g_quadMirrorLock);
+        if (QuadMirror* m = findQuadMirrorLocked(self)) {
+            m->entries.clear();
+            m->objToIdx.clear();
+            m->culler = nullptr;
+        }
+        ReleaseSRWLockExclusive(&g_quadMirrorLock);
+    }
+    return g_origQuadDtor(self, flags);
+}
+
+// BinTreeCuller vtable hooks (incremental tombstone/extraLeaves + fast FlatBinTree getObjects(Frustum))
 void* __attribute__((thiscall)) hookBinTreeCreateObject(void* self, const Vec3* pos, float radius, void* obj) {
-    invalidateFlatCache(self, false);
-    return g_origBinTreeCreate(self, pos, radius, obj);
+    if (isBinTreeLocked(self)) {
+        return g_origBinTreeCreate(self, pos, radius, obj);
+    }
+    void* ret = g_origBinTreeCreate(self, pos, radius, obj);
+    if (ret) {
+        if (FlatBinCache* cache = findFlatCache(self)) {
+            if (!cache->dirty) {
+                BinTreeNodeRaw* curRoot = *reinterpret_cast<BinTreeNodeRaw**>(static_cast<uint8_t*>(self) + 0x08);
+                if (cache->cachedRoot != curRoot || cache->extraLeaves.size() >= kMaxFlatExtraLeaves) {
+                    invalidateFlatCache(self, false);
+                } else {
+                    const uint32_t eIdx = static_cast<uint32_t>(cache->extraLeaves.size());
+                    cache->extraLeaves.push_back(makeFlatBinLeaf(obj));
+                    cache->cullerObjToLeaf[ret] = kExtraLeafBit | eIdx;
+                }
+            }
+        }
+    }
+    return ret;
 }
+
 void __attribute__((thiscall)) hookBinTreeDestroyObject(void* self, void* cullerObj) {
-    invalidateFlatCache(self, false);
+    if (isBinTreeLocked(self)) {
+        g_origBinTreeDestroy(self, cullerObj);
+        return;
+    }
+    if (cullerObj) {
+        if (FlatBinCache* cache = findFlatCache(self)) {
+            if (!cache->dirty) {
+                auto it = cache->cullerObjToLeaf.find(cullerObj);
+                if (it != cache->cullerObjToLeaf.end()) {
+                    const uint32_t encoded = it->second;
+                    cache->cullerObjToLeaf.erase(it);
+                    if (encoded & kExtraLeafBit) {
+                        const uint32_t ei = encoded & ~kExtraLeafBit;
+                        if (ei < cache->extraLeaves.size() && cache->extraLeaves[ei].obj != nullptr) {
+                            cache->extraLeaves[ei].obj = nullptr;
+                            ++cache->tombstones;
+                        }
+                    } else if (encoded < cache->leaves.size() && cache->leaves[encoded].obj != nullptr) {
+                        cache->leaves[encoded].obj = nullptr;
+                        ++cache->tombstones;
+                    }
+                    if (cache->tombstones >= kMaxFlatTombstones) {
+                        cache->dirty = true;
+                    }
+                } else {
+                    cache->dirty = true;
+                }
+            }
+        }
+    }
     g_origBinTreeDestroy(self, cullerObj);
+    if (FlatBinCache* cache = findFlatCache(self)) {
+        if (!cache->dirty) {
+            BinTreeNodeRaw* curRoot = *reinterpret_cast<BinTreeNodeRaw**>(static_cast<uint8_t*>(self) + 0x08);
+            if (cache->cachedRoot != curRoot) cache->dirty = true;
+        }
+    }
 }
+
 void* __attribute__((thiscall)) hookBinTreeUpdateObject(void* self, void* cullerObj, const Vec3* pos, float radius) {
-    invalidateFlatCache(self, false);
-    return g_origBinTreeUpdate(self, cullerObj, pos, radius);
+    if (isBinTreeLocked(self)) {
+        return g_origBinTreeUpdate(self, cullerObj, pos, radius);
+    }
+    void* oldObj = nullptr;
+    if (cullerObj) {
+        if (FlatBinCache* cache = findFlatCache(self)) {
+            if (!cache->dirty) {
+                auto it = cache->cullerObjToLeaf.find(cullerObj);
+                if (it != cache->cullerObjToLeaf.end()) {
+                    const uint32_t encoded = it->second;
+                    cache->cullerObjToLeaf.erase(it);
+                    if (encoded & kExtraLeafBit) {
+                        const uint32_t ei = encoded & ~kExtraLeafBit;
+                        if (ei < cache->extraLeaves.size()) {
+                            oldObj = cache->extraLeaves[ei].obj;
+                            if (oldObj) {
+                                cache->extraLeaves[ei].obj = nullptr;
+                                ++cache->tombstones;
+                            }
+                        }
+                    } else if (encoded < cache->leaves.size()) {
+                        oldObj = cache->leaves[encoded].obj;
+                        if (oldObj) {
+                            cache->leaves[encoded].obj = nullptr;
+                            ++cache->tombstones;
+                        }
+                    }
+                } else {
+                    cache->dirty = true;
+                }
+            }
+        }
+    }
+    void* ret = g_origBinTreeUpdate(self, cullerObj, pos, radius);
+    if (FlatBinCache* cache = findFlatCache(self)) {
+        if (!cache->dirty) {
+            BinTreeNodeRaw* curRoot = *reinterpret_cast<BinTreeNodeRaw**>(static_cast<uint8_t*>(self) + 0x08);
+            if (!ret || cache->cachedRoot != curRoot ||
+                cache->extraLeaves.size() >= kMaxFlatExtraLeaves ||
+                cache->tombstones >= kMaxFlatTombstones) {
+                cache->dirty = true;
+            } else {
+                void* obj = reinterpret_cast<BinTreeNodeRaw*>(ret)->object;
+                if (!obj) obj = oldObj;
+                const uint32_t eIdx = static_cast<uint32_t>(cache->extraLeaves.size());
+                cache->extraLeaves.push_back(makeFlatBinLeaf(obj));
+                cache->cullerObjToLeaf[ret] = kExtraLeafBit | eIdx;
+            }
+        }
+    }
+    return ret;
 }
+
 void __attribute__((thiscall)) hookBinTreeOptimize(void* self) {
     invalidateFlatCache(self, false);
     g_origBinTreeOptimize(self);
@@ -1946,7 +2329,7 @@ void __attribute__((thiscall)) hookBinTreeGetObjectsFrustum(void* self, const vo
         return;
     }
     ++g_statFlatFrustCalls;
-    if (cache->nodes.empty()) return;
+    if (cache->nodes.empty() && cache->extraLeaves.empty()) return;
 
     const Plane3* planes = reinterpret_cast<const Plane3*>(frustum);
     const FrustumSSE frustumSse = buildFrustumSSE(planes);
@@ -1965,8 +2348,34 @@ void __attribute__((thiscall)) hookBinTreeGetObjectsFrustum(void* self, const vo
     g_btFrustVisScratch.clear();
     g_btFrustAllScratch.clear();
 
-    traverseBinTreeGetFrustumFrom(0u, cache->nodes.data(), cache->leaves.data(), frustumSse,
-                                  predicator, predIsFlag, predMask);
+    if (!cache->nodes.empty()) {
+        traverseBinTreeGetFrustumFrom(0u, cache->nodes.data(), cache->leaves.data(), frustumSse,
+                                      predicator, predIsFlag, predMask);
+    }
+    if (!cache->extraLeaves.empty()) {
+        using FnPred = bool (__attribute__((thiscall)) *)(void*, void*);
+        for (const FlatBinLeaf& leaf : cache->extraLeaves) {
+            void* obj = leaf.obj;
+            if (!obj) continue;
+            const uint32_t flags = objectFlags(obj);
+            if (predicator) {
+                if (predIsFlag) {
+                    if ((flags & predMask) != predMask) continue;
+                } else if (!reinterpret_cast<FnPred>(vtblOf(predicator)[0])(predicator, obj)) {
+                    continue;
+                }
+            }
+            void* geom = objectGeometry(obj);
+            const float visRad = (geom == leaf.geom && (flags & 0x00040001u) == 0 && (leaf.bits & 4u))
+                                     ? leaf.visRad : objectVisualBoundingRadius(obj);
+            const Vec3& pos = ((flags & 0x00080000u) == 0 && (leaf.bits & 2u))
+                                  ? leaf.pos : objectAbsolutePosition(obj);
+            bool inside = false;
+            if (!frustumTestNodeSSE(frustumSse, pos, visRad, inside)) continue;
+            if (inside) g_btFrustVisScratch.push_back(obj);
+            else g_btFrustAllScratch.push_back(obj);
+        }
+    }
 
     auto appendToVcVec = [](VC71Vector<void*>* dst, const std::vector<void*>& src) {
         if (!dst || src.empty()) return;
@@ -2028,6 +2437,31 @@ void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const voi
     const Plane3* planes = reinterpret_cast<const Plane3*>(frustum);
     const FrustumSSE frustumSse = buildFrustumSSE(planes);
 
+    // Check if QuadTreeCuller (cullerB) has a synced flat mobile mirror and supported predicate.
+    const QuadMirrorEntry* quadEntries = nullptr;
+    uint32_t quadEntryCount = 0;
+    bool quadMirrorUsed = false;
+    if (cullerB) {
+        if (g_quadTreeHooksInstalled &&
+            g_vtableQuadTreeCuller &&
+            *reinterpret_cast<void**>(cullerB) == g_vtableQuadTreeCuller &&
+            (!predicator || predIsFlag)) {
+            const uint32_t expectedCount = *reinterpret_cast<const uint32_t*>(
+                static_cast<const uint8_t*>(cullerB) + kQuadTree_ObjectCountOff);
+            AcquireSRWLockShared(&g_quadMirrorLock);
+            if (QuadMirror* m = findQuadMirrorLocked(cullerB)) {
+                if (m->entries.size() == expectedCount) {
+                    quadEntries = m->entries.data();
+                    quadEntryCount = expectedCount;
+                    quadMirrorUsed = true;
+                }
+            }
+            ReleaseSRWLockShared(&g_quadMirrorLock);
+        }
+        if (quadMirrorUsed) ++g_statQuadFast;
+        else ++g_statQuadFb;
+    }
+
     // Fast root-only no-distance-cull path (predFlags & 0x01000000: BF2FrameInterpolator, shadows, etc.).
     if ((predFlags & 0x01000000u) != 0) {
         const int64_t tr0 = qpcNow();
@@ -2051,24 +2485,41 @@ void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const voi
         }
 
         if (cullerB) {
-            self->rendAllVisibleObjects.last = self->rendAllVisibleObjects.first;
-            self->rendVisibleObjects.last = self->rendVisibleObjects.first;
-            reinterpret_cast<FnCullerGetObjects>(vtblOf(cullerB)[0x34 / 4])(
-                cullerB, frustum, &self->rendVisibleObjects, &self->rendAllVisibleObjects, predicator);
-            for (void** p = self->rendVisibleObjects.first; p != self->rendVisibleObjects.last; ++p) {
-                tmpOut.push_back(*p);
-            }
-            const size_t qPart = self->rendAllVisibleObjects.size();
-            partialCount += static_cast<uint32_t>(qPart);
-            for (void** p = self->rendAllVisibleObjects.first; p != self->rendAllVisibleObjects.last; ++p) {
-                void* obj = *p;
-                if (testEach) {
+            if (quadMirrorUsed) {
+                for (uint32_t i = 0; i < quadEntryCount; ++i) {
+                    if (i + 4u < quadEntryCount && quadEntries[i + 4u].obj) {
+                        _mm_prefetch(static_cast<const char*>(quadEntries[i + 4u].obj), _MM_HINT_T0);
+                    }
+                    void* obj = quadEntries[i].obj;
+                    if (!obj) continue;
                     const uint32_t flags = objectFlags(obj);
+                    if (predIsFlag && (flags & predMask) != predMask) continue;
                     const float visRad = fastObjectVisualBoundingRadius(obj, flags);
                     const Vec3& pos = fastObjectAbsolutePosition(obj, flags);
                     if (!frustumInsideSphereSSE(frustumSse, pos, visRad)) continue;
+                    ++partialCount;
+                    tmpOut.push_back(obj);
                 }
-                tmpOut.push_back(obj);
+            } else {
+                self->rendAllVisibleObjects.last = self->rendAllVisibleObjects.first;
+                self->rendVisibleObjects.last = self->rendVisibleObjects.first;
+                reinterpret_cast<FnCullerGetObjects>(vtblOf(cullerB)[0x34 / 4])(
+                    cullerB, frustum, &self->rendVisibleObjects, &self->rendAllVisibleObjects, predicator);
+                for (void** p = self->rendVisibleObjects.first; p != self->rendVisibleObjects.last; ++p) {
+                    tmpOut.push_back(*p);
+                }
+                const size_t qPart = self->rendAllVisibleObjects.size();
+                partialCount += static_cast<uint32_t>(qPart);
+                for (void** p = self->rendAllVisibleObjects.first; p != self->rendAllVisibleObjects.last; ++p) {
+                    void* obj = *p;
+                    if (testEach) {
+                        const uint32_t flags = objectFlags(obj);
+                        const float visRad = fastObjectVisualBoundingRadius(obj, flags);
+                        const Vec3& pos = fastObjectAbsolutePosition(obj, flags);
+                        if (!frustumInsideSphereSSE(frustumSse, pos, visRad)) continue;
+                    }
+                    tmpOut.push_back(obj);
+                }
             }
         }
 
@@ -2145,8 +2596,10 @@ void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const voi
     g_ticksGridCuller += (t1 - t0);
 
     const uint32_t btCount = static_cast<uint32_t>(g_flatTasks.size());
-    const uint32_t totalTasks = btCount + (cullerB ? 1u : 0u);
-    if (totalTasks == 0u) {
+    const uint32_t extraCount = (flatCache != nullptr) ? static_cast<uint32_t>(flatCache->extraLeaves.size()) : 0u;
+    const bool hasQuadTask = (cullerB != nullptr) && !(quadMirrorUsed && quadEntryCount == 0u);
+    const uint32_t totalTasks = btCount + (hasQuadTask ? 1u : 0u);
+    if (totalTasks == 0u && extraCount == 0u) {
         out->last = out->first;
         return;
     }
@@ -2198,13 +2651,24 @@ void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const voi
     ctx.flatLeaves = flatCache ? flatCache->leaves.data() : nullptr;
     ctx.flatTasks = g_flatTasks.data();
     ctx.flatTaskCount = btCount;
-    ctx.cullerB = cullerB;
+    ctx.cullerB = hasQuadTask ? cullerB : nullptr;
+    ctx.quadEntries = quadEntries;
+    ctx.quadEntryCount = quadEntryCount;
+    ctx.useQuadMirror = quadMirrorUsed;
 
     if (totalTasks >= 4u) {
         ++g_statGridParDispatches;
         g_pool->parallelFor(totalTasks, 1u, &fusedGridWorkerSlice, &ctx);
-    } else {
+    } else if (totalTasks > 0u) {
         fusedGridWorkerSlice(0, totalTasks, 0, &ctx);
+    }
+
+    if (extraCount > 0u) {
+        const FlatBinLeaf* extraLeaves = flatCache->extraLeaves.data();
+        std::vector<void*>& out0 = g_gridVecOut[0].v;
+        for (uint32_t i = 0; i < extraCount; ++i) {
+            fastCullFlatLeaf(extraLeaves[i], false, &ctx, out0);
+        }
     }
 
     // 3. Deterministic concatenation into `out` (zero alloc once capacity warms up).
@@ -2318,6 +2782,7 @@ bool installObjectDrawerHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg
     g_vtableFlagPredicator = base + proffsets::renddx9::kVtable_FlagPredicator;
     g_vtableExeFlagPredicator = exeMod ? (reinterpret_cast<uint8_t*>(exeMod) + proffsets::exe::kVtable_ExeFlagPredicator) : nullptr;
     g_vtableBinTreeCuller = exeMod ? (reinterpret_cast<uint8_t*>(exeMod) + proffsets::exe::kVtable_BinTreeCuller) : nullptr;
+    g_vtableQuadTreeCuller = exeMod ? (reinterpret_cast<uint8_t*>(exeMod) + kVtable_QuadTreeCuller) : nullptr;
     if (exeMod) {
         uint8_t* exeBase = reinterpret_cast<uint8_t*>(exeMod);
         g_fnObjGetAbsPos = exeBase + proffsets::exe::kFn_Obj_GetAbsPos;
@@ -2335,6 +2800,7 @@ bool installObjectDrawerHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg
     // Pre-reserve scratch arenas to avoid first-frame spikes
     g_sortScratch.reserve(8192);
     g_sortTmp.reserve(8192);
+    g_visDistCandidates.reserve(512);
     g_flatTasks.reserve(32);
     g_btFrustVisScratch.reserve(1024);
     g_btFrustAllScratch.reserve(512);
@@ -2473,6 +2939,39 @@ bool installObjectDrawerHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg
             }
         }
         logFn("ObjectDrawer FlatBinTree hooks installed: %d/7", okBt);
+
+        // Install QuadTreeCuller mirror hooks (verified PRBF2.exe + 0x5204F8 slots 5/8/11/19)
+        int okQt = 0;
+        void* oQCreate = nullptr;
+        void* oQDestroy = nullptr;
+        void* oQClear = nullptr;
+        void* oQDtor = nullptr;
+        if (patchVtableSlot(exeBase, kVtable_QuadTreeCuller, kSlot_QuadTree_CreateObject,
+                            kFn_QuadTree_CreateObject, reinterpret_cast<void*>(&hookQuadTreeCreateObject),
+                            &oQCreate, "QuadTree::createObj", logFn)) {
+            g_origQuadCreate = reinterpret_cast<FnQuadTreeCreate>(oQCreate);
+            ++okQt;
+        }
+        if (patchVtableSlot(exeBase, kVtable_QuadTreeCuller, kSlot_QuadTree_DestroyObject,
+                            kFn_QuadTree_DestroyObject, reinterpret_cast<void*>(&hookQuadTreeDestroyObject),
+                            &oQDestroy, "QuadTree::destroyObj", logFn)) {
+            g_origQuadDestroy = reinterpret_cast<FnQuadTreeDestroy>(oQDestroy);
+            ++okQt;
+        }
+        if (patchVtableSlot(exeBase, kVtable_QuadTreeCuller, kSlot_QuadTree_Clear,
+                            kFn_QuadTree_Clear, reinterpret_cast<void*>(&hookQuadTreeClear),
+                            &oQClear, "QuadTree::clear", logFn)) {
+            g_origQuadClear = reinterpret_cast<FnQuadTreeVoid>(oQClear);
+            ++okQt;
+        }
+        if (patchVtableSlot(exeBase, kVtable_QuadTreeCuller, kSlot_QuadTree_Dtor,
+                            kFn_QuadTree_Dtor, reinterpret_cast<void*>(&hookQuadTreeDtor),
+                            &oQDtor, "QuadTree::dtor", logFn)) {
+            g_origQuadDtor = reinterpret_cast<FnQuadTreeDtor>(oQDtor);
+            ++okQt;
+        }
+        g_quadTreeHooksInstalled = (okQt == 4);
+        logFn("ObjectDrawer QuadTreeMirror hooks installed: %d/4", okQt);
     }
 
     logFn("ObjectDrawer Phase 1A/2A hooks installed: %d/9 patches, gridHooks=%d/2 (mt_cull=%d soldierVtbl=%p)",
@@ -2566,7 +3065,7 @@ void logObjectDrawerStats(LogFn logFn) {
     if (g_statUpdateVisCalls > 0) {
         const double toMs = 1000.0 / static_cast<double>(g_qpcFreq);
         const double inv = 1.0 / static_cast<double>(g_statUpdateVisCalls);
-        logFn("ObjectDrawer QPC/f: updateVis=%.3fms draw=%.3fms (total=%.3fms) | gridSplit=%.3f gridFused=%.3f rootOnly=%.3f (fused=%llu rootMob=%llu rootFull=%llu fb=%llu par=%llu flatReb=%llu flatFrust=%llu) sort=%.3f buildOcc=%.3f cull=%.3f visDist=%.3f (sFar=%.3f/%.1f skip=%.1f sClose=%.3f/%.1f sOth=%.3f/%.1f[m=%.1f,r=%.1f,rSkip=%.1f,v=%.1f] nonS=%.3f/%.1f)",
+        logFn("ObjectDrawer QPC/f: updateVis=%.3fms draw=%.3fms (total=%.3fms) | gridSplit=%.3f gridFused=%.3f rootOnly=%.3f (fused=%llu rootMob=%llu rootFull=%llu fb=%llu par=%llu flatReb=%llu flatFrust=%llu quadFast=%llu quadFb=%llu) sort=%.3f buildOcc=%.3f cull=%.3f visDist=%.3f (sFar=%.3f/%.1f skip=%.1f sClose=%.3f/%.1f sOth=%.3f/%.1f[m=%.1f,r=%.1f,rSkip=%.1f,v=%.1f] nonS=%.3f/%.1f)",
               g_ticksUpdateVis * toMs * inv,
               g_ticksDraw * toMs * inv,
               (g_ticksUpdateVis + g_ticksDraw) * toMs * inv,
@@ -2580,6 +3079,8 @@ void logObjectDrawerStats(LogFn logFn) {
               static_cast<unsigned long long>(g_statGridParDispatches),
               static_cast<unsigned long long>(g_statFlatRebuilds),
               static_cast<unsigned long long>(g_statFlatFrustCalls),
+              static_cast<unsigned long long>(g_statQuadFast),
+              static_cast<unsigned long long>(g_statQuadFb),
               g_ticksSort * toMs * inv,
               g_ticksBuildOcc * toMs * inv,
               g_ticksCull * toMs * inv,

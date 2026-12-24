@@ -221,11 +221,15 @@ struct WindAffectorSphere {
 constexpr uint32_t kMaxWindAffectors = 32u;
 
 struct FrameSnapshot {
+    bool valid = false;
+    void* mainView = nullptr;
+    void* viewDup = nullptr;
     Mat4 camMat;
     Mat4 dupCamMat;
     Mat4 viewProj;
     double dupCamPosD[3] = {0.0, 0.0, 0.0};
     double camRelViewProjD[16] = {};
+    alignas(16) float camRelViewProjF[16] = {};
     bool hasCamRelViewProjD = false;
     FrustumRaw frustum;
     float invZoom = 1.0f;
@@ -378,6 +382,7 @@ struct SkinnedWorkItem {
     uint8_t isCaster;
 };
 
+FrameSnapshot g_cachedSnap{};
 WorkerScratch g_workerScratch[kMaxWorkers];
 std::vector<uint8_t*> g_staticBatch;
 std::vector<SkinnedWorkItem> g_skinnedBatch;
@@ -530,9 +535,7 @@ int64_t g_ticksHeightProbe = 0;
 int64_t g_ticksParallel = 0;
 int64_t g_ticksMerge = 0;
 int64_t g_ticksFallbackStatic = 0;
-int64_t g_ticksBundled = 0;
-int64_t g_ticksSkinned = 0;
-int64_t g_ticksOther = 0;
+int64_t g_ticksFallbackLoop = 0;
 
 inline int64_t qpcNow() {
     LARGE_INTEGER li;
@@ -579,23 +582,27 @@ inline void mat4CamRelWvpD(float out[16], const float world[16], const FrameSnap
         mat4FullMult(out, world, snap.viewProj.m);
         return;
     }
-    const double* vp = snap.camRelViewProjD;
+    const float* vp = snap.camRelViewProjF;
+    const __m128 b0 = _mm_loadu_ps(&vp[0]);
+    const __m128 b1 = _mm_loadu_ps(&vp[4]);
+    const __m128 b2 = _mm_loadu_ps(&vp[8]);
+    const __m128 b3 = _mm_loadu_ps(&vp[12]);
+
     for (int r = 0; r < 3; ++r) {
-        const double a0 = static_cast<double>(world[r * 4 + 0]);
-        const double a1 = static_cast<double>(world[r * 4 + 1]);
-        const double a2 = static_cast<double>(world[r * 4 + 2]);
-        out[r * 4 + 0] = static_cast<float>(a0 * vp[0] + a1 * vp[4] + a2 * vp[8]);
-        out[r * 4 + 1] = static_cast<float>(a0 * vp[1] + a1 * vp[5] + a2 * vp[9]);
-        out[r * 4 + 2] = static_cast<float>(a0 * vp[2] + a1 * vp[6] + a2 * vp[10]);
-        out[r * 4 + 3] = static_cast<float>(a0 * vp[3] + a1 * vp[7] + a2 * vp[11]);
+        const float* ar = &world[r * 4];
+        __m128 res = _mm_mul_ps(_mm_set1_ps(ar[0]), b0);
+        res = _mm_add_ps(res, _mm_mul_ps(_mm_set1_ps(ar[1]), b1));
+        res = _mm_add_ps(res, _mm_mul_ps(_mm_set1_ps(ar[2]), b2));
+        _mm_storeu_ps(&out[r * 4], res);
     }
-    const double tx = static_cast<double>(world[12]) - snap.dupCamPosD[0];
-    const double ty = static_cast<double>(world[13]) - snap.dupCamPosD[1];
-    const double tz = static_cast<double>(world[14]) - snap.dupCamPosD[2];
-    out[12] = static_cast<float>(tx * vp[0] + ty * vp[4] + tz * vp[8]  + vp[12]);
-    out[13] = static_cast<float>(tx * vp[1] + ty * vp[5] + tz * vp[9]  + vp[13]);
-    out[14] = static_cast<float>(tx * vp[2] + ty * vp[6] + tz * vp[10] + vp[14]);
-    out[15] = static_cast<float>(tx * vp[3] + ty * vp[7] + tz * vp[11] + vp[15]);
+
+    const float tx = static_cast<float>(static_cast<double>(world[12]) - snap.dupCamPosD[0]);
+    const float ty = static_cast<float>(static_cast<double>(world[13]) - snap.dupCamPosD[1]);
+    const float tz = static_cast<float>(static_cast<double>(world[14]) - snap.dupCamPosD[2]);
+    __m128 res3 = _mm_add_ps(b3, _mm_mul_ps(_mm_set1_ps(tx), b0));
+    res3 = _mm_add_ps(res3, _mm_mul_ps(_mm_set1_ps(ty), b1));
+    res3 = _mm_add_ps(res3, _mm_mul_ps(_mm_set1_ps(tz), b2));
+    _mm_storeu_ps(&out[12], res3);
 }
 
 inline void computeCamRelViewProjD(const Mat4& camMat, const Mat4& projMat,
@@ -759,9 +766,9 @@ void processStaticMeshOnWorker(uint8_t* sm, const FrameSnapshot& snap, WorkerScr
     fieldAt<float>(sm, 0x1F8) = static_cast<float>((static_cast<double>(invM[2]) * cx + static_cast<double>(invM[10]) * cz + static_cast<double>(invM[6]) * cy) + static_cast<double>(invM[14]));
     fieldAt<float>(sm, 0x1FC) = 1.0f;
 
-    fieldAt<float>(sm, 0x24C) = (invM[8]  + invM[0]) * 0.0f + invM[4];
-    fieldAt<float>(sm, 0x250) = (invM[9]  + invM[1]) * 0.0f + invM[5];
-    fieldAt<float>(sm, 0x254) = (invM[10] + invM[2]) * 0.0f + invM[6];
+    fieldAt<float>(sm, 0x24C) = invM[4];
+    fieldAt<float>(sm, 0x250) = invM[5];
+    fieldAt<float>(sm, 0x254) = invM[6];
 
     bool casterThisFrame = false;
     const uint8_t* casterRec = cfieldAt<const uint8_t*>(sm, 0x34C);
@@ -1014,9 +1021,9 @@ void processSkinnedMeshFullOnWorker(const SkinnedWorkItem& job, const FrameSnaps
     fieldAt<float>(skm, 0x520) = static_cast<float>((static_cast<double>(invM[10]) * cz + static_cast<double>(invM[6]) * cy + static_cast<double>(invM[2]) * cx) + static_cast<double>(invM[14]));
     fieldAt<float>(skm, 0x524) = 1.0f;
 
-    fieldAt<float>(skm, 0x574) = (invM[8]  + invM[0]) * 0.0f + invM[4];
-    fieldAt<float>(skm, 0x578) = (invM[9]  + invM[1]) * 0.0f + invM[5];
-    fieldAt<float>(skm, 0x57C) = (invM[10] + invM[2]) * 0.0f + invM[6];
+    fieldAt<float>(skm, 0x574) = invM[4];
+    fieldAt<float>(skm, 0x578) = invM[5];
+    fieldAt<float>(skm, 0x57C) = invM[6];
 
     fieldAt<uint32_t>(skm, 0x558) = cfieldAt<uint32_t>(skm, 0x48); // heightOverTerrain
     fieldAt<float>(skm, 0x560) = snap.skmSkyColor.x;
@@ -1148,6 +1155,8 @@ bool captureFrameSnapshot(FrameSnapshot& snap,
     using FnGetVec3   = const Vec3& (__attribute__((thiscall)) *)(void*);
     using FnGetQual   = int (__attribute__((thiscall)) *)(void*, int);
 
+    snap = FrameSnapshot{};
+
     if (reinterpret_cast<FnGetBool>(vtblOf(rendererBase)[0xAC / 4])(rendererBase)) {
         return false; // Expansion pack mode
     }
@@ -1156,12 +1165,17 @@ bool captureFrameSnapshot(FrameSnapshot& snap,
     void* viewDup  = reinterpret_cast<FnGetPtr>(vtblOf(rendererBase)[0x50 / 4])(rendererBase);
     if (!mainView || !viewDup) return false;
 
+    snap.mainView  = mainView;
+    snap.viewDup   = viewDup;
     snap.camMat    = *static_cast<const Mat4*>(reinterpret_cast<FnGetPtr>(vtblOf(mainView)[0x64 / 4])(mainView));
     snap.dupCamMat = *static_cast<const Mat4*>(reinterpret_cast<FnGetPtr>(vtblOf(viewDup)[0x64 / 4])(viewDup));
     snap.viewProj  = *static_cast<const Mat4*>(reinterpret_cast<FnGetPtr>(vtblOf(viewDup)[0x84 / 4])(viewDup));
     const Mat4* dupProj = static_cast<const Mat4*>(reinterpret_cast<FnGetPtr>(vtblOf(viewDup)[0x6C / 4])(viewDup));
     if (dupProj) {
         computeCamRelViewProjD(snap.dupCamMat, *dupProj, snap.dupCamPosD, snap.camRelViewProjD);
+        for (int i = 0; i < 16; ++i) {
+            snap.camRelViewProjF[i] = static_cast<float>(snap.camRelViewProjD[i]);
+        }
         snap.hasCamRelViewProjD = true;
     } else {
         snap.dupCamPosD[0] = static_cast<double>(snap.dupCamMat.m[12]);
@@ -1320,6 +1334,7 @@ bool captureFrameSnapshot(FrameSnapshot& snap,
         snap.bmViewProj = snap.viewProj;
         snap.bmAnimCamPos = Vec3{snap.dupCamMat.m[12], snap.dupCamMat.m[13], snap.dupCamMat.m[14]};
     }
+    snap.valid = true;
     return true;
 }
 
@@ -1664,9 +1679,10 @@ void __attribute__((thiscall)) hookObjectDrawerEnqueue(ObjectDrawerRaw* self, fl
         return;
     }
 
-    FrameSnapshot snap{};
+    FrameSnapshot& snap = g_cachedSnap;
     bool noDynamicLights = false;
     if (!captureFrameSnapshot(snap, rendererBase, renderer, rqTable, smr, lightMgr, noDynamicLights)) {
+        snap.valid = false;
         g_origEnqueue(self, time);
         onEnqueueEndOverlapHook();
         return;
@@ -1934,7 +1950,6 @@ void __attribute__((thiscall)) hookObjectDrawerEnqueue(ObjectDrawerRaw* self, fl
     for (size_t i = 0; i < fbCount; ++i) {
         void* geom = g_mainFallback[i];
         const uint8_t kind = g_mainFallbackKind[i];
-        const int64_t ti0 = qpcNow();
         if (kind == 2) {
             // BundledMesh: fast main-thread enqueue (Wave 4D), falling back cleanly to retail draw.
             auto* bm = static_cast<uint8_t*>(geom);
@@ -1957,7 +1972,6 @@ void __attribute__((thiscall)) hookObjectDrawerEnqueue(ObjectDrawerRaw* self, fl
                 ++g_statBmFallback;
             }
             ++g_statBundledCount;
-            g_ticksBundled += (qpcNow() - ti0);
         } else if (kind == 3) {
             // SkinnedMesh fallback (1P / dynamic lights / rare cases)
             auto* skm = static_cast<uint8_t*>(geom);
@@ -1979,19 +1993,17 @@ void __attribute__((thiscall)) hookObjectDrawerEnqueue(ObjectDrawerRaw* self, fl
                 reinterpret_cast<FnGeomDraw>(vtblOf(geom)[0x18 / 4])(geom, renderView, occluder, 1);
             }
             ++g_statSkinnedCount;
-            g_ticksSkinned += (qpcNow() - ti0);
         } else {
             reinterpret_cast<FnGeomDraw>(vtblOf(geom)[0x18 / 4])(geom, renderView, occluder, 1);
             if (kind == 1) {
                 ++g_statStaticFallback;
-                g_ticksFallbackStatic += (qpcNow() - ti0);
             } else {
                 ++g_statOtherCount;
-                g_ticksOther += (qpcNow() - ti0);
             }
         }
     }
     const int64_t tEnd = qpcNow();
+    g_ticksFallbackLoop += (tEnd - tFb1);
     g_ticksTotal += (tEnd - t0);
 
     // Trigger Phase 2C Stage 1 join + Stage 2 (BfSound::update) async launch right before Terrain::worldBegin / flushWorld.
@@ -2108,10 +2120,19 @@ bool enqueueStaticMeshBatch(void* const* geometries, uint32_t count, void* rende
         return false;
     }
 
-    FrameSnapshot snap{};
+    using FnGetUint = uint32_t (__attribute__((thiscall)) *)(void*);
+    const uint32_t curFrameOrd = reinterpret_cast<FnGetUint>(vtblOf(rendererBase)[0x54 / 4])(rendererBase);
+
+    FrameSnapshot& snap = g_cachedSnap;
     bool noDynamicLights = false;
-    if (!captureFrameSnapshot(snap, rendererBase, renderer, rqTable, smr, lightMgr, noDynamicLights)) {
-        return false;
+    if (snap.valid && snap.frameOrdinal == curFrameOrd &&
+        renderView != nullptr && (renderView == snap.mainView || renderView == snap.viewDup)) {
+        noDynamicLights = cfieldAt<VC71Vector<void*>>(lightMgr, 0x1D0).empty();
+    } else {
+        if (!captureFrameSnapshot(snap, rendererBase, renderer, rqTable, smr, lightMgr, noDynamicLights)) {
+            snap.valid = false;
+            return false;
+        }
     }
 
     using FnGetBool = uint8_t (__attribute__((thiscall)) *)(void*);
@@ -2242,7 +2263,7 @@ void logEnqueueStats(LogFn logFn) {
     if (!logFn || g_statCalls == 0) return;
     const double toMs = 1000.0 / static_cast<double>(g_qpcFreq);
     const double invCalls = 1.0 / static_cast<double>(g_statCalls);
-    logFn("enqueue stats: calls=%llu avgTotal=%.3fms (classify=%.3f heightProbe=%.3f par=%.3f merge=%.3f staticFb=%.3f bundled=%.3f skinnedFb=%.3f other=%.3f)",
+    logFn("enqueue stats: calls=%llu avgTotal=%.3fms (classify=%.3f heightProbe=%.3f par=%.3f merge=%.3f staticFb=%.3f fbLoop=%.3f)",
           static_cast<unsigned long long>(g_statCalls),
           g_ticksTotal * toMs * invCalls,
           g_ticksClassify * toMs * invCalls,
@@ -2250,9 +2271,7 @@ void logEnqueueStats(LogFn logFn) {
           g_ticksParallel * toMs * invCalls,
           g_ticksMerge * toMs * invCalls,
           g_ticksFallbackStatic * toMs * invCalls,
-          g_ticksBundled * toMs * invCalls,
-          g_ticksSkinned * toMs * invCalls,
-          g_ticksOther * toMs * invCalls);
+          g_ticksFallbackLoop * toMs * invCalls);
     logFn("enqueue counts/f: staticFast=%.1f (entries=%.1f) staticFb=%.1f bundled=%.1f(fast=%.1f fb=%.1f) skinnedFast=%.1f skinnedFb=%.1f other=%.1f heightProbes(run=%.1f skip=%.1f new=%llu miss=%llu urg=%llu age=%llu)",
           g_statStaticFast * invCalls,
           g_statStaticEntries * invCalls,

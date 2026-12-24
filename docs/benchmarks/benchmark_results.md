@@ -124,3 +124,31 @@ This baseline led to the `--cpu-profile` discovery that **CPU renderer work (`Re
    - `static-batch` / `hlod` / `field-slice` templates mount in late-loaded `_opti` archives so vanilla networkable template IDs never shift during `.bf2demo` or multiplayer deserialization.
 8. **Silent-server `.bf2demo` tick-teleport fix (`bench/prbench.py`):**
    - `DemoRecorder::internalReadData()` teleports `WorldPref` tick whenever consecutive `.bf2demo` packets are `> 100` ticks apart. `pad_demo_keepalives()` injects empty `(tick, 0)` packets every 30 ticks for deterministic flyovers.
+
+---
+
+## 6. Wave 7 Fullstack Progression (`1920×1080`, Wine 11.23, `pr_opti.dll + pr_qol.dll`, 1,800 Frames)
+
+Measured apples-to-apples with `--fps 60 --opt-dll runtime/build/pr_opti.dll --qol-dll runtime/build/pr_qol.dll` (plus `--fps 30 --cpu-profile` for CPU subsystem breakdown):
+
+| Map (100p Battle) | Stage | Avg FPS | 1% Low FPS | 0.1% Low FPS | Frame (ms) | p99 (ms) | CPU Submit (ms) | GPU (ms) | Avg DCs | Avg Tris |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`omaha_beach`** *(AAS 64)* | `w7_base` *(pre-Wave 7)* | 163.7 | 112.8 | 87.8 | 6.11 | 8.86 | 3.86 | 3.13 | 4,194 | 780.7K |
+| | **Wave 7A** *(`e6767fd`)* | 171.6 | 125.2 | 88.3 | 5.83 | 7.99 | 3.68 | 3.08 | 4,197 | 781.4K |
+| | **Wave 7B** *(`b07a332`)* | 172.0 | 125.2 | 89.3 | 5.81 | 7.98 | 3.67 | 3.10 | 4,195 | 781.4K |
+| | **Wave 7C** *(final)* | **172.7 (+5.5%)** | **126.8 (+12.4%)** | **92.0 (+4.9%)** | **5.79** | **7.89 (-11.0%)** | **3.66 (-5.4%)** | **3.01 (-4.1%)** | 4,193 | 780.2K |
+| **`donbas`** *(AAS 64)* | `w7_base` *(pre-Wave 7)* | 310.3 | 191.1 | 172.3 | 3.22 | 5.23 | 1.85 | 1.47 | 1,862 | 713.1K |
+| | **Wave 7A** *(`e6767fd`)* | 347.3 | 209.4 | 162.8 | 2.88 | 4.78 | 1.66 | 1.40 | 1,862 | 713.1K |
+| | **Wave 7B** *(`b07a332`)* | 346.4 | 215.9 | 193.5 | 2.89 | 4.63 | 1.65 | 1.39 | 1,862 | 713.1K |
+| | **Wave 7C** *(final)* | **347.4 (+11.9%)** | **210.2 (+10.0%)** | **180.4 (+4.7%)** | **2.88** | **4.76 (-9.1%)** | **1.65 (-11.1%)** | **1.40 (-5.1%)** | 1,861 | 712.9K |
+
+### Key Verified Subsystem & Counter Deltas (`w7_base → w7c`)
+- **`pr_qol` / `pr_opti` interoperability & cleanup:** `PrQol_GetRaFastLoopBridge` restored `drawWalkNear` `canFastLoop` under `pr_qol` (`bm_draws=226,544`, `cam_rel_wvp=80,834` preserved); `aniso_writes` dropped **`405,842 → 16`**; `VirtualQuery` pointer caches & plain `uint64_t` counters removed syscalls and >2.5M `lock cmpxchg8b` loops.
+- **`RaShader` (`FusedMat4Pair` incl. `psReg >= 0`, bitmask dedup, `drawWalkDefault` fusion):** `constWrites` dropped **`40.24M → 31.86M` (`-20.8%`)** on Omaha (`Ivs=c0[7]+c10[1]`) and **`17.01M → 12.95M` (`-23.9%`)** on Donbas; `drawWalkNear` `3452 → 3263 ms` Omaha (`3202–3216 ms` in 7B) and `1127 → 1100 ms` Donbas; `drawWalkDefault` `390 → 379 ms` (`cpuprof` `flushWorld` `1.796 → 1.748 ms`).
+- **`QuadTreeCuller` flat mobile mirror (`quadFast=66,460 / quadFb=3` Omaha; `103,460 / 3` Donbas):** `rootOnly` **`0.246 → 0.068 ms` (`-72.4%`)** Omaha, **`0.228 → 0.092 ms` (`-59.6%`)** Donbas.
+- **Incremental `FlatBinTree`:** `flatReb` **`46 → 2` (`-95.7%`)** Omaha, **`10 → 2` (`-80.0%`)** Donbas.
+- **`enqueue_opt` (SSE2 WVP + `FrameSnapshot` reuse + fallback QPC removal):** Omaha **`0.562 → 0.433 ms` (`-23%`)**, Donbas **`0.131 → 0.101 ms` (`-23%`)** (`cpuprof` `ObjectDrawer::enqueue` `0.484 → 0.441 ms`).
+- **`OverGrowth` (no-scroll `BaseUpdateCells` + p-vertex + prefetch + `fade > 0` shadow skip):** Donbas **`0.382 → 0.343 ms`** (`acq 0.047 → 0.036`, `enq 0.125 → 0.109`, `cull 0.024 → 0.020`, `cells 0.186 → 0.178`).
+- **`frame_opt` / `sim_opt` / `overlap_opt`:** `skelExec` `slerp` calls **`578K → 166K` (`-71.3%`)** Omaha / **`239K → 60K` (`-75.0%`)** Donbas; `spritePrep` **`100.1 → 85.2 ms`** Omaha / **`48.8 → 34.1 ms`** Donbas; `geomStream` runs **`545 → 277`** Omaha / **`557 → 232`** Donbas; `FrameInterp::update` **`0.080 → 0.059 ms` (`-26.4%`)**; `FrameInterp::interpolate` **`0.075 → 0.059 ms` (`-21.4%`)**; `BF2Engine::updateInput` **`0.026 → 0.007 ms` (`-73.6%`)**; `visDist` **`0.271 → 0.231 ms`** Omaha / **`0.078 → 0.062 ms`** Donbas.
+- **`CpuProfiler` chaining (`b3d9c9e`):** `Renderer::geomStreamTick` now chains cleanly (`hooks=66`), isolating `0.131–0.143 ms/f` (`max 4.58 ms`) out of `Renderer::renderFrame` self-time (`0.335 → 0.182 ms`).
+- **Remaining noted follow-ups:** `UserData` on `bmhasuvanimation*` verified as `block=1 kind=0 regSet=2 c78[28] k=5 1x112 excl=1` (`4,159` commits on Omaha); `drawWalkNear` Omaha `w7c` (`3263 ms`) vs `w7b2` (`3216 ms`) worth a focused `psTmp`/copy check if squeezing further; `ragDoll` `runS` on Omaha (`19.9K → 21.7K`) vs Donbas (`9.2K → 6.7K`).

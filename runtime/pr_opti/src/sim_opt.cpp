@@ -136,9 +136,18 @@ uint32_t* g_cidEffectBundlePtr = nullptr;
 uint32_t* g_cidAirDraftEffPtr = nullptr;
 uint32_t* g_cidWheelEffPtr = nullptr;
 
-struct FlatUpdateEntry {
-    uint32_t id;
-    void* obj;
+struct HotUpdateEntry {
+    void* obj;              // +0x00 (nullptr indicates tombstone)
+    uint32_t id;            // +0x04
+    uint32_t metaIdx;       // +0x08 (index into g_ebMeta, or 0xFFFFFFFFu for non-EBs)
+    uint8_t isEb;           // +0x0C
+    uint8_t freqType;       // +0x0D (cached getUpdateFrequencyType(); 0xFF = dynamic/vcall fallback)
+    uint8_t isExemptFar;    // +0x0E
+    uint8_t ebCanBeDormant; // +0x0F (mirrored from EbMeta for prefetch without cold load)
+};
+static_assert(sizeof(HotUpdateEntry) == 16, "HotUpdateEntry must be 16 bytes");
+
+struct EbMeta {
     void* ebExpectedParent; // for EffectBundle reparent guard
     void* ebPcoControl;     // non-null if cached EffectBundle owned by a PCO
     void* ebRootPhysNode;   // root +0x44 physics node if ebPcoControl != nullptr
@@ -147,16 +156,16 @@ struct FlatUpdateEntry {
     float ebLastX;          // cached dry-land position
     float ebLastY;
     float ebLastZ;
-    uint8_t isEffectBundle;
     uint8_t ebCanBeDormant; // 0=never, 1=water disabled (waterMin<0), 2=water enabled + !tmpl[0x3F0]
     uint8_t ebParentIsSoldier;
     uint8_t ebWaterDryCached;
-    uint8_t isExemptFar;
-    uint8_t pad[3];
+    uint8_t pad;
 };
 
 void* g_trackedObjMgr = nullptr;
-std::vector<FlatUpdateEntry> g_flatUpdate;
+std::vector<HotUpdateEntry> g_flatUpdate;
+std::vector<EbMeta> g_ebMeta;
+std::vector<uint32_t> g_nonEbIndices;
 std::vector<std::pair<uint32_t, void*>> g_pendingMidAdds;
 bool g_flatDirty = true;
 uint32_t g_flatLiveCount = 0;
@@ -180,10 +189,15 @@ uint64_t g_statUpdDistSkip = 0;
 uint64_t g_statUpdFlag1Skip = 0;
 int64_t  g_ticksUpdTotal = 0;
 
-FlatUpdateEntry buildFlatEntry(uint32_t id, void* obj) {
-    FlatUpdateEntry e{};
-    e.id = id;
+HotUpdateEntry buildFlatEntry(uint32_t id, void* obj, uint32_t reuseMetaIdx = 0xFFFFFFFFu) {
+    HotUpdateEntry e{};
     e.obj = obj;
+    e.id = id;
+    e.metaIdx = 0xFFFFFFFFu;
+    e.isEb = 0u;
+    e.freqType = 0u;
+    e.isExemptFar = 0u;
+    e.ebCanBeDormant = 0u;
 
     void** oVt = vtblOf(obj);
     void* tmpl = *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(obj) + 0x14);
@@ -199,10 +213,12 @@ FlatUpdateEntry buildFlatEntry(uint32_t id, void* obj) {
     const uint32_t cidAir = g_cidAirDraftEffPtr ? *g_cidAirDraftEffPtr : 0;
     const uint32_t cidWhl = g_cidWheelEffPtr ? *g_cidWheelEffPtr : 0;
 
-    e.isExemptFar = (cid == cidEng || cid == cidGun || cid == cidEb || cid == cidAir || cid == cidWhl) ? 1 : 0;
+    e.isExemptFar = (cid == cidEng || cid == cidGun || cid == cidEb || cid == cidAir || cid == cidWhl) ? 1u : 0u;
 
     if (oVt == g_effectBundleVtbl && tmpl) {
-        e.isEffectBundle = 1;
+        e.isEb = 1u;
+        e.freqType = 0u;
+        EbMeta meta{};
         // Water-depth trigger: tmpl->m_field2D8 (+0x388) < 0.0f disables water check;
         // when >= 0.0f and tmpl[0x3F0] == 0, dormant dry-land bundles can be skipped safely
         // by verifying waterDepth = g_terrain->getWaterLevel(pos) - pos.y outside [waterMin, waterMax]
@@ -212,17 +228,17 @@ FlatUpdateEntry buildFlatEntry(uint32_t id, void* obj) {
         const float waterMax = *reinterpret_cast<const float*>(tmplBytes + 0x38C);
         const uint8_t hasTail3F0 = tmplBytes[0x3F0];
         if (waterMin < 0.0f || hasTail3F0 == 0) {
-            e.ebCanBeDormant = (waterMin < 0.0f) ? 1u : 2u;
-            e.ebWaterMin = waterMin;
-            e.ebWaterMax = waterMax;
+            meta.ebCanBeDormant = (waterMin < 0.0f) ? 1u : 2u;
+            meta.ebWaterMin = waterMin;
+            meta.ebWaterMax = waterMax;
             void* parent = *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(obj) + 0x28);
-            e.ebExpectedParent = parent;
-            if (e.ebCanBeDormant == 2u && parent && g_cidSoldierPtr) {
+            meta.ebExpectedParent = parent;
+            if (meta.ebCanBeDormant == 2u && parent && g_cidSoldierPtr) {
                 void* pTmpl = *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(parent) + 0x14);
                 if (pTmpl) {
                     using FnGetU32 = uint32_t (__attribute__((thiscall)) *)(void*);
                     if (reinterpret_cast<FnGetU32>(vtblOf(pTmpl)[0x10 / 4])(pTmpl) == *g_cidSoldierPtr) {
-                        e.ebParentIsSoldier = 1u;
+                        meta.ebParentIsSoldier = 1u;
                     }
                 }
             }
@@ -232,29 +248,64 @@ FlatUpdateEntry buildFlatEntry(uint32_t id, void* obj) {
                 void* root = getRootParentInline(obj);
                 void* pco = g_fnFindOwningPco(root);
                 if (pco) {
-                    e.ebPcoControl = pco;
-                    e.ebRootPhysNode = *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(root) + 0x44);
+                    meta.ebPcoControl = pco;
+                    meta.ebRootPhysNode = *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(root) + 0x44);
                 }
             }
         }
+        e.ebCanBeDormant = meta.ebCanBeDormant;
+        if (reuseMetaIdx != 0xFFFFFFFFu && reuseMetaIdx < g_ebMeta.size()) {
+            g_ebMeta[reuseMetaIdx] = meta;
+            e.metaIdx = reuseMetaIdx;
+        } else {
+            e.metaIdx = static_cast<uint32_t>(g_ebMeta.size());
+            g_ebMeta.push_back(meta);
+        }
+    } else {
+        using FnGetU32 = uint32_t (__attribute__((thiscall)) *)(void*);
+        const uint32_t ft = reinterpret_cast<FnGetU32>(oVt[0xBC / 4])(obj);
+        e.freqType = (ft < 255u) ? static_cast<uint8_t>(ft) : 0xFFu;
     }
     return e;
+}
+
+inline void rebuildNonEbIndices() {
+    g_nonEbIndices.clear();
+    const size_t n = g_flatUpdate.size();
+    for (size_t i = 0; i < n; ++i) {
+        if (g_flatUpdate[i].obj != nullptr && !g_flatUpdate[i].isEb) {
+            g_nonEbIndices.push_back(static_cast<uint32_t>(i));
+        }
+    }
 }
 
 void rebuildFlatUpdate(void* objMgr) {
     g_trackedObjMgr = objMgr;
     g_flatUpdate.clear();
+    g_ebMeta.clear();
+    g_nonEbIndices.clear();
     const uint8_t* om = static_cast<const uint8_t*>(objMgr);
     RbNode* head = *reinterpret_cast<RbNode* const*>(om + 0x4C);
     const uint32_t mapSize = *reinterpret_cast<const uint32_t*>(om + 0x50);
     if (g_flatUpdate.capacity() < mapSize + 128u) {
         g_flatUpdate.reserve(mapSize + 256u);
     }
+    if (g_ebMeta.capacity() < mapSize + 64u) {
+        g_ebMeta.reserve(mapSize + 128u);
+    }
+    if (g_nonEbIndices.capacity() < (mapSize / 4u) + 64u) {
+        g_nonEbIndices.reserve((mapSize / 4u) + 128u);
+    }
 
     RbNode* it = head->left;
     while (it != head) {
         if (it->value) {
-            g_flatUpdate.push_back(buildFlatEntry(it->key, it->value));
+            const uint32_t idx = static_cast<uint32_t>(g_flatUpdate.size());
+            HotUpdateEntry e = buildFlatEntry(it->key, it->value);
+            if (!e.isEb) {
+                g_nonEbIndices.push_back(idx);
+            }
+            g_flatUpdate.push_back(e);
         }
         if (!it->isnil) {
             if (!it->right->isnil) {
@@ -280,22 +331,38 @@ void rebuildFlatUpdate(void* objMgr) {
 }
 
 void compactFlatUpdate() {
+    static std::vector<EbMeta> newMeta;
+    newMeta.clear();
+    if (newMeta.capacity() < g_ebMeta.size()) {
+        newMeta.reserve(g_ebMeta.size());
+    }
+    g_nonEbIndices.clear();
     size_t dst = 0;
     const size_t n = g_flatUpdate.size();
     for (size_t i = 0; i < n; ++i) {
-        if (g_flatUpdate[i].obj != nullptr) {
-            if (dst != i) g_flatUpdate[dst] = g_flatUpdate[i];
+        HotUpdateEntry& src = g_flatUpdate[i];
+        if (src.obj != nullptr) {
+            if (src.metaIdx != 0xFFFFFFFFu && src.metaIdx < g_ebMeta.size()) {
+                const uint32_t newIdx = static_cast<uint32_t>(newMeta.size());
+                newMeta.push_back(g_ebMeta[src.metaIdx]);
+                src.metaIdx = newIdx;
+            }
+            if (!src.isEb) {
+                g_nonEbIndices.push_back(static_cast<uint32_t>(dst));
+            }
+            if (dst != i) g_flatUpdate[dst] = src;
             ++dst;
         }
     }
     g_flatUpdate.resize(dst);
+    g_ebMeta.swap(newMeta);
     g_flatLiveCount = static_cast<uint32_t>(dst);
     g_flatTombstones = 0;
 }
 
 inline void tombstoneById(uint32_t id) {
     auto it = std::lower_bound(g_flatUpdate.begin(), g_flatUpdate.end(), id,
-                               [](const FlatUpdateEntry& e, uint32_t key) { return e.id < key; });
+                               [](const HotUpdateEntry& e, uint32_t key) { return e.id < key; });
     if (it != g_flatUpdate.end() && it->id == id && it->obj != nullptr) {
         it->obj = nullptr;
         if (g_flatLiveCount > 0) --g_flatLiveCount;
@@ -304,9 +371,9 @@ inline void tombstoneById(uint32_t id) {
     }
 }
 
-inline bool isEffectBundleDormant(FlatUpdateEntry& e, uint32_t objFlags) {
+inline bool isEffectBundleDormant(void* obj, EbMeta& e, uint32_t objFlags) {
     if (!e.ebCanBeDormant) { ++g_statUpdEbActWater; return false; }
-    const auto* eb = static_cast<const uint8_t*>(e.obj);
+    const auto* eb = static_cast<const uint8_t*>(obj);
     // Refresh cached parent / PCO metadata if EffectBundle was reparented (pooled objects reuse slots)
     void* curParent = *reinterpret_cast<void* const*>(eb + 0x28);
     if (curParent != e.ebExpectedParent) {
@@ -325,9 +392,9 @@ inline bool isEffectBundleDormant(FlatUpdateEntry& e, uint32_t objFlags) {
         e.ebPcoControl = nullptr;
         e.ebRootPhysNode = nullptr;
         using FnGetU32 = uint32_t (__attribute__((thiscall)) *)(void*);
-        const uint32_t cacheId = reinterpret_cast<FnGetU32>(vtblOf(e.obj)[0x28 / 4])(e.obj);
+        const uint32_t cacheId = reinterpret_cast<FnGetU32>(vtblOf(obj)[0x28 / 4])(obj);
         if (cacheId != 0 && g_fnFindOwningPco) {
-            void* root = getRootParentInline(e.obj);
+            void* root = getRootParentInline(obj);
             void* pco = g_fnFindOwningPco(root);
             if (pco) {
                 e.ebPcoControl = pco;
@@ -362,11 +429,11 @@ inline bool isEffectBundleDormant(FlatUpdateEntry& e, uint32_t objFlags) {
             return true;
         }
         const float* pos = nullptr;
-        if ((objFlags & 0x00080000u) == 0 && g_fnObjGetAbsPos && vtblOf(e.obj)[0x68 / 4] == g_fnObjGetAbsPos) {
+        if ((objFlags & 0x00080000u) == 0 && g_fnObjGetAbsPos && vtblOf(obj)[0x68 / 4] == g_fnObjGetAbsPos) {
             pos = reinterpret_cast<const float*>(eb + 0xB8);
         } else {
             using FnGetPos = const float* (__attribute__((thiscall)) *)(void*);
-            pos = reinterpret_cast<FnGetPos>(vtblOf(e.obj)[0x68 / 4])(e.obj);
+            pos = reinterpret_cast<FnGetPos>(vtblOf(obj)[0x68 / 4])(obj);
         }
         const float px = pos[0], py = pos[1], pz = pos[2];
         if (e.ebWaterDryCached && px == e.ebLastX && py == e.ebLastY && pz == e.ebLastZ) {
@@ -393,23 +460,34 @@ inline bool isEffectBundleDormant(FlatUpdateEntry& e, uint32_t objFlags) {
 
 inline void insertSortedFlatEntry(uint32_t id, void* obj) {
     if (g_flatUpdate.empty() || id > g_flatUpdate.back().id) {
-        g_flatUpdate.push_back(buildFlatEntry(id, obj));
+        const uint32_t idx = static_cast<uint32_t>(g_flatUpdate.size());
+        HotUpdateEntry ne = buildFlatEntry(id, obj);
+        if (!ne.isEb) g_nonEbIndices.push_back(idx);
+        g_flatUpdate.push_back(ne);
         ++g_flatLiveCount;
         ++g_statUpdIncAdd;
         return;
     }
     auto it = std::lower_bound(g_flatUpdate.begin(), g_flatUpdate.end(), id,
-                               [](const FlatUpdateEntry& e, uint32_t key) { return e.id < key; });
+                               [](const HotUpdateEntry& e, uint32_t key) { return e.id < key; });
     if (it != g_flatUpdate.end() && it->id == id) {
-        if (it->obj == nullptr) {
+        const uint32_t reuseMetaIdx = it->metaIdx;
+        const bool wasLive = (it->obj != nullptr);
+        const bool wasNonEb = (wasLive && !it->isEb);
+        if (!wasLive) {
             ++g_flatLiveCount;
             if (g_flatTombstones > 0) --g_flatTombstones;
         }
-        *it = buildFlatEntry(id, obj);
+        HotUpdateEntry ne = buildFlatEntry(id, obj, reuseMetaIdx);
+        *it = ne;
+        if (wasNonEb != (ne.isEb == 0u)) {
+            rebuildNonEbIndices();
+        }
         ++g_statUpdIncAdd;
     } else {
         g_flatUpdate.insert(it, buildFlatEntry(id, obj));
         ++g_flatLiveCount;
+        rebuildNonEbIndices();
         ++g_statUpdIncAdd;
     }
 }
@@ -422,7 +500,10 @@ void __attribute__((thiscall)) hookAddObjectToUpdate(void* objMgr, void* obj) {
     const bool inLoop = (static_cast<const uint8_t*>(objMgr)[0x30] != 0);
 
     if (g_flatUpdate.empty() || id > g_flatUpdate.back().id) {
-        g_flatUpdate.push_back(buildFlatEntry(id, obj));
+        const uint32_t idx = static_cast<uint32_t>(g_flatUpdate.size());
+        HotUpdateEntry ne = buildFlatEntry(id, obj);
+        if (!ne.isEb) g_nonEbIndices.push_back(idx);
+        g_flatUpdate.push_back(ne);
         ++g_flatLiveCount;
         ++g_statUpdIncAdd;
         return;
@@ -466,6 +547,8 @@ void __attribute__((thiscall)) hookUnregisterObject(void* objMgr, void* obj) {
 
 void __attribute__((thiscall)) hookDeleteAllRegisteredObjects(void* objMgr) {
     g_flatUpdate.clear();
+    g_ebMeta.clear();
+    g_nonEbIndices.clear();
     g_pendingMidAdds.clear();
     g_flatLiveCount = 0;
     g_flatTombstones = 0;
@@ -525,60 +608,124 @@ void __attribute__((thiscall)) hookUpdateObjects(void* objMgr, float dt, uint32_
     uint64_t localDistSkip = 0;
     uint64_t localFlag1Skip = 0;
 
-    // Index loop tolerates O(1) push_back reallocation if handleUpdate spawns a new object
-    for (size_t i = 0; i < g_flatUpdate.size(); ++i) {
-        if (i + 4 < g_flatUpdate.size()) {
-            void* prefObj = g_flatUpdate[i + 4].obj;
-            if (prefObj) {
-                __builtin_prefetch(prefObj, 0, 1);
-                if (g_flatUpdate[i + 4].ebCanBeDormant) {
-                    __builtin_prefetch(static_cast<const uint8_t*>(prefObj) + 0x15C, 0, 1);
+    // Index loop tolerates O(1) push_back reallocation if handleUpdate spawns a new object.
+    // For type != 0, iterate only g_nonEbIndices (~17% non-EB objects) since EffectBundles always have freqType == 0.
+    if (type == 0u) {
+        for (size_t i = 0; i < g_flatUpdate.size(); ++i) {
+            if (i + 4 < g_flatUpdate.size()) {
+                const HotUpdateEntry& pe = g_flatUpdate[i + 4];
+                if (pe.obj) {
+                    __builtin_prefetch(pe.obj, 0, 1);
+                    if (pe.ebCanBeDormant) {
+                        __builtin_prefetch(static_cast<const uint8_t*>(pe.obj) + 0x15C, 0, 1);
+                    }
                 }
             }
-        }
 
-        const FlatUpdateEntry e = g_flatUpdate[i];
-        void* obj = e.obj;
-        if (!obj) continue;
+            const HotUpdateEntry& e = g_flatUpdate[i];
+            void* obj = e.obj;
+            if (!obj) continue;
 
-        const uint32_t objFlags = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(obj) + 0x04);
-        if (objFlags & 1u) {
-            ++localFlag1Skip;
-            continue;
-        }
-
-        // Fast zero-vcall dormant EffectBundle skip (EffectBundle::getUpdateFrequencyType() is always 0)
-        if (e.isEffectBundle) {
-            if (type != 0u) continue;
-            if (isEffectBundleDormant(g_flatUpdate[i], objFlags)) {
-                ++localEbSkip;
+            const uint32_t objFlags = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(obj) + 0x04);
+            if (objFlags & 1u) {
+                ++localFlag1Skip;
                 continue;
             }
-            // EffectBundle is exempt from client distance culling -> dispatch directly
-            reinterpret_cast<FnHandleUpd>(vtblOf(obj)[0xAC / 4])(obj, dt, flags);
-            ++localEbCall;
-            continue;
-        }
 
-        void** oVt = vtblOf(obj);
-        if (reinterpret_cast<FnGetU32>(oVt[0xBC / 4])(obj) != type) {
-            continue;
-        }
+            // Fast zero-vcall dormant EffectBundle skip (EffectBundle::getUpdateFrequencyType() is always 0)
+            if (e.isEb) {
+                const uint32_t metaIdx = e.metaIdx;
+                if (metaIdx < g_ebMeta.size() && isEffectBundleDormant(obj, g_ebMeta[metaIdx], objFlags)) {
+                    ++localEbSkip;
+                    continue;
+                }
+                // EffectBundle is exempt from client distance culling -> dispatch directly
+                reinterpret_cast<FnHandleUpd>(vtblOf(obj)[0xAC / 4])(obj, dt, flags);
+                ++localEbCall;
+                continue;
+            }
 
-        bool shouldCall = (e.isExemptFar != 0) || is2HzSweep;
-        if (!shouldCall) {
-            const float* p = reinterpret_cast<FnGetPos>(oVt[0x68 / 4])(obj);
-            const float dx = camX - p[0];
-            const float dy = camY - p[1];
-            const float dz = camZ - p[2];
-            shouldCall = (radiusSq > dx * dx + dy * dy + dz * dz);
-        }
+            const uint8_t freqType = e.freqType;
+            const uint8_t isExemptFar = e.isExemptFar;
+            void** oVt = vtblOf(obj);
+            if (freqType != 0xFFu) {
+                if (freqType != 0u) continue;
+            } else if (reinterpret_cast<FnGetU32>(oVt[0xBC / 4])(obj) != 0u) {
+                continue;
+            }
 
-        if (shouldCall) {
-            reinterpret_cast<FnHandleUpd>(oVt[0xAC / 4])(obj, dt, flags);
-            ++localOtherCall;
-        } else {
-            ++localDistSkip;
+            bool shouldCall = (isExemptFar != 0u) || is2HzSweep;
+            if (!shouldCall) {
+                const float* p = nullptr;
+                if ((objFlags & 0x00080000u) == 0u && g_fnObjGetAbsPos && oVt[0x68 / 4] == g_fnObjGetAbsPos) {
+                    p = reinterpret_cast<const float*>(static_cast<const uint8_t*>(obj) + 0xB8);
+                } else {
+                    p = reinterpret_cast<FnGetPos>(oVt[0x68 / 4])(obj);
+                }
+                const float dx = camX - p[0];
+                const float dy = camY - p[1];
+                const float dz = camZ - p[2];
+                shouldCall = (radiusSq > dx * dx + dy * dy + dz * dz);
+            }
+
+            if (shouldCall) {
+                reinterpret_cast<FnHandleUpd>(oVt[0xAC / 4])(obj, dt, flags);
+                ++localOtherCall;
+            } else {
+                ++localDistSkip;
+            }
+        }
+    } else {
+        for (size_t k = 0; k < g_nonEbIndices.size(); ++k) {
+            if (k + 4 < g_nonEbIndices.size()) {
+                const uint32_t pIdx = g_nonEbIndices[k + 4];
+                if (pIdx < g_flatUpdate.size()) {
+                    void* prefObj = g_flatUpdate[pIdx].obj;
+                    if (prefObj) __builtin_prefetch(prefObj, 0, 1);
+                }
+            }
+
+            const uint32_t idx = g_nonEbIndices[k];
+            if (idx >= g_flatUpdate.size()) continue;
+            const HotUpdateEntry& e = g_flatUpdate[idx];
+            void* obj = e.obj;
+            if (!obj) continue;
+
+            const uint32_t objFlags = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(obj) + 0x04);
+            if (objFlags & 1u) {
+                ++localFlag1Skip;
+                continue;
+            }
+
+            const uint8_t freqType = e.freqType;
+            const uint8_t isExemptFar = e.isExemptFar;
+            void** oVt = vtblOf(obj);
+            if (freqType != 0xFFu) {
+                if (static_cast<uint32_t>(freqType) != type) continue;
+            } else if (reinterpret_cast<FnGetU32>(oVt[0xBC / 4])(obj) != type) {
+                continue;
+            }
+
+            bool shouldCall = (isExemptFar != 0u) || is2HzSweep;
+            if (!shouldCall) {
+                const float* p = nullptr;
+                if ((objFlags & 0x00080000u) == 0u && g_fnObjGetAbsPos && oVt[0x68 / 4] == g_fnObjGetAbsPos) {
+                    p = reinterpret_cast<const float*>(static_cast<const uint8_t*>(obj) + 0xB8);
+                } else {
+                    p = reinterpret_cast<FnGetPos>(oVt[0x68 / 4])(obj);
+                }
+                const float dx = camX - p[0];
+                const float dy = camY - p[1];
+                const float dz = camZ - p[2];
+                shouldCall = (radiusSq > dx * dx + dy * dy + dz * dz);
+            }
+
+            if (shouldCall) {
+                reinterpret_cast<FnHandleUpd>(oVt[0xAC / 4])(obj, dt, flags);
+                ++localOtherCall;
+            } else {
+                ++localDistSkip;
+            }
         }
     }
 
@@ -881,14 +1028,8 @@ void __attribute__((thiscall)) hookFrameInterpUpdate(FrameInterpRaw* self, int t
 
     void* pm = g_playerMgrPtr ? *g_playerMgrPtr : nullptr;
     void* localPlayer = pm ? reinterpret_cast<FnGetPtr>(vtblOf(pm)[0x30 / 4])(pm) : nullptr;
-    void* localVehicleRoot = nullptr;
-    if (localPlayer) {
-        void* v1 = reinterpret_cast<FnGetPtr>(vtblOf(localPlayer)[0x44 / 4])(localPlayer);
-        if (v1) {
-            void* v2 = reinterpret_cast<FnGetPtr>(vtblOf(localPlayer)[0x44 / 4])(localPlayer);
-            if (v2) localVehicleRoot = getRootParentInline(v2);
-        }
-    }
+    void* localVeh = localPlayer ? reinterpret_cast<FnGetPtr>(vtblOf(localPlayer)[0x44 / 4])(localPlayer) : nullptr;
+    void* localVehicleRoot = localVeh ? getRootParentInline(localVeh) : nullptr;
 
     void* renderer = g_rendererPtr ? *g_rendererPtr : nullptr;
     void* view = renderer ? reinterpret_cast<FnGetPtr>(vtblOf(renderer)[0x48 / 4])(renderer) : nullptr;
@@ -907,16 +1048,12 @@ void __attribute__((thiscall)) hookFrameInterpUpdate(FrameInterpRaw* self, int t
     }
 
     if (localPlayer) {
-        void* veh = reinterpret_cast<FnGetPtr>(vtblOf(localPlayer)[0x44 / 4])(localPlayer);
         bool isFreeCam = false;
-        if (veh) {
-            void* v2 = reinterpret_cast<FnGetPtr>(vtblOf(localPlayer)[0x44 / 4])(localPlayer);
-            if (v2) {
-                void* tmpl = *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(v2) + 0x14);
-                const uint32_t cidFreeCam = g_cidFreeCamPtr ? *g_cidFreeCamPtr : 0;
-                if (tmpl && reinterpret_cast<FnGetU32>(vtblOf(tmpl)[0x10 / 4])(tmpl) == cidFreeCam) {
-                    isFreeCam = true;
-                }
+        if (localVeh) {
+            void* tmpl = *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(localVeh) + 0x14);
+            const uint32_t cidFreeCam = g_cidFreeCamPtr ? *g_cidFreeCamPtr : 0;
+            if (tmpl && reinterpret_cast<FnGetU32>(vtblOf(tmpl)[0x10 / 4])(tmpl) == cidFreeCam) {
+                isFreeCam = true;
             }
         }
         if (isFreeCam) {
@@ -927,12 +1064,8 @@ void __attribute__((thiscall)) hookFrameInterpUpdate(FrameInterpRaw* self, int t
                 void* camObj = reinterpret_cast<FnQI>(vtblOf(cam)[0x0C / 4])(cam, iidObj);
                 if (camObj) snapshotObjectFast(camObj);
             }
-        } else {
-            void* v3 = reinterpret_cast<FnGetPtr>(vtblOf(localPlayer)[0x44 / 4])(localPlayer);
-            if (v3) {
-                void* v4 = reinterpret_cast<FnGetPtr>(vtblOf(localPlayer)[0x44 / 4])(localPlayer);
-                if (v4) snapshotObjectFast(getRootParentInline(v4));
-            }
+        } else if (localVehicleRoot) {
+            snapshotObjectFast(localVehicleRoot);
         }
     }
 

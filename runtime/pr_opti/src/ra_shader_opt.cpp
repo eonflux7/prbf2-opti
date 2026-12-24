@@ -289,6 +289,9 @@ struct DirectOp {
     uint8_t blockIdx2;    // FusedMat4Pair second matrix
     uint8_t vsTranspose2; // FusedMat4Pair second matrix
     uint8_t vsCount2;     // FusedMat4Pair second matrix
+    uint8_t psTranspose2; // FusedMat4Pair second matrix
+    int16_t psReg2;       // FusedMat4Pair second matrix (-1 if not bound in PS)
+    uint16_t psCount2;    // FusedMat4Pair second matrix
     uint32_t byteOffset2; // FusedMat4Pair second matrix
     D3DXHANDLE fallbackHandle; // used only when kind == EffectFallback / Dedup*
     const char* debugName;     // borrowed bp.desc.Name for telemetry
@@ -475,7 +478,6 @@ uint64_t g_statWalkDefTmplSkipped = 0;
 int64_t  g_ticksWalkDef = 0;
 std::unordered_map<std::string, uint64_t> g_fallbackNameCounts;
 std::vector<std::string> g_compiledPlanSummary;
-uint32_t g_userDataLoggedCount = 0;
 
 inline HolderKind classifyHolderVtbl(void* vt) {
     if (vt == g_vtVec4) return HolderKind::Vec4;
@@ -563,6 +565,7 @@ bool compileParamSet(RaShaderRaw* self,
             op.byteOffset = static_cast<uint32_t>(byteOff);
             op.vsReg = -1;
             op.psReg = -1;
+            op.psReg2 = -1;
             op.samplerStage = -1;
             op.dedupTag = 0;
             op.fallbackHandle = bp.handle;
@@ -821,33 +824,6 @@ bool compileParamSet(RaShaderRaw* self,
                 } else {
                     op.kind = HolderKind::EffectFallback;
                 }
-                if (op.debugName && g_raLogFn && g_userDataLoggedCount < 4) {
-                    const std::string udName = lowerAscii(op.debugName);
-                    if (udName == "userdata") {
-                        ++g_userDataLoggedCount;
-                        auto itVs = vsConsts.find(udName);
-                        auto itPs = psConsts.find(udName);
-                        if (itVs != vsConsts.end()) {
-                            const auto& c = itVs->second;
-                            g_raLogFn("UserData CTAB(VS) shader=%s block=%u kind=%u regSet=%u c%u[%u] k=%u %ux%u excl=%d",
-                                      self->name.c_str() ? self->name.c_str() : "?",
-                                      op.blockIdx, static_cast<unsigned>(kind),
-                                      c.regSet, c.regIndex, c.regCount, c.klass, c.rows, c.cols, c.exclusive ? 1 : 0);
-                        }
-                        if (itPs != psConsts.end()) {
-                            const auto& c = itPs->second;
-                            g_raLogFn("UserData CTAB(PS) shader=%s block=%u kind=%u regSet=%u c%u[%u] k=%u %ux%u excl=%d",
-                                      self->name.c_str() ? self->name.c_str() : "?",
-                                      op.blockIdx, static_cast<unsigned>(kind),
-                                      c.regSet, c.regIndex, c.regCount, c.klass, c.rows, c.cols, c.exclusive ? 1 : 0);
-                        }
-                        if (itVs == vsConsts.end() && itPs == psConsts.end()) {
-                            g_raLogFn("UserData CTAB(none) shader=%s block=%u kind=%u isInst=%d",
-                                      self->name.c_str() ? self->name.c_str() : "?",
-                                      op.blockIdx, static_cast<unsigned>(kind), isInstanceSet ? 1 : 0);
-                        }
-                    }
-                }
                 ++fallbackCount;
                 outFallbackOps.push_back(op);
             }
@@ -945,8 +921,8 @@ const PassPlan* getOrCompilePlan(RaShaderRaw* self, RenderQueueEntryRaw* entry) 
                                           plan.directConstOps, plan.instanceFallbackOps, directCnt, fallbackCnt);
         if (okI && directCnt > 0) {
             plan.canBypass = true;
-            // Fuse contiguous VS-only Mat4 constant uploads (e.g., c0[4] + c4[3] -> c0[7]),
-            // even when non-adjacent or in reversed order inside directConstOps (exclusive regs commute).
+            // Fuse contiguous VS Mat4 constant uploads (e.g., c0[4] + c4[3] -> c0[7]),
+            // even when non-adjacent, reversed, or also bound in PS (exclusive regs commute).
             if (plan.directConstOps.size() >= 2) {
                 std::vector<bool> merged(plan.directConstOps.size(), false);
                 std::vector<DirectOp> fused;
@@ -954,13 +930,13 @@ const PassPlan* getOrCompilePlan(RaShaderRaw* self, RenderQueueEntryRaw* entry) 
                 for (size_t i = 0; i < plan.directConstOps.size(); ++i) {
                     if (merged[i]) continue;
                     const DirectOp& a = plan.directConstOps[i];
-                    if (a.kind == HolderKind::Mat4 && a.vsReg >= 0 && a.psReg < 0 &&
+                    if (a.kind == HolderKind::Mat4 && a.vsReg >= 0 &&
                         a.vsCount >= 1 && a.vsCount <= 4) {
                         bool didMerge = false;
                         for (size_t j = i + 1; j < plan.directConstOps.size(); ++j) {
                             if (merged[j]) continue;
                             const DirectOp& b = plan.directConstOps[j];
-                            if (b.kind != HolderKind::Mat4 || b.vsReg < 0 || b.psReg >= 0 ||
+                            if (b.kind != HolderKind::Mat4 || b.vsReg < 0 ||
                                 b.vsCount < 1 || b.vsCount > 4 ||
                                 (static_cast<uint32_t>(a.vsCount) + b.vsCount) > 8u) {
                                 continue;
@@ -975,6 +951,9 @@ const PassPlan* getOrCompilePlan(RaShaderRaw* self, RenderQueueEntryRaw* entry) 
                                 fop.blockIdx2 = hi.blockIdx;
                                 fop.vsTranspose2 = hi.vsTranspose;
                                 fop.vsCount2 = static_cast<uint8_t>(hi.vsCount);
+                                fop.psReg2 = hi.psReg;
+                                fop.psCount2 = hi.psCount;
+                                fop.psTranspose2 = hi.psTranspose;
                                 fop.byteOffset2 = hi.byteOffset;
                                 fused.push_back(fop);
                                 merged[i] = true;
@@ -1274,6 +1253,36 @@ void executeDirectOps(IDirect3DDevice9* dev,
             dev->SetVertexShaderConstantF(static_cast<UINT>(op.vsReg), g_fusedMatBuf,
                                           static_cast<UINT>(op.vsCount) + op.vsCount2);
             ++localConstWrites;
+            if (op.psReg >= 0) {
+                const float* psSrc = g_fusedMatBuf;
+                alignas(16) float psTmp[16];
+                if (op.psTranspose != op.vsTranspose || op.psCount > op.vsCount) {
+                    if (op.psTranspose) {
+                        if (op.psCount == 3) transpose4x3(m1, psTmp);
+                        else transpose4x4(m1, psTmp);
+                        psSrc = psTmp;
+                    } else {
+                        psSrc = m1;
+                    }
+                }
+                dev->SetPixelShaderConstantF(static_cast<UINT>(op.psReg), psSrc, op.psCount);
+                ++localConstWrites;
+            }
+            if (op.psReg2 >= 0) {
+                const float* psSrc2 = dst2;
+                alignas(16) float psTmp2[16];
+                if (op.psTranspose2 != op.vsTranspose2 || op.psCount2 > op.vsCount2) {
+                    if (op.psTranspose2) {
+                        if (op.psCount2 == 3) transpose4x3(m2, psTmp2);
+                        else transpose4x4(m2, psTmp2);
+                        psSrc2 = psTmp2;
+                    } else {
+                        psSrc2 = m2;
+                    }
+                }
+                dev->SetPixelShaderConstantF(static_cast<UINT>(op.psReg2), psSrc2, op.psCount2);
+                ++localConstWrites;
+            }
             break;
         }
         case HolderKind::Mat4: {

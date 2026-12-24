@@ -104,10 +104,26 @@ struct OverGrowthGeometryPairRaw {
 static_assert(sizeof(OverGrowthGeometryPairRaw) == 0xA0, "OverGrowthGeometryPair is 0xA0 bytes");
 
 struct OverGrowthCellRaw {
-    uint8_t pad00[0x5C];
+    void* vptr;              // +0x00
+    uint8_t visible;         // +0x04
+    uint8_t built;           // +0x05
+    uint8_t pad06[2];        // +0x06..+0x07
+    Vec3 pos;                // +0x08
+    float size;              // +0x14
+    float fade;              // +0x18
+    float distToCam;         // +0x1C
+    uint8_t pad20[0x3C];     // +0x20..+0x5B
     int32_t cellX;           // +0x5C
     int32_t cellZ;           // +0x60
 };
+static_assert(offsetof(OverGrowthCellRaw, visible) == 0x04, "cell visible");
+static_assert(offsetof(OverGrowthCellRaw, built) == 0x05, "cell built");
+static_assert(offsetof(OverGrowthCellRaw, pos) == 0x08, "cell pos");
+static_assert(offsetof(OverGrowthCellRaw, size) == 0x14, "cell size");
+static_assert(offsetof(OverGrowthCellRaw, fade) == 0x18, "cell fade");
+static_assert(offsetof(OverGrowthCellRaw, distToCam) == 0x1C, "cell distToCam");
+static_assert(offsetof(OverGrowthCellRaw, cellX) == 0x5C, "cell cellX");
+static_assert(offsetof(OverGrowthCellRaw, cellZ) == 0x60, "cell cellZ");
 
 struct OverGrowthRaw {
     void* vptr;                                    // +0x00
@@ -116,10 +132,15 @@ struct OverGrowthRaw {
     float cellSize;                                // +0x14
     uint32_t randomSeed;                           // +0x18
     uint8_t enabled;                               // +0x1C
-    uint8_t pad1D[7];                              // +0x1D..+0x23
+    uint8_t pad1D;                                 // +0x1D
+    uint8_t initialized;                           // +0x1E
+    uint8_t pad1F;                                 // +0x1F
+    float viewDistanceFade;                        // +0x20
     float viewDistance;                            // +0x24
     float viewDistanceScale;                       // +0x28
-    uint8_t pad2C[0x20];                           // +0x2C..+0x4B
+    uint8_t pad2C[0x0C];                           // +0x2C..+0x37
+    uint8_t forceRebuild;                          // +0x38
+    uint8_t pad39[0x13];                           // +0x39..+0x4B
     VC71Vector<OverGrowthGeometryPairRaw> geometries; // +0x4C (+0x50=_First)
     uint8_t pad5C[0x40];                           // +0x5C..+0x9B
     uint32_t pathLen;                              // +0x9C (m_path._Mysize)
@@ -140,11 +161,17 @@ struct OverGrowthRaw {
 };
 static_assert(offsetof(OverGrowthRaw, cameraPosition) == 0x04, "cameraPosition");
 static_assert(offsetof(OverGrowthRaw, gridSize) == 0x10, "gridSize");
+static_assert(offsetof(OverGrowthRaw, initialized) == 0x1E, "initialized");
+static_assert(offsetof(OverGrowthRaw, viewDistanceFade) == 0x20, "viewDistanceFade");
+static_assert(offsetof(OverGrowthRaw, viewDistance) == 0x24, "viewDistance");
+static_assert(offsetof(OverGrowthRaw, forceRebuild) == 0x38, "forceRebuild");
 static_assert(offsetof(OverGrowthRaw, geometries) == 0x4C, "geometries");
 static_assert(offsetof(OverGrowthRaw, pathLen) == 0x9C, "pathLen");
 static_assert(offsetof(OverGrowthRaw, closeDistance) == 0xC4, "closeDistance");
 static_assert(offsetof(OverGrowthRaw, drawNear) == 0xD4, "drawNear");
+static_assert(offsetof(OverGrowthRaw, updateBeforeRender) == 0xD5, "updateBeforeRender");
 static_assert(offsetof(OverGrowthRaw, patches) == 0xE0, "patches");
+static_assert(offsetof(OverGrowthRaw, cells) == 0xE4, "cells");
 static_assert(offsetof(OverGrowthRaw, lodTimer) == 0xF8, "lodTimer");
 
 // ---------------------------------------------------------------------------
@@ -268,26 +295,211 @@ inline bool frustumContainsSphereSSE(const OgFrustumSSE& f, const Vec3& p, float
     return true;
 }
 
-// Exact match to retail boxIntersectsFrustum(box, frustum, transform, mask = 5) (planes 0 and 2)
+inline uint32_t floatBits(float v) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &v, sizeof(bits));
+    return bits;
+}
+
+// O(1) exact local-space p-vertex test matching retail boxIntersectsFrustum(box, frustum, transform, mask = 5)
+// (planes 0 and 2), with early exit on plane 0.
 inline bool boxIntersectsFrustumMask5(const LocalBoundingBoxRaw& b, const FrustumRaw& f, const Mat4& xform) {
     const float* m = xform.m;
+    const float minX = b.minPt.x, minY = b.minPt.y, minZ = b.minPt.z;
+    const float maxX = b.maxPt.x, maxY = b.maxPt.y, maxZ = b.maxPt.z;
+
     const Plane3& p0 = f.planes[0];
-    const Plane3& p2 = f.planes[2];
-    uint8_t shared = 0x05u;
-    for (uint32_t i = 0; i < 8; ++i) {
-        const float x = (i & 4u) ? b.maxPt.x : b.minPt.x;
-        const float y = (i & 2u) ? b.maxPt.y : b.minPt.y;
-        const float z = (i & 1u) ? b.maxPt.z : b.minPt.z;
-        const float wx = z * m[8] + y * m[4] + x * m[0] + m[12];
-        const float wy = z * m[9] + y * m[5] + x * m[1] + m[13];
-        const float wz = z * m[10] + y * m[6] + x * m[2] + m[14];
-        uint8_t code = 0;
-        if (p0.normal.z * wz + p0.normal.y * wy + p0.normal.x * wx + p0.d > 0.0f) code |= 0x01u;
-        if (p2.normal.z * wz + p2.normal.y * wy + p2.normal.x * wx + p2.d > 0.0f) code |= 0x04u;
-        shared &= code;
-        if (!shared) return true;
+    {
+        const float nx = p0.normal.x, ny = p0.normal.y, nz = p0.normal.z;
+        const float lx = m[0] * nx + m[1] * ny + m[2]  * nz;
+        const float ly = m[4] * nx + m[5] * ny + m[6]  * nz;
+        const float lz = m[8] * nx + m[9] * ny + m[10] * nz;
+        const float ld = m[12] * nx + m[13] * ny + m[14] * nz + p0.d;
+        const float px = (lx >= 0.0f) ? minX : maxX;
+        const float py = (ly >= 0.0f) ? minY : maxY;
+        const float pz = (lz >= 0.0f) ? minZ : maxZ;
+        if (px * lx + py * ly + pz * lz + ld > 0.0f) return false;
     }
-    return false;
+
+    const Plane3& p2 = f.planes[2];
+    {
+        const float nx = p2.normal.x, ny = p2.normal.y, nz = p2.normal.z;
+        const float lx = m[0] * nx + m[1] * ny + m[2]  * nz;
+        const float ly = m[4] * nx + m[5] * ny + m[6]  * nz;
+        const float lz = m[8] * nx + m[9] * ny + m[10] * nz;
+        const float ld = m[12] * nx + m[13] * ny + m[14] * nz + p2.d;
+        const float px = (lx >= 0.0f) ? minX : maxX;
+        const float py = (ly >= 0.0f) ? minY : maxY;
+        const float pz = (lz >= 0.0f) ? minZ : maxZ;
+        if (px * lx + py * ly + pz * lz + ld > 0.0f) return false;
+    }
+
+    return true;
+}
+
+// No-scroll cache for BaseUpdateCells (when self->updateBeforeRender == 0).
+struct OgCellCache {
+    OverGrowthRaw* self = nullptr;
+    int32_t gridSize = 0;
+    int32_t camCellX = 0;
+    int32_t camCellZ = 0;
+    uint32_t cellSizeBits = 0;
+    uint32_t viewDistBits = 0;
+    uint32_t viewDistFadeBits = 0;
+    uint32_t camXBits = 0;
+    uint32_t camYBits = 0;
+    uint32_t camZBits = 0;
+    uint8_t forceAllVisible = 0;
+    bool valid = false;
+};
+
+OgCellCache g_ogCellCache{};
+
+inline void recordOgCellCache(OverGrowthRaw* self, int32_t gridSize, int32_t camCellX, int32_t camCellZ,
+                              uint32_t cellSizeBits, uint32_t viewDistBits, uint32_t viewDistFadeBits,
+                              uint32_t camXBits, uint32_t camYBits, uint32_t camZBits,
+                              uint8_t forceAllVisible) {
+    g_ogCellCache.self = self;
+    g_ogCellCache.gridSize = gridSize;
+    g_ogCellCache.camCellX = camCellX;
+    g_ogCellCache.camCellZ = camCellZ;
+    g_ogCellCache.cellSizeBits = cellSizeBits;
+    g_ogCellCache.viewDistBits = viewDistBits;
+    g_ogCellCache.viewDistFadeBits = viewDistFadeBits;
+    g_ogCellCache.camXBits = camXBits;
+    g_ogCellCache.camYBits = camYBits;
+    g_ogCellCache.camZBits = camZBits;
+    g_ogCellCache.forceAllVisible = forceAllVisible;
+    g_ogCellCache.valid = (self->enabled != 0 && self->initialized != 0 && self->forceRebuild == 0 &&
+                           gridSize > 0 && self->cellSize > 0.0f && self->viewDistance > 0.0f &&
+                           self->cells != nullptr);
+}
+
+// Fast path for retail OverGrowth::BaseUpdateCells (0x1015F2B0) when camera stays in the same grid cell.
+void updateCellsNoScrollFast(OverGrowthRaw* self, void* view) {
+    if (!self->enabled) return;
+
+    if (!self->initialized || self->forceRebuild || self->gridSize <= 0 ||
+        self->cellSize <= 0.0f || self->viewDistance <= 0.0f || !self->cells || !view) {
+        g_ogBaseUpdateCells(self, view);
+        g_ogCellCache.valid = false;
+        return;
+    }
+
+    using FnGetPtr = const void* (__attribute__((thiscall)) *)(void*);
+    const float* invView = static_cast<const float*>(
+        reinterpret_cast<FnGetPtr>(vtblOf(view)[0x64 / 4])(view));
+    if (!invView) {
+        g_ogBaseUpdateCells(self, view);
+        g_ogCellCache.valid = false;
+        return;
+    }
+
+    const Vec3 newCam{invView[12], invView[13], invView[14]};
+    const float cellSize = self->cellSize;
+    const float viewDist = self->viewDistance;
+    const float viewDistFade = self->viewDistanceFade;
+    const int32_t gridSize = self->gridSize;
+    const float invCellSize = 1.0f / cellSize;
+    const int32_t camCellX = static_cast<int32_t>(newCam.x * invCellSize);
+    const int32_t camCellZ = static_cast<int32_t>(newCam.z * invCellSize);
+    const uint8_t forceAllVisible = *(g_rendBase + 0x260610);
+
+    const uint32_t camXBits = floatBits(newCam.x);
+    const uint32_t camYBits = floatBits(newCam.y);
+    const uint32_t camZBits = floatBits(newCam.z);
+    const uint32_t cellSizeBits = floatBits(cellSize);
+    const uint32_t viewDistBits = floatBits(viewDist);
+    const uint32_t viewDistFadeBits = floatBits(viewDistFade);
+
+    // First call, changed instance/grid, or camera scrolled to a new cell: let retail build/wrap cleanly.
+    if (!g_ogCellCache.valid ||
+        g_ogCellCache.self != self ||
+        g_ogCellCache.gridSize != gridSize ||
+        g_ogCellCache.camCellX != camCellX ||
+        g_ogCellCache.camCellZ != camCellZ) {
+        g_ogBaseUpdateCells(self, view);
+        recordOgCellCache(self, gridSize, camCellX, camCellZ, cellSizeBits, viewDistBits,
+                          viewDistFadeBits, camXBits, camYBits, camZBits, forceAllVisible);
+        return;
+    }
+
+    self->cameraPosition = newCam;
+
+    // Bit-equal camera & parameters: skip per-cell loop completely.
+    if (g_ogCellCache.camXBits == camXBits &&
+        g_ogCellCache.camYBits == camYBits &&
+        g_ogCellCache.camZBits == camZBits &&
+        g_ogCellCache.cellSizeBits == cellSizeBits &&
+        g_ogCellCache.viewDistBits == viewDistBits &&
+        g_ogCellCache.viewDistFadeBits == viewDistFadeBits &&
+        g_ogCellCache.forceAllVisible == forceAllVisible) {
+        return;
+    }
+
+    const int32_t half = gridSize / 2;
+    const int32_t wrapBase = gridSize * 100;
+    const float halfCellSz = cellSize * 0.5f;
+    const float invViewDist = 1.0f / viewDist;
+    const bool hasFade = (viewDistFade > 0.0f);
+    const float fadeStart = 1.0f - viewDistFade;
+    const float invFade = hasFade ? (1.0f / viewDistFade) : 0.0f;
+    OverGrowthCellRaw** cells = self->cells;
+
+    for (int32_t row = 0; row < gridSize; ++row) {
+        const int32_t expZ = half - ((wrapBase + row + camCellZ) % gridSize) + camCellZ;
+        const int32_t rowBase = row * gridSize;
+        for (int32_t col = 0; col < gridSize; ++col) {
+            OverGrowthCellRaw* cell = cells[col + rowBase];
+            const int32_t expX = half - ((wrapBase + col + camCellX) % gridSize) + camCellX;
+            if (!cell || !cell->built || cell->cellX != expX || cell->cellZ != expZ) {
+                g_ogBaseUpdateCells(self, view);
+                recordOgCellCache(self, gridSize, camCellX, camCellZ, cellSizeBits, viewDistBits,
+                                  viewDistFadeBits, camXBits, camYBits, camZBits, forceAllVisible);
+                return;
+            }
+
+            const float px = cell->pos.x;
+            const float py = cell->pos.y;
+            const float pz = cell->pos.z;
+            const float sz = cell->size;
+
+            const float cdx = (px + halfCellSz) - newCam.x;
+            const float cdy = py - newCam.y;
+            const float cdz = (pz + halfCellSz) - newCam.z;
+            cell->distToCam = std::sqrt(cdx * cdx + cdy * cdy + cdz * cdz);
+
+            const float dx0 = px - newCam.x;
+            const float dx1 = (px + sz) - newCam.x;
+            const float dz0 = pz - newCam.z;
+            const float dz1 = (pz + sz) - newCam.z;
+            const float d0 = dx0 * dx0 + cdy * cdy + dz0 * dz0;
+            const float d1 = dx1 * dx1 + cdy * cdy + dz0 * dz0;
+            const float d2 = dx1 * dx1 + cdy * cdy + dz1 * dz1;
+            const float d3 = dx0 * dx0 + cdy * cdy + dz1 * dz1;
+            float minD2 = (d0 < d1) ? d0 : d1;
+            if (d2 < minD2) minD2 = d2;
+            if (d3 < minD2) minD2 = d3;
+            const float distToPatch = std::sqrt(minD2);
+
+            const float normDist = distToPatch * invViewDist;
+            const bool inRange = (normDist <= 1.0f);
+            if (hasFade && normDist >= fadeStart) {
+                cell->fade = clampFloat((1.0f - normDist) * invFade, 0.0f, 1.0f);
+            } else {
+                cell->fade = 1.0f;
+            }
+            cell->visible = (inRange || forceAllVisible != 0) ? 1u : 0u;
+        }
+    }
+
+    g_ogCellCache.camXBits = camXBits;
+    g_ogCellCache.camYBits = camYBits;
+    g_ogCellCache.camZBits = camZBits;
+    g_ogCellCache.cellSizeBits = cellSizeBits;
+    g_ogCellCache.viewDistBits = viewDistBits;
+    g_ogCellCache.viewDistFadeBits = viewDistFadeBits;
+    g_ogCellCache.forceAllVisible = forceAllVisible;
 }
 
 // ---------------------------------------------------------------------------
@@ -381,6 +593,9 @@ void ogCullWorkerSlice(uint32_t begin, uint32_t end, uint32_t workerIdx, void* r
         OverGrowthInstanceRaw* arr = sl.first;
 
         for (uint32_t i = localStart; i < localEnd; ++i) {
+            if (i + 4 < localEnd) {
+                _mm_prefetch(reinterpret_cast<const char*>(&arr[i + 4]), _MM_HINT_T0);
+            }
             OverGrowthInstanceRaw* inst = &arr[i];
             if (!drawObjInsts && inst->generated) continue;
 
@@ -449,11 +664,11 @@ void __attribute__((thiscall)) hookOverGrowthRender(OverGrowthRaw* self, void* v
 
     ++g_statCalls;
 
-    // 1. Run cell streaming / distant batched streams (exact retail behavior)
+    // 1. Run cell streaming / distant batched streams (exact retail behavior; fast no-scroll path when updateBeforeRender == 0)
     if (self->updateBeforeRender) {
         g_ogUpdate(self, view);
     } else {
-        g_ogBaseUpdateCells(self, view);
+        updateCellsNoScrollFast(self, view);
     }
     const int64_t tUpd = qpcNow();
     g_ticksUpdateCells += (tUpd - t0);
@@ -574,7 +789,7 @@ void __attribute__((thiscall)) hookOverGrowthRender(OverGrowthRaw* self, void* v
     cullCtx.invCloseDistFade = invCloseDistFade;
     cullCtx.lodRateDt = lodRateDt;
 
-    if (g_mtOverGrowth && g_pool && g_pool->active() && totalInsts >= 256) {
+    if (g_mtOverGrowth && g_pool && g_pool->active() && totalInsts >= 2048) {
         const uint32_t grain = std::max<uint32_t>(64u, totalInsts / (numSlots * 4u));
         g_pool->parallelFor(totalInsts, grain, &ogCullWorkerSlice, &cullCtx);
     } else {
