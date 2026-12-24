@@ -3,18 +3,14 @@
 #include <cstdint>
 
 #include "pr_offsets.h"
+#include "pr_patch.h"
+#include "pr_vc71.h"
 
 namespace propti {
 
-namespace {
+bool g_lightMgrAttached = false;
 
-template <typename T>
-struct VC71Vector {
-    uint32_t alval;
-    T* first;
-    T* last;
-    T* end;
-};
+namespace {
 
 using FnGatherLightsForGeometry = void (__attribute__((thiscall)) *)(
     void* self,
@@ -59,15 +55,17 @@ inline int fastFloorInt(float v) {
     return i - (v < static_cast<float>(i) ? 1 : 0);
 }
 
-// Fast inline bilinear sampler for LightManager::sampleSimpleShadowMap (+0x2C4)
-// Eliminates 8x CRT std::floor() + 4x virtual texel calls per query.
-float __attribute__((thiscall)) hookSampleSimpleShadowMap(void* self, float x, float z) {
-    ++g_statSampleShadowCalls;
-    const auto* lm = static_cast<const uint8_t*>(self);
-    const uint8_t* map = *reinterpret_cast<const uint8_t* const*>(lm + 0x190);
-    if (!map) return g_origSampleShadow ? g_origSampleShadow(self, x, z) : 1.0f;
+struct SimpleShadowGridSample {
+    int ix0;
+    int ix1;
+    uint32_t row0;
+    uint32_t row1;
+    float fx;
+    float fz;
+};
 
-    const float limit = *reinterpret_cast<const float*>(lm + 0x194);
+inline SimpleShadowGridSample computeSimpleShadowGrid(float x, float z, float limit,
+                                                      uint32_t stride, uint32_t colOrg, uint32_t rowOrg) {
     if (!(x >= -limit)) x = -limit;
     else if (x > limit) x = limit;
     if (!(z >= -limit)) z = -limit;
@@ -82,27 +80,43 @@ float __attribute__((thiscall)) hookSampleSimpleShadowMap(void* self, float x, f
     const int ix1 = ix0 + 1;
     const int iz1 = iz0 + 1;
 
-    const uint32_t stride = *reinterpret_cast<const uint32_t*>(lm + 0x1A8);
-    const uint32_t colOrg = *reinterpret_cast<const uint32_t*>(lm + 0x1AC);
-    const uint32_t rowOrg = *reinterpret_cast<const uint32_t*>(lm + 0x1B0);
-
     const uint32_t row0 = (static_cast<uint32_t>(iz0) + rowOrg) * stride + colOrg;
     const uint32_t row1 = (static_cast<uint32_t>(iz1) + rowOrg) * stride + colOrg;
+    return SimpleShadowGridSample{ix0, ix1, row0, row1, fx, fz};
+}
 
-    const int bx0 = ix0 >> 2;
-    const int bx1 = ix1 >> 2;
-    const unsigned sh0 = static_cast<unsigned>((ix0 & 3) << 1);
-    const unsigned sh1 = static_cast<unsigned>((ix1 & 3) << 1);
-
-    constexpr float kScale = 0.3333333432674408f;
-    const float a = static_cast<float>((map[static_cast<int>(row0) + bx0] >> sh0) & 3u) * kScale;
-    const float b = static_cast<float>((map[static_cast<int>(row0) + bx1] >> sh1) & 3u) * kScale;
-    const float c = static_cast<float>((map[static_cast<int>(row1) + bx0] >> sh0) & 3u) * kScale;
-    const float d = static_cast<float>((map[static_cast<int>(row1) + bx1] >> sh1) & 3u) * kScale;
-
+inline float bilinearLerp(float a, float b, float c, float d, float fx, float fz) {
     const float top = a + (b - a) * fx;
     const float bot = c + (d - c) * fx;
     return top + (bot - top) * fz;
+}
+
+// Fast inline bilinear sampler for LightManager::sampleSimpleShadowMap (+0x2C4)
+// Eliminates 8x CRT std::floor() + 4x virtual texel calls per query.
+float __attribute__((thiscall)) hookSampleSimpleShadowMap(void* self, float x, float z) {
+    ++g_statSampleShadowCalls;
+    const auto* lm = static_cast<const uint8_t*>(self);
+    const uint8_t* map = *reinterpret_cast<const uint8_t* const*>(lm + 0x190);
+    if (!map) return g_origSampleShadow ? g_origSampleShadow(self, x, z) : 1.0f;
+
+    const float limit = *reinterpret_cast<const float*>(lm + 0x194);
+    const uint32_t stride = *reinterpret_cast<const uint32_t*>(lm + 0x1A8);
+    const uint32_t colOrg = *reinterpret_cast<const uint32_t*>(lm + 0x1AC);
+    const uint32_t rowOrg = *reinterpret_cast<const uint32_t*>(lm + 0x1B0);
+    const SimpleShadowGridSample g = computeSimpleShadowGrid(x, z, limit, stride, colOrg, rowOrg);
+
+    const int bx0 = g.ix0 >> 2;
+    const int bx1 = g.ix1 >> 2;
+    const unsigned sh0 = static_cast<unsigned>((g.ix0 & 3) << 1);
+    const unsigned sh1 = static_cast<unsigned>((g.ix1 & 3) << 1);
+
+    constexpr float kScale = 0.3333333432674408f;
+    const float a = static_cast<float>((map[static_cast<int>(g.row0) + bx0] >> sh0) & 3u) * kScale;
+    const float b = static_cast<float>((map[static_cast<int>(g.row0) + bx1] >> sh1) & 3u) * kScale;
+    const float c = static_cast<float>((map[static_cast<int>(g.row1) + bx0] >> sh0) & 3u) * kScale;
+    const float d = static_cast<float>((map[static_cast<int>(g.row1) + bx1] >> sh1) & 3u) * kScale;
+
+    return bilinearLerp(a, b, c, d, g.fx, g.fz);
 }
 
 // Fast inline bilinear sampler for LightManager::sampleSimpleShadowMapIO (+0x2C8)
@@ -113,34 +127,16 @@ float __attribute__((thiscall)) hookSampleSimpleShadowMapIO(void* self, float x,
     if (!words) return g_origSampleShadowIO ? g_origSampleShadowIO(self, x, z) : 1.0f;
 
     const float limit = *reinterpret_cast<const float*>(lm + 0x194);
-    float tx = x;
-    float tz = z;
-    if (!(tx >= -limit)) tx = -limit;
-    else if (tx > limit) tx = limit;
-    if (!(tz >= -limit)) tz = -limit;
-    else if (tz > limit) tz = limit;
-
-    tx = tx * 0.5f - 0.5f;
-    tz = tz * 0.5f - 0.5f;
-    const int ix0 = fastFloorInt(tx);
-    const int iz0 = fastFloorInt(tz);
-    const float fx = tx - static_cast<float>(ix0);
-    const float fz = tz - static_cast<float>(iz0);
-    const int ix1 = ix0 + 1;
-    const int iz1 = iz0 + 1;
-
     const uint32_t stride = *reinterpret_cast<const uint32_t*>(lm + 0x198);
     const uint32_t colOrg = *reinterpret_cast<const uint32_t*>(lm + 0x19C);
     const uint32_t rowOrg = *reinterpret_cast<const uint32_t*>(lm + 0x1A4);
-
-    const uint32_t row0 = (static_cast<uint32_t>(iz0) + rowOrg) * stride + colOrg;
-    const uint32_t row1 = (static_cast<uint32_t>(iz1) + rowOrg) * stride + colOrg;
+    const SimpleShadowGridSample g = computeSimpleShadowGrid(x, z, limit, stride, colOrg, rowOrg);
 
     // Guard against signed underflow before shifting bit indices into words[].
-    const int32_t bitA = static_cast<int32_t>(row0) + ix0;
-    const int32_t bitB = static_cast<int32_t>(row0) + ix1;
-    const int32_t bitC = static_cast<int32_t>(row1) + ix0;
-    const int32_t bitD = static_cast<int32_t>(row1) + ix1;
+    const int32_t bitA = static_cast<int32_t>(g.row0) + g.ix0;
+    const int32_t bitB = static_cast<int32_t>(g.row0) + g.ix1;
+    const int32_t bitC = static_cast<int32_t>(g.row1) + g.ix0;
+    const int32_t bitD = static_cast<int32_t>(g.row1) + g.ix1;
     if (bitA < 0 || bitB < 0 || bitC < 0 || bitD < 0) {
         return g_origSampleShadowIO ? g_origSampleShadowIO(self, x, z) : 1.0f;
     }
@@ -155,9 +151,7 @@ float __attribute__((thiscall)) hookSampleSimpleShadowMapIO(void* self, float x,
     const float c = ((words[uC >> 5] >> (uC & 31u)) & 1u) ? 1.0f : 0.0f;
     const float d = ((words[uD >> 5] >> (uD & 31u)) & 1u) ? 1.0f : 0.0f;
 
-    const float top = a + (b - a) * fx;
-    const float bot = c + (d - c) * fx;
-    return top + (bot - top) * fz;
+    return bilinearLerp(a, b, c, d, g.fx, g.fz);
 }
 
 void __attribute__((thiscall)) hookGatherLightsForGeometry(
@@ -183,27 +177,15 @@ void __attribute__((thiscall)) hookGatherLightsForGeometry(
 
 bool patchVtblSlotExpected(void** vtbl, int slot, void* expected, void* replacement,
                            void** outOrig, const char* label, bool& outAttached) {
-    void* cur = vtbl[slot];
-    if (cur == replacement) {
+    if (vtbl[slot] == replacement) {
         outAttached = true;
         return true;
     }
-    if (cur != expected) {
-        if (g_logFn) {
-            g_logFn("LightManager hook %s[%d]: actual %p != expected %p, skipping",
-                    label, slot, cur, expected);
-        }
+    if (!patchVtableSlot(vtbl, static_cast<size_t>(slot),
+                         reinterpret_cast<uintptr_t>(expected),
+                         replacement, outOrig, g_logFn, label)) {
         return false;
     }
-
-    DWORD oldProt = 0;
-    if (!VirtualProtect(&vtbl[slot], sizeof(void*), PAGE_READWRITE, &oldProt)) {
-        if (g_logFn) g_logFn("LightManager hook %s[%d]: VirtualProtect failed", label, slot);
-        return false;
-    }
-    if (outOrig) *outOrig = cur;
-    InterlockedExchangePointer(&vtbl[slot], replacement);
-    VirtualProtect(&vtbl[slot], sizeof(void*), oldProt, &oldProt);
     outAttached = true;
     return true;
 }
@@ -214,6 +196,7 @@ void initLightManagerOpt(HMODULE rendMod, const Config& cfg, LogFn logFn) {
     g_rendBase = reinterpret_cast<uint8_t*>(rendMod);
     g_enabled = cfg.optLightFast && (rendMod != nullptr);
     g_attached = false;
+    g_lightMgrAttached = false;
     g_vtblMismatchLogged = false;
     g_gatherDone = false;
     g_shadowDone = false;
@@ -284,6 +267,7 @@ void tryAttachLightManagerHook() {
 
     const int shadowHooks = (g_shadowAttached ? 1 : 0) + (g_shadowIOAttached ? 1 : 0);
     g_attached = g_gatherAttached || g_shadowAttached || g_shadowIOAttached;
+    g_lightMgrAttached = g_attached;
 
     if (newlyTried && g_attached && g_logFn) {
         g_logFn("LightManager Phase 1B/4C hooks installed (mgr=%p gather=%d origGather=%p shadowHooks=%d/2)",

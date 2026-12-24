@@ -115,6 +115,17 @@ constexpr uintptr_t kFn_BinTree_Optimize        = 0x32C740; // 0x0072C740
 constexpr uintptr_t kFn_BinTree_Clear           = 0x32BE90; // 0x0072BE90
 constexpr uintptr_t kFn_BinTree_GetObjFrustum   = 0x32CBD0; // 0x0072CBD0
 constexpr uintptr_t kFn_BinTree_Dtor            = 0x32C3B0; // 0x0072C3B0
+// QuadTreeCuller vtable & verified method RVAs (0x009204F8)
+constexpr uintptr_t kVtable_QuadTreeCuller       = 0x5204F8; // 0x009204F8
+constexpr int       kSlot_QuadTree_CreateObject  = 0x14 / 4; // 0x0072BD10 (slot 5)
+constexpr int       kSlot_QuadTree_DestroyObject = 0x20 / 4; // 0x0072BDC0 (slot 8)
+constexpr int       kSlot_QuadTree_Clear         = 0x2C / 4; // 0x0072AC30 (slot 11)
+constexpr int       kSlot_QuadTree_Dtor          = 0x4C / 4; // 0x0072B560 (slot 19)
+constexpr uintptr_t kFn_QuadTree_CreateObject    = 0x32BD10; // 0x0072BD10
+constexpr uintptr_t kFn_QuadTree_DestroyObject   = 0x32BDC0; // 0x0072BDC0
+constexpr uintptr_t kFn_QuadTree_Clear           = 0x32AC30; // 0x0072AC30
+constexpr uintptr_t kFn_QuadTree_Dtor            = 0x32B560; // 0x0072B560
+constexpr uintptr_t kQuadTree_ObjectCountOff     = 0x08;     // uint32_t objectCount
 constexpr uintptr_t kVtable_ExeFlagPredicator   = 0x51F1C8; // 0x0091F1C8
 constexpr uintptr_t kGlobal_CID_CameraTemplate  = 0x51C1DC; // 0x0091C1DC
 constexpr uintptr_t kGlobal_CID_RotBundleTmpl   = 0x51C200; // 0x0091C200
@@ -265,8 +276,6 @@ constexpr uintptr_t kVtable_CullNode            = 0x538600; // 0x00938600 (+0x54
 constexpr uintptr_t kVtable_ShowCond            = 0x54B168; // 0x0094B168 (+0x5C eval=0x42DEC0, bool* at +0x08)
 
 // Wave 4A: RagDollTemplate::updateInstances (client cosmetic ragdoll sort & throttle)
-constexpr uintptr_t kCallSite_RagDoll_UpdInstances = 0x00D2AE; // 0x0040D2AE
-constexpr uintptr_t kFn_RagDollTmpl_UpdInstances   = 0x3EB560; // 0x007EB560
 constexpr uintptr_t kFn_RagDoll_Update             = 0x3EB1D0; // 0x007EB1D0
 constexpr uintptr_t kFn_RagDoll_ApplyOnSkeleton    = 0x3EA390; // 0x007EA390
 constexpr uintptr_t kGlobal_RagDollClientMaxMs     = 0x626198; // 0x00A26198 (float**)
@@ -604,6 +613,10 @@ constexpr uintptr_t kFn_LightMgr_AttachShadowReceiver = 0x161800;
 constexpr uintptr_t kFn_RendBase_IsMultisampleActive  = 0x00A580;
 constexpr uintptr_t kGlobal_ObjectDrawer              = 0x25A39C;
 constexpr uintptr_t kGlobal_OverGrowthDrawObjectInsts = 0x2390C0;
+constexpr uintptr_t kGlobal_OgFrustumCull             = 0x23A040;
+constexpr uintptr_t kGlobal_OgDistanceCull            = 0x23A041;
+constexpr uintptr_t kGlobal_OgForceAllVisible         = 0x260610;
+constexpr uintptr_t kGlobal_SkmLightDebugMode         = 0x264C48;
 
 // Load-time optimization RVAs (RendDX9.dll)
 constexpr uintptr_t kGlobal_FirstLevelShaderReload = 0x238248; // uint8_t, init 1 -> set 0 (L2a)

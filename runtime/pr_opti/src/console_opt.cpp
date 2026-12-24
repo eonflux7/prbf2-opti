@@ -8,47 +8,36 @@
 #include <unordered_map>
 
 #include "pr_offsets.h"
+#include "pr_patch.h"
+#include "pr_vc71.h"
+#include "timing.h"
 
 namespace propti {
 
 namespace {
 
-struct Vc71String {
-    uint32_t allocPad;
-    union {
-        char buf[16];
-        char* ptr;
-    } bx;
-    uint32_t size;
-    uint32_t capacity;
-
-    const char* c_str() const {
-        return (capacity >= 16u) ? bx.ptr : bx.buf;
-    }
-};
-
 using FnExecLine = void(__thiscall*)(
-    void* self, const Vc71String* cmd, Vc71String* out,
+    void* self, const VC71String* cmd, VC71String* out,
     bool outputToConsole, bool outputError, bool addToHistory,
     bool suppressEcho, bool fullAccess);
 
-using FnGetConsoleObj = void*(__thiscall*)(void* mgr, const Vc71String* objName, const Vc71String* methodName);
-using FnStrCtor = void(__thiscall*)(Vc71String* s);
-using FnStrDtor = void(__thiscall*)(Vc71String* s);
-using FnStrAssignCStr = Vc71String*(__thiscall*)(Vc71String* s, const char* cstr);
-using FnStrAppendStr = Vc71String*(__thiscall*)(Vc71String* s, const Vc71String* other);
+using FnGetConsoleObj = void*(__thiscall*)(void* mgr, const VC71String* objName, const VC71String* methodName);
+using FnStrCtor = void(__thiscall*)(VC71String* s);
+using FnStrDtor = void(__thiscall*)(VC71String* s);
+using FnStrAssignCStr = VC71String*(__thiscall*)(VC71String* s, const char* cstr);
+using FnStrAppendStr = VC71String*(__thiscall*)(VC71String* s, const VC71String* other);
 
 using FnCoGetInt = int(__thiscall*)(void* co);
 using FnCoGetBool = bool(__thiscall*)(void* co);
-using FnCoExecute = Vc71String*(__thiscall*)(void* co, Vc71String* retBuf, Vc71String* args, int argCount);
+using FnCoExecute = VC71String*(__thiscall*)(void* co, VC71String* retBuf, VC71String* args, int argCount);
 using FnCmdHook = bool(__fastcall*)(const char* line, size_t len);
 
 struct ScratchFrame {
     bool inited = false;
-    Vc71String args[13];
-    Vc71String objStr;
-    Vc71String methodStr;
-    Vc71String singleLine;
+    VC71String args[13];
+    VC71String objStr;
+    VC71String methodStr;
+    VC71String singleLine;
 };
 
 constexpr int kMaxRecDepth = 16;
@@ -78,6 +67,7 @@ struct CoCacheEntry {
 };
 
 bool g_installed = false;
+bool g_logEnabled = false;
 std::unordered_map<uint64_t, CoCacheEntry> g_coCache;
 
 inline uint64_t hashLower(const char* p, size_t n) {
@@ -127,23 +117,6 @@ std::atomic<uint64_t> g_fbOther{0};
 std::atomic<int64_t> g_fastTicks{0};
 std::atomic<int64_t> g_fbTicks{0};
 
-inline int64_t readQpc() {
-    LARGE_INTEGER li;
-    QueryPerformanceCounter(&li);
-    return li.QuadPart;
-}
-
-bool isReadable(const void* ptr, size_t len) {
-    if (!ptr) return false;
-    MEMORY_BASIC_INFORMATION mbi{};
-    if (VirtualQuery(ptr, &mbi, sizeof(mbi)) == 0) return false;
-    if (mbi.State != MEM_COMMIT) return false;
-    if (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) return false;
-    uintptr_t p = reinterpret_cast<uintptr_t>(ptr);
-    uintptr_t end = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
-    return (p + len) <= end;
-}
-
 void ensureFrameInit(ScratchFrame& f) {
     if (f.inited) return;
     for (int i = 0; i < 13; ++i) g_fnStrCtor(&f.args[i]);
@@ -153,7 +126,7 @@ void ensureFrameInit(ScratchFrame& f) {
     f.inited = true;
 }
 
-inline void assignVc71(Vc71String& dst, const char* data, size_t len) {
+inline void assignVc71(VC71String& dst, const char* data, size_t len) {
     if (len < 16u && dst.capacity < 16u) {
         if (len > 0) std::memcpy(dst.bx.buf, data, len);
         dst.bx.buf[len] = '\0';
@@ -201,7 +174,7 @@ inline bool ieqRem(const char* p, size_t len) {
 // Returns true if handled completely; false means caller must fall back to g_origExecLine.
 bool tryFastDispatchLine(
     void* self, const char* line, size_t len,
-    Vc71String* out, bool fullAccess, ScratchFrame& frame) {
+    VC71String* out, bool fullAccess, ScratchFrame& frame) {
     if (len == 0 || len >= 1020) return false;
 
     // Fast skip `rem ...` comments when level is normal
@@ -209,9 +182,6 @@ bool tryFastDispatchLine(
         g_fastBlankRem.fetch_add(1, std::memory_order_relaxed);
         return true;
     }
-
-    // Must not start with `rcon `
-    if (len > 4 && std::memcmp(line, "rcon ", 5) == 0) return false;
 
     // Parse first token (must contain '.', e.g. ObjectTemplate.setPosition)
     size_t i = 0;
@@ -266,17 +236,19 @@ bool tryFastDispatchLine(
     uint64_t h = hashLower(line, tokLen);
 
     void* co = nullptr;
+    void** coVt = nullptr;
+    bool alreadyCheckedActive = false;
     auto it = g_coCache.find(h);
     if (it != g_coCache.end() && ieqLower(line, tokLen, it->second.key)) {
         co = it->second.co;
-        if (co) {
-            void** coVt = *reinterpret_cast<void***>(co);
-            auto isActive = reinterpret_cast<FnCoGetBool>(coVt[0x2C / 4]);
-            if (!isActive(co)) {
-                co = nullptr;
-            } else {
-                g_cacheHits.fetch_add(1, std::memory_order_relaxed);
-            }
+        coVt = *reinterpret_cast<void***>(co);
+        auto isActive = reinterpret_cast<FnCoGetBool>(coVt[0x2C / 4]);
+        if (!isActive(co)) {
+            co = nullptr;
+            coVt = nullptr;
+        } else {
+            alreadyCheckedActive = true;
+            g_cacheHits.fetch_add(1, std::memory_order_relaxed);
         }
     }
 
@@ -287,18 +259,23 @@ bool tryFastDispatchLine(
         assignVc71(frame.methodStr, dot + 1, methLen);
         co = g_fnGetConsoleObj(*mgrPtr, &frame.objStr, &frame.methodStr);
         g_cacheMisses.fetch_add(1, std::memory_order_relaxed);
-        if (!co) { g_fbCo.fetch_add(1, std::memory_order_relaxed); return false; }
+        if (!co) {
+            g_fbCo.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
         std::string lowerKey(tokLen, '\0');
         for (size_t k = 0; k < tokLen; ++k) {
             unsigned char c = static_cast<unsigned char>(line[k]);
             lowerKey[k] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : static_cast<char>(c);
         }
         g_coCache[h] = CoCacheEntry{co, std::move(lowerKey)};
+        coVt = *reinterpret_cast<void***>(co);
     }
 
-    void** coVt = *reinterpret_cast<void***>(co);
-    auto fnIsActive = reinterpret_cast<FnCoGetBool>(coVt[0x2C / 4]);
-    if (!fnIsActive(co)) { g_fbCo.fetch_add(1, std::memory_order_relaxed); return false; }
+    if (!alreadyCheckedActive) {
+        auto fnIsActive = reinterpret_cast<FnCoGetBool>(coVt[0x2C / 4]);
+        if (!fnIsActive(co)) { g_fbCo.fetch_add(1, std::memory_order_relaxed); return false; }
+    }
 
     // Access check (matches PRBF2.exe 0x69FCE5..0x69FD18)
     auto* selfBytes = reinterpret_cast<uint8_t*>(self);
@@ -327,7 +304,7 @@ bool tryFastDispatchLine(
 
     // Set active console global (matches PRBF2.exe 0x69FF98) and invoke ConsoleObject::execute
     *reinterpret_cast<void**>(g_exeBase + proffsets::exe::kGlobal_ActiveConsole) = self;
-    Vc71String retBuf{};
+    VC71String retBuf{};
     auto fnExec = reinterpret_cast<FnCoExecute>(coVt[0x54 / 4]);
     fnExec(co, &retBuf, frame.args, argCount);
 
@@ -343,15 +320,15 @@ bool tryFastDispatchLine(
 }
 
 void __fastcall hookExecuteLine(
-    void* self, void* /*edx*/, const Vc71String* cmd, Vc71String* out,
+    void* self, void* /*edx*/, const VC71String* cmd, VC71String* out,
     bool outputToConsole, bool outputError, bool addToHistory,
     bool suppressEcho, bool fullAccess) {
     if (!cmd || outputToConsole || addToHistory || g_recDepth >= kMaxRecDepth) {
         g_fbFlag.fetch_add(1, std::memory_order_relaxed);
         g_fallbacks.fetch_add(1, std::memory_order_relaxed);
-        int64_t t0 = readQpc();
+        const int64_t t0 = g_logEnabled ? qpcNow() : 0;
         g_origExecLine(self, cmd, out, outputToConsole, outputError, addToHistory, suppressEcho, fullAccess);
-        g_fbTicks.fetch_add(readQpc() - t0, std::memory_order_relaxed);
+        if (g_logEnabled) g_fbTicks.fetch_add(qpcNow() - t0, std::memory_order_relaxed);
         return;
     }
 
@@ -359,9 +336,9 @@ void __fastcall hookExecuteLine(
     if (*reinterpret_cast<void**>(selfBytes + proffsets::exe::kOldConsole_CompilerOff) != nullptr) {
         g_fbComp.fetch_add(1, std::memory_order_relaxed);
         g_fallbacks.fetch_add(1, std::memory_order_relaxed);
-        int64_t t0 = readQpc();
+        const int64_t t0 = g_logEnabled ? qpcNow() : 0;
         g_origExecLine(self, cmd, out, outputToConsole, outputError, addToHistory, suppressEcho, fullAccess);
-        g_fbTicks.fetch_add(readQpc() - t0, std::memory_order_relaxed);
+        if (g_logEnabled) g_fbTicks.fetch_add(qpcNow() - t0, std::memory_order_relaxed);
         return;
     }
     auto cmdHook = reinterpret_cast<FnCmdHook>(
@@ -409,9 +386,9 @@ void __fastcall hookExecuteLine(
         }
 
         if (isNormalLevel(self)) {
-            int64_t t0 = readQpc();
+            const int64_t t0 = g_logEnabled ? qpcNow() : 0;
             if (tryFastDispatchLine(self, data + lineStart, len, out, fullAccess, frame)) {
-                g_fastTicks.fetch_add(readQpc() - t0, std::memory_order_relaxed);
+                if (g_logEnabled) g_fastTicks.fetch_add(qpcNow() - t0, std::memory_order_relaxed);
                 continue;
             }
         } else {
@@ -460,7 +437,7 @@ void __fastcall hookExecuteLine(
         // Fall back to retail executeLine for this single line (keywords, vars, blocks, errors).
         // Retail executeLine tests ios_base::eofbit after getline('\n'), so a trailing '\n' is mandatory!
         g_fallbacks.fetch_add(1, std::memory_order_relaxed);
-        int64_t t0 = readQpc();
+        const int64_t t0 = g_logEnabled ? qpcNow() : 0;
         if (len + 1 < 1024u) {
             char lineBuf[1024];
             std::memcpy(lineBuf, data + lineStart, len);
@@ -473,7 +450,7 @@ void __fastcall hookExecuteLine(
             assignVc71(frame.singleLine, lineStr.c_str(), lineStr.size());
         }
         g_origExecLine(self, &frame.singleLine, out, outputToConsole, outputError, addToHistory, suppressEcho, fullAccess);
-        g_fbTicks.fetch_add(readQpc() - t0, std::memory_order_relaxed);
+        if (g_logEnabled) g_fbTicks.fetch_add(qpcNow() - t0, std::memory_order_relaxed);
     }
 }
 
@@ -486,6 +463,7 @@ void invalidateConsoleCache() {
 void installConsoleOptHooks(HMODULE exeMod, const Config& cfg, ConsoleOptLogFn logFn) {
     if (!cfg.optFastConsole || !exeMod || g_installed) return;
 
+    g_logEnabled = cfg.logEnabled;
     g_exeBase = reinterpret_cast<uintptr_t>(exeMod);
     void** conGlobal = reinterpret_cast<void**>(g_exeBase + proffsets::exe::kGlobal_OldConsole);
     if (!isReadable(conGlobal, sizeof(void*)) || !*conGlobal || !isReadable(*conGlobal, sizeof(void*))) {
@@ -519,21 +497,15 @@ void installConsoleOptHooks(HMODULE exeMod, const Config& cfg, ConsoleOptLogFn l
         return;
     }
 
-    int slot = proffsets::exe::kSlot_OldConsole_ExecLine;
-    void* expectedFn = reinterpret_cast<void*>(g_exeBase + proffsets::exe::kFn_OldConsole_ExecuteLine);
-    if (!isReadable(&vt[slot], sizeof(void*)) || vt[slot] != expectedFn) {
-        if (logFn) {
-            logFn("L6 fast_console: OldConsole::executeLine mismatch (actual=%p expected=%p)",
-                  isReadable(&vt[slot], sizeof(void*)) ? vt[slot] : nullptr, expectedFn);
-        }
+    const int slot = proffsets::exe::kSlot_OldConsole_ExecLine;
+    const uintptr_t expectedFn = g_exeBase + proffsets::exe::kFn_OldConsole_ExecuteLine;
+    void* origExec = nullptr;
+    if (!patchVtableSlot(vt, static_cast<size_t>(slot), expectedFn,
+                         reinterpret_cast<const void*>(&hookExecuteLine),
+                         &origExec, logFn, "OldConsole::executeLine")) {
         return;
     }
-
-    DWORD oldProt = 0;
-    if (!VirtualProtect(&vt[slot], sizeof(void*), PAGE_READWRITE, &oldProt)) return;
-    g_origExecLine = reinterpret_cast<FnExecLine>(vt[slot]);
-    InterlockedExchangePointer(&vt[slot], reinterpret_cast<void*>(&hookExecuteLine));
-    VirtualProtect(&vt[slot], sizeof(void*), oldProt, &oldProt);
+    g_origExecLine = reinterpret_cast<FnExecLine>(origExec);
 
     g_coCache.reserve(4096);
     g_installed = true;
@@ -542,9 +514,8 @@ void installConsoleOptHooks(HMODULE exeMod, const Config& cfg, ConsoleOptLogFn l
 
 void logConsoleOptStats(ConsoleOptLogFn logFn) {
     if (!logFn || !g_installed) return;
-    LARGE_INTEGER freq{};
-    QueryPerformanceFrequency(&freq);
-    double toMs = freq.QuadPart > 0 ? (1000.0 / static_cast<double>(freq.QuadPart)) : 0.0;
+    const int64_t freq = qpcFreq();
+    const double toMs = freq > 0 ? (1000.0 / static_cast<double>(freq)) : 0.0;
     logFn("L6 fast_console stats: fastExec=%llu (%.1fms) blankRem=%llu fallbacks=%llu (%.1fms) | cache(hits=%llu misses=%llu entries=%u)",
           static_cast<unsigned long long>(g_fastExec.load(std::memory_order_relaxed)),
           static_cast<double>(g_fastTicks.load(std::memory_order_relaxed)) * toMs,

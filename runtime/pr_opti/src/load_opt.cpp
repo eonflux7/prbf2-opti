@@ -6,24 +6,12 @@
 #include <cstring>
 
 #include "pr_offsets.h"
+#include "pr_patch.h"
+#include "pr_vc71.h"
 
 namespace propti {
 
 namespace {
-
-struct Vc71String {
-    uint32_t allocPad;
-    union {
-        char buf[16];
-        const char* ptr;
-    } bx;
-    uint32_t size;
-    uint32_t capacity;
-
-    const char* c_str() const {
-        return (capacity >= 16u) ? bx.ptr : bx.buf;
-    }
-};
 
 uintptr_t g_exeBase = 0;
 bool g_gsiPatched = false;
@@ -34,19 +22,8 @@ std::atomic<uint32_t> g_gsiFastCalls{0};
 std::atomic<uint32_t> g_cfxDoubleReadSkips{0};
 std::atomic<uint32_t> g_fxRealReads{0};
 
-using FnReadEffectFile = uint32_t(__thiscall*)(void* thisPtr, const Vc71String* path, uint8_t** outBuf);
+using FnReadEffectFile = uint32_t(__thiscall*)(void* thisPtr, const VC71String* path, uint8_t** outBuf);
 FnReadEffectFile g_origReadEffectFile = nullptr;
-
-bool isReadable(const void* ptr, size_t len) {
-    if (!ptr) return false;
-    MEMORY_BASIC_INFORMATION mbi{};
-    if (VirtualQuery(ptr, &mbi, sizeof(mbi)) == 0) return false;
-    if (mbi.State != MEM_COMMIT) return false;
-    if (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) return false;
-    uintptr_t p = reinterpret_cast<uintptr_t>(ptr);
-    uintptr_t end = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
-    return (p + len) <= end;
-}
 
 // L1: Retail PRBF2.exe 0x005A07C0: GSIStartAvailableCheck(ecx = const char* gamename)
 void __fastcall fastGsiStartAvailableCheck(const char* gamename) {
@@ -123,8 +100,8 @@ bool applySkipFirstShaderReload(uintptr_t rendBase, LoadOptLogFn logFn) {
 // L2b: Eliminate shipped .cfx double-read in EffectManager::compileEffect (call at 0x10035FA9).
 // When useCache == true, compileEffect calls readEffectFile(cachePath, &source), discards source,
 // and immediately opens & reads cachePath a second time into a D3DXCreateBuffer.
-bool endsWithCfx(const Vc71String* path) {
-    if (!path || !isReadable(path, sizeof(Vc71String)) || path->capacity > 65536u) return false;
+bool endsWithCfx(const VC71String* path) {
+    if (!path || !isReadable(path, sizeof(VC71String)) || path->capacity > 65536u) return false;
     if (path->size < 4 || path->size > 4096) return false;
     const char* p = path->c_str();
     if (!p || !isReadable(p, path->size)) return false;
@@ -135,7 +112,7 @@ bool endsWithCfx(const Vc71String* path) {
            std::tolower(static_cast<unsigned char>(p[n - 1])) == 'x';
 }
 
-uint32_t __fastcall hookCompileEffectReadFile(void* thisPtr, void* /*edx*/, const Vc71String* path, uint8_t** outBuf) {
+uint32_t __fastcall hookCompileEffectReadFile(void* thisPtr, void* /*edx*/, const VC71String* path, uint8_t** outBuf) {
     if (endsWithCfx(path)) {
         if (outBuf) *outBuf = nullptr;
         g_cfxDoubleReadSkips.fetch_add(1, std::memory_order_relaxed);
@@ -147,27 +124,13 @@ uint32_t __fastcall hookCompileEffectReadFile(void* thisPtr, void* /*edx*/, cons
 
 bool installSingleReadCfx(uintptr_t rendBase, LoadOptLogFn logFn) {
     uint8_t* site = reinterpret_cast<uint8_t*>(rendBase + proffsets::renddx9::kCallSite_CompileEffect_Read);
-    if (!isReadable(site, 5) || site[0] != 0xE8) {
-        if (logFn) logFn("L2b single_read_cfx: unexpected opcode at %p", site);
+    const uintptr_t expected = rendBase + proffsets::renddx9::kFn_EffectMgr_ReadEffectFile;
+    void* orig = nullptr;
+    if (!patchRel32Call(site, expected, reinterpret_cast<const void*>(&hookCompileEffectReadFile),
+                        &orig, logFn, "L2b single_read_cfx")) {
         return false;
     }
-    int32_t origRel = 0;
-    std::memcpy(&origRel, site + 1, 4);
-    uintptr_t target = reinterpret_cast<uintptr_t>(site) + 5 + static_cast<intptr_t>(origRel);
-    uintptr_t expected = rendBase + proffsets::renddx9::kFn_EffectMgr_ReadEffectFile;
-    if (target != expected) {
-        if (logFn) logFn("L2b single_read_cfx: target mismatch (%p != %p)", reinterpret_cast<void*>(target), reinterpret_cast<void*>(expected));
-        return false;
-    }
-    g_origReadEffectFile = reinterpret_cast<FnReadEffectFile>(target);
-
-    DWORD oldProt = 0;
-    if (!VirtualProtect(site, 5, PAGE_EXECUTE_READWRITE, &oldProt)) return false;
-    int32_t newRel = static_cast<int32_t>(
-        reinterpret_cast<uintptr_t>(&hookCompileEffectReadFile) - (reinterpret_cast<uintptr_t>(site) + 5));
-    std::memcpy(site + 1, &newRel, 4);
-    VirtualProtect(site, 5, oldProt, &oldProt);
-    FlushInstructionCache(GetCurrentProcess(), site, 5);
+    g_origReadEffectFile = reinterpret_cast<FnReadEffectFile>(orig);
     g_l2bApplied = true;
     if (logFn) logFn("L2b single_read_cfx installed at %p", site);
     return true;

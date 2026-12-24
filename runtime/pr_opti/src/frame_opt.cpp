@@ -8,71 +8,26 @@
 #include <cstdio>
 #include <cstring>
 #include <emmintrin.h>
+#include <iterator>
 #include <vector>
 
 #include "object_drawer_opt.h"
 #include "pr_offsets.h"
+#include "pr_patch.h"
+#include "pr_vc71.h"
+#include "timing.h"
 
 namespace propti {
 
 namespace {
 
-template <typename T>
-struct VC71Vector {
-    uint32_t alval;
-    T* first;
-    T* last;
-    T* end;
-};
+bool g_logEnabled = false;
 
-struct Vec3 {
-    float x, y, z;
-};
-
-struct Mat4 {
-    float m[16];
-};
-
-inline void** vtblOf(void* obj) {
-    return *reinterpret_cast<void***>(obj);
-}
-
-bool patchRel32Call(uint8_t* base, uintptr_t callSiteRva, uintptr_t expectedTargetRva,
-                    void* replacement, const char* label, LogFn logFn) {
-    uint8_t* site = base + callSiteRva;
-    if (site[0] != 0xE8) {
-        logFn("frame_opt skip %s @ +0x%X: opcode 0x%02X != 0xE8", label, static_cast<unsigned>(callSiteRva), site[0]);
-        return false;
-    }
-    int32_t origRel = 0;
-    std::memcpy(&origRel, site + 1, 4);
-    uint8_t* actualTarget = site + 5 + origRel;
-    uint8_t* expectedTarget = base + expectedTargetRva;
-    if (actualTarget != expectedTarget) {
-        logFn("frame_opt skip %s @ +0x%X: target %p != expected %p", label, static_cast<unsigned>(callSiteRva),
-              actualTarget, expectedTarget);
-        return false;
-    }
-
-    DWORD oldProt = 0;
-    if (!VirtualProtect(site, 5, PAGE_EXECUTE_READWRITE, &oldProt)) {
-        logFn("frame_opt skip %s @ +0x%X: VirtualProtect failed", label, static_cast<unsigned>(callSiteRva));
-        return false;
-    }
-    int32_t newRel = static_cast<int32_t>(reinterpret_cast<uintptr_t>(replacement) -
-                                          reinterpret_cast<uintptr_t>(site + 5));
-    std::memcpy(site + 1, &newRel, 4);
-    VirtualProtect(site, 5, oldProt, &oldProt);
-    FlushInstructionCache(GetCurrentProcess(), site, 5);
-    return true;
-}
-
-int64_t g_skelQpcFreq = 1;
-
-inline int64_t frameQpcNow() {
-    LARGE_INTEGER li;
-    QueryPerformanceCounter(&li);
-    return li.QuadPart;
+bool patchRel32CallRva(uint8_t* base, uintptr_t callSiteRva, uintptr_t expectedTargetRva,
+                       void* replacement, const char* label, LogFn logFn) {
+    return patchRel32Call(base + callSiteRva,
+                          reinterpret_cast<uintptr_t>(base + expectedTargetRva),
+                          replacement, nullptr, logFn, label);
 }
 
 inline int32_t fastFloorInt(float x) {
@@ -236,8 +191,8 @@ void __attribute__((thiscall)) hookGeomStreamTick(void* renderer) {
     onRenderFrameEndOverlapHook();
     if (!renderer) return;
 
-    const int64_t nowQpc = frameQpcNow();
-    const int64_t minIntervalTicks = (g_skelQpcFreq * 60) / 1000;
+    const int64_t nowQpc = qpcNow();
+    const int64_t minIntervalTicks = (qpcFreq() * 60) / 1000;
 
     // Fetch camera transform via Renderer::getRenderViewDup (+0x50) -> getViewMatrixPtr (+0x64)
     using FnGetView = void* (__attribute__((thiscall)) *)(void*);
@@ -564,7 +519,6 @@ thread_local PreppedStage tl_preppedStages[128];
 using FnCrtRand = int (__cdecl *)();
 FnCrtRand* g_iatRandPtr = nullptr;
 
-int64_t g_ticksSkelExec = 0;
 uint64_t g_statSkelExecCalls = 0;
 uint64_t g_statSkelBones = 0;
 uint64_t g_statSkelConstSkip = 0;
@@ -1022,9 +976,10 @@ void __attribute__((thiscall)) hookSkeletonExecuteAnimations(SkeletonRaw* skel) 
         return;
     }
 
+    BoneStagingSlot* const stagingBase = tl_boneStaging;
     const int clampedBones = (boneCount < kSkelMaxBones) ? boneCount : kSkelMaxBones;
     for (int i = 0; i < clampedBones; ++i) {
-        tl_boneStaging[i].count = 0;
+        stagingBase[i].count = 0;
     }
 
     // Precompute decoded frame indices once per ApplyStage (instead of 75x per bone).
@@ -1052,7 +1007,7 @@ void __attribute__((thiscall)) hookSkeletonExecuteAnimations(SkeletonRaw* skel) 
             if (isBlended && boneIdx == 0xFFFFu) continue;
             if (boneIdx >= static_cast<uint16_t>(clampedBones)) continue;
             if (baseBone > 0 && static_cast<int>(boneIdx) < baseBone) continue;
-            pushBoneStageIdx(tl_boneStaging[boneIdx], w, sIdx);
+            pushBoneStageIdx(stagingBase[boneIdx], w, sIdx);
         }
     }
 
@@ -1064,7 +1019,7 @@ void __attribute__((thiscall)) hookSkeletonExecuteAnimations(SkeletonRaw* skel) 
 
     for (int boneIndex = 0; boneIndex < clampedBones; ++boneIndex) {
         SkeletonBoneRaw& bone = bones[boneIndex];
-        BoneStagingSlot& staging = tl_boneStaging[boneIndex];
+        BoneStagingSlot& staging = stagingBase[boneIndex];
 
         if (!bone.transformEnabled) {
             staging.count = 0;
@@ -1472,14 +1427,14 @@ void fastPrepareSpriteEmitter(uint8_t* self, uint8_t* emit, uint8_t* tmpl,
 
 void __attribute__((thiscall)) hookSpriteParticlePrep(
     void* rawSelf, void* view, VC71Vector<void*>* emitList, float frameDt, uint32_t flag1P) {
-    const int64_t t0 = frameQpcNow();
+    const int64_t t0 = g_logEnabled ? qpcNow() : 0;
     ++g_statSpritePrepCalls;
 
     if (!view) {
         if (g_origSpritePrep) {
             g_origSpritePrep(rawSelf, view, emitList, frameDt, flag1P);
         }
-        g_ticksSpritePrep += (frameQpcNow() - t0);
+        if (g_logEnabled) g_ticksSpritePrep += (qpcNow() - t0);
         return;
     }
 
@@ -1497,7 +1452,7 @@ void __attribute__((thiscall)) hookSpriteParticlePrep(
     *reinterpret_cast<uint32_t*>(self + 0x1828) = 0;
 
     if (nEmit == 0u || self[0x1D9C] == 0) {
-        g_ticksSpritePrep += (frameQpcNow() - t0);
+        if (g_logEnabled) g_ticksSpritePrep += (qpcNow() - t0);
         return;
     }
 
@@ -1513,7 +1468,7 @@ void __attribute__((thiscall)) hookSpriteParticlePrep(
         if (g_origSpritePrep) {
             g_origSpritePrep(rawSelf, view, emitList, frameDt, flag1P);
         }
-        g_ticksSpritePrep += (frameQpcNow() - t0);
+        if (g_logEnabled) g_ticksSpritePrep += (qpcNow() - t0);
         return;
     }
 
@@ -1606,7 +1561,7 @@ void __attribute__((thiscall)) hookSpriteParticlePrep(
         *reinterpret_cast<uint32_t*>(self + 0x04) = nPart - 1u;
     }
 
-    g_ticksSpritePrep += (frameQpcNow() - t0);
+    if (g_logEnabled) g_ticksSpritePrep += (qpcNow() - t0);
 }
 
 // ---------------------------------------------------------------------------
@@ -1923,7 +1878,7 @@ void __attribute__((thiscall)) hookRagDollUpdateInstances(void* self, uint32_t s
 
     const float maxClientMs = (g_ragClientMaxMsPtr && *g_ragClientMaxMsPtr) ? **g_ragClientMaxMsPtr : 1.0f;
     const int64_t deadline = sortFromViewer
-        ? (frameQpcNow() + static_cast<int64_t>(static_cast<double>(maxClientMs) * static_cast<double>(g_skelQpcFreq) * 0.001))
+        ? (qpcNow() + static_cast<int64_t>(static_cast<double>(maxClientMs) * static_cast<double>(qpcFreq()) * 0.001))
         : 0;
     int awakeSeen = 0;
 
@@ -2009,7 +1964,7 @@ void __attribute__((thiscall)) hookRagDollUpdateInstances(void* self, uint32_t s
             if (awakeSeen > 2) {
                 *reinterpret_cast<int32_t*>(rag + 0x58) = 1;
             }
-            if (rag[0x61] != 0 && frameQpcNow() > deadline) {
+            if (rag[0x61] != 0 && qpcNow() > deadline) {
                 *reinterpret_cast<int32_t*>(rag + 0x58) = 2;
             }
         }
@@ -2024,9 +1979,7 @@ void __attribute__((thiscall)) hookRagDollUpdateInstances(void* self, uint32_t s
 bool installFrameOptHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, LogFn logFn) {
     if (!cfg.optCullPrep || !exeMod || !rendMod) return false;
 
-    LARGE_INTEGER freq;
-    QueryPerformanceFrequency(&freq);
-    g_skelQpcFreq = (freq.QuadPart > 0) ? freq.QuadPart : 1;
+    g_logEnabled = cfg.logEnabled;
 
     uint8_t* exeBase = reinterpret_cast<uint8_t*>(exeMod);
     uint8_t* rendBase = reinterpret_cast<uint8_t*>(rendMod);
@@ -2051,18 +2004,18 @@ bool installFrameOptHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Lo
     g_cidRotBundleTemplate  = *reinterpret_cast<const uint32_t*>(exeBase + proffsets::exe::kGlobal_CID_RotBundleTmpl);
 
     int ok = 0;
-    ok += patchRel32Call(exeBase,
-                         proffsets::exe::kCallSite_PlayerGasClouds,
-                         proffsets::exe::kFn_Player_HandleGasClouds,
-                         reinterpret_cast<void*>(&hookPlayerHandleGasClouds),
-                         "Player::handleGasClouds",
-                         logFn);
-    const int geomStreamOk = patchRel32Call(rendBase,
-                         proffsets::renddx9::kCallSite_GeomStreamTick,
-                         proffsets::renddx9::kFn_GeomStreamTick,
-                         reinterpret_cast<void*>(&hookGeomStreamTick),
-                         "Renderer::geomStreamTick",
-                         logFn);
+    ok += patchRel32CallRva(exeBase,
+                            proffsets::exe::kCallSite_PlayerGasClouds,
+                            proffsets::exe::kFn_Player_HandleGasClouds,
+                            reinterpret_cast<void*>(&hookPlayerHandleGasClouds),
+                            "Player::handleGasClouds",
+                            logFn);
+    const int geomStreamOk = patchRel32CallRva(rendBase,
+                            proffsets::renddx9::kCallSite_GeomStreamTick,
+                            proffsets::renddx9::kFn_GeomStreamTick,
+                            reinterpret_cast<void*>(&hookGeomStreamTick),
+                            "Renderer::geomStreamTick",
+                            logFn);
     ok += geomStreamOk;
     if (geomStreamOk) {
         setRenderEndBarrierActive(true);
@@ -2076,20 +2029,20 @@ bool installFrameOptHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Lo
         proffsets::exe::kCallSite_FrameInterp_Obj4,
     };
     for (int i = 0; i < 4; ++i) {
-        okInterp += patchRel32Call(exeBase,
-                                   interpSites[i],
-                                   proffsets::exe::kFn_FrameInterp_InterpObj,
-                                   reinterpret_cast<void*>(&hookFrameInterpObject),
-                                   "FrameInterp::interpObj",
-                                   logFn);
+        okInterp += patchRel32CallRva(exeBase,
+                                      interpSites[i],
+                                      proffsets::exe::kFn_FrameInterp_InterpObj,
+                                      reinterpret_cast<void*>(&hookFrameInterpObject),
+                                      "FrameInterp::interpObj",
+                                      logFn);
     }
 
-    int okSkel = patchRel32Call(exeBase,
-                                proffsets::exe::kCallSite_Skel_ExecAnims,
-                                proffsets::exe::kFn_Skel_ExecuteAnimations,
-                                reinterpret_cast<void*>(&hookSkeletonExecuteAnimations),
-                                "Skeleton::executeAnimations",
-                                logFn);
+    int okSkel = patchRel32CallRva(exeBase,
+                                   proffsets::exe::kCallSite_Skel_ExecAnims,
+                                   proffsets::exe::kFn_Skel_ExecuteAnimations,
+                                   reinterpret_cast<void*>(&hookSkeletonExecuteAnimations),
+                                   "Skeleton::executeAnimations",
+                                   logFn);
 
     // Wave 3B: SpriteParticleRenderer::prepare + flat LSD radix sort
     g_origSpritePrep          = reinterpret_cast<FnSpritePrep>(rendBase + proffsets::renddx9::kFn_PSM_SpritePrep);
@@ -2104,28 +2057,28 @@ bool installFrameOptHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Lo
     g_partSortB.reserve(4096);
 
     int okSprite = 0;
-    okSprite += patchRel32Call(rendBase,
-                               proffsets::renddx9::kCallSite_PSM_SpritePrep1,
-                               proffsets::renddx9::kFn_PSM_SpritePrep,
-                               reinterpret_cast<void*>(&hookSpriteParticlePrep),
-                               "PSM::spritePrep1",
-                               logFn);
-    okSprite += patchRel32Call(rendBase,
-                               proffsets::renddx9::kCallSite_PSM_SpritePrep2,
-                               proffsets::renddx9::kFn_PSM_SpritePrep,
-                               reinterpret_cast<void*>(&hookSpriteParticlePrep),
-                               "PSM::spritePrep2",
-                               logFn);
+    okSprite += patchRel32CallRva(rendBase,
+                                  proffsets::renddx9::kCallSite_PSM_SpritePrep1,
+                                  proffsets::renddx9::kFn_PSM_SpritePrep,
+                                  reinterpret_cast<void*>(&hookSpriteParticlePrep),
+                                  "PSM::spritePrep1",
+                                  logFn);
+    okSprite += patchRel32CallRva(rendBase,
+                                  proffsets::renddx9::kCallSite_PSM_SpritePrep2,
+                                  proffsets::renddx9::kFn_PSM_SpritePrep,
+                                  reinterpret_cast<void*>(&hookSpriteParticlePrep),
+                                  "PSM::spritePrep2",
+                                  logFn);
 
     // Wave 3C: Distance & visibility-adaptive Soldier::updateAnimationSystems
     g_origSoldierUpdAnim = reinterpret_cast<FnSoldierUpdAnim>(exeBase + proffsets::exe::kFn_Soldier_UpdAnimSystems);
     g_exePlayerMgrPtr    = reinterpret_cast<void**>(exeBase + proffsets::exe::kGlobal_PlayerManager);
-    int okSoldAnim = patchRel32Call(exeBase,
-                                    proffsets::exe::kCallSite_Soldier_UpdAnim,
-                                    proffsets::exe::kFn_Soldier_UpdAnimSystems,
-                                    reinterpret_cast<void*>(&hookSoldierUpdateAnimSystems),
-                                    "Soldier::updateAnimSystems",
-                                    logFn);
+    int okSoldAnim = patchRel32CallRva(exeBase,
+                                       proffsets::exe::kCallSite_Soldier_UpdAnim,
+                                       proffsets::exe::kFn_Soldier_UpdAnimSystems,
+                                       reinterpret_cast<void*>(&hookSoldierUpdateAnimSystems),
+                                       "Soldier::updateAnimSystems",
+                                       logFn);
 
     // Wave 4A: Zero-alloc RagDollTemplate::updateInstances + distance/visibility LOD & throttle.
     // Detour directly at function entry (0x007EB560) with a 5-byte JMP so external call-site
@@ -2137,7 +2090,7 @@ bool installFrameOptHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Lo
     g_ragSortBuf.reserve(64);
     int okRag = 0;
     {
-        uint8_t* fnSite = exeBase + proffsets::exe::kFn_RagDollTmpl_UpdInstances;
+        uint8_t* fnSite = exeBase + proffsets::exe::kFn_RagDollUpdate;
         if (fnSite[0] == 0x55 && fnSite[1] == 0x8B && fnSite[2] == 0xEC &&
             fnSite[3] == 0x83 && fnSite[4] == 0xEC && fnSite[5] == 0x40) {
             DWORD oldProt = 0;
@@ -2163,18 +2116,17 @@ bool installFrameOptHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Lo
 }
 
 void resetFrameCaches() {
-    std::memset(g_interpRotCache, 0, sizeof(g_interpRotCache));
-    std::memset(g_soldierFrameAnimCache, 0, sizeof(g_soldierFrameAnimCache));
-    std::memset(g_ragThrottleCache, 0, sizeof(g_ragThrottleCache));
+    std::fill(std::begin(g_interpRotCache), std::end(g_interpRotCache), TmplRotCacheEntry{});
+    std::fill(std::begin(g_soldierFrameAnimCache), std::end(g_soldierFrameAnimCache), SoldierFrameAnimSlot{});
+    std::fill(std::begin(g_ragThrottleCache), std::end(g_ragThrottleCache), RagThrottleSlot{});
     g_streamHasLast = false;
 }
 
 void logFrameOptStats(LogFn logFn) {
     if (!logFn || (g_statGasCalls == 0 && g_statStreamRun == 0 && g_statInterpVisited == 0)) return;
-    const double skelTotalMs = static_cast<double>(g_ticksSkelExec) * 1000.0 / static_cast<double>(g_skelQpcFreq);
     logFn("frame_opt stats: gasClouds(calls=%llu scans=%llu empty=%llu cached=%llu blurs=%llu) "
           "geomStream(run=%llu skip=%llu) interpObj(vis=%llu skipSame=%llu transOnly=%llu slerp=%llu) "
-          "skelExec(calls=%llu totalMs=%.1f bones=%llu cSkip=%llu nlerp=%llu slerp=%llu)",
+          "skelExec(calls=%llu bones=%llu cSkip=%llu nlerp=%llu slerp=%llu)",
           static_cast<unsigned long long>(g_statGasCalls),
           static_cast<unsigned long long>(g_statGasScans),
           static_cast<unsigned long long>(g_statGasEmptySkips),
@@ -2187,12 +2139,11 @@ void logFrameOptStats(LogFn logFn) {
           static_cast<unsigned long long>(g_statInterpTransOnly),
           static_cast<unsigned long long>(g_statInterpFullSlerp),
           static_cast<unsigned long long>(g_statSkelExecCalls),
-          skelTotalMs,
           static_cast<unsigned long long>(g_statSkelBones),
           static_cast<unsigned long long>(g_statSkelConstSkip),
           static_cast<unsigned long long>(g_statSkelNlerp),
           static_cast<unsigned long long>(g_statSkelFullSlerp));
-    const double spriteTotalMs = static_cast<double>(g_ticksSpritePrep) * 1000.0 / static_cast<double>(g_skelQpcFreq);
+    const double spriteTotalMs = static_cast<double>(g_ticksSpritePrep) * 1000.0 / static_cast<double>(qpcFreq());
     logFn("frame_opt wave3/4 stats: spritePrep(calls=%llu totalMs=%.1f visEmits=%llu particles=%llu) soldAnim(run=%llu skip=%llu ragSkip=%llu) ragDoll(calls=%llu runA=%llu runS=%llu skipA=%llu skipS=%llu)",
           static_cast<unsigned long long>(g_statSpritePrepCalls),
           spriteTotalMs,

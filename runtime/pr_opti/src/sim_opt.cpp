@@ -4,22 +4,18 @@
 #include <cstdint>
 #include <cstring>
 #include <emmintrin.h>
+#include <iterator>
 #include <vector>
 
 #include "lifecycle.h"
 #include "pr_offsets.h"
+#include "pr_patch.h"
+#include "pr_vc71.h"
+#include "timing.h"
 
 namespace propti {
 
 namespace {
-
-template <typename T>
-struct VC71Vector {
-    uint32_t alval;
-    T* first;
-    T* last;
-    T* end;
-};
 
 struct RbNode {
     RbNode* left;
@@ -36,14 +32,6 @@ struct ListNode {
     ListNode* prev;
     void* value;
 };
-
-struct Mat4 {
-    float m[16];
-};
-
-inline void** vtblOf(void* obj) {
-    return *reinterpret_cast<void***>(obj);
-}
 
 inline void* getRootParentInline(void* obj) {
     void* cur = obj;
@@ -67,25 +55,12 @@ inline void copyMat4Sse(Mat4* dst, const Mat4* src) {
     _mm_storeu_ps(d + 12, r3);
 }
 
-bool patchVtableSlot(uint8_t* base, uintptr_t vtableRva, int slotIdx, uintptr_t expectedFnRva,
-                     void* replacement, void** outOrig, const char* label, SimOptLogFn logFn) {
-    void** vtbl = reinterpret_cast<void**>(base + vtableRva);
-    void* expectedFn = base + expectedFnRva;
-    if (vtbl[slotIdx] != expectedFn) {
-        if (logFn) {
-            logFn("sim_opt skip vslot %s[%d]: actual %p != expected %p", label, slotIdx, vtbl[slotIdx], expectedFn);
-        }
-        return false;
-    }
-    DWORD oldProt = 0;
-    if (!VirtualProtect(&vtbl[slotIdx], sizeof(void*), PAGE_READWRITE, &oldProt)) {
-        if (logFn) logFn("sim_opt skip vslot %s[%d]: VirtualProtect failed", label, slotIdx);
-        return false;
-    }
-    if (outOrig) *outOrig = vtbl[slotIdx];
-    vtbl[slotIdx] = replacement;
-    VirtualProtect(&vtbl[slotIdx], sizeof(void*), oldProt, &oldProt);
-    return true;
+bool patchVtableSlotRva(uint8_t* base, uintptr_t vtableRva, int slotIdx, uintptr_t expectedFnRva,
+                        void* replacement, void** outOrig, const char* label, SimOptLogFn logFn) {
+    return patchVtableSlot(reinterpret_cast<void**>(base + vtableRva),
+                           static_cast<size_t>(slotIdx),
+                           reinterpret_cast<uintptr_t>(base + expectedFnRva),
+                           replacement, outOrig, logFn, label);
 }
 
 // ---------------------------------------------------------------------------
@@ -93,13 +68,7 @@ bool patchVtableSlot(uint8_t* base, uintptr_t vtableRva, int slotIdx, uintptr_t 
 // ---------------------------------------------------------------------------
 uint8_t* g_exeBase = nullptr;
 uint8_t* g_rendBase = nullptr;
-int64_t g_qpcFreq = 1;
-
-inline int64_t qpcNow() {
-    LARGE_INTEGER li;
-    QueryPerformanceCounter(&li);
-    return li.QuadPart;
-}
+bool g_logEnabled = false;
 
 // ===========================================================================
 // 1. ObjectManager::updateObjects flat dense array + dormant EffectBundle skip
@@ -110,7 +79,6 @@ using FnObjMgrObjArg        = void (__attribute__((thiscall)) *)(void*, void*);
 using FnObjMgrVoid          = void (__attribute__((thiscall)) *)(void*);
 using FnObjMgrCheckMsgs     = void (__attribute__((thiscall)) *)(void*, float);
 using FnGetTickCount        = uint32_t (__cdecl *)();
-using FnEbPropsUsed         = uint8_t (__attribute__((thiscall)) *)(void*);
 using FnVecResize           = void (__attribute__((thiscall)) *)(void*, uint32_t, uint32_t);
 
 FnObjMgrUpdateObjects g_origUpdateObjects = nullptr;
@@ -120,7 +88,6 @@ FnObjMgrObjArg        g_origUnregister = nullptr;
 FnObjMgrVoid          g_origDeleteAllReg = nullptr;
 FnObjMgrCheckMsgs     g_fnCheckMessages = nullptr;
 FnGetTickCount        g_fnGetTickCount = nullptr;
-FnEbPropsUsed         g_fnEbPropsUsed = nullptr;
 FnVecResize           g_fnPtrVecResize = nullptr;
 
 void* g_effectBundleVtbl = nullptr;
@@ -533,7 +500,7 @@ void __attribute__((thiscall)) hookUpdateObjects(void* objMgr, float dt, uint32_
         }
     }
 
-    const int64_t t0 = qpcNow();
+    const int64_t t0 = g_logEnabled ? qpcNow() : 0;
     uint8_t* om = static_cast<uint8_t*>(objMgr);
     const uint32_t mapSize = *reinterpret_cast<const uint32_t*>(om + 0x50);
 
@@ -574,6 +541,38 @@ void __attribute__((thiscall)) hookUpdateObjects(void* objMgr, float dt, uint32_
     uint64_t localDistSkip = 0;
     uint64_t localFlag1Skip = 0;
 
+    auto processNonEb = [&](const HotUpdateEntry& e, void* obj, uint32_t objFlags) {
+        const uint8_t freqType = e.freqType;
+        const uint8_t isExemptFar = e.isExemptFar;
+        void** oVt = vtblOf(obj);
+        if (freqType != 0xFFu) {
+            if (static_cast<uint32_t>(freqType) != type) return;
+        } else if (reinterpret_cast<FnGetU32>(oVt[0xBC / 4])(obj) != type) {
+            return;
+        }
+
+        bool shouldCall = (isExemptFar != 0u) || is2HzSweep;
+        if (!shouldCall) {
+            const float* p = nullptr;
+            if ((objFlags & 0x00080000u) == 0u && g_fnObjGetAbsPos && oVt[0x68 / 4] == g_fnObjGetAbsPos) {
+                p = reinterpret_cast<const float*>(static_cast<const uint8_t*>(obj) + 0xB8);
+            } else {
+                p = reinterpret_cast<FnGetPos>(oVt[0x68 / 4])(obj);
+            }
+            const float dx = camX - p[0];
+            const float dy = camY - p[1];
+            const float dz = camZ - p[2];
+            shouldCall = (radiusSq > dx * dx + dy * dy + dz * dz);
+        }
+
+        if (shouldCall) {
+            reinterpret_cast<FnHandleUpd>(oVt[0xAC / 4])(obj, dt, flags);
+            ++localOtherCall;
+        } else {
+            ++localDistSkip;
+        }
+    };
+
     // Index loop tolerates O(1) push_back reallocation if handleUpdate spawns a new object.
     // For type != 0, iterate only g_nonEbIndices (~17% non-EB objects) since EffectBundles always have freqType == 0.
     if (type == 0u) {
@@ -611,35 +610,7 @@ void __attribute__((thiscall)) hookUpdateObjects(void* objMgr, float dt, uint32_
                 continue;
             }
 
-            const uint8_t freqType = e.freqType;
-            const uint8_t isExemptFar = e.isExemptFar;
-            void** oVt = vtblOf(obj);
-            if (freqType != 0xFFu) {
-                if (freqType != 0u) continue;
-            } else if (reinterpret_cast<FnGetU32>(oVt[0xBC / 4])(obj) != 0u) {
-                continue;
-            }
-
-            bool shouldCall = (isExemptFar != 0u) || is2HzSweep;
-            if (!shouldCall) {
-                const float* p = nullptr;
-                if ((objFlags & 0x00080000u) == 0u && g_fnObjGetAbsPos && oVt[0x68 / 4] == g_fnObjGetAbsPos) {
-                    p = reinterpret_cast<const float*>(static_cast<const uint8_t*>(obj) + 0xB8);
-                } else {
-                    p = reinterpret_cast<FnGetPos>(oVt[0x68 / 4])(obj);
-                }
-                const float dx = camX - p[0];
-                const float dy = camY - p[1];
-                const float dz = camZ - p[2];
-                shouldCall = (radiusSq > dx * dx + dy * dy + dz * dz);
-            }
-
-            if (shouldCall) {
-                reinterpret_cast<FnHandleUpd>(oVt[0xAC / 4])(obj, dt, flags);
-                ++localOtherCall;
-            } else {
-                ++localDistSkip;
-            }
+            processNonEb(e, obj, objFlags);
         }
     } else {
         for (size_t k = 0; k < g_nonEbIndices.size(); ++k) {
@@ -663,35 +634,7 @@ void __attribute__((thiscall)) hookUpdateObjects(void* objMgr, float dt, uint32_
                 continue;
             }
 
-            const uint8_t freqType = e.freqType;
-            const uint8_t isExemptFar = e.isExemptFar;
-            void** oVt = vtblOf(obj);
-            if (freqType != 0xFFu) {
-                if (static_cast<uint32_t>(freqType) != type) continue;
-            } else if (reinterpret_cast<FnGetU32>(oVt[0xBC / 4])(obj) != type) {
-                continue;
-            }
-
-            bool shouldCall = (isExemptFar != 0u) || is2HzSweep;
-            if (!shouldCall) {
-                const float* p = nullptr;
-                if ((objFlags & 0x00080000u) == 0u && g_fnObjGetAbsPos && oVt[0x68 / 4] == g_fnObjGetAbsPos) {
-                    p = reinterpret_cast<const float*>(static_cast<const uint8_t*>(obj) + 0xB8);
-                } else {
-                    p = reinterpret_cast<FnGetPos>(oVt[0x68 / 4])(obj);
-                }
-                const float dx = camX - p[0];
-                const float dy = camY - p[1];
-                const float dz = camZ - p[2];
-                shouldCall = (radiusSq > dx * dx + dy * dy + dz * dz);
-            }
-
-            if (shouldCall) {
-                reinterpret_cast<FnHandleUpd>(oVt[0xAC / 4])(obj, dt, flags);
-                ++localOtherCall;
-            } else {
-                ++localDistSkip;
-            }
+            processNonEb(e, obj, objFlags);
         }
     }
 
@@ -726,7 +669,7 @@ void __attribute__((thiscall)) hookUpdateObjects(void* objMgr, float dt, uint32_
     g_statUpdOtherCall     += localOtherCall;
     g_statUpdDistSkip      += localDistSkip;
     g_statUpdFlag1Skip     += localFlag1Skip;
-    g_ticksUpdTotal        += (qpcNow() - t0);
+    if (g_logEnabled) g_ticksUpdTotal += (qpcNow() - t0);
 }
 
 // ===========================================================================
@@ -814,7 +757,7 @@ void __attribute__((thiscall)) hookPhysUpdate(void* mgr, float dt, int unused, v
         return;
     }
 
-    const int64_t t0 = qpcNow();
+    const int64_t t0 = g_logEnabled ? qpcNow() : 0;
     uint8_t* m = static_cast<uint8_t*>(mgr);
     // ++m_updateCount (+0x14)
     *reinterpret_cast<uint32_t*>(m + 0x14) += 1u;
@@ -875,7 +818,7 @@ void __attribute__((thiscall)) hookPhysUpdate(void* mgr, float dt, int unused, v
     ++g_statPhysTicks;
     g_statPhysUpdated += updated;
     g_statPhysSkipped += skipped;
-    g_ticksPhysTotal  += (qpcNow() - t0);
+    if (g_logEnabled) g_ticksPhysTotal += (qpcNow() - t0);
 }
 
 // ===========================================================================
@@ -1003,7 +946,7 @@ void snapshotObjectFast(void* object) {
 void __attribute__((thiscall)) hookFrameInterpUpdate(FrameInterpRaw* self, int ticks) {
     if (!self || !self->enabled) return;
 
-    const int64_t t0 = qpcNow();
+    const int64_t t0 = g_logEnabled ? qpcNow() : 0;
     self->ticks = ticks;
     g_fnPtrVecResize(&self->objects, 0u, 0u);
 
@@ -1054,7 +997,7 @@ void __attribute__((thiscall)) hookFrameInterpUpdate(FrameInterpRaw* self, int t
     }
 
     ++g_statFiUpdates;
-    g_ticksFiTotal += (qpcNow() - t0);
+    if (g_logEnabled) g_ticksFiTotal += (qpcNow() - t0);
 }
 
 bool installFrameInterpUpdateDetour(uint8_t* exeBase, SimOptLogFn logFn) {
@@ -1085,9 +1028,7 @@ bool installFrameInterpUpdateDetour(uint8_t* exeBase, SimOptLogFn logFn) {
 bool installSimOptHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, SimOptLogFn logFn) {
     if (!cfg.optSimOpt || !exeMod || !rendMod) return false;
 
-    LARGE_INTEGER freq;
-    QueryPerformanceFrequency(&freq);
-    g_qpcFreq = (freq.QuadPart > 0) ? freq.QuadPart : 1;
+    g_logEnabled = cfg.logEnabled;
 
     g_exeBase = reinterpret_cast<uint8_t*>(exeMod);
     g_rendBase = reinterpret_cast<uint8_t*>(rendMod);
@@ -1096,7 +1037,6 @@ bool installSimOptHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, SimO
 
     g_fnGetTickCount      = reinterpret_cast<FnGetTickCount>(g_exeBase + kFn_WorldPref_GetTickCount);
     g_fnCheckMessages     = reinterpret_cast<FnObjMgrCheckMsgs>(g_exeBase + kFn_ObjMgr_CheckMessages);
-    g_fnEbPropsUsed       = reinterpret_cast<FnEbPropsUsed>(g_exeBase + kFn_EffectBundleTmpl_PropsUsed);
     g_fnPtrVecResize      = reinterpret_cast<FnVecResize>(g_exeBase + kFn_PtrVec_Resize);
     g_fnExeOpNew          = reinterpret_cast<FnExeOpNew>(g_exeBase + kFn_Exe_OpNew);
 
@@ -1124,47 +1064,47 @@ bool installSimOptHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, SimO
 
     int omOk = 0;
     void* orig = nullptr;
-    if (patchVtableSlot(g_exeBase, kVtable_ObjectManager, kSlot_ObjMgr_AddToUpdate, kFn_ObjMgr_AddToUpdate,
-                        reinterpret_cast<void*>(&hookAddObjectToUpdate), &orig, "ObjMgr::addToUpdate", logFn)) {
+    if (patchVtableSlotRva(g_exeBase, kVtable_ObjectManager, kSlot_ObjMgr_AddToUpdate, kFn_ObjMgr_AddToUpdate,
+                           reinterpret_cast<void*>(&hookAddObjectToUpdate), &orig, "ObjMgr::addToUpdate", logFn)) {
         g_origAddToUpdate = reinterpret_cast<FnObjMgrObjArg>(orig);
         ++omOk;
     }
-    if (patchVtableSlot(g_exeBase, kVtable_ObjectManager, kSlot_ObjMgr_RemFromUpdate, kFn_ObjMgr_RemFromUpdate,
-                        reinterpret_cast<void*>(&hookRemoveObjectFromUpdate), &orig, "ObjMgr::remFromUpdate", logFn)) {
+    if (patchVtableSlotRva(g_exeBase, kVtable_ObjectManager, kSlot_ObjMgr_RemFromUpdate, kFn_ObjMgr_RemFromUpdate,
+                           reinterpret_cast<void*>(&hookRemoveObjectFromUpdate), &orig, "ObjMgr::remFromUpdate", logFn)) {
         g_origRemFromUpdate = reinterpret_cast<FnObjMgrObjArg>(orig);
         ++omOk;
     }
-    if (patchVtableSlot(g_exeBase, kVtable_ObjectManager, kSlot_ObjMgr_Unregister, kFn_ObjMgr_Unregister,
-                        reinterpret_cast<void*>(&hookUnregisterObject), &orig, "ObjMgr::unregister", logFn)) {
+    if (patchVtableSlotRva(g_exeBase, kVtable_ObjectManager, kSlot_ObjMgr_Unregister, kFn_ObjMgr_Unregister,
+                           reinterpret_cast<void*>(&hookUnregisterObject), &orig, "ObjMgr::unregister", logFn)) {
         g_origUnregister = reinterpret_cast<FnObjMgrObjArg>(orig);
         ++omOk;
     }
-    if (patchVtableSlot(g_exeBase, kVtable_ObjectManager, kSlot_ObjMgr_DeleteAllReg, kFn_ObjMgr_DeleteAllReg,
-                        reinterpret_cast<void*>(&hookDeleteAllRegisteredObjects), &orig, "ObjMgr::deleteAllReg", logFn)) {
+    if (patchVtableSlotRva(g_exeBase, kVtable_ObjectManager, kSlot_ObjMgr_DeleteAllReg, kFn_ObjMgr_DeleteAllReg,
+                           reinterpret_cast<void*>(&hookDeleteAllRegisteredObjects), &orig, "ObjMgr::deleteAllReg", logFn)) {
         g_origDeleteAllReg = reinterpret_cast<FnObjMgrVoid>(orig);
         ++omOk;
     }
     if (omOk == 4 &&
-        patchVtableSlot(g_exeBase, kVtable_ObjectManager, kSlot_ObjectMgr_UpdateObjects, kFn_ObjMgr_UpdateObjects,
-                        reinterpret_cast<void*>(&hookUpdateObjects), &orig, "ObjMgr::updateObjects", logFn)) {
+        patchVtableSlotRva(g_exeBase, kVtable_ObjectManager, kSlot_ObjectMgr_UpdateObjects, kFn_ObjMgr_UpdateObjects,
+                           reinterpret_cast<void*>(&hookUpdateObjects), &orig, "ObjMgr::updateObjects", logFn)) {
         g_origUpdateObjects = reinterpret_cast<FnObjMgrUpdateObjects>(orig);
         ++omOk;
     }
 
     int pnOk = 0;
-    if (patchVtableSlot(g_exeBase, kVtable_PhysicsNodeMgr, kSlot_PhysNodeMgr_Add, kFn_PhysNodeMgr_Add,
-                        reinterpret_cast<void*>(&hookPhysAdd), &orig, "PhysNodeMgr::add", logFn)) {
+    if (patchVtableSlotRva(g_exeBase, kVtable_PhysicsNodeMgr, kSlot_PhysNodeMgr_Add, kFn_PhysNodeMgr_Add,
+                           reinterpret_cast<void*>(&hookPhysAdd), &orig, "PhysNodeMgr::add", logFn)) {
         g_origPhysAdd = reinterpret_cast<FnPhysNodeAddRem>(orig);
         ++pnOk;
     }
-    if (patchVtableSlot(g_exeBase, kVtable_PhysicsNodeMgr, kSlot_PhysNodeMgr_Remove, kFn_PhysNodeMgr_Remove,
-                        reinterpret_cast<void*>(&hookPhysRem), &orig, "PhysNodeMgr::remove", logFn)) {
+    if (patchVtableSlotRva(g_exeBase, kVtable_PhysicsNodeMgr, kSlot_PhysNodeMgr_Remove, kFn_PhysNodeMgr_Remove,
+                           reinterpret_cast<void*>(&hookPhysRem), &orig, "PhysNodeMgr::remove", logFn)) {
         g_origPhysRem = reinterpret_cast<FnPhysNodeAddRem>(orig);
         ++pnOk;
     }
     if (pnOk == 2 &&
-        patchVtableSlot(g_exeBase, kVtable_PhysicsNodeMgr, kSlot_PhysicsNodeMgr_Update, kFn_PhysNodeMgr_Update,
-                        reinterpret_cast<void*>(&hookPhysUpdate), &orig, "PhysNodeMgr::update", logFn)) {
+        patchVtableSlotRva(g_exeBase, kVtable_PhysicsNodeMgr, kSlot_PhysicsNodeMgr_Update, kFn_PhysNodeMgr_Update,
+                           reinterpret_cast<void*>(&hookPhysUpdate), &orig, "PhysNodeMgr::update", logFn)) {
         g_origPhysUpdate = reinterpret_cast<FnPhysNodeUpdate>(orig);
         ++pnOk;
     }
@@ -1179,12 +1119,12 @@ bool installSimOptHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, SimO
 }
 
 void resetSimCaches() {
-    std::memset(g_rotCache, 0, sizeof(g_rotCache));
+    std::fill(std::begin(g_rotCache), std::end(g_rotCache), TmplRotCacheEntry{});
 }
 
 void logSimOptStats(SimOptLogFn logFn) {
     if (!logFn || (g_statUpdTicks == 0 && g_statPhysTicks == 0 && g_statFiUpdates == 0)) return;
-    const double toMs = 1000.0 / static_cast<double>(g_qpcFreq);
+    const double toMs = 1000.0 / static_cast<double>(qpcFreq());
     const double updMsPerTick = g_statUpdTicks ? (g_ticksUpdTotal * toMs / g_statUpdTicks) : 0.0;
     const double physMsPerTick = g_statPhysTicks ? (g_ticksPhysTotal * toMs / g_statPhysTicks) : 0.0;
     const double fiMsPerTick = g_statFiUpdates ? (g_ticksFiTotal * toMs / g_statFiUpdates) : 0.0;

@@ -15,6 +15,9 @@
 
 #include "light_mgr_opt.h"
 #include "pr_offsets.h"
+#include "pr_patch.h"
+#include "pr_vc71.h"
+#include "timing.h"
 
 namespace propti {
 
@@ -24,18 +27,6 @@ namespace {
 // Retail RendDX9.dll RaShader & RenderQueueEntry ABI structs
 // ---------------------------------------------------------------------------
 
-template <typename T>
-struct VC71Vector {
-    uint32_t alval;
-    T* first;
-    T* last;
-    T* end;
-
-    size_t size() const {
-        return first ? static_cast<size_t>(last - first) : 0;
-    }
-};
-
 struct RaBoundParameterRaw {
     D3DXHANDLE handle;         // +0x00
     D3DXPARAMETER_DESC desc;   // +0x04 (44 bytes; desc.Name is at +0x04)
@@ -44,21 +35,6 @@ struct RaBoundParameterRaw {
 };
 static_assert(sizeof(RaBoundParameterRaw) == 0x50, "RaBoundParameter must be 80 bytes");
 static_assert(offsetof(RaBoundParameterRaw, offset) == 0x30, "RaBoundParameter::offset at +0x30");
-
-struct VC71String {
-    uint32_t alval;
-    union {
-        char buf[16];
-        const char* ptr;
-    } bx;
-    uint32_t len;
-    uint32_t cap;
-
-    const char* c_str() const {
-        return (cap >= 16u) ? (bx.ptr ? bx.ptr : "") : bx.buf;
-    }
-};
-static_assert(sizeof(VC71String) == 28, "VC7.1 std::string must be 28 bytes");
 
 struct RaShaderRaw {
     void* vptr;                                        // +0x000
@@ -280,12 +256,6 @@ enum class HolderKind : uint8_t {
     LightRecordPtr,
     RenderStateBool,
     RenderStateInt,
-    // Deduplicated ID3DXEffect fallback kinds (skip redundant Set* calls with identical payload)
-    DedupLights68,
-    DedupBool,
-    DedupInt,
-    DedupFloatSplat,
-    DedupFloat,
     EffectFallback
 };
 
@@ -312,20 +282,20 @@ struct DirectOp {
     int16_t psReg2;       // FusedMat4Pair second matrix (-1 if not bound in PS)
     uint16_t psCount2;    // FusedMat4Pair second matrix
     uint32_t byteOffset2; // FusedMat4Pair second matrix
-    D3DXHANDLE fallbackHandle; // used only when kind == EffectFallback / Dedup*
+    D3DXHANDLE fallbackHandle; // used only when kind == EffectFallback
     char debugName[48]{};      // bounded copy of bp.desc.Name for telemetry
 };
 
 struct PassPlan {
     RaShaderRaw* shader = nullptr;
     ID3DXEffect* effect = nullptr;
-    D3DXHANDLE technique = nullptr;
     bool canBypass = false;
-    bool isStm = false;
-    std::vector<DirectOp> templateFallbackOps; // ID3DXEffect / Dedup ops run during applyTemplate
-    std::vector<DirectOp> instanceFallbackOps; // ID3DXEffect / Dedup ops run during applyInstance
+    std::vector<DirectOp> templateFallbackOps; // ID3DXEffect fallback ops run during applyTemplate
+    std::vector<DirectOp> instanceFallbackOps; // ID3DXEffect fallback ops run during applyInstance
     std::vector<DirectOp> directTemplateOps;   // Direct D3D9 template const/tex ops run AFTER preDrawApply() on material switch
     std::vector<DirectOp> directConstOps;      // Direct D3D9 instance const/tex ops run AFTER preDrawApply()
+    bool hasTemplateBytesOp = false;
+    bool hasConstBytesOp = false;
 };
 
 struct CachedMaterialDip {
@@ -354,7 +324,6 @@ using FnDrawWalkNear     = void (__attribute__((thiscall)) *)(void*);
 
 using FnDrawWalkDefault  = void (__attribute__((thiscall)) *)(void*);
 
-uint8_t* g_rendBase = nullptr;
 void** g_raShaderConstantsPtr = nullptr;
 void** g_stateManagerPtr = nullptr;
 void** g_effectManagerPtr = nullptr;
@@ -363,7 +332,7 @@ FnBeginPass g_raBeginPass = nullptr;
 FnEndPass g_raEndPass = nullptr;
 FnDrawWalkNear g_origDrawWalkNear = nullptr;
 FnDrawWalkDefault g_origDrawWalkDefault = nullptr;
-LogFn g_raLogFn = nullptr;
+bool g_profileEnabled = false;
 
 FnBegin g_origBegin = nullptr;
 FnEnd g_origEnd = nullptr;
@@ -389,7 +358,6 @@ void* g_vtLightRecordPtr = nullptr;
 std::unordered_map<uint64_t, PassPlan> g_planCache;
 const PassPlan* g_activePlan = nullptr;
 RaShaderRaw* g_pendingShader = nullptr;
-D3DXHANDLE g_pendingTech = nullptr;
 
 // Per-pass direct & dedup caches (reset on begin/end)
 IDirect3DBaseTexture9* g_lastTex[16] = {};
@@ -417,31 +385,8 @@ alignas(16) float g_userDataBuf[28 * 4] = {};
 DWORD g_lastRsVal[4] = {};
 bool g_lastRsValid[4] = {};
 
-// ID3DXEffect fallback dedup (valid across an entire RaShader begin..end pass)
-uint8_t g_lastLights[68] = {};
-D3DXHANDLE g_lastLightsHandle = nullptr;
-bool g_lastLightsValid = false;
-
-uint8_t g_lastBoolVal = 0;
-D3DXHANDLE g_lastBoolHandle = nullptr;
-bool g_lastBoolValid = false;
-
-int32_t g_lastIntVal = 0;
-D3DXHANDLE g_lastIntHandle = nullptr;
-bool g_lastIntValid = false;
-
-float g_lastFsplatVal = 0.0f;
-D3DXHANDLE g_lastFsplatHandle = nullptr;
-bool g_lastFsplatValid = false;
-
-float g_lastFloatVal = 0.0f;
-D3DXHANDLE g_lastFloatHandle = nullptr;
-bool g_lastFloatValid = false;
-
-inline int64_t qpcNowRa() {
-    LARGE_INTEGER li;
-    QueryPerformanceCounter(&li);
-    return li.QuadPart;
+inline int64_t qpcNowRa() noexcept {
+    return g_profileEnabled ? qpcNow() : 0;
 }
 
 inline void resetDirectCachesAfterPreDraw() {
@@ -458,16 +403,6 @@ inline void resetAllPassCaches() {
     g_effectDirty = false;
     g_materialStateDirty = true;
     g_templateDirectDirty = true;
-    g_lastLightsValid = false;
-    g_lastLightsHandle = nullptr;
-    g_lastBoolValid = false;
-    g_lastBoolHandle = nullptr;
-    g_lastIntValid = false;
-    g_lastIntHandle = nullptr;
-    g_lastFsplatValid = false;
-    g_lastFsplatHandle = nullptr;
-    g_lastFloatValid = false;
-    g_lastFloatHandle = nullptr;
 }
 
 // Telemetry
@@ -477,14 +412,11 @@ uint64_t g_statPlansFallback = 0;
 uint64_t g_statPlansStm = 0;
 uint64_t g_statBypassTemplate = 0;
 uint64_t g_statBypassInstance = 0;
-uint64_t g_statFallbackTemplate = 0;
-uint64_t g_statFallbackInstance = 0;
 uint64_t g_statConstWrites = 0;
 uint64_t g_statConstSkipped = 0;
 uint64_t g_statTexWrites = 0;
 uint64_t g_statTexSkipped = 0;
 uint64_t g_statEffectFallbackOps = 0;
-uint64_t g_statDedupSkipped = 0;
 uint64_t g_statDeadParamsSkipped = 0;
 uint64_t g_statCommitSkipped = 0;
 uint64_t g_statPreDrawSkipped = 0;
@@ -755,8 +687,6 @@ bool compileParamSet(RaShaderRaw* self,
                     };
                     bool okU = true;
                     bool foundU = false;
-                    uint16_t udMemberKlass = 0;
-                    uint32_t udMemberElems = 0;
                     auto itVs = vsConsts.find("userdata");
                     if (itVs != vsConsts.end()) {
                         if (!checkUserData(itVs->second)) {
@@ -765,8 +695,6 @@ bool compileParamSet(RaShaderRaw* self,
                             op.vsReg = static_cast<int16_t>(itVs->second.regIndex);
                             op.vsCount = itVs->second.regCount;
                             op.vsTranspose = (itVs->second.memberKlass == 3u) ? 1u : 0u;
-                            udMemberKlass = itVs->second.memberKlass;
-                            udMemberElems = itVs->second.memberElements;
                             foundU = true;
                         }
                     }
@@ -778,24 +706,11 @@ bool compileParamSet(RaShaderRaw* self,
                             op.psReg = static_cast<int16_t>(itPs->second.regIndex);
                             op.psCount = itPs->second.regCount;
                             op.psTranspose = (itPs->second.memberKlass == 3u) ? 1u : 0u;
-                            if (!foundU) {
-                                udMemberKlass = itPs->second.memberKlass;
-                                udMemberElems = itPs->second.memberElements;
-                            }
                             foundU = true;
                         }
                     }
                     if (okU && foundU) {
                         resolved = true;
-                        if (g_raLogFn) {
-                            g_raLogFn("UserData compiled: memberKlass=%u memberElems=%u vsTranspose=%u reg=c%d[%u] psReg=%d",
-                                      static_cast<unsigned>(udMemberKlass),
-                                      static_cast<unsigned>(udMemberElems),
-                                      static_cast<unsigned>(op.vsTranspose),
-                                      static_cast<int>(op.vsReg),
-                                      static_cast<unsigned>(op.vsCount),
-                                      static_cast<int>(op.psReg));
-                        }
                     }
                 } else if (!resolvedPreDrawRs) {
                     const bool isAllowlistedFloat =
@@ -887,22 +802,7 @@ bool compileParamSet(RaShaderRaw* self,
                 ++directCount;
                 outDirectOps.push_back(op);
             } else {
-                // For params that stay on ID3DXEffect fallback, deduplicate unchanged
-                // payloads (Lights 68B, Bool, Int, Transparency FloatSplat, WindSpeed Float)
-                // so identical values skip ID3DXEffect::Set* AND avoid dirtying CommitChanges()!
-                if (isInstanceSet && kind == HolderKind::LightRecordPtr) {
-                    op.kind = HolderKind::DedupLights68;
-                } else if (kind == HolderKind::Bool) {
-                    op.kind = HolderKind::DedupBool;
-                } else if (kind == HolderKind::Int) {
-                    op.kind = HolderKind::DedupInt;
-                } else if (isInstanceSet && kind == HolderKind::FloatSplat) {
-                    op.kind = HolderKind::DedupFloatSplat;
-                } else if (isInstanceSet && kind == HolderKind::Float) {
-                    op.kind = HolderKind::DedupFloat;
-                } else {
-                    op.kind = HolderKind::EffectFallback;
-                }
+                op.kind = HolderKind::EffectFallback;
                 ++fallbackCount;
                 outFallbackOps.push_back(op);
             }
@@ -966,7 +866,6 @@ const PassPlan* getOrCompilePlan(RaShaderRaw* self, RenderQueueEntryRaw* entry) 
     PassPlan plan;
     plan.shader = self;
     plan.effect = self->effect;
-    plan.technique = self->activeTechnique;
     plan.canBypass = false;
     ++g_statPlansCompiled;
 
@@ -983,7 +882,6 @@ const PassPlan* getOrCompilePlan(RaShaderRaw* self, RenderQueueEntryRaw* entry) 
         (shaderName.rfind("bm", 0) == 0 && shaderName != "bmadditive" && shaderName != "bmzonly");
     const bool isSmShader = (shaderName.rfind("sm", 0) == 0);
     const bool isWaterShader = (shaderName.rfind("water", 0) == 0);
-    plan.isStm = isStmShader;
 
     std::unordered_map<std::string, CtabConstant> vsConsts;
     std::unordered_map<std::string, CtabConstant> psConsts;
@@ -1047,6 +945,12 @@ const PassPlan* getOrCompilePlan(RaShaderRaw* self, RenderQueueEntryRaw* entry) 
                     fused.push_back(a);
                 }
                 plan.directConstOps.swap(fused);
+            }
+            for (const auto& op : plan.directTemplateOps) {
+                if (op.kind == HolderKind::Bytes) { plan.hasTemplateBytesOp = true; break; }
+            }
+            for (const auto& op : plan.directConstOps) {
+                if (op.kind == HolderKind::Bytes) { plan.hasConstBytesOp = true; break; }
             }
         } else {
             plan.directTemplateOps.clear();
@@ -1212,87 +1116,10 @@ alignas(16) float g_bonePackBuf[26 * 16];
 
 [[gnu::noinline]] void executeFallbackOp(ID3DXEffect* effect,
                                          const DirectOp& op,
-                                         uint8_t* holder,
-                                         const uint8_t* payload) {
+                                         uint8_t* holder) {
     using ApplyFn = int (__attribute__((thiscall)) *)(void*, void*, D3DXHANDLE);
-    switch (op.kind) {
-    case HolderKind::DedupLights68: {
-        const void* lightPtr = *reinterpret_cast<const void* const*>(payload);
-        if (lightPtr && g_lastLightsValid && g_lastLightsHandle == op.fallbackHandle &&
-            std::memcmp(g_lastLights, lightPtr, 68) == 0) {
-            ++g_statDedupSkipped;
-            return;
-        }
-        void** vt = *reinterpret_cast<void***>(holder);
-        reinterpret_cast<ApplyFn>(vt[0])(holder, effect, op.fallbackHandle);
-        if (lightPtr) {
-            std::memcpy(g_lastLights, lightPtr, 68);
-            g_lastLightsHandle = op.fallbackHandle;
-            g_lastLightsValid = true;
-        } else {
-            g_lastLightsValid = false;
-        }
-        break;
-    }
-    case HolderKind::DedupBool: {
-        const uint8_t bval = *payload;
-        if (g_lastBoolValid && g_lastBoolHandle == op.fallbackHandle && g_lastBoolVal == bval) {
-            ++g_statDedupSkipped;
-            return;
-        }
-        void** vt = *reinterpret_cast<void***>(holder);
-        reinterpret_cast<ApplyFn>(vt[0])(holder, effect, op.fallbackHandle);
-        g_lastBoolVal = bval;
-        g_lastBoolHandle = op.fallbackHandle;
-        g_lastBoolValid = true;
-        break;
-    }
-    case HolderKind::DedupInt: {
-        const int32_t ival = *reinterpret_cast<const int32_t*>(payload);
-        if (g_lastIntValid && g_lastIntHandle == op.fallbackHandle && g_lastIntVal == ival) {
-            ++g_statDedupSkipped;
-            return;
-        }
-        void** vt = *reinterpret_cast<void***>(holder);
-        reinterpret_cast<ApplyFn>(vt[0])(holder, effect, op.fallbackHandle);
-        g_lastIntVal = ival;
-        g_lastIntHandle = op.fallbackHandle;
-        g_lastIntValid = true;
-        break;
-    }
-    case HolderKind::DedupFloatSplat: {
-        const float fval = *reinterpret_cast<const float*>(payload);
-        if (g_lastFsplatValid && g_lastFsplatHandle == op.fallbackHandle && g_lastFsplatVal == fval) {
-            ++g_statDedupSkipped;
-            return;
-        }
-        void** vt = *reinterpret_cast<void***>(holder);
-        reinterpret_cast<ApplyFn>(vt[0])(holder, effect, op.fallbackHandle);
-        g_lastFsplatVal = fval;
-        g_lastFsplatHandle = op.fallbackHandle;
-        g_lastFsplatValid = true;
-        break;
-    }
-    case HolderKind::DedupFloat: {
-        const float fval = *reinterpret_cast<const float*>(payload);
-        if (g_lastFloatValid && g_lastFloatHandle == op.fallbackHandle && g_lastFloatVal == fval) {
-            ++g_statDedupSkipped;
-            return;
-        }
-        void** vt = *reinterpret_cast<void***>(holder);
-        reinterpret_cast<ApplyFn>(vt[0])(holder, effect, op.fallbackHandle);
-        g_lastFloatVal = fval;
-        g_lastFloatHandle = op.fallbackHandle;
-        g_lastFloatValid = true;
-        break;
-    }
-    case HolderKind::EffectFallback:
-    default: {
-        void** vt = *reinterpret_cast<void***>(holder);
-        reinterpret_cast<ApplyFn>(vt[0])(holder, effect, op.fallbackHandle);
-        break;
-    }
-    }
+    void** vt = *reinterpret_cast<void***>(holder);
+    reinterpret_cast<ApplyFn>(vt[0])(holder, effect, op.fallbackHandle);
     g_effectDirty = true;
     ++g_statEffectFallbackOps;
     if (op.debugName[0]) ++g_fallbackNameCounts[std::string(op.debugName)];
@@ -1301,7 +1128,8 @@ alignas(16) float g_bonePackBuf[26 * 16];
 void executeDirectOps(IDirect3DDevice9* dev,
                       ID3DXEffect* effect,
                       RenderQueueEntryRaw* entry,
-                      const std::vector<DirectOp>& ops) {
+                      const std::vector<DirectOp>& ops,
+                      bool hasBytesOp = false) {
     const size_t n = ops.size();
     if (n == 0) return;
     const DirectOp* arr = ops.data();
@@ -1314,30 +1142,31 @@ void executeDirectOps(IDirect3DDevice9* dev,
         entry->lightArray
     };
 
-    // Pre-pass: run any unaligned HolderKind::Bytes fallbacks and CommitChanges()
-    // BEFORE issuing any direct D3D9 uploads so CommitChanges() never runs mid-loop.
-    bool didBytesFallback = false;
-    for (size_t i = 0; i < n; ++i) {
-        const DirectOp& op = arr[i];
-        if (op.kind != HolderKind::Bytes) continue;
-        uint8_t* block = blocks[op.blockIdx];
-        if (!block) continue;
-        uint8_t* holder = block + op.byteOffset;
-        const uint8_t* payload = holder + 4;
-        const uint8_t* first = *reinterpret_cast<const uint8_t* const*>(holder + 0x08);
-        const uint8_t* last  = *reinterpret_cast<const uint8_t* const*>(holder + 0x0C);
-        if (!first || last <= first) continue;
-        const uint32_t byteSize = static_cast<uint32_t>(last - first);
-        const bool needTranspose = (op.vsReg >= 0 && op.vsTranspose) || (op.psReg >= 0 && op.psTranspose);
-        if ((byteSize & 15u) != 0u || (needTranspose && (byteSize & 63u) != 0u)) {
-            executeFallbackOp(effect, op, holder, payload);
-            didBytesFallback = true;
+    // Pre-pass: only for shaders containing HolderKind::Bytes ops, run any unaligned
+    // fallbacks and CommitChanges() BEFORE issuing direct D3D9 uploads.
+    if (hasBytesOp) {
+        bool didBytesFallback = false;
+        for (size_t i = 0; i < n; ++i) {
+            const DirectOp& op = arr[i];
+            if (op.kind != HolderKind::Bytes) continue;
+            uint8_t* block = blocks[op.blockIdx];
+            if (!block) continue;
+            uint8_t* holder = block + op.byteOffset;
+            const uint8_t* first = *reinterpret_cast<const uint8_t* const*>(holder + 0x08);
+            const uint8_t* last  = *reinterpret_cast<const uint8_t* const*>(holder + 0x0C);
+            if (!first || last <= first) continue;
+            const uint32_t byteSize = static_cast<uint32_t>(last - first);
+            const bool needTranspose = (op.vsReg >= 0 && op.vsTranspose) || (op.psReg >= 0 && op.psTranspose);
+            if ((byteSize & 15u) != 0u || (needTranspose && (byteSize & 63u) != 0u)) {
+                executeFallbackOp(effect, op, holder);
+                didBytesFallback = true;
+            }
         }
-    }
-    if (didBytesFallback && effect) {
-        effect->CommitChanges();
-        g_effectDirty = false;
-        resetDirectCachesAfterPreDraw();
+        if (didBytesFallback && effect) {
+            effect->CommitChanges();
+            g_effectDirty = false;
+            resetDirectCachesAfterPreDraw();
+        }
     }
 
     uint32_t localConstWrites = 0;
@@ -1707,13 +1536,8 @@ void executeDirectOps(IDirect3DDevice9* dev,
             }
             break;
         }
-        case HolderKind::DedupLights68:
-        case HolderKind::DedupBool:
-        case HolderKind::DedupInt:
-        case HolderKind::DedupFloatSplat:
-        case HolderKind::DedupFloat:
         case HolderKind::EffectFallback: {
-            executeFallbackOp(effect, op, holder, payload);
+            executeFallbackOp(effect, op, holder);
             break;
         }
         default:
@@ -1728,14 +1552,76 @@ void executeDirectOps(IDirect3DDevice9* dev,
 }
 
 // ---------------------------------------------------------------------------
+// Shared fast-path helpers
+// ---------------------------------------------------------------------------
+
+struct MaterialDipParams {
+    int primitiveCount;
+    int startIndexBase;
+    int numVertices;
+    int minIndex;
+    int baseVertex;
+    D3DPRIMITIVETYPE primType;
+};
+
+inline bool fetchMaterialDip(void* material, void** matVtbl, MaterialDipParams& out) {
+    using IntSlotFn = int (__attribute__((thiscall)) *)(void*);
+    out.primitiveCount = reinterpret_cast<IntSlotFn>(matVtbl[0x10 / 4])(material);
+    if (out.primitiveCount <= 0) {
+        out.primitiveCount = 0;
+        return false;
+    }
+    out.startIndexBase = reinterpret_cast<IntSlotFn>(matVtbl[0x20 / 4])(material);
+    out.numVertices    = reinterpret_cast<IntSlotFn>(matVtbl[0x08 / 4])(material);
+    out.minIndex       = reinterpret_cast<IntSlotFn>(matVtbl[0x1C / 4])(material);
+    out.baseVertex     = reinterpret_cast<IntSlotFn>(matVtbl[0x18 / 4])(material);
+    out.primType       = static_cast<D3DPRIMITIVETYPE>(
+        reinterpret_cast<IntSlotFn>(matVtbl[0x14 / 4])(material));
+    return true;
+}
+
+inline void applyClipPlanes(IDirect3DDevice9* dev, const RenderQueueEntryRaw* e) {
+    if (__builtin_expect(e->clipPlanes.first != e->clipPlanes.last, 0)) {
+        const size_t planeCount = e->clipPlanes.size() / 16;
+        const uint8_t* ptr = e->clipPlanes.first;
+        for (size_t ci = 0; ci < planeCount; ++ci) {
+            dev->SetClipPlane(static_cast<DWORD>(ci),
+                              reinterpret_cast<const float*>(ptr + ci * 16));
+        }
+    }
+}
+
+inline void flushPreDrawApply(void* sm, ID3DXEffect* eff) {
+    if (!g_effectDirty && g_effectManagerPtr && *g_effectManagerPtr) {
+        auto* effMgr = static_cast<uint8_t*>(*g_effectManagerPtr);
+        void*& activeEff = *reinterpret_cast<void**>(effMgr + 0xA0);
+        if (activeEff == eff) {
+            activeEff = nullptr;
+            g_stateMgrPreDraw(sm);
+            activeEff = eff;
+            ++g_statCommitSkipped;
+        } else {
+            g_stateMgrPreDraw(sm);
+            resetDirectCachesAfterPreDraw();
+            ++g_statCommitRun;
+        }
+    } else {
+        g_stateMgrPreDraw(sm);
+        g_effectDirty = false;
+        resetDirectCachesAfterPreDraw();
+        ++g_statCommitRun;
+    }
+    g_materialStateDirty = false;
+}
+
+// ---------------------------------------------------------------------------
 // RaShader vtable hooks
 // ---------------------------------------------------------------------------
 
 uint32_t __attribute__((thiscall)) hookRaShaderBegin(RaShaderRaw* self, RenderQueueEntryRaw* entry) {
-    tryAttachLightManagerHook();
+    if (!g_lightMgrAttached) tryAttachLightManagerHook();
     g_activePlan = nullptr;
     g_pendingShader = nullptr;
-    g_pendingTech = nullptr;
     g_cachedMat.material = nullptr;
     resetAllPassCaches();
 
@@ -1749,7 +1635,6 @@ uint32_t __attribute__((thiscall)) hookRaShaderBegin(RaShaderRaw* self, RenderQu
         } else {
             // Compile on first applyTemplate/applyInstance (after BeginPass(0) binds VS/PS!)
             g_pendingShader = self;
-            g_pendingTech = self->activeTechnique;
         }
     }
     return passes;
@@ -1771,7 +1656,6 @@ void __attribute__((thiscall)) hookRaShaderEnd(RaShaderRaw* self) {
     }
     g_activePlan = nullptr;
     g_pendingShader = nullptr;
-    g_pendingTech = nullptr;
     g_cachedMat.material = nullptr;
     resetAllPassCaches();
     g_origEnd(self);
@@ -1791,7 +1675,6 @@ void __attribute__((thiscall)) hookRaShaderApplyTemplate(RaShaderRaw* self, Rend
         }
         return;
     }
-    ++g_statFallbackTemplate;
     g_effectDirty = true;
     g_origApplyTemplate(self, entry);
 }
@@ -1808,17 +1691,9 @@ void __attribute__((thiscall)) hookRaShaderApplyInstance(RaShaderRaw* self, Rend
         }
 
         // Preserve clip-plane upload from entry->lighting.tail0FC
-        const size_t planeCount = entry->clipPlanes.size() / 16;
-        if (planeCount > 0) {
-            const uint8_t* ptr = entry->clipPlanes.first;
-            for (size_t i = 0; i < planeCount; ++i) {
-                self->device->SetClipPlane(static_cast<DWORD>(i),
-                                           reinterpret_cast<const float*>(ptr + i * 16));
-            }
-        }
+        applyClipPlanes(self->device, entry);
         return;
     }
-    ++g_statFallbackInstance;
     g_origApplyInstance(self, entry);
 }
 
@@ -1829,46 +1704,34 @@ void __attribute__((thiscall)) hookRaShaderDraw(RaShaderRaw* self, RenderQueueEn
         return;
     }
 
-    using IntSlotFn = int (__attribute__((thiscall)) *)(void*);
     void* material = entry->material;
-    int primitiveCount = 0;
-    int startIndexBase = 0;
-    int numVertices = 0;
-    int minIndex = 0;
-    int baseVertex = 0;
-    int primType = 0;
+    MaterialDipParams dip{};
 
     if (g_inWalkNearBucket && g_cachedMat.material == material) {
-        primitiveCount = g_cachedMat.primitiveCount;
-        if (!primitiveCount) return;
-        startIndexBase = g_cachedMat.startIndexBase;
-        numVertices    = g_cachedMat.numVertices;
-        minIndex       = g_cachedMat.minIndex;
-        baseVertex     = g_cachedMat.baseVertex;
-        primType       = g_cachedMat.primType;
+        if (!g_cachedMat.primitiveCount) return;
+        dip.primitiveCount = g_cachedMat.primitiveCount;
+        dip.startIndexBase = g_cachedMat.startIndexBase;
+        dip.numVertices    = g_cachedMat.numVertices;
+        dip.minIndex       = g_cachedMat.minIndex;
+        dip.baseVertex     = g_cachedMat.baseVertex;
+        dip.primType       = static_cast<D3DPRIMITIVETYPE>(g_cachedMat.primType);
     } else {
         void** slots = *static_cast<void***>(material);
-        primitiveCount = reinterpret_cast<IntSlotFn>(slots[0x10 / 4])(material);
-        if (!primitiveCount) {
+        if (!fetchMaterialDip(material, slots, dip)) {
             if (g_inWalkNearBucket) {
                 g_cachedMat.material = material;
                 g_cachedMat.primitiveCount = 0;
             }
             return;
         }
-        startIndexBase = reinterpret_cast<IntSlotFn>(slots[0x20 / 4])(material);
-        numVertices    = reinterpret_cast<IntSlotFn>(slots[0x08 / 4])(material);
-        minIndex       = reinterpret_cast<IntSlotFn>(slots[0x1C / 4])(material);
-        baseVertex     = reinterpret_cast<IntSlotFn>(slots[0x18 / 4])(material);
-        primType       = reinterpret_cast<IntSlotFn>(slots[0x14 / 4])(material);
         if (g_inWalkNearBucket) {
             g_cachedMat.material       = material;
-            g_cachedMat.primitiveCount = primitiveCount;
-            g_cachedMat.startIndexBase = startIndexBase;
-            g_cachedMat.numVertices    = numVertices;
-            g_cachedMat.minIndex       = minIndex;
-            g_cachedMat.baseVertex     = baseVertex;
-            g_cachedMat.primType       = primType;
+            g_cachedMat.primitiveCount = dip.primitiveCount;
+            g_cachedMat.startIndexBase = dip.startIndexBase;
+            g_cachedMat.numVertices    = dip.numVertices;
+            g_cachedMat.minIndex       = dip.minIndex;
+            g_cachedMat.baseVertex     = dip.baseVertex;
+            g_cachedMat.primType       = static_cast<int>(dip.primType);
         }
     }
 
@@ -1878,44 +1741,26 @@ void __attribute__((thiscall)) hookRaShaderDraw(RaShaderRaw* self, RenderQueueEn
     if (g_inWalkNearBucket && !g_effectDirty && !g_materialStateDirty) {
         ++g_statPreDrawSkipped;
         ++g_statCommitSkipped;
-    } else if (!g_effectDirty && g_effectManagerPtr && *g_effectManagerPtr) {
-        auto* effMgr = static_cast<uint8_t*>(*g_effectManagerPtr);
-        void*& activeEff = *reinterpret_cast<void**>(effMgr + 0xA0);
-        if (activeEff == self->effect) {
-            activeEff = nullptr;
-            g_stateMgrPreDraw(*g_stateManagerPtr);
-            activeEff = self->effect;
-            ++g_statCommitSkipped;
-        } else {
-            g_stateMgrPreDraw(*g_stateManagerPtr);
-            resetDirectCachesAfterPreDraw();
-            ++g_statCommitRun;
-        }
-        g_materialStateDirty = false;
     } else {
-        g_stateMgrPreDraw(*g_stateManagerPtr);
-        g_effectDirty = false;
-        g_materialStateDirty = false;
-        resetDirectCachesAfterPreDraw();
-        ++g_statCommitRun;
+        flushPreDrawApply(*g_stateManagerPtr, self->effect);
     }
 
     // 2. Upload direct template constants/textures on material switch (or after CommitChanges)
     if (g_templateDirectDirty) {
         if (!g_activePlan->directTemplateOps.empty()) {
-            executeDirectOps(self->device, self->effect, entry, g_activePlan->directTemplateOps);
+            executeDirectOps(self->device, self->effect, entry, g_activePlan->directTemplateOps, g_activePlan->hasTemplateBytesOp);
         }
         g_templateDirectDirty = false;
     }
 
     // 3. Upload direct VS/PS instance float constants + LightMap texture AFTER preDrawApply()
-    executeDirectOps(self->device, self->effect, entry, g_activePlan->directConstOps);
+    executeDirectOps(self->device, self->effect, entry, g_activePlan->directConstOps, g_activePlan->hasConstBytesOp);
 
     // 4. Issue DrawIndexedPrimitive directly.
-    const int startIndex = startIndexBase + static_cast<int>(entry->tail10C);
-    self->device->DrawIndexedPrimitive(static_cast<D3DPRIMITIVETYPE>(primType), baseVertex,
-                                       static_cast<UINT>(minIndex), static_cast<UINT>(numVertices),
-                                       static_cast<UINT>(startIndex), static_cast<UINT>(primitiveCount));
+    const int startIndex = dip.startIndexBase + static_cast<int>(entry->tail10C);
+    self->device->DrawIndexedPrimitive(dip.primType, dip.baseVertex,
+                                       static_cast<UINT>(dip.minIndex), static_cast<UINT>(dip.numVertices),
+                                       static_cast<UINT>(startIndex), static_cast<UINT>(dip.primitiveCount));
 }
 
 // ---------------------------------------------------------------------------
@@ -2076,9 +1921,12 @@ void __attribute__((thiscall)) hookRenderQueueDrawWalkNear(void* rawSelf) {
     g_raBeginPass(shader, 0);
 
     using FnApplyStreams = uint8_t (__attribute__((thiscall)) *)(void*, void*);
-    using IntSlotFn = int (__attribute__((thiscall)) *)(void*);
     const uint32_t numBuckets = static_cast<uint32_t>(g_walkNearBuckets.size());
     g_statWalkNearGroups += numBuckets;
+
+    const bool fastRaSlotsOk =
+        (g_stateManagerPtr && *g_stateManagerPtr && g_stateMgrPreDraw &&
+         canUseFastRaSlots(*reinterpret_cast<void***>(shader), shader));
 
     uint32_t failedBucket = numBuckets;
     for (uint32_t b = 0; b < numBuckets; ++b) {
@@ -2099,21 +1947,13 @@ void __attribute__((thiscall)) hookRenderQueueDrawWalkNear(void* rawSelf) {
 
         const PassPlan* plan = g_activePlan;
         const bool canFastLoop =
-            (plan && plan->canBypass && plan->shader == shader &&
-             plan->instanceFallbackOps.empty() &&
-             g_stateManagerPtr && *g_stateManagerPtr && g_stateMgrPreDraw &&
-             canUseFastRaSlots(shVtbl, shader));
+            (fastRaSlotsOk && plan && plan->canBypass && plan->shader == shader &&
+             plan->instanceFallbackOps.empty());
 
         if (canFastLoop) {
             // Fetch material DIP parameters ONCE for the entire bucket
-            const int primitiveCount = reinterpret_cast<IntSlotFn>(matVtbl[0x10 / 4])(mat);
-            if (!primitiveCount) continue;
-            const int startIndexBase = reinterpret_cast<IntSlotFn>(matVtbl[0x20 / 4])(mat);
-            const int numVertices    = reinterpret_cast<IntSlotFn>(matVtbl[0x08 / 4])(mat);
-            const int minIndex       = reinterpret_cast<IntSlotFn>(matVtbl[0x1C / 4])(mat);
-            const int baseVertex     = reinterpret_cast<IntSlotFn>(matVtbl[0x18 / 4])(mat);
-            const D3DPRIMITIVETYPE primType =
-                static_cast<D3DPRIMITIVETYPE>(reinterpret_cast<IntSlotFn>(matVtbl[0x14 / 4])(mat));
+            MaterialDipParams dip{};
+            if (!fetchMaterialDip(mat, matVtbl, dip)) continue;
 
             IDirect3DDevice9* const dev = shader->device;
             ID3DXEffect* const eff = shader->effect;
@@ -2123,48 +1963,21 @@ void __attribute__((thiscall)) hookRenderQueueDrawWalkNear(void* rawSelf) {
             // Entry 0: flush StateManager::preDrawApply (skipping CommitChanges if !g_effectDirty) + template ops
             {
                 RenderQueueEntryRaw* e = firstEntry;
-                if (__builtin_expect(e->clipPlanes.first != e->clipPlanes.last, 0)) {
-                    const size_t planeCount = e->clipPlanes.size() / 16;
-                    const uint8_t* ptr = e->clipPlanes.first;
-                    for (size_t ci = 0; ci < planeCount; ++ci) {
-                        dev->SetClipPlane(static_cast<DWORD>(ci),
-                                          reinterpret_cast<const float*>(ptr + ci * 16));
-                    }
-                }
-
-                if (!g_effectDirty && g_effectManagerPtr && *g_effectManagerPtr) {
-                    auto* effMgr = static_cast<uint8_t*>(*g_effectManagerPtr);
-                    void*& activeEff = *reinterpret_cast<void**>(effMgr + 0xA0);
-                    if (activeEff == eff) {
-                        activeEff = nullptr;
-                        g_stateMgrPreDraw(*g_stateManagerPtr);
-                        activeEff = eff;
-                        ++g_statCommitSkipped;
-                    } else {
-                        g_stateMgrPreDraw(*g_stateManagerPtr);
-                        resetDirectCachesAfterPreDraw();
-                        ++g_statCommitRun;
-                    }
-                } else {
-                    g_stateMgrPreDraw(*g_stateManagerPtr);
-                    g_effectDirty = false;
-                    resetDirectCachesAfterPreDraw();
-                    ++g_statCommitRun;
-                }
-                g_materialStateDirty = false;
+                applyClipPlanes(dev, e);
+                flushPreDrawApply(*g_stateManagerPtr, eff);
 
                 if (g_templateDirectDirty) {
                     if (!plan->directTemplateOps.empty()) {
-                        executeDirectOps(dev, eff, e, plan->directTemplateOps);
+                        executeDirectOps(dev, eff, e, plan->directTemplateOps, plan->hasTemplateBytesOp);
                     }
                     g_templateDirectDirty = false;
                 }
-                executeDirectOps(dev, eff, e, plan->directConstOps);
+                executeDirectOps(dev, eff, e, plan->directConstOps, plan->hasConstBytesOp);
 
-                const int startIndex = startIndexBase + static_cast<int>(e->tail10C);
-                dev->DrawIndexedPrimitive(primType, baseVertex,
-                                          static_cast<UINT>(minIndex), static_cast<UINT>(numVertices),
-                                          static_cast<UINT>(startIndex), static_cast<UINT>(primitiveCount));
+                const int startIndex = dip.startIndexBase + static_cast<int>(e->tail10C);
+                dev->DrawIndexedPrimitive(dip.primType, dip.baseVertex,
+                                          static_cast<UINT>(dip.minIndex), static_cast<UINT>(dip.numVertices),
+                                          static_cast<UINT>(startIndex), static_cast<UINT>(dip.primitiveCount));
                 ++bucketCount;
                 idx = nextArr[idx];
             }
@@ -2178,20 +1991,13 @@ void __attribute__((thiscall)) hookRenderQueueDrawWalkNear(void* rawSelf) {
                     __builtin_prefetch(ne, 0, 1);
                     if (ne->objectParameters) __builtin_prefetch(ne->objectParameters, 0, 1);
                 }
-                if (__builtin_expect(e->clipPlanes.first != e->clipPlanes.last, 0)) {
-                    const size_t planeCount = e->clipPlanes.size() / 16;
-                    const uint8_t* ptr = e->clipPlanes.first;
-                    for (size_t ci = 0; ci < planeCount; ++ci) {
-                        dev->SetClipPlane(static_cast<DWORD>(ci),
-                                          reinterpret_cast<const float*>(ptr + ci * 16));
-                    }
-                }
-                executeDirectOps(dev, eff, e, plan->directConstOps);
+                applyClipPlanes(dev, e);
+                executeDirectOps(dev, eff, e, plan->directConstOps, plan->hasConstBytesOp);
 
-                const int startIndex = startIndexBase + static_cast<int>(e->tail10C);
-                dev->DrawIndexedPrimitive(primType, baseVertex,
-                                          static_cast<UINT>(minIndex), static_cast<UINT>(numVertices),
-                                          static_cast<UINT>(startIndex), static_cast<UINT>(primitiveCount));
+                const int startIndex = dip.startIndexBase + static_cast<int>(e->tail10C);
+                dev->DrawIndexedPrimitive(dip.primType, dip.baseVertex,
+                                          static_cast<UINT>(dip.minIndex), static_cast<UINT>(dip.numVertices),
+                                          static_cast<UINT>(startIndex), static_cast<UINT>(dip.primitiveCount));
                 ++bucketCount;
                 idx = nextIdx;
             }
@@ -2424,30 +2230,16 @@ void __attribute__((thiscall)) hookRenderQueueDrawWalkDefault(void* rawSelf) {
                     if (passCount == 1 && plan && plan->canBypass && plan->shader == shader &&
                         plan->instanceFallbackOps.empty() && g_stateMgrPreDraw &&
                         canUseFastRaSlots(shVtbl, shader)) {
-                        using IntSlotFn = int (__attribute__((thiscall)) *)(void*);
                         void** matVtbl = *reinterpret_cast<void***>(e->material);
-                        const int primitiveCount = reinterpret_cast<IntSlotFn>(matVtbl[0x10 / 4])(e->material);
-                        if (primitiveCount > 0) {
-                            const int startIndexBase = reinterpret_cast<IntSlotFn>(matVtbl[0x20 / 4])(e->material);
-                            const int numVertices    = reinterpret_cast<IntSlotFn>(matVtbl[0x08 / 4])(e->material);
-                            const int minIndex       = reinterpret_cast<IntSlotFn>(matVtbl[0x1C / 4])(e->material);
-                            const int baseVertex     = reinterpret_cast<IntSlotFn>(matVtbl[0x18 / 4])(e->material);
-                            const D3DPRIMITIVETYPE primType =
-                                static_cast<D3DPRIMITIVETYPE>(reinterpret_cast<IntSlotFn>(matVtbl[0x14 / 4])(e->material));
+                        MaterialDipParams dip{};
+                        if (fetchMaterialDip(e->material, matVtbl, dip)) {
                             IDirect3DDevice9* const dev = shader->device;
                             ID3DXEffect* const eff = shader->effect;
                             void* const runMat = e->material;
                             void* const runMatParams = e->materialParameters;
 
                             auto emitFastEntry = [&](RenderQueueEntryRaw* fe, bool firstInRun) {
-                                if (__builtin_expect(fe->clipPlanes.first != fe->clipPlanes.last, 0)) {
-                                    const size_t planeCount = fe->clipPlanes.size() / 16;
-                                    const uint8_t* ptr = fe->clipPlanes.first;
-                                    for (size_t ci = 0; ci < planeCount; ++ci) {
-                                        dev->SetClipPlane(static_cast<DWORD>(ci),
-                                                          reinterpret_cast<const float*>(ptr + ci * 16));
-                                    }
-                                }
+                                applyClipPlanes(dev, fe);
                                 if (firstInRun) {
                                     if (transparentPass && (!transparentStatesReady || g_effectDirty)) {
                                         applyTransparentPassStates(sm);
@@ -2455,33 +2247,14 @@ void __attribute__((thiscall)) hookRenderQueueDrawWalkDefault(void* rawSelf) {
                                         transparentStatesReady = true;
                                     }
                                     if (g_materialStateDirty) {
-                                        if (!g_effectDirty && g_effectManagerPtr && *g_effectManagerPtr) {
-                                            auto* effMgr = static_cast<uint8_t*>(*g_effectManagerPtr);
-                                            void*& activeEff = *reinterpret_cast<void**>(effMgr + 0xA0);
-                                            if (activeEff == eff) {
-                                                activeEff = nullptr;
-                                                g_stateMgrPreDraw(sm);
-                                                activeEff = eff;
-                                                ++g_statCommitSkipped;
-                                            } else {
-                                                g_stateMgrPreDraw(sm);
-                                                resetDirectCachesAfterPreDraw();
-                                                ++g_statCommitRun;
-                                            }
-                                        } else {
-                                            g_stateMgrPreDraw(sm);
-                                            g_effectDirty = false;
-                                            resetDirectCachesAfterPreDraw();
-                                            ++g_statCommitRun;
-                                        }
-                                        g_materialStateDirty = false;
+                                        flushPreDrawApply(sm, eff);
                                     } else {
                                         ++g_statPreDrawSkipped;
                                         ++g_statCommitSkipped;
                                     }
                                     if (g_templateDirectDirty) {
                                         if (!plan->directTemplateOps.empty()) {
-                                            executeDirectOps(dev, eff, fe, plan->directTemplateOps);
+                                            executeDirectOps(dev, eff, fe, plan->directTemplateOps, plan->hasTemplateBytesOp);
                                         }
                                         g_templateDirectDirty = false;
                                     }
@@ -2489,11 +2262,11 @@ void __attribute__((thiscall)) hookRenderQueueDrawWalkDefault(void* rawSelf) {
                                     ++g_statPreDrawSkipped;
                                     ++g_statCommitSkipped;
                                 }
-                                executeDirectOps(dev, eff, fe, plan->directConstOps);
-                                const int startIndex = startIndexBase + static_cast<int>(fe->tail10C);
-                                dev->DrawIndexedPrimitive(primType, baseVertex,
-                                                          static_cast<UINT>(minIndex), static_cast<UINT>(numVertices),
-                                                          static_cast<UINT>(startIndex), static_cast<UINT>(primitiveCount));
+                                executeDirectOps(dev, eff, fe, plan->directConstOps, plan->hasConstBytesOp);
+                                const int startIndex = dip.startIndexBase + static_cast<int>(fe->tail10C);
+                                dev->DrawIndexedPrimitive(dip.primType, dip.baseVertex,
+                                                          static_cast<UINT>(dip.minIndex), static_cast<UINT>(dip.numVertices),
+                                                          static_cast<UINT>(startIndex), static_cast<UINT>(dip.primitiveCount));
                             };
 
                             emitFastEntry(e, true);
@@ -2550,47 +2323,13 @@ void __attribute__((thiscall)) hookRenderQueueDrawWalkDefault(void* rawSelf) {
     g_ticksWalkDef += (qpcNowRa() - t0);
 }
 
-bool patchVtableSlot(uint8_t* base, uintptr_t vtableRva, int slotIdx, uintptr_t expectedFnRva,
-                     void* replacement, void** outOrig, const char* label, LogFn logFn) {
-    void** vtbl = reinterpret_cast<void**>(base + vtableRva);
-    void* expectedFn = base + expectedFnRva;
-    if (vtbl[slotIdx] != expectedFn) {
-        if (logFn) {
-            logFn("skip RaShader vslot %s[%d]: actual %p != expected %p", label, slotIdx, vtbl[slotIdx], expectedFn);
-        }
-        return false;
-    }
-    DWORD oldProt = 0;
-    if (!VirtualProtect(&vtbl[slotIdx], sizeof(void*), PAGE_READWRITE, &oldProt)) {
-        if (logFn) {
-            logFn("skip RaShader vslot %s[%d]: VirtualProtect failed", label, slotIdx);
-        }
-        return false;
-    }
-    *outOrig = vtbl[slotIdx];
-    vtbl[slotIdx] = replacement;
-    VirtualProtect(&vtbl[slotIdx], sizeof(void*), oldProt, &oldProt);
-    return true;
-}
-
-void restoreVtableSlot(uint8_t* base, uintptr_t vtableRva, int slotIdx, void* origFn) {
-    if (!origFn) return;
-    void** vtbl = reinterpret_cast<void**>(base + vtableRva);
-    DWORD oldProt = 0;
-    if (VirtualProtect(&vtbl[slotIdx], sizeof(void*), PAGE_READWRITE, &oldProt)) {
-        vtbl[slotIdx] = origFn;
-        VirtualProtect(&vtbl[slotIdx], sizeof(void*), oldProt, &oldProt);
-    }
-}
-
 } // namespace
 
 bool installRaShaderHooks(HMODULE rendMod, const Config& cfg, LogFn logFn) {
     if (!rendMod || !cfg.optRaShader) return false;
 
     uint8_t* base = reinterpret_cast<uint8_t*>(rendMod);
-    g_rendBase = base;
-    g_raLogFn = logFn;
+    g_profileEnabled = cfg.logEnabled;
     g_raShaderConstantsPtr = reinterpret_cast<void**>(base + proffsets::renddx9::kGlobal_RaShaderConstants);
     g_stateManagerPtr = reinterpret_cast<void**>(base + proffsets::renddx9::kGlobal_StateManager);
     g_effectManagerPtr = reinterpret_cast<void**>(base + proffsets::renddx9::kGlobal_EffectManager);
@@ -2655,12 +2394,13 @@ bool installRaShaderHooks(HMODULE rendMod, const Config& cfg, LogFn logFn) {
     if (allValid) {
         for (int i = 0; i < 5; ++i) {
             const auto& s = specs[i];
-            if (patchVtableSlot(base, kVtable_RaShader, s.slotIdx, s.expectedFnRva,
-                                s.replacement, s.outOrig, s.label, logFn)) {
+            if (patchVtableSlot(raVtbl, static_cast<size_t>(s.slotIdx),
+                                reinterpret_cast<uintptr_t>(base + s.expectedFnRva),
+                                s.replacement, s.outOrig, logFn, s.label)) {
                 ++ok;
             } else {
                 for (int r = i - 1; r >= 0; --r) {
-                    restoreVtableSlot(base, kVtable_RaShader, specs[r].slotIdx, *specs[r].outOrig);
+                    patchVtableSlotAt(&raVtbl[specs[r].slotIdx], 0, *specs[r].outOrig, nullptr);
                     *specs[r].outOrig = nullptr;
                 }
                 ok = 0;
@@ -2675,20 +2415,21 @@ bool installRaShaderHooks(HMODULE rendMod, const Config& cfg, LogFn logFn) {
     g_origApplyTemplate = reinterpret_cast<FnApplyTemplate>(origTmpl);
     g_origDraw = reinterpret_cast<FnDraw>(origDraw);
 
+    void** rqVtbl = reinterpret_cast<void**>(base + kVtable_RenderQueue);
     void* origWalkNear = nullptr;
-    bool okWalk = patchVtableSlot(base, kVtable_RenderQueue, kSlot_RenderQueue_DrawWalkNear,
-                                  kFn_RenderQueue_DrawWalkNear,
-                                  reinterpret_cast<void*>(&hookRenderQueueDrawWalkNear),
-                                  &origWalkNear, "RenderQueue::drawWalkNear", logFn);
+    bool okWalk = patchVtableSlot(rqVtbl, static_cast<size_t>(kSlot_RenderQueue_DrawWalkNear),
+                                  reinterpret_cast<uintptr_t>(base + kFn_RenderQueue_DrawWalkNear),
+                                  reinterpret_cast<const void*>(&hookRenderQueueDrawWalkNear),
+                                  &origWalkNear, logFn, "RenderQueue::drawWalkNear");
     if (okWalk) {
         g_origDrawWalkNear = reinterpret_cast<FnDrawWalkNear>(origWalkNear);
     }
 
     void* origWalkDef = nullptr;
-    bool okDef = patchVtableSlot(base, kVtable_RenderQueue, kSlot_RenderQueue_DrawWalkDefault,
-                                 kFn_RenderQueue_DrawWalkDefault,
-                                 reinterpret_cast<void*>(&hookRenderQueueDrawWalkDefault),
-                                 &origWalkDef, "RenderQueue::drawWalkDefault", logFn);
+    bool okDef = patchVtableSlot(rqVtbl, static_cast<size_t>(kSlot_RenderQueue_DrawWalkDefault),
+                                 reinterpret_cast<uintptr_t>(base + kFn_RenderQueue_DrawWalkDefault),
+                                 reinterpret_cast<const void*>(&hookRenderQueueDrawWalkDefault),
+                                 &origWalkDef, logFn, "RenderQueue::drawWalkDefault");
     if (okDef) {
         g_origDrawWalkDefault = reinterpret_cast<FnDrawWalkDefault>(origWalkDef);
     }
@@ -2704,20 +2445,18 @@ void resetRaShaderCaches() {
     g_planCache.clear();
     g_activePlan = nullptr;
     g_pendingShader = nullptr;
-    g_pendingTech = nullptr;
     g_cachedMat = CachedMaterialDip{};
     resetAllPassCaches();
 }
 
 void logRaShaderStats(LogFn logFn) {
     if (!logFn || g_statPlansCompiled == 0) return;
-    LARGE_INTEGER freq{};
-    QueryPerformanceFrequency(&freq);
-    const double tickToMs = (freq.QuadPart > 0) ? (1000.0 / static_cast<double>(freq.QuadPart)) : 0.0;
+    const int64_t freq = qpcFreq();
+    const double tickToMs = (freq > 0) ? (1000.0 / static_cast<double>(freq)) : 0.0;
 
     logFn("RaShader stats: plans=%llu (bypass=%llu stm=%llu fallback=%llu) "
           "tmplBypass=%llu instBypass=%llu constWrites=%llu constSkip=%llu texWrites=%llu texSkip=%llu "
-          "effectFallbackOps=%llu dedupSkip=%llu deadSkip=%llu preDrawSkip=%llu commitSkip=%llu commitRun=%llu",
+          "effectFallbackOps=%llu deadSkip=%llu preDrawSkip=%llu commitSkip=%llu commitRun=%llu",
           static_cast<unsigned long long>(g_statPlansCompiled),
           static_cast<unsigned long long>(g_statPlansBypassed),
           static_cast<unsigned long long>(g_statPlansStm),
@@ -2729,7 +2468,6 @@ void logRaShaderStats(LogFn logFn) {
           static_cast<unsigned long long>(g_statTexWrites),
           static_cast<unsigned long long>(g_statTexSkipped),
           static_cast<unsigned long long>(g_statEffectFallbackOps),
-          static_cast<unsigned long long>(g_statDedupSkipped),
           static_cast<unsigned long long>(g_statDeadParamsSkipped),
           static_cast<unsigned long long>(g_statPreDrawSkipped),
           static_cast<unsigned long long>(g_statCommitSkipped),

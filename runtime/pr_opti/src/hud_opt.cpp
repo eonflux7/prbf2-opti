@@ -7,6 +7,7 @@
 #include <unordered_map>
 
 #include "pr_offsets.h"
+#include "pr_patch.h"
 
 namespace propti {
 
@@ -48,7 +49,6 @@ using FnRef2ReleaseTex = void(__thiscall*)(void* sys, uint32_t handle);
 using FnRef2Close = bool(__thiscall*)(void* sys);
 using FnRef2PreRender = void(__thiscall*)(void* sys);
 using FnRef2PostRender = void(__thiscall*)(void* sys);
-using FnRef2PreUpdate = uint8_t(__thiscall*)(void* sys, float dt);
 using FnRef2Helper = void(__thiscall*)(void* sys);
 using FnVoidNoArg = void(__thiscall*)(void* obj);
 using FnVoidOneArg = void(__thiscall*)(void* obj, void* arg);
@@ -80,10 +80,9 @@ FnRef2LoadTex g_origLoadTex = nullptr;
 FnRef2ReleaseTex g_origReleaseTex = nullptr;
 FnRef2Close g_origRef2Close = nullptr;
 
-// Wave 8C H1-H4 state
+// Wave 8C H2-H4 state
 FnRef2PreRender g_origRef2PreRender = nullptr;
 FnRef2PostRender g_origRef2PostRender = nullptr;
-FnRef2PreUpdate g_origRef2PreUpdate = nullptr;
 FnRef2Helper g_fnPreRenderHelper1 = nullptr;
 FnRef2Helper g_fnPreRenderHelper2 = nullptr;
 void* g_cachedQuadDrawer = nullptr;
@@ -109,38 +108,13 @@ std::atomic<uint64_t> g_findMisses{0};
 std::atomic<uint64_t> g_texHits{0};
 std::atomic<uint64_t> g_texMisses{0};
 
-uint64_t g_hudPreUpdSkip = 0;
 uint64_t g_hudQuadCacheHit = 0;
 uint64_t g_hudBoolSkip = 0;
 uint64_t g_hudUpdCullSkip = 0;
-uint64_t g_hudUpdCullFast = 0;
 uint64_t g_hudRndCullSkip = 0;
 
-bool isReadable(const void* ptr, size_t len) {
-    if (!ptr) return false;
-    MEMORY_BASIC_INFORMATION mbi{};
-    if (VirtualQuery(ptr, &mbi, sizeof(mbi)) == 0) return false;
-    if (mbi.State != MEM_COMMIT) return false;
-    if (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) return false;
-    uintptr_t p = reinterpret_cast<uintptr_t>(ptr);
-    uintptr_t end = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
-    return (p + len) <= end;
-}
-
-bool patchSlot(void** slot, void* replacement, void** outOrig) {
-    if (!slot || !isReadable(slot, sizeof(void*))) return false;
-    if (outOrig) *outOrig = *slot;
-    DWORD oldProt = 0;
-    if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &oldProt)) return false;
-    *slot = replacement;
-    VirtualProtect(slot, sizeof(void*), oldProt, &oldProt);
-    return true;
-}
-
-bool patchSlotExpected(void** slot, void* expected, void* replacement, void** outOrig) {
-    if (!slot || !isReadable(slot, sizeof(void*))) return false;
-    if (*slot != expected) return false;
-    return patchSlot(slot, replacement, outOrig);
+inline bool patchSlotExpected(void** slot, void* expected, void* replacement, void** outOrig) {
+    return patchVtableSlotAt(slot, reinterpret_cast<uintptr_t>(expected), replacement, outOrig);
 }
 
 inline const char* findSep(const char* p) {
@@ -368,30 +342,6 @@ bool __fastcall hookRef2Close(void* self, void* /*edx*/) {
 }
 
 // ---------------------------------------------------------------------------
-// H1: Ref2System::preUpdate idle-controller skip
-// ---------------------------------------------------------------------------
-uint8_t __fastcall hookRef2PreUpdate(void* self, void* /*edx*/, float dt) {
-    static constexpr uint32_t kActiveMask = 0xF60381F8u;
-    static constexpr size_t kTimerIdx[15] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15};
-
-    const auto* base = reinterpret_cast<const uint8_t*>(self);
-    for (size_t i = 0; i < 4; ++i) {
-        const uint8_t* inp = base + 0x70 + i * 0x140;
-        if ((*reinterpret_cast<const uint32_t*>(inp + 0x128) & kActiveMask) != 0u) {
-            return g_origRef2PreUpdate(self, dt);
-        }
-        const auto* t = reinterpret_cast<const uint32_t*>(base + 0x570 + i * 0x40);
-        for (size_t k : kTimerIdx) {
-            if ((t[k] & 0x7FFFFFFFu) != 0u) {
-                return g_origRef2PreUpdate(self, dt);
-            }
-        }
-    }
-    ++g_hudPreUpdSkip;
-    return 1u;
-}
-
-// ---------------------------------------------------------------------------
 // H2: Cache QuadDrawer* across Ref2System::preRender / postRender
 // ---------------------------------------------------------------------------
 void* resolveQuadDrawer() {
@@ -533,7 +483,6 @@ uint8_t __fastcall hookSplitNodeUpdate(void* self, void* /*edx*/,
     void* stack[128];
     int top = 0;
     uint32_t updCullSkip = 0;
-    uint32_t updCullFast = 0;
     if (self) stack[top++] = self;
 
     while (top > 0) {
@@ -546,7 +495,6 @@ uint8_t __fastcall hookSplitNodeUpdate(void* self, void* /*edx*/,
             if (top + 2 > 128) {
                 if (!g_origSplitUpdate(node, a0, a1, a2, dt)) {
                     g_hudUpdCullSkip += updCullSkip;
-                    g_hudUpdCullFast += updCullFast;
                     return 0u;
                 }
                 continue;
@@ -573,27 +521,19 @@ uint8_t __fastcall hookSplitNodeUpdate(void* self, void* /*edx*/,
                     ++updCullSkip;
                     continue;
                 }
-                if (condTrue && alpha == 1.0f && (!isBf2 || prevVis == 1u) && top < 128) {
-                    stack[top++] = ch;
-                    ++updCullFast;
-                    continue;
-                }
             }
             if (!reinterpret_cast<FnSplitUpdate>(vptr[0x58 / 4])(node, a0, a1, a2, dt)) {
                 g_hudUpdCullSkip += updCullSkip;
-                g_hudUpdCullFast += updCullFast;
                 return 0u;
             }
         } else {
             if (!reinterpret_cast<FnSplitUpdate>(vptr[0x58 / 4])(node, a0, a1, a2, dt)) {
                 g_hudUpdCullSkip += updCullSkip;
-                g_hudUpdCullFast += updCullFast;
                 return 0u;
             }
         }
     }
     g_hudUpdCullSkip += updCullSkip;
-    g_hudUpdCullFast += updCullFast;
     return 1u;
 }
 
@@ -667,13 +607,6 @@ bool installHudOptHooks(HMODULE exeMod, const Config& cfg, HudOptLogFn logFn) {
         g_fnPreRenderHelper1 = reinterpret_cast<FnRef2Helper>(g_exeBase + proffsets::exe::kFn_Ref2_PreRenderHelper1);
         g_fnPreRenderHelper2 = reinterpret_cast<FnRef2Helper>(g_exeBase + proffsets::exe::kFn_Ref2_PreRenderHelper2);
 
-        // H1: Ref2System::preUpdate idle-controller skip (guard against future PR hooks)
-        int h1Ok = 0;
-        if (patchSlotExpected(reinterpret_cast<void**>(vtRef2 + 0xB8),
-                              reinterpret_cast<void*>(g_exeBase + proffsets::exe::kFn_Ref2_PreUpdate),
-                              reinterpret_cast<void*>(&hookRef2PreUpdate),
-                              reinterpret_cast<void**>(&g_origRef2PreUpdate))) ++h1Ok;
-
         // H2: Ref2System::preRender / postRender QuadDrawer* cache
         int h2Ok = 0;
         if (closeHooked) {
@@ -745,10 +678,10 @@ bool installHudOptHooks(HMODULE exeMod, const Config& cfg, HudOptLogFn logFn) {
         if (patchSlotExpected(reinterpret_cast<void**>(vtSplitB + 0x58), expSplitUpdate,
                               reinterpret_cast<void*>(&hookSplitNodeUpdate), &dummy)) ++h4Ok;
 
-        g_hInstalled = (h1Ok > 0 || h2Ok > 0 || h3Ok > 0 || h4Ok > 0);
+        g_hInstalled = (h2Ok > 0 || h3Ok > 0 || h4Ok > 0);
         if (logFn) {
-            logFn("hud_render installed: H1=%d/1 H2=%d/2(close=%d) H3=%d/4 H4=%d/4",
-                  h1Ok, h2Ok, closeHooked ? 1 : 0, h3Ok, h4Ok);
+            logFn("hud_render installed: H2=%d/2(close=%d) H3=%d/4 H4=%d/4",
+                  h2Ok, closeHooked ? 1 : 0, h3Ok, h4Ok);
         }
     }
 
@@ -767,12 +700,10 @@ void logHudOptStats(HudOptLogFn logFn) {
               static_cast<unsigned long long>(g_texMisses.load()));
     }
     if (g_hInstalled) {
-        logFn("hud_render: preUpdSkip=%llu quadHit=%llu boolSkip=%llu updCullSkip=%llu updCullFast=%llu rndCullSkip=%llu",
-              static_cast<unsigned long long>(g_hudPreUpdSkip),
+        logFn("hud_render: quadHit=%llu boolSkip=%llu updCullSkip=%llu rndCullSkip=%llu",
               static_cast<unsigned long long>(g_hudQuadCacheHit),
               static_cast<unsigned long long>(g_hudBoolSkip),
               static_cast<unsigned long long>(g_hudUpdCullSkip),
-              static_cast<unsigned long long>(g_hudUpdCullFast),
               static_cast<unsigned long long>(g_hudRndCullSkip));
     }
 }

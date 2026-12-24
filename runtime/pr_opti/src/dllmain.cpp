@@ -11,7 +11,6 @@
 #include "console_opt.h"
 #include "enqueue_opt.h"
 #include "file_index_opt.h"
-#include "frame_arena.h"
 #include "frame_opt.h"
 #include "hud_opt.h"
 #include "lifecycle.h"
@@ -21,6 +20,7 @@
 #include "overgrowth_opt.h"
 #include "overlap_opt.h"
 #include "pr_offsets.h"
+#include "pr_patch.h"
 #include "ra_shader_opt.h"
 #include "sim_opt.h"
 #include "terrain_opt.h"
@@ -198,20 +198,15 @@ bool installStateMgrResetVtableHook(HMODULE rendMod) {
     if (!rendMod) return false;
     auto* rendBase = reinterpret_cast<uint8_t*>(rendMod);
     void** slot = reinterpret_cast<void**>(rendBase + proffsets::renddx9::kVtableSlot_StateMgr_OnResetDevice);
-    void* expected = rendBase + proffsets::renddx9::kFn_StateMgr_OnResetDevice;
-    if (*slot != expected) {
-        logLine("skip StateManager::onResetDevice vtable hook: actual %p != expected %p", *slot, expected);
+    const uintptr_t expected = reinterpret_cast<uintptr_t>(rendBase + proffsets::renddx9::kFn_StateMgr_OnResetDevice);
+    void* orig = nullptr;
+    if (!propti::patchVtableSlotAt(slot, expected,
+                                   reinterpret_cast<const void*>(&hookStateMgrOnResetDevice),
+                                   &orig, &logLine, "StateManager::onResetDevice")) {
         return false;
     }
-    DWORD oldProt = 0;
-    if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &oldProt)) {
-        logLine("skip StateManager::onResetDevice vtable hook: VirtualProtect failed");
-        return false;
-    }
-    g_origStateMgrOnResetDevice = reinterpret_cast<FnStateMgrOnResetDevice>(*slot);
-    *slot = reinterpret_cast<void*>(&hookStateMgrOnResetDevice);
-    VirtualProtect(slot, sizeof(void*), oldProt, &oldProt);
-    logLine("StateManager::onResetDevice vtable hook installed (slot=%p orig=%p)", slot, expected);
+    g_origStateMgrOnResetDevice = reinterpret_cast<FnStateMgrOnResetDevice>(orig);
+    logLine("StateManager::onResetDevice vtable hook installed (slot=%p orig=%p)", slot, orig);
     return true;
 }
 

@@ -10,6 +10,9 @@
 #include "enqueue_opt.h"
 #include "object_drawer_opt.h"
 #include "pr_offsets.h"
+#include "pr_patch.h"
+#include "pr_vc71.h"
+#include "timing.h"
 
 namespace propti {
 
@@ -18,35 +21,6 @@ namespace {
 // ---------------------------------------------------------------------------
 // Retail RendDX9.dll OverGrowth ABI structs (verified via disassembly 0x100CAD60)
 // ---------------------------------------------------------------------------
-
-template <typename T>
-struct VC71Vector {
-    uint32_t alval;
-    T* first;
-    T* last;
-    T* end;
-
-    size_t size() const {
-        return first ? static_cast<size_t>(last - first) : 0;
-    }
-    bool empty() const {
-        return !first || first == last;
-    }
-};
-static_assert(sizeof(VC71Vector<void*>) == 16, "VC7.1 std::vector is 16 bytes");
-
-struct Vec3 {
-    float x, y, z;
-};
-
-struct Plane3 {
-    Vec3 normal;
-    float d;
-};
-
-struct Mat4 {
-    float m[16];
-};
 
 struct LocalBoundingBoxRaw {
     Vec3 minPt;              // +0x00
@@ -204,7 +178,6 @@ static_assert(offsetof(OverGrowthRaw, lodTimer) == 0xF8, "lodTimer");
 // Function pointer types & globals
 // ---------------------------------------------------------------------------
 
-using FnOgRender          = void (__attribute__((thiscall)) *)(OverGrowthRaw*, void*, float);
 using FnOgUpdate          = void (__attribute__((thiscall)) *)(OverGrowthRaw*, void*);
 using FnOgResetPools      = void (__attribute__((thiscall)) *)(OverGrowthRaw*);
 using FnOgAcquireGeom     = void* (__attribute__((thiscall)) *)(OverGrowthGeometryRecordRaw*, OverGrowthInstanceRaw*);
@@ -216,8 +189,8 @@ using FnGeomDraw          = void (__attribute__((thiscall)) *)(void*, void*, voi
 uint8_t* g_rendBase = nullptr;
 ThreadPool* g_pool = nullptr;
 bool g_mtOverGrowth = false;
+bool g_logEnabled = false;
 
-FnOgRender         g_origOgRender = nullptr;
 FnOgUpdate         g_ogUpdate = nullptr;
 FnOgUpdate         g_ogBaseUpdateCells = nullptr;
 FnOgResetPools     g_ogResetPools = nullptr;
@@ -233,12 +206,7 @@ uint8_t* g_drawObjInstsPtr = nullptr;
 uint8_t* g_ogFrustumCullPtr = nullptr;
 uint8_t* g_ogDistanceCullPtr = nullptr;
 
-// Local RVAs in RendDX9.dll (verified via disassembly)
-constexpr uintptr_t kGlobal_OgFrustumCull  = 0x23A040;
-constexpr uintptr_t kGlobal_OgDistanceCull = 0x23A041;
-
 // Telemetry
-int64_t g_qpcFreq = 1;
 uint64_t g_statCalls = 0;
 uint64_t g_statPatchesVisited = 0;
 uint64_t g_statInstsTested = 0;
@@ -257,16 +225,6 @@ int64_t g_ticksOgRnd = 0;
 int64_t g_ticksCull = 0;
 int64_t g_ticksAcquire = 0;
 int64_t g_ticksEnqueue = 0;
-
-inline int64_t qpcNow() {
-    LARGE_INTEGER li;
-    QueryPerformanceCounter(&li);
-    return li.QuadPart;
-}
-
-inline void** vtblOf(const void* obj) {
-    return *reinterpret_cast<void** const*>(obj);
-}
 
 // ---------------------------------------------------------------------------
 // Exact math helpers (matching OpenBF2 OverGrowthRender.cpp / RendDX9)
@@ -305,14 +263,14 @@ struct alignas(16) OgFrustumSSE {
 inline OgFrustumSSE buildOgFrustumSSE(const FrustumRaw& f) {
     const Plane3* p = f.planes;
     OgFrustumSSE s;
-    s.nx0 = _mm_set_ps(p[1].normal.x, p[0].normal.x, p[5].normal.x, p[4].normal.x);
-    s.ny0 = _mm_set_ps(p[1].normal.y, p[0].normal.y, p[5].normal.y, p[4].normal.y);
-    s.nz0 = _mm_set_ps(p[1].normal.z, p[0].normal.z, p[5].normal.z, p[4].normal.z);
-    s.d0  = _mm_set_ps(p[1].d,        p[0].d,        p[5].d,        p[4].d);
-    s.nx1 = _mm_set_ps(p[3].normal.x, p[2].normal.x, p[3].normal.x, p[2].normal.x);
-    s.ny1 = _mm_set_ps(p[3].normal.y, p[2].normal.y, p[3].normal.y, p[2].normal.y);
-    s.nz1 = _mm_set_ps(p[3].normal.z, p[2].normal.z, p[3].normal.z, p[2].normal.z);
-    s.d1  = _mm_set_ps(p[3].d,        p[2].d,        p[3].d,        p[2].d);
+    s.nx0 = _mm_set_ps(p[1].nx, p[0].nx, p[5].nx, p[4].nx);
+    s.ny0 = _mm_set_ps(p[1].ny, p[0].ny, p[5].ny, p[4].ny);
+    s.nz0 = _mm_set_ps(p[1].nz, p[0].nz, p[5].nz, p[4].nz);
+    s.d0  = _mm_set_ps(p[1].d,  p[0].d,  p[5].d,  p[4].d);
+    s.nx1 = _mm_set_ps(p[3].nx, p[2].nx, p[3].nx, p[2].nx);
+    s.ny1 = _mm_set_ps(p[3].ny, p[2].ny, p[3].ny, p[2].ny);
+    s.nz1 = _mm_set_ps(p[3].nz, p[2].nz, p[3].nz, p[2].nz);
+    s.d1  = _mm_set_ps(p[3].d,  p[2].d,  p[3].d,  p[2].d);
     return s;
 }
 
@@ -348,7 +306,7 @@ inline bool boxIntersectsFrustumMask5(const LocalBoundingBoxRaw& b, const Frustu
 
     const Plane3& p0 = f.planes[0];
     {
-        const float nx = p0.normal.x, ny = p0.normal.y, nz = p0.normal.z;
+        const float nx = p0.nx, ny = p0.ny, nz = p0.nz;
         const float lx = m[0] * nx + m[1] * ny + m[2]  * nz;
         const float ly = m[4] * nx + m[5] * ny + m[6]  * nz;
         const float lz = m[8] * nx + m[9] * ny + m[10] * nz;
@@ -361,7 +319,7 @@ inline bool boxIntersectsFrustumMask5(const LocalBoundingBoxRaw& b, const Frustu
 
     const Plane3& p2 = f.planes[2];
     {
-        const float nx = p2.normal.x, ny = p2.normal.y, nz = p2.normal.z;
+        const float nx = p2.nx, ny = p2.ny, nz = p2.nz;
         const float lx = m[0] * nx + m[1] * ny + m[2]  * nz;
         const float ly = m[4] * nx + m[5] * ny + m[6]  * nz;
         const float lz = m[8] * nx + m[9] * ny + m[10] * nz;
@@ -441,7 +399,7 @@ void updateCellsNoScrollFast(OverGrowthRaw* self, void* view) {
     const float invCellSize = 1.0f / cellSize;
     const int32_t camCellX = static_cast<int32_t>(newCam.x * invCellSize);
     const int32_t camCellZ = static_cast<int32_t>(newCam.z * invCellSize);
-    const uint8_t forceAllVisible = *(g_rendBase + 0x260610);
+    const uint8_t forceAllVisible = *(g_rendBase + proffsets::renddx9::kGlobal_OgForceAllVisible);
 
     const uint32_t camXBits = floatBits(newCam.x);
     const uint32_t camYBits = floatBits(newCam.y);
@@ -564,8 +522,6 @@ struct PatchSlice {
     uint32_t prefixStart;
 };
 
-constexpr uint32_t kMaxOgWorkers = 17u;
-
 struct alignas(64) AlignedVisVec {
     std::vector<VisibleInst> v;
 };
@@ -588,7 +544,7 @@ std::vector<PatchSlice> g_patchSlices;
 std::vector<OverGrowthPatchRaw*> g_seenPatches;
 std::vector<LowLodJob> g_lowLodJobs;
 std::vector<OverGrowthCellRaw*> g_visCells;
-AlignedVisVec g_workerVis[kMaxOgWorkers];
+AlignedVisVec g_workerVis[kMaxWorkers];
 std::vector<void*> g_queuedGeoms;
 
 // Exact world-space 6-plane p-vertex test matching retail 0x101C8040 (called via 0x101C5B50).
@@ -602,7 +558,7 @@ inline bool boxIntersectsFrustumAll6(const LocalBoundingBoxRaw& b, const Frustum
             pz = (idx & 4) ? b.maxPt.z : b.minPt.z;
         }
         const Plane3& pl = f.planes[i];
-        if (px * pl.normal.x + py * pl.normal.y + pz * pl.normal.z + pl.d > 0.0f) {
+        if (px * pl.nx + py * pl.ny + pz * pl.nz + pl.d > 0.0f) {
             return false;
         }
     }
@@ -745,10 +701,10 @@ void updateOverGrowthFast(OverGrowthRaw* self, void* view, bool& outTypeMetaHois
     using FnOgCellRender      = void (__attribute__((thiscall)) *)(OverGrowthCellRaw*, void*, const Vec3*, float);
 
     // Step A: BaseUpdateCells (no-scroll fast path; falls back to retail on scroll/unbuilt cell)
-    const int64_t tA0 = qpcNow();
+    const int64_t tA0 = g_logEnabled ? qpcNow() : 0;
     updateCellsNoScrollFast(self, view);
-    const int64_t tBase = qpcNow();
-    g_ticksOgBase += (tBase - tA0);
+    const int64_t tBase = g_logEnabled ? qpcNow() : 0;
+    if (g_logEnabled) g_ticksOgBase += (tBase - tA0);
 
     if (!self->enabled || !self->patches || !self->cells || !self->terrain || self->gridSize <= 0) {
         return;
@@ -817,13 +773,11 @@ void updateOverGrowthFast(OverGrowthRaw* self, void* view, bool& outTypeMetaHois
         }
     }
     g_statLowLodRebuilds += lowLodReb;
-    const int64_t tLod = qpcNow();
-    g_ticksOgLod += (tLod - tBase);
+    const int64_t tLod = g_logEnabled ? qpcNow() : 0;
+    if (g_logEnabled) g_ticksOgLod += (tLod - tBase);
 
     // Step D: cellCull — persistent vector, hoisted flags/frustum/farPlane, skip occlusion when no occluders
-    const float* invView = static_cast<const float*>(
-        reinterpret_cast<FnGetPtr>(vtblOf(view)[0x64 / 4])(view));
-    const Vec3 cullCam = invView ? Vec3{invView[12], invView[13], invView[14]} : camPos;
+    const Vec3 cullCam = camPos;
     const float terrainH = reinterpret_cast<FnGetHeight>(vtblOf(self->terrain)[0x6C / 4])(
         self->terrain, cullCam.x, cullCam.z);
     const float fadeMin = (self->heightFadeDivisor != 0.0f)
@@ -887,8 +841,8 @@ void updateOverGrowthFast(OverGrowthRaw* self, void* view, bool& outTypeMetaHois
             g_visCells.push_back(cell);
         }
     }
-    const int64_t tCull = qpcNow();
-    g_ticksOgCull += (tCull - tLod);
+    const int64_t tCull = g_logEnabled ? qpcNow() : 0;
+    if (g_logEnabled) g_ticksOgCull += (tCull - tLod);
 
     // Step E: sort visible cells front-to-back and render
     if (g_visCells.size() > 1) {
@@ -906,8 +860,7 @@ void updateOverGrowthFast(OverGrowthRaw* self, void* view, bool& outTypeMetaHois
         reinterpret_cast<FnOgCellRender>(vtblOf(cell)[0x10 / 4])(cell, view, &cell->pos, renderFade);
         cell->fade = origFade;
     }
-    const int64_t tRnd = qpcNow();
-    g_ticksOgRnd += (tRnd - tCull);
+    if (g_logEnabled) g_ticksOgRnd += (qpcNow() - tCull);
 }
 
 struct alignas(16) OgCullCtx {
@@ -928,7 +881,7 @@ struct alignas(16) OgCullCtx {
 
 void ogCullWorkerSlice(uint32_t begin, uint32_t end, uint32_t workerIdx, void* rawCtx) {
     auto* ctx = static_cast<const OgCullCtx*>(rawCtx);
-    const uint32_t wIdx = (workerIdx < kMaxOgWorkers) ? workerIdx : 0u;
+    const uint32_t wIdx = (workerIdx < kMaxWorkers) ? workerIdx : 0u;
     auto& out = g_workerVis[wIdx].v;
 
     const PatchSlice* slices = ctx->slices;
@@ -1032,7 +985,7 @@ void ogCullWorkerSlice(uint32_t begin, uint32_t end, uint32_t workerIdx, void* r
 // ---------------------------------------------------------------------------
 
 void __attribute__((thiscall)) hookOverGrowthRender(OverGrowthRaw* self, void* view, float time) {
-    const int64_t t0 = qpcNow();
+    const int64_t t0 = g_logEnabled ? qpcNow() : 0;
     if (!self || self->pathLen == 0) return;
 
     ++g_statCalls;
@@ -1042,15 +995,15 @@ void __attribute__((thiscall)) hookOverGrowthRender(OverGrowthRaw* self, void* v
     if (self->updateBeforeRender) {
         updateOverGrowthFast(self, view, typeMetaHoisted);
     } else {
-        const int64_t tBase0 = qpcNow();
+        const int64_t tBase0 = g_logEnabled ? qpcNow() : 0;
         updateCellsNoScrollFast(self, view);
-        g_ticksOgBase += (qpcNow() - tBase0);
+        if (g_logEnabled) g_ticksOgBase += (qpcNow() - tBase0);
     }
-    const int64_t tUpd = qpcNow();
-    g_ticksUpdateCells += (tUpd - t0);
+    const int64_t tUpd = g_logEnabled ? qpcNow() : 0;
+    if (g_logEnabled) g_ticksUpdateCells += (tUpd - t0);
 
     if (!self->enabled || !self->patches || !self->drawNear || self->gridSize <= 0) {
-        g_ticksTotal += (tUpd - t0);
+        if (g_logEnabled) g_ticksTotal += (tUpd - t0);
         return;
     }
 
@@ -1061,7 +1014,7 @@ void __attribute__((thiscall)) hookOverGrowthRender(OverGrowthRaw* self, void* v
     const FrustumRaw* frustum = static_cast<const FrustumRaw*>(
         reinterpret_cast<FnGetPtr>(vtblOf(view)[0x74 / 4])(view));
     if (!frustum) {
-        g_ticksTotal += (qpcNow() - t0);
+        if (g_logEnabled) g_ticksTotal += (qpcNow() - t0);
         return;
     }
 
@@ -1106,7 +1059,7 @@ void __attribute__((thiscall)) hookOverGrowthRender(OverGrowthRaw* self, void* v
     g_statInstsTested += totalInsts;
 
     if (totalInsts == 0) {
-        g_ticksTotal += (qpcNow() - t0);
+        if (g_logEnabled) g_ticksTotal += (qpcNow() - t0);
         return;
     }
 
@@ -1123,7 +1076,7 @@ void __attribute__((thiscall)) hookOverGrowthRender(OverGrowthRaw* self, void* v
     const bool useLodTimer = (lodTimer > 0.0f);
     const float lodRateDt = useLodTimer ? ((1.0f / lodTimer) * time) : 0.0f;
 
-    const uint32_t numSlots = std::min<uint32_t>(kMaxOgWorkers, (g_pool ? g_pool->workerCount() : 0) + 1u);
+    const uint32_t numSlots = std::min<uint32_t>(kMaxWorkers, (g_pool ? g_pool->workerCount() : 0) + 1u);
     for (uint32_t w = 0; w < numSlots; ++w) {
         g_workerVis[w].v.clear();
     }
@@ -1150,8 +1103,8 @@ void __attribute__((thiscall)) hookOverGrowthRender(OverGrowthRaw* self, void* v
         ogCullWorkerSlice(0, totalInsts, 0, &cullCtx);
     }
 
-    const int64_t tCull = qpcNow();
-    g_ticksCull += (tCull - tUpd);
+    const int64_t tCull = g_logEnabled ? qpcNow() : 0;
+    if (g_logEnabled) g_ticksCull += (tCull - tUpd);
 
     // 5. Hoist per-frame shadow & alpha-to-coverage flags ONCE
     void* lightMgr = g_lightManagerPtr ? *g_lightManagerPtr : nullptr;
@@ -1222,8 +1175,8 @@ void __attribute__((thiscall)) hookOverGrowthRender(OverGrowthRaw* self, void* v
     g_statInstsVisible += visCount;
     g_statGeomsQueued += g_queuedGeoms.size();
 
-    const int64_t tAcq = qpcNow();
-    g_ticksAcquire += (tAcq - tCull);
+    const int64_t tAcq = g_logEnabled ? qpcNow() : 0;
+    if (g_logEnabled) g_ticksAcquire += (tAcq - tCull);
 
     // 7. Submit all visible OverGrowth StaticMesh instances through parallel StaticMesh enqueue!
     if (!g_queuedGeoms.empty()) {
@@ -1236,28 +1189,19 @@ void __attribute__((thiscall)) hookOverGrowthRender(OverGrowthRaw* self, void* v
         }
     }
 
-    const int64_t tEnd = qpcNow();
-    g_ticksEnqueue += (tEnd - tAcq);
-    g_ticksTotal += (tEnd - t0);
+    if (g_logEnabled) {
+        const int64_t tEnd = qpcNow();
+        g_ticksEnqueue += (tEnd - tAcq);
+        g_ticksTotal += (tEnd - t0);
+    }
 }
 
-bool patchVtableSlot(uint8_t* base, uintptr_t vtableRva, int slotIdx, uintptr_t expectedFnRva,
-                     void* replacement, void** outOrig, const char* label, LogFn logFn) {
-    void** vtbl = reinterpret_cast<void**>(base + vtableRva);
-    void* expectedFn = base + expectedFnRva;
-    if (vtbl[slotIdx] != expectedFn) {
-        logFn("skip vslot %s[%d]: actual %p != expected %p", label, slotIdx, vtbl[slotIdx], expectedFn);
-        return false;
-    }
-    DWORD oldProt = 0;
-    if (!VirtualProtect(&vtbl[slotIdx], sizeof(void*), PAGE_READWRITE, &oldProt)) {
-        logFn("skip vslot %s[%d]: VirtualProtect failed", label, slotIdx);
-        return false;
-    }
-    if (outOrig) *outOrig = vtbl[slotIdx];
-    vtbl[slotIdx] = replacement;
-    VirtualProtect(&vtbl[slotIdx], sizeof(void*), oldProt, &oldProt);
-    return true;
+bool patchVtableSlotRva(uint8_t* base, uintptr_t vtableRva, int slotIdx, uintptr_t expectedFnRva,
+                        void* replacement, void** outOrig, const char* label, LogFn logFn) {
+    return patchVtableSlot(reinterpret_cast<void**>(base + vtableRva),
+                           static_cast<size_t>(slotIdx),
+                           reinterpret_cast<uintptr_t>(base + expectedFnRva),
+                           replacement, outOrig, logFn, label);
 }
 
 } // namespace
@@ -1265,10 +1209,7 @@ bool patchVtableSlot(uint8_t* base, uintptr_t vtableRva, int slotIdx, uintptr_t 
 bool installOverGrowthHooks(HMODULE rendMod, const Config& cfg, ThreadPool* pool, LogFn logFn) {
     if (!rendMod || !cfg.mtOverGrowth) return false;
 
-    LARGE_INTEGER freq;
-    QueryPerformanceFrequency(&freq);
-    g_qpcFreq = (freq.QuadPart > 0) ? freq.QuadPart : 1;
-
+    g_logEnabled = cfg.logEnabled;
     g_rendBase = reinterpret_cast<uint8_t*>(rendMod);
     g_pool = pool;
     g_mtOverGrowth = cfg.mtOverGrowth;
@@ -1294,16 +1235,14 @@ bool installOverGrowthHooks(HMODULE rendMod, const Config& cfg, ThreadPool* pool
     g_lowLodJobs.reserve(256);
     g_visCells.reserve(256);
     g_queuedGeoms.reserve(4096);
-    for (uint32_t w = 0; w < kMaxOgWorkers; ++w) {
+    for (uint32_t w = 0; w < kMaxWorkers; ++w) {
         g_workerVis[w].v.reserve(1024);
     }
 
-    void* orig = nullptr;
-    bool ok = patchVtableSlot(g_rendBase, kVtable_OverGrowth, kSlot_OverGrowth_Render,
-                              kFn_OverGrowth_Render, reinterpret_cast<void*>(&hookOverGrowthRender),
-                              &orig, "OverGrowth::render", logFn);
+    bool ok = patchVtableSlotRva(g_rendBase, kVtable_OverGrowth, kSlot_OverGrowth_Render,
+                                 kFn_OverGrowth_Render, reinterpret_cast<void*>(&hookOverGrowthRender),
+                                 nullptr, "OverGrowth::render", logFn);
     if (ok) {
-        g_origOgRender = reinterpret_cast<FnOgRender>(orig);
         logFn("OverGrowth Phase 2D hook installed (mt=%d workers=%u)",
               g_mtOverGrowth ? 1 : 0, g_pool ? g_pool->workerCount() : 0u);
     }
@@ -1316,7 +1255,7 @@ void resetOverGrowthCaches() {
 
 void logOverGrowthStats(LogFn logFn) {
     if (!logFn || g_statCalls == 0) return;
-    const double toMs = 1000.0 / static_cast<double>(g_qpcFreq);
+    const double toMs = 1000.0 / static_cast<double>(qpcFreq());
     const double invCalls = 1.0 / static_cast<double>(g_statCalls);
     logFn("OverGrowth QPC/f: calls=%llu total=%.3fms (cells=%.3f (base=%.3f lod=%.3f cull=%.3f rnd=%.3f reb=%llu) cull=%.3f acq=%.3f enq=%.3f) | "
           "patches=%.1f tested=%.1f vis=%.1f geoms=%.1f shadow(skip=%llu call=%llu) parBatches=%llu",

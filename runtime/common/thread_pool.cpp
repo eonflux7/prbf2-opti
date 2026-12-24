@@ -9,24 +9,14 @@
 #endif
 #include <windows.h>
 #include <emmintrin.h>
+
+#include "timing.h"
 #endif
 
 namespace propti {
 
 namespace {
 thread_local bool g_inWorker = false;
-
-#ifdef _WIN32
-inline int64_t qpcNow() {
-    LARGE_INTEGER li{};
-    QueryPerformanceCounter(&li);
-    return li.QuadPart;
-}
-
-inline uint64_t rdtscNow() {
-    return __builtin_ia32_rdtsc();
-}
-#endif
 } // namespace
 
 struct ThreadPool::Impl {
@@ -169,30 +159,17 @@ void ThreadPool::start(uint32_t numWorkers) {
 
 #ifdef _WIN32
     impl_ = new Impl();
-    LARGE_INTEGER freq{};
-    QueryPerformanceFrequency(&freq);
-    impl_->qpcFreq = (freq.QuadPart > 0) ? freq.QuadPart : 1000000;
+    impl_->qpcFreq = qpcFreq();
     // Keep workers warm briefly (~30us) across tight intra-frame dispatches without contending with flushWorld.
     impl_->workerSpinTicks = std::max<int64_t>(1, impl_->qpcFreq / 33000);
     impl_->mainSpinTicks   = std::max<int64_t>(1, impl_->qpcFreq / 20000);
 
-    // Calibrate TSC ticks once over ~1ms; fall back to QPC if TSC delta is zero or invalid.
-    const int64_t qpcTarget = std::max<int64_t>(1, impl_->qpcFreq / 1000);
-    const int64_t q0 = qpcNow();
-    const uint64_t t0 = rdtscNow();
-    int64_t q1 = q0;
-    do {
-        _mm_pause();
-        q1 = qpcNow();
-    } while ((q1 - q0) < qpcTarget);
-    const uint64_t t1 = rdtscNow();
-    const int64_t dq = q1 - q0;
-    const uint64_t dt = (t1 > t0) ? (t1 - t0) : 0;
-    if (dq > 0 && dt > 0) {
-        const double ticksPerSec =
-            static_cast<double>(dt) * (static_cast<double>(impl_->qpcFreq) / static_cast<double>(dq));
-        impl_->tscWorkerSpin = std::max<uint64_t>(1, static_cast<uint64_t>(ticksPerSec / 33000.0));
-        impl_->tscMainSpin   = std::max<uint64_t>(1, static_cast<uint64_t>(ticksPerSec / 20000.0));
+    // Reuse process-wide calibrated TSC ticks/us; fall back to QPC if unavailable.
+    const uint64_t tscPerUs = calibrateTscPerUs();
+    if (tscPerUs > 1u) {
+        const double ticksPerSec = static_cast<double>(tscPerUs) * 1000000.0;
+        impl_->tscWorkerSpin = std::max<uint64_t>(1u, static_cast<uint64_t>(ticksPerSec / 33000.0));
+        impl_->tscMainSpin   = std::max<uint64_t>(1u, static_cast<uint64_t>(ticksPerSec / 20000.0));
         impl_->useTsc = true;
     } else {
         impl_->useTsc = false;

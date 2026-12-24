@@ -7,18 +7,13 @@
 #include <emmintrin.h>
 
 #include "pr_offsets.h"
+#include "pr_patch.h"
+#include "pr_vc71.h"
+#include "timing.h"
 
 namespace propti {
 
 namespace {
-
-struct Vec3 {
-    float x, y, z;
-};
-
-struct Mat4 {
-    float m[16];
-};
 
 // ---------------------------------------------------------------------------
 // Dedicated low-latency single-job Win32 async lane (one per overlapped subsystem)
@@ -30,27 +25,14 @@ public:
 
     void start(int threadPriority = THREAD_PRIORITY_NORMAL) {
         if (thread_) return;
-        LARGE_INTEGER freq{};
-        QueryPerformanceFrequency(&freq);
-        const int64_t f = (freq.QuadPart > 0) ? freq.QuadPart : 1000000;
+        const int64_t f = qpcFreq();
         // Brief ~35us main-thread join spin avoids kernel sleep when an async job is nearly done.
         spinTicks_ = std::max<int64_t>(1, f / 28000);
-        // Calibrate TSC ticks once over ~1ms; fall back to QPC if TSC delta is zero or invalid.
-        const int64_t qpcTarget = std::max<int64_t>(1, f / 1000);
-        const int64_t q0 = qpcNowLocal();
-        const uint64_t t0 = rdtscNowLocal();
-        int64_t q1 = q0;
-        do {
-            _mm_pause();
-            q1 = qpcNowLocal();
-        } while ((q1 - q0) < qpcTarget);
-        const uint64_t t1 = rdtscNowLocal();
-        const int64_t dq = q1 - q0;
-        const uint64_t dt = (t1 > t0) ? (t1 - t0) : 0;
-        if (dq > 0 && dt > 0) {
-            const double ticksPerSec =
-                static_cast<double>(dt) * (static_cast<double>(f) / static_cast<double>(dq));
-            tscSpinTicks_ = std::max<uint64_t>(1, static_cast<uint64_t>(ticksPerSec / 28000.0));
+        // Reuse process-wide calibrated TSC ticks/us; fall back to QPC if unavailable.
+        const uint64_t tscPerUs = calibrateTscPerUs();
+        if (tscPerUs > 1u) {
+            const double ticksPerSec = static_cast<double>(tscPerUs) * 1000000.0;
+            tscSpinTicks_ = std::max<uint64_t>(1u, static_cast<uint64_t>(ticksPerSec / 28000.0));
             useTsc_ = true;
         } else {
             useTsc_ = false;
@@ -80,6 +62,8 @@ public:
     }
 
     bool active() const { return thread_ != nullptr; }
+    bool isBusy() const noexcept { return busy_.load(std::memory_order_acquire); }
+    bool isSameThread() const noexcept { return GetCurrentThreadId() == tid_; }
 
     // Submit a job; caller guarantees previous job was already joined.
     void submit(JobFn fn, void* ctx) {
@@ -103,7 +87,7 @@ public:
         if (!thread_ || GetCurrentThreadId() == tid_) return -1;
         if (!busy_.load(std::memory_order_acquire)) return 0;
 
-        const uint64_t start = useTsc_ ? rdtscNowLocal() : static_cast<uint64_t>(qpcNowLocal());
+        const uint64_t start = useTsc_ ? rdtscNow() : static_cast<uint64_t>(qpcNow());
         const uint64_t limit = useTsc_ ? tscSpinTicks_ : static_cast<uint64_t>(spinTicks_);
         while (busy_.load(std::memory_order_acquire)) {
             for (int p = 0; p < 64; ++p) {
@@ -111,7 +95,7 @@ public:
                 if ((p & 15) == 15 && !busy_.load(std::memory_order_acquire)) break;
             }
             if (!busy_.load(std::memory_order_acquire)) break;
-            const uint64_t now = useTsc_ ? rdtscNowLocal() : static_cast<uint64_t>(qpcNowLocal());
+            const uint64_t now = useTsc_ ? rdtscNow() : static_cast<uint64_t>(qpcNow());
             if ((now - start) >= limit) break;
         }
         if (!busy_.load(std::memory_order_acquire)) return 1;
@@ -127,16 +111,6 @@ public:
     }
 
 private:
-    static inline int64_t qpcNowLocal() {
-        LARGE_INTEGER li{};
-        QueryPerformanceCounter(&li);
-        return li.QuadPart;
-    }
-
-    static inline uint64_t rdtscNowLocal() {
-        return __builtin_ia32_rdtsc();
-    }
-
     static DWORD WINAPI threadEntry(LPVOID raw) {
         static_cast<AsyncLane*>(raw)->run();
         return 0;
@@ -260,7 +234,6 @@ bool g_stage2LaunchedThisFrame = false;
 bool g_renderEndBarrierActive = false;
 
 // Telemetry
-int64_t g_qpcFreq = 1;
 uint64_t g_statPsmAsync = 0;
 uint64_t g_statPsmJoinWaits = 0;
 int64_t  g_ticksPsmJoinWait = 0;
@@ -271,12 +244,6 @@ uint64_t g_statSoundSync = 0;
 uint64_t g_statSoundJoinWaits = 0;
 int64_t  g_ticksSoundJoinWait = 0;
 int64_t  g_ticksSoundWorker = 0;
-
-inline int64_t qpcNow() {
-    LARGE_INTEGER li;
-    QueryPerformanceCounter(&li);
-    return li.QuadPart;
-}
 
 void runPsmJob(void* raw) {
     auto* job = static_cast<PsmJobCtx*>(raw);
@@ -298,6 +265,11 @@ void runSoundJob(void* raw) {
 
 inline void joinPsmIfNeeded() {
     if (!g_psmInFlight) return;
+    if (!g_psmLane.active() || g_psmLane.isSameThread()) return;
+    if (!g_psmLane.isBusy()) {
+        g_psmInFlight = false;
+        return;
+    }
     const int64_t t0 = qpcNow();
     const int res = g_psmLane.join();
     if (res < 0) return;
@@ -310,6 +282,11 @@ inline void joinPsmIfNeeded() {
 
 inline void joinSoundIfNeeded() {
     if (!g_soundInFlight) return;
+    if (!g_soundLane.active() || g_soundLane.isSameThread()) return;
+    if (!g_soundLane.isBusy()) {
+        g_soundInFlight = false;
+        return;
+    }
     const int64_t t0 = qpcNow();
     const int res = g_soundLane.join();
     if (res < 0) return;
@@ -376,32 +353,19 @@ void ensureTerrainHooked() {
     }
 
     void* expectedFn = g_rendBase + proffsets::renddx9::kFn_Terrain_WorldBegin;
-    if (cur != expectedFn) {
-        if (g_logFn) {
-            g_logFn("skip Terrain::worldBegin hook: vtbl=%p (base=%p) slot[%d]=%p != expected %p",
-                    vtbl, g_rendBase + proffsets::renddx9::kVtable_Terrain, slot, cur, expectedFn);
-        }
+    void* orig = nullptr;
+    if (!patchVtableSlot(vtbl, static_cast<size_t>(slot), reinterpret_cast<uintptr_t>(expectedFn),
+                         reinterpret_cast<const void*>(&hookTerrainWorldBegin),
+                         &orig, g_logFn, "Terrain::worldBegin")) {
         g_lastRejectedTerrainVtbl = vtbl;
         g_terrainHooked = false;
         return;
     }
-
-    DWORD oldProt = 0;
-    if (!VirtualProtect(&vtbl[slot], sizeof(void*), PAGE_READWRITE, &oldProt)) {
-        if (g_logFn) {
-            g_logFn("skip Terrain::worldBegin hook: VirtualProtect failed (vtbl=%p)", vtbl);
-        }
-        g_lastRejectedTerrainVtbl = vtbl;
-        g_terrainHooked = false;
-        return;
-    }
-    g_origTerrainWorldBegin = reinterpret_cast<FnTerrainWorldBegin>(cur);
-    InterlockedExchangePointer(&vtbl[slot], reinterpret_cast<void*>(&hookTerrainWorldBegin));
-    VirtualProtect(&vtbl[slot], sizeof(void*), oldProt, &oldProt);
+    g_origTerrainWorldBegin = reinterpret_cast<FnTerrainWorldBegin>(orig);
     g_hookedTerrainVtbl = vtbl;
     g_terrainHooked = true;
     if (g_logFn) {
-        g_logFn("Terrain::worldBegin hook installed (vtbl=%p orig=%p)", vtbl, cur);
+        g_logFn("Terrain::worldBegin hook installed (vtbl=%p orig=%p)", vtbl, orig);
     }
 }
 
@@ -517,33 +481,18 @@ void __attribute__((thiscall)) hookSoundUpdateLive(void* self, int steps) {
     ++g_statSoundSync;
 }
 
-bool patchVtableSlot(uint8_t* base, uintptr_t vtableRva, int slotIdx, uintptr_t expectedFnRva,
-                     void* replacement, void** outOrig, const char* label, LogFn logFn) {
-    void** vtbl = reinterpret_cast<void**>(base + vtableRva);
-    void* expectedFn = base + expectedFnRva;
-    if (vtbl[slotIdx] != expectedFn) {
-        logFn("skip vslot %s[%d]: actual %p != expected %p", label, slotIdx, vtbl[slotIdx], expectedFn);
-        return false;
-    }
-    DWORD oldProt = 0;
-    if (!VirtualProtect(&vtbl[slotIdx], sizeof(void*), PAGE_READWRITE, &oldProt)) {
-        logFn("skip vslot %s[%d]: VirtualProtect failed", label, slotIdx);
-        return false;
-    }
-    if (outOrig) *outOrig = vtbl[slotIdx];
-    vtbl[slotIdx] = replacement;
-    VirtualProtect(&vtbl[slotIdx], sizeof(void*), oldProt, &oldProt);
-    return true;
+bool patchVtableSlotRva(uint8_t* base, uintptr_t vtableRva, int slotIdx, uintptr_t expectedFnRva,
+                        void* replacement, void** outOrig, const char* label, LogFn logFn) {
+    return patchVtableSlot(reinterpret_cast<void**>(base + vtableRva),
+                           static_cast<size_t>(slotIdx),
+                           reinterpret_cast<uintptr_t>(base + expectedFnRva),
+                           replacement, outOrig, logFn, label);
 }
 
 } // namespace
 
 bool installOverlapHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, LogFn logFn) {
     if (!cfg.mtOverlap || !rendMod) return false;
-
-    LARGE_INTEGER freq;
-    QueryPerformanceFrequency(&freq);
-    g_qpcFreq = (freq.QuadPart > 0) ? freq.QuadPart : 1;
 
     g_rendBase = reinterpret_cast<uint8_t*>(rendMod);
     g_logFn = logFn;
@@ -553,43 +502,43 @@ bool installOverlapHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Log
     using namespace proffsets::renddx9;
     void* orig = nullptr;
 
-    if (patchVtableSlot(g_rendBase, kVtable_ParticleManager, kSlot_ParticleMgr_Update,
-                        kFn_PSM_Update, reinterpret_cast<void*>(&hookPsmUpdate), &orig, "PSM::update", logFn)) {
+    if (patchVtableSlotRva(g_rendBase, kVtable_ParticleManager, kSlot_ParticleMgr_Update,
+                           kFn_PSM_Update, reinterpret_cast<void*>(&hookPsmUpdate), &orig, "PSM::update", logFn)) {
         g_origPsmUpdate = reinterpret_cast<FnPsmUpdate>(orig);
         ++psmOk;
     }
-    if (patchVtableSlot(g_rendBase, kVtable_ParticleManager, kSlot_ParticleMgr_Draw,
-                        kFn_PSM_OnPathDraw, reinterpret_cast<void*>(&hookPsmOnPathDraw), &orig, "PSM::onPathDraw", logFn)) {
+    if (patchVtableSlotRva(g_rendBase, kVtable_ParticleManager, kSlot_ParticleMgr_Draw,
+                           kFn_PSM_OnPathDraw, reinterpret_cast<void*>(&hookPsmOnPathDraw), &orig, "PSM::onPathDraw", logFn)) {
         g_origPsmOnPathDraw = reinterpret_cast<FnPsmOnPathDraw>(orig);
         ++psmOk;
     }
-    if (patchVtableSlot(g_rendBase, kVtable_ParticleManager, kSlot_PSM_CreateInstance,
-                        kFn_PSM_CreateInstance, reinterpret_cast<void*>(&hookPsmCreateInstance), &orig, "PSM::createInst", logFn)) {
+    if (patchVtableSlotRva(g_rendBase, kVtable_ParticleManager, kSlot_PSM_CreateInstance,
+                           kFn_PSM_CreateInstance, reinterpret_cast<void*>(&hookPsmCreateInstance), &orig, "PSM::createInst", logFn)) {
         g_origPsmCreateInst = reinterpret_cast<FnPsmCreateInst>(orig);
         ++psmOk;
     }
-    if (patchVtableSlot(g_rendBase, kVtable_ParticleManager, kSlot_PSM_RemoveInstance,
-                        kFn_PSM_RemoveInstance, reinterpret_cast<void*>(&hookPsmRemoveInstance), &orig, "PSM::removeInst", logFn)) {
+    if (patchVtableSlotRva(g_rendBase, kVtable_ParticleManager, kSlot_PSM_RemoveInstance,
+                           kFn_PSM_RemoveInstance, reinterpret_cast<void*>(&hookPsmRemoveInstance), &orig, "PSM::removeInst", logFn)) {
         g_origPsmRemoveInst = reinterpret_cast<FnPsmRemoveInst>(orig);
         ++psmOk;
     }
-    if (patchVtableSlot(g_rendBase, kVtable_ParticleManager, kSlot_PSM_ClearAll,
-                        kFn_PSM_ClearAll, reinterpret_cast<void*>(&hookPsmClearAll), &orig, "PSM::clearAll", logFn)) {
+    if (patchVtableSlotRva(g_rendBase, kVtable_ParticleManager, kSlot_PSM_ClearAll,
+                           kFn_PSM_ClearAll, reinterpret_cast<void*>(&hookPsmClearAll), &orig, "PSM::clearAll", logFn)) {
         g_origPsmClearAll = reinterpret_cast<FnPsmVoid>(orig);
         ++psmOk;
     }
-    if (patchVtableSlot(g_rendBase, kVtable_ParticleManager, kSlot_PSM_TogglePause,
-                        kFn_PSM_TogglePause, reinterpret_cast<void*>(&hookPsmTogglePause), &orig, "PSM::togglePause", logFn)) {
+    if (patchVtableSlotRva(g_rendBase, kVtable_ParticleManager, kSlot_PSM_TogglePause,
+                           kFn_PSM_TogglePause, reinterpret_cast<void*>(&hookPsmTogglePause), &orig, "PSM::togglePause", logFn)) {
         g_origPsmTogglePause = reinterpret_cast<FnPsmVoid>(orig);
         ++psmOk;
     }
-    if (patchVtableSlot(g_rendBase, kVtable_ParticleManager, kSlot_PSM_ApplySettings,
-                        kFn_PSM_ApplySettings, reinterpret_cast<void*>(&hookPsmApplySettings), &orig, "PSM::applySettings", logFn)) {
+    if (patchVtableSlotRva(g_rendBase, kVtable_ParticleManager, kSlot_PSM_ApplySettings,
+                           kFn_PSM_ApplySettings, reinterpret_cast<void*>(&hookPsmApplySettings), &orig, "PSM::applySettings", logFn)) {
         g_origPsmApplySettings = reinterpret_cast<FnPsmApplySettings>(orig);
         ++psmOk;
     }
-    if (patchVtableSlot(g_rendBase, kVtable_ParticleManager, kSlot_PSM_ClearMeshList,
-                        kFn_PSM_ClearMeshList, reinterpret_cast<void*>(&hookPsmClearMeshList), &orig, "PSM::clearMeshList", logFn)) {
+    if (patchVtableSlotRva(g_rendBase, kVtable_ParticleManager, kSlot_PSM_ClearMeshList,
+                           kFn_PSM_ClearMeshList, reinterpret_cast<void*>(&hookPsmClearMeshList), &orig, "PSM::clearMeshList", logFn)) {
         g_origPsmClearMeshList = reinterpret_cast<FnPsmVoid>(orig);
         ++psmOk;
     }
@@ -601,15 +550,15 @@ bool installOverlapHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Log
     int soundOk = 0;
     if (exeBase) {
         using namespace proffsets::exe;
-        if (patchVtableSlot(exeBase, kVtable_BF2Sound, kSlot_BF2Sound_UpdateDemo,
-                            kFn_BF2Sound_UpdateDemo, reinterpret_cast<void*>(&hookSoundUpdateDemo),
-                            &orig, "BfSound::updateDemo", logFn)) {
+        if (patchVtableSlotRva(exeBase, kVtable_BF2Sound, kSlot_BF2Sound_UpdateDemo,
+                               kFn_BF2Sound_UpdateDemo, reinterpret_cast<void*>(&hookSoundUpdateDemo),
+                               &orig, "BfSound::updateDemo", logFn)) {
             g_origSoundUpdateDemo = reinterpret_cast<FnSoundUpdateDemo>(orig);
             ++soundOk;
         }
-        if (patchVtableSlot(exeBase, kVtable_BF2Sound, kSlot_BF2Sound_UpdateLive,
-                            kFn_BF2Sound_UpdateLive, reinterpret_cast<void*>(&hookSoundUpdateLive),
-                            &orig, "BfSound::updateLive", logFn)) {
+        if (patchVtableSlotRva(exeBase, kVtable_BF2Sound, kSlot_BF2Sound_UpdateLive,
+                               kFn_BF2Sound_UpdateLive, reinterpret_cast<void*>(&hookSoundUpdateLive),
+                               &orig, "BfSound::updateLive", logFn)) {
             g_origSoundUpdateLive = reinterpret_cast<FnSoundUpdateLive>(orig);
             ++soundOk;
         }
@@ -656,7 +605,7 @@ void shutdownOverlapHooks() {
 
 void logOverlapStats(LogFn logFn) {
     if (!logFn || !g_enabled) return;
-    const double toMs = 1000.0 / static_cast<double>(g_qpcFreq);
+    const double toMs = 1000.0 / static_cast<double>(qpcFreq());
     const double psmAvgWorker = g_statPsmAsync
         ? (g_ticksPsmWorker * toMs / g_statPsmAsync) : 0.0;
     const double psmAvgWait   = g_statPsmAsync

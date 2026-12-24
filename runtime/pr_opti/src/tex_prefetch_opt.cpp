@@ -10,37 +10,13 @@
 
 #include "file_index_opt.h"
 #include "pr_offsets.h"
+#include "pr_patch.h"
+#include "pr_vc71.h"
 #include "zlib.h"
 
 namespace propti {
 
 namespace {
-
-struct Vc71String {
-    uint32_t allocPad;
-    union {
-        char buf[16];
-        const char* ptr;
-    } bx;
-    uint32_t size;
-    uint32_t capacity;
-
-    const char* c_str() const {
-        return (capacity >= 16u) ? bx.ptr : bx.buf;
-    }
-};
-
-struct Vc71TreeNode {
-    Vc71TreeNode* left;
-    Vc71TreeNode* parent;
-    Vc71TreeNode* right;
-};
-
-struct Vc71MapHead {
-    uint32_t compPad;
-    Vc71TreeNode* head;
-    uint32_t size;
-};
 
 // Minimal ZIP central directory record for direct raw-DEFLATE / STORE extraction
 struct ZipCdEntry {
@@ -107,22 +83,10 @@ std::atomic<uint64_t> g_streamHits{0};
 std::atomic<uint64_t> g_streamWaits{0};
 std::atomic<uint64_t> g_bytesServed{0};
 
-bool isReadable(const void* ptr, size_t len) {
-    if (!ptr) return false;
-    MEMORY_BASIC_INFORMATION mbi{};
-    if (VirtualQuery(ptr, &mbi, sizeof(mbi)) == 0) return false;
-    if (mbi.State != MEM_COMMIT) return false;
-    if (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) return false;
-    uintptr_t p = reinterpret_cast<uintptr_t>(ptr);
-    uintptr_t end = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
-    return (p + len) <= end;
-}
-
-bool readVc71String(const Vc71String* s, std::string& out) {
-    if (!s || s->size > 4096u || s->capacity > 65536u) return false;
-    const char* p = s->c_str();
-    if (!p) return false;
-    out.assign(p, s->size);
+bool readVc71StdString(const VC71String* s, std::string& out) {
+    char buf[4097];
+    if (!readVc71String(s, buf, sizeof(buf))) return false;
+    out.assign(buf, s->size);
     return true;
 }
 
@@ -444,34 +408,6 @@ DWORD WINAPI prefetchWorkerProc(LPVOID /*param*/) {
     return 0;
 }
 
-template <typename Fn>
-void walkVc71Map(const Vc71MapHead* mapHead, uint32_t maxNodes, Fn&& cb) {
-    if (!mapHead || !mapHead->head || mapHead->size == 0 || mapHead->size > maxNodes) return;
-    Vc71TreeNode* head = mapHead->head;
-    if (!isReadable(head, sizeof(Vc71TreeNode))) return;
-    Vc71TreeNode* root = head->parent;
-    if (!root || root == head) return;
-
-    std::vector<Vc71TreeNode*> stack;
-    stack.reserve(64);
-    Vc71TreeNode* cur = root;
-    uint32_t visited = 0;
-
-    while ((cur && cur != head) || !stack.empty()) {
-        while (cur && cur != head) {
-            if (visited >= maxNodes) return;
-            ++visited;
-            stack.push_back(cur);
-            cur = cur->left;
-        }
-        if (stack.empty()) break;
-        cur = stack.back();
-        stack.pop_back();
-        cb(cur);
-        cur = cur->right;
-    }
-}
-
 void __fastcall hookSweepPostLoad(void* texMgr, void* /*edx*/) {
     if (!texMgr || !g_origSweepPostLoad) return;
     if (g_prefetchActive.load(std::memory_order_acquire)) {
@@ -487,9 +423,9 @@ void __fastcall hookSweepPostLoad(void* texMgr, void* /*edx*/) {
     }
 
     std::string suffix;
-    const auto* sufStr = reinterpret_cast<const Vc71String*>(tmBytes + proffsets::renddx9::kTexMgr_FileSuffixOff);
-    if (isReadable(sufStr, sizeof(Vc71String))) {
-        readVc71String(sufStr, suffix);
+    const auto* sufStr = reinterpret_cast<const VC71String*>(tmBytes + proffsets::renddx9::kTexMgr_FileSuffixOff);
+    if (isReadable(sufStr, sizeof(VC71String))) {
+        readVc71StdString(sufStr, suffix);
     }
 
     struct PendingTex {
@@ -505,17 +441,17 @@ void __fastcall hookSweepPostLoad(void* texMgr, void* /*edx*/) {
     std::string zipPath;
     std::string entryName;
 
-    walkVc71Map(texMap, 65536u, [&](Vc71TreeNode* node) {
+    walkVc71Tree(texMap, 65536u, [&](Vc71TreeNode* node) {
         auto* nb = reinterpret_cast<uint8_t*>(node);
         if (!isReadable(nb, 0x2C)) return;
-        const auto* keyStr = reinterpret_cast<const Vc71String*>(nb + 0x0C);
+        const auto* keyStr = reinterpret_cast<const VC71String*>(nb + 0x0C);
         void* tex = *reinterpret_cast<void**>(nb + 0x28);
         if (!tex || !isReadable(tex, 0x80)) return;
         auto* tb = reinterpret_cast<uint8_t*>(tex);
         int32_t refCount = *reinterpret_cast<int32_t*>(tb + 0x04);
         void* baseTex = *reinterpret_cast<void**>(tb + 0x08);
         if (refCount <= 1 || baseTex != nullptr) return;
-        if (!readVc71String(keyStr, key) || key.empty()) return;
+        if (!readVc71StdString(keyStr, key) || key.empty()) return;
 
         // Normalize key to lowercase forward-slash
         cand.clear();
@@ -684,28 +620,17 @@ bool installTexPrefetchHooks(HMODULE rendMod, const Config& cfg, TexPrefetchLogF
 
     uintptr_t rendBase = reinterpret_cast<uintptr_t>(rendMod);
     uint8_t* callSite = reinterpret_cast<uint8_t*>(rendBase + proffsets::renddx9::kCallSite_TexSweepPostLoad);
-    if (!isReadable(callSite, 5) || callSite[0] != 0xE8) {
-        if (logFn) logFn("L7 tex_prefetch: unexpected opcode at %p", callSite);
+    void* orig = nullptr;
+    if (!patchRel32Call(callSite, 0u, reinterpret_cast<const void*>(&hookSweepPostLoad),
+                        &orig, logFn, "L7 tex_prefetch")) {
         return false;
     }
-
-    int32_t origRel = 0;
-    std::memcpy(&origRel, callSite + 1, 4);
-    uintptr_t curTarget = reinterpret_cast<uintptr_t>(callSite) + 5 + static_cast<intptr_t>(origRel);
-    g_origSweepPostLoad = reinterpret_cast<FnSweep>(curTarget);
-
-    DWORD oldProt = 0;
-    if (!VirtualProtect(callSite, 5, PAGE_EXECUTE_READWRITE, &oldProt)) return false;
-    int32_t newRel = static_cast<int32_t>(
-        reinterpret_cast<uintptr_t>(&hookSweepPostLoad) - (reinterpret_cast<uintptr_t>(callSite) + 5));
-    std::memcpy(callSite + 1, &newRel, 4);
-    VirtualProtect(callSite, 5, oldProt, &oldProt);
-    FlushInstructionCache(GetCurrentProcess(), callSite, 5);
+    g_origSweepPostLoad = reinterpret_cast<FnSweep>(orig);
 
     g_installed = true;
     if (logFn) {
         logFn("L7 tex_prefetch installed at %p (chained=%p, workers=%d, cap=%uMB)",
-              callSite, reinterpret_cast<void*>(curTarget), g_workerCount,
+              callSite, orig, g_workerCount,
               static_cast<unsigned>(kMaxInflightBytes / (1024 * 1024)));
     }
     return true;

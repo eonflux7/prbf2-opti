@@ -6,10 +6,14 @@
 #include <cstdio>
 #include <cstring>
 #include <emmintrin.h>
+#include <iterator>
 #include <unordered_map>
 #include <vector>
 
 #include "pr_offsets.h"
+#include "pr_patch.h"
+#include "pr_vc71.h"
+#include "timing.h"
 
 namespace propti {
 
@@ -18,36 +22,6 @@ namespace {
 // ---------------------------------------------------------------------------
 // Retail VC7.1 / RendDX9.dll ABI structs (verified via disassembly)
 // ---------------------------------------------------------------------------
-
-template <typename T>
-struct VC71Vector {
-    uint32_t alval;
-    T* first;
-    T* last;
-    T* end;
-
-    size_t size() const {
-        return first ? static_cast<size_t>(last - first) : 0;
-    }
-    bool empty() const {
-        return !first || first == last;
-    }
-};
-static_assert(sizeof(VC71Vector<void*>) == 16, "VC7.1 std::vector is 16 bytes");
-
-struct Vec3 {
-    float x, y, z;
-};
-
-struct Plane3 {
-    Vec3 normal;
-    float d;
-};
-static_assert(sizeof(Plane3) == 16, "Plane3 is 16 bytes");
-
-struct Mat4 {
-    float m[16];
-};
 
 struct LocalBoundingBoxRaw {
     Vec3 minPt;              // +0x00
@@ -122,11 +96,7 @@ static_assert(offsetof(ObjectDrawerRaw, dword7C) == 0x7C, "dword7C offset");
 static_assert(offsetof(ObjectDrawerRaw, dword80) == 0x80, "dword80 offset");
 static_assert(offsetof(ObjectDrawerRaw, dword84) == 0x84, "dword84 offset");
 
-// Retail vtable helpers
-inline void** vtblOf(void* obj) {
-    return *reinterpret_cast<void***>(obj);
-}
-
+// Retail field/vtable helpers
 inline uint32_t objectFlags(void* obj) {
     return *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(obj) + 0x04);
 }
@@ -294,9 +264,6 @@ static_assert(offsetof(BinTreeNodeRaw, object) == 0x24, "BinTreeNodeRaw::object 
 using FnMeshBoundsFinalize = void (__attribute__((thiscall)) *)(LocalBoundingBoxRaw*);
 using FnGetFromGrid = void (__attribute__((thiscall)) *)(ObjectManagerRaw*, const void*, VC71Vector<void*>*, void*, uint32_t, float, float);
 using FnCullerGetObjects = void (__attribute__((thiscall)) *)(void*, const void*, VC71Vector<void*>*, VC71Vector<void*>*, void*);
-using FnFrustumInside = uint8_t (__attribute__((thiscall)) *)(const void*, const Vec3*, float);
-using FnObjMgrSetCullConsts = void (__attribute__((thiscall)) *)(ObjectManagerRaw*, void*, CullConstsRaw*, CullConstsRaw*);
-using FnObjMgrCullHierarchy = void (__attribute__((thiscall)) *)(ObjectManagerRaw*, void*, VC71Vector<void*>*, void*, const CullConstsRaw*, const CullConstsRaw*);
 using FnPtrVecResize = void (__attribute__((thiscall)) *)(VC71Vector<void*>*, uint32_t, void*);
 
 uint8_t* g_visualTickPtr = nullptr;
@@ -317,9 +284,6 @@ uint32_t g_cidSoldierTemplate = 0;
 FnMeshBoundsFinalize g_meshBoundsFinalize = nullptr;
 FnGetFromGrid g_origGetFromGrid = nullptr;
 FnGetFromGrid g_origGetNoCollFromGrid = nullptr;
-FnFrustumInside g_frustumInside = nullptr;
-FnObjMgrSetCullConsts g_objMgrSetCullConsts = nullptr;
-FnObjMgrCullHierarchy g_objMgrCullHierarchy = nullptr;
 FnPtrVecResize g_ptrVecResize = nullptr;
 void** g_exeRendererPtr = nullptr;
 uint32_t* g_rendWhollyVisCount = nullptr;
@@ -329,8 +293,7 @@ struct alignas(64) AlignedPtrVec {
     std::vector<void*> v;
 };
 
-constexpr uint32_t kMaxGridWorkers = 17u;
-AlignedPtrVec g_gridVecOut[kMaxGridWorkers];
+AlignedPtrVec g_gridVecOut[kMaxWorkers];
 
 struct FlatBinNode {
     Vec3 position;       // +0x00
@@ -369,20 +332,6 @@ struct FlatBinCache {
 
 constexpr uint32_t kMaxFlatBinCaches = 8u;
 FlatBinCache g_flatBinCaches[kMaxFlatBinCaches];
-
-// Verified retail QuadTreeCuller vtable & method RVAs (PRBF2.exe + 0x5204F8)
-constexpr uintptr_t kVtable_QuadTreeCuller       = 0x5204F8;
-constexpr int       kSlot_QuadTree_CreateObject  = 0x14 / 4; // slot 5
-constexpr int       kSlot_QuadTree_DestroyObject = 0x20 / 4; // slot 8
-constexpr int       kSlot_QuadTree_Clear         = 0x2C / 4; // slot 11
-constexpr int       kSlot_QuadTree_Dtor          = 0x4C / 4; // slot 19
-constexpr uintptr_t kFn_QuadTree_CreateObject    = 0x32BD10; // 0x0072BD10
-constexpr uintptr_t kFn_QuadTree_DestroyObject   = 0x32BDC0; // 0x0072BDC0
-constexpr uintptr_t kFn_QuadTree_Clear           = 0x32AC30; // 0x0072AC30
-constexpr uintptr_t kFn_QuadTree_Dtor            = 0x32B560; // 0x0072B560
-
-// QuadTreeCuller + 0x08 = uint32_t objectCount; QuadTreeCullerObj + 0x08 = Vec3 pos, +0x14 = obj, +0x18 = float radius
-constexpr uintptr_t kQuadTree_ObjectCountOff     = 0x08;
 
 struct QuadMirrorEntry {
     void* cullerObj;
@@ -535,6 +484,7 @@ inline void invalidateFlatCache(void* culler, bool remove) {
 
 ThreadPool* g_pool = nullptr;
 bool g_mtCullPrep = false;
+bool g_logEnabled = false;
 
 int64_t g_ticksGridCuller = 0;
 int64_t g_ticksGridPar = 0;
@@ -646,35 +596,8 @@ uint64_t g_statVisSoldOthMode = 0;
 uint64_t g_statVisSoldOthRag = 0;
 uint64_t g_statVisSoldOthVeh = 0;
 uint64_t g_statVisNonSoldiers = 0;
-int64_t g_ticksVisSoldFar = 0;
-int64_t g_ticksVisSoldClose = 0;
-int64_t g_ticksVisSoldOther = 0;
-int64_t g_ticksVisNonSold = 0;
-
-struct VisVtblStat {
-    void* vtbl = nullptr;
-    uint64_t calls = 0;
-    int64_t ticks = 0;
-};
-constexpr uint32_t kMaxVisVtblStats = 16u;
-VisVtblStat g_visVtblStats[kMaxVisVtblStats];
-uint32_t g_visVtblStatCount = 0;
-
-inline void recordVisVtblStat(void* vtbl, int64_t dt) {
-    for (uint32_t i = 0; i < g_visVtblStatCount; ++i) {
-        if (g_visVtblStats[i].vtbl == vtbl) {
-            ++g_visVtblStats[i].calls;
-            g_visVtblStats[i].ticks += dt;
-            return;
-        }
-    }
-    if (g_visVtblStatCount < kMaxVisVtblStats) {
-        g_visVtblStats[g_visVtblStatCount++] = VisVtblStat{vtbl, 1, dt};
-    }
-}
 
 // Telemetry counters & QPC breakdown
-int64_t g_qpcFreq = 1;
 uint64_t g_statUpdateVisCalls = 0;
 uint64_t g_statDrawCalls = 0;
 uint64_t g_statSortCalls = 0;
@@ -685,7 +608,6 @@ uint64_t g_statCullCalls = 0;
 uint64_t g_statCullTested = 0;
 uint64_t g_statCullHidden = 0;
 uint64_t g_statMtCullDispatches = 0;
-uint64_t g_statVisOthersMain = 0;
 
 int64_t g_ticksUpdateVis = 0;
 int64_t g_ticksDraw = 0;
@@ -694,12 +616,6 @@ int64_t g_ticksBuildOcc = 0;
 int64_t g_ticksCull = 0;
 int64_t g_ticksVisDist = 0;
 
-inline int64_t qpcNow() {
-    LARGE_INTEGER li;
-    QueryPerformanceCounter(&li);
-    return li.QuadPart;
-}
-
 using FnODFloat = void (__attribute__((thiscall)) *)(ObjectDrawerRaw*, float);
 
 FnODFloat g_origUpdateVisible = nullptr;
@@ -707,16 +623,16 @@ FnODFloat g_origDraw = nullptr;
 
 void __attribute__((thiscall)) hookObjectDrawerUpdateVisible(ObjectDrawerRaw* self, float time) {
     ++g_visFrameCounter;
-    const int64_t t0 = qpcNow();
+    const int64_t t0 = g_logEnabled ? qpcNow() : 0;
     g_origUpdateVisible(self, time);
-    g_ticksUpdateVis += (qpcNow() - t0);
+    if (g_logEnabled) g_ticksUpdateVis += (qpcNow() - t0);
     ++g_statUpdateVisCalls;
 }
 
 void __attribute__((thiscall)) hookObjectDrawerDraw(ObjectDrawerRaw* self, float time) {
-    const int64_t t0 = qpcNow();
+    const int64_t t0 = g_logEnabled ? qpcNow() : 0;
     g_origDraw(self, time);
-    g_ticksDraw += (qpcNow() - t0);
+    if (g_logEnabled) g_ticksDraw += (qpcNow() - t0);
     ++g_statDrawCalls;
 }
 
@@ -741,7 +657,7 @@ inline uint32_t fastGeomSortKey(void* geom) {
 void __attribute__((thiscall)) hookObjectDrawerSort(int /*count*/, void** first, void** last, uint32_t /*comp*/) {
     g_visDistCandValid = false;
     if (!first || !last || last <= first) return;
-    const int64_t t0 = qpcNow();
+    const int64_t t0 = g_logEnabled ? qpcNow() : 0;
     const size_t n = static_cast<size_t>(last - first);
     ++g_statSortCalls;
     g_statSortObjects += n;
@@ -822,35 +738,35 @@ void __attribute__((thiscall)) hookObjectDrawerSort(int /*count*/, void** first,
             first[i] = src[i].obj;
         }
     }
-    g_ticksSort += (qpcNow() - t0);
+    if (g_logEnabled) g_ticksSort += (qpcNow() - t0);
 }
 
 // ---------------------------------------------------------------------------
 // 2. Flat occluder plane arena builder (zero heap allocs per occluder)
 // ---------------------------------------------------------------------------
 
-inline void normalizeNormal(Vec3& n) {
-    const float lenSq = n.x * n.x + n.y * n.y + n.z * n.z;
+inline void normalizeNormal(float& nx, float& ny, float& nz) {
+    const float lenSq = nx * nx + ny * ny + nz * nz;
     constexpr float kEps = 1.1920928955078125e-7f;
     if (std::fabs(lenSq - 1.0f) < kEps) return;
     if (lenSq < kEps) {
-        n.x = n.y = n.z = 0.0f;
+        nx = ny = nz = 0.0f;
         return;
     }
     const float invLen = 1.0f / std::sqrt(lenSq);
-    n.x *= invLen;
-    n.y *= invLen;
-    n.z *= invLen;
+    nx *= invLen;
+    ny *= invLen;
+    nz *= invLen;
 }
 
 void __attribute__((thiscall)) hookBuildOccluders(ObjectDrawerRaw* self, VC71Vector<void*>* objects) {
-    const int64_t t0 = qpcNow();
+    const int64_t t0 = g_logEnabled ? qpcNow() : 0;
     ++g_statBuildCalls;
     g_flatPlanes.clear();
     g_flatRanges.clear();
 
     if (!self || !self->renderView || !objects || objects->empty()) {
-        g_ticksBuildOcc += (qpcNow() - t0);
+        if (g_logEnabled) g_ticksBuildOcc += (qpcNow() - t0);
         return;
     }
 
@@ -903,15 +819,15 @@ void __attribute__((thiscall)) hookBuildOccluders(ObjectDrawerRaw* self, VC71Vec
             for (size_t fIdx = 0; fIdx < faceCount; ++fIdx) {
                 const StaticMeshOccluderFaceRaw& face = faces[fIdx];
                 const Plane3& plane = face.plane;
-                const double dist = static_cast<double>(plane.normal.x) * camX +
-                                    static_cast<double>(plane.normal.y) * camY +
-                                    static_cast<double>(plane.normal.z) * camZ +
+                const double dist = static_cast<double>(plane.nx) * camX +
+                                    static_cast<double>(plane.ny) * camY +
+                                    static_cast<double>(plane.nz) * camZ +
                                     plane.d;
                 uint8_t selected = 0;
                 if (!(dist <= 0.0)) {
-                    const double facing = -static_cast<double>(fwdX) * plane.normal.x -
-                                          static_cast<double>(fwdY) * plane.normal.y -
-                                          static_cast<double>(fwdZ) * plane.normal.z;
+                    const double facing = -static_cast<double>(fwdX) * plane.nx -
+                                          static_cast<double>(fwdY) * plane.ny -
+                                          static_cast<double>(fwdZ) * plane.nz;
                     if (facing > angleThreshold) {
                         g_flatPlanes.push_back(plane);
                         selected = 1;
@@ -952,18 +868,18 @@ void __attribute__((thiscall)) hookBuildOccluders(ObjectDrawerRaw* self, VC71Vec
                 const double ez = static_cast<double>(b.z) - a.z;
 
                 Plane3 sil;
-                sil.normal.x = static_cast<float>(ez * ay - ey * az);
-                sil.normal.y = static_cast<float>(az * ex - ez * ax);
-                sil.normal.z = static_cast<float>(ey * ax - ay * ex);
-                normalizeNormal(sil.normal);
+                sil.nx = static_cast<float>(ez * ay - ey * az);
+                sil.ny = static_cast<float>(az * ex - ez * ax);
+                sil.nz = static_cast<float>(ey * ax - ay * ex);
+                normalizeNormal(sil.nx, sil.ny, sil.nz);
                 if (edge.marks[0]) {
-                    sil.normal.x = -sil.normal.x;
-                    sil.normal.y = -sil.normal.y;
-                    sil.normal.z = -sil.normal.z;
+                    sil.nx = -sil.nx;
+                    sil.ny = -sil.ny;
+                    sil.nz = -sil.nz;
                 }
-                sil.d = static_cast<float>(-(static_cast<double>(sil.normal.x) * b.x +
-                                             static_cast<double>(sil.normal.y) * b.y +
-                                             static_cast<double>(sil.normal.z) * b.z));
+                sil.d = static_cast<float>(-(static_cast<double>(sil.nx) * b.x +
+                                             static_cast<double>(sil.ny) * b.y +
+                                             static_cast<double>(sil.nz) * b.z));
                 g_flatPlanes.push_back(sil);
             }
 
@@ -973,7 +889,7 @@ void __attribute__((thiscall)) hookBuildOccluders(ObjectDrawerRaw* self, VC71Vec
     }
 
     g_statOccludersBuilt += g_flatRanges.size();
-    g_ticksBuildOcc += (qpcNow() - t0);
+    if (g_logEnabled) g_ticksBuildOcc += (qpcNow() - t0);
 }
 
 // ---------------------------------------------------------------------------
@@ -1015,7 +931,7 @@ inline bool testObjectHidden(void* obj,
 
         for (uint32_t i = 0; i < pCount; ++i) {
             const Plane3& pl = p[i];
-            const float dist = pl.normal.x * cx + pl.normal.y * cy + pl.normal.z * cz + pl.d;
+            const float dist = pl.nx * cx + pl.ny * cy + pl.nz * cz + pl.d;
             if (precise && dist > 0.0f) {
                 hidden = false;
                 break;
@@ -1030,8 +946,8 @@ inline bool testObjectHidden(void* obj,
                     boxBuilt = true;
                 }
                 for (uint32_t c = 0; c < 8; ++c) {
-                    if (corners[c].x * pl.normal.x + corners[c].y * pl.normal.y +
-                        corners[c].z * pl.normal.z + pl.d > 0.0f) {
+                    if (corners[c].x * pl.nx + corners[c].y * pl.ny +
+                        corners[c].z * pl.nz + pl.d > 0.0f) {
                         hidden = false;
                         break;
                     }
@@ -1068,13 +984,13 @@ void cullSliceWorker(uint32_t begin, uint32_t end, uint32_t /*workerIdx*/, void*
 }
 
 void __attribute__((thiscall)) hookCullObjects(ObjectDrawerRaw* self, VC71Vector<void*>* set) {
-    const int64_t t0 = qpcNow();
+    const int64_t t0 = g_logEnabled ? qpcNow() : 0;
     ++g_statCullCalls;
     if (!self || !set || set->empty()) return;
 
     const size_t numOcc = g_flatRanges.size();
     if (numOcc == 0) {
-        g_ticksCull += (qpcNow() - t0);
+        if (g_logEnabled) g_ticksCull += (qpcNow() - t0);
         return; // Fast O(1) exit when no occluders exist this frame
     }
 
@@ -1120,7 +1036,7 @@ void __attribute__((thiscall)) hookCullObjects(ObjectDrawerRaw* self, VC71Vector
     g_statCullHidden += (count - write);
     set->last = first + write;
     self->dword7C += hiddenWithGeom;
-    g_ticksCull += (qpcNow() - t0);
+    if (g_logEnabled) g_ticksCull += (qpcNow() - t0);
 }
 
 // ---------------------------------------------------------------------------
@@ -1144,7 +1060,7 @@ void __attribute__((thiscall)) hookVisualDistanceUpdate(ObjectDrawerRaw* self, V
     g_visDistCandValid = false;
     if (!self || !set || !g_visualTickPtr) return;
     if (self->byte0C && *g_visualTickPtr != 1) return;
-    const int64_t t0 = qpcNow();
+    const int64_t t0 = g_logEnabled ? qpcNow() : 0;
 
     if (!set->empty() && self->renderView) {
         const Mat4* viewMat = viewGetMatrixPtr(self->renderView);
@@ -1170,7 +1086,6 @@ void __attribute__((thiscall)) hookVisualDistanceUpdate(ObjectDrawerRaw* self, V
 
             const bool isSoldier = (g_vtableSoldier && *reinterpret_cast<void**>(obj) == g_vtableSoldier);
             if (!isSoldier) {
-                ++g_statVisOthersMain;
                 objectHandleVisualUpdate(obj, time, std::sqrt(distSq));
                 ++g_statVisNonSoldiers;
                 return;
@@ -1255,13 +1170,11 @@ void __attribute__((thiscall)) hookVisualDistanceUpdate(ObjectDrawerRaw* self, V
                 rslot.posY = ry;
                 rslot.posZ = rz;
                 rslot.appliedAsleep = (awake == 0) ? 1u : 0u;
-                ++g_statVisOthersMain;
                 ++g_statVisSoldiersOther;
                 ++g_statVisSoldOthRag;
                 return;
             }
 
-            ++g_statVisOthersMain;
             objectHandleVisualUpdate(obj, time, std::sqrt(distSq));
             if (rej == 0) {
                 ++g_statVisSoldiersClose;
@@ -1297,7 +1210,7 @@ void __attribute__((thiscall)) hookVisualDistanceUpdate(ObjectDrawerRaw* self, V
     }
 
     *g_visualTickPtr = self->byte0C ? 0u : 1u;
-    g_ticksVisDist += (qpcNow() - t0);
+    if (g_logEnabled) g_ticksVisDist += (qpcNow() - t0);
 }
 
 // ---------------------------------------------------------------------------
@@ -1327,7 +1240,7 @@ bool __attribute__((thiscall)) hookIsGeometryOccluded(ObjectDrawerRaw* self, voi
             bool hidden = true;
             for (uint32_t i = 0; i < pCount; ++i) {
                 const Plane3& pl = p[i];
-                const float dist = pl.normal.x * cx + pl.normal.y * cy + pl.normal.z * cz + pl.d;
+                const float dist = pl.nx * cx + pl.ny * cy + pl.nz * cz + pl.d;
                 if (dist > 0.0f) {
                     hidden = false;
                     break;
@@ -1338,8 +1251,8 @@ bool __attribute__((thiscall)) hookIsGeometryOccluded(ObjectDrawerRaw* self, voi
                         boxBuilt = true;
                     }
                     for (uint32_t c = 0; c < 8; ++c) {
-                        if (corners[c].x * pl.normal.x + corners[c].y * pl.normal.y +
-                            corners[c].z * pl.normal.z + pl.d > 0.0f) {
+                        if (corners[c].x * pl.nx + corners[c].y * pl.ny +
+                            corners[c].z * pl.nz + pl.d > 0.0f) {
                             hidden = false;
                             break;
                         }
@@ -1361,7 +1274,7 @@ bool __attribute__((thiscall)) hookIsGeometryOccluded(ObjectDrawerRaw* self, voi
         bool hidden = true;
         for (uint32_t i = 0; i < pCount; ++i) {
             const Plane3& pl = p[i];
-            const float dist = pl.normal.x * cx + pl.normal.y * cy + pl.normal.z * cz + pl.d;
+            const float dist = pl.nx * cx + pl.ny * cy + pl.nz * cz + pl.d;
             if (dist > negRadius) {
                 hidden = false;
                 break;
@@ -1401,7 +1314,7 @@ bool __attribute__((thiscall)) hookIsBoundsOccluded(ObjectDrawerRaw* self, Local
             bool hidden = true;
             for (uint32_t i = 0; i < pCount; ++i) {
                 const Plane3& pl = p[i];
-                const float dist = pl.normal.x * cx + pl.normal.y * cy + pl.normal.z * cz + pl.d;
+                const float dist = pl.nx * cx + pl.ny * cy + pl.nz * cz + pl.d;
                 if (dist > 0.0f) {
                     hidden = false;
                     break;
@@ -1409,10 +1322,10 @@ bool __attribute__((thiscall)) hookIsBoundsOccluded(ObjectDrawerRaw* self, Local
                 if (dist > negRadius) {
                     // Test the AABB's p-vertex (most positive corner along plane normal) —
                     // mathematically equivalent to testing all 8 corners in O(1)!
-                    const float px = (pl.normal.x >= 0.0f) ? maxX : minX;
-                    const float py = (pl.normal.y >= 0.0f) ? maxY : minY;
-                    const float pz = (pl.normal.z >= 0.0f) ? maxZ : minZ;
-                    if (px * pl.normal.x + py * pl.normal.y + pz * pl.normal.z + pl.d > 0.0f) {
+                    const float px = (pl.nx >= 0.0f) ? maxX : minX;
+                    const float py = (pl.ny >= 0.0f) ? maxY : minY;
+                    const float pz = (pl.nz >= 0.0f) ? maxZ : minZ;
+                    if (px * pl.nx + py * pl.ny + pz * pl.nz + pl.d > 0.0f) {
                         hidden = false;
                         break;
                     }
@@ -1432,7 +1345,7 @@ bool __attribute__((thiscall)) hookIsBoundsOccluded(ObjectDrawerRaw* self, Local
         bool hidden = true;
         for (uint32_t i = 0; i < pCount; ++i) {
             const Plane3& pl = p[i];
-            const float dist = pl.normal.x * cx + pl.normal.y * cy + pl.normal.z * cz + pl.d;
+            const float dist = pl.nx * cx + pl.ny * cy + pl.nz * cz + pl.d;
             if (dist > negRadius) {
                 hidden = false;
                 break;
@@ -1457,14 +1370,14 @@ struct alignas(16) FrustumSSE {
 
 inline FrustumSSE buildFrustumSSE(const Plane3* p) {
     FrustumSSE f;
-    f.nx0 = _mm_set_ps(p[1].normal.x, p[0].normal.x, p[5].normal.x, p[4].normal.x);
-    f.ny0 = _mm_set_ps(p[1].normal.y, p[0].normal.y, p[5].normal.y, p[4].normal.y);
-    f.nz0 = _mm_set_ps(p[1].normal.z, p[0].normal.z, p[5].normal.z, p[4].normal.z);
-    f.d0  = _mm_set_ps(p[1].d,        p[0].d,        p[5].d,        p[4].d);
-    f.nx1 = _mm_set_ps(p[3].normal.x, p[2].normal.x, p[3].normal.x, p[2].normal.x);
-    f.ny1 = _mm_set_ps(p[3].normal.y, p[2].normal.y, p[3].normal.y, p[2].normal.y);
-    f.nz1 = _mm_set_ps(p[3].normal.z, p[2].normal.z, p[3].normal.z, p[2].normal.z);
-    f.d1  = _mm_set_ps(p[3].d,        p[2].d,        p[3].d,        p[2].d);
+    f.nx0 = _mm_set_ps(p[1].nx, p[0].nx, p[5].nx, p[4].nx);
+    f.ny0 = _mm_set_ps(p[1].ny, p[0].ny, p[5].ny, p[4].ny);
+    f.nz0 = _mm_set_ps(p[1].nz, p[0].nz, p[5].nz, p[4].nz);
+    f.d0  = _mm_set_ps(p[1].d,  p[0].d,  p[5].d,  p[4].d);
+    f.nx1 = _mm_set_ps(p[3].nx, p[2].nx, p[3].nx, p[2].nx);
+    f.ny1 = _mm_set_ps(p[3].ny, p[2].ny, p[3].ny, p[2].ny);
+    f.nz1 = _mm_set_ps(p[3].nz, p[2].nz, p[3].nz, p[2].nz);
+    f.d1  = _mm_set_ps(p[3].d,  p[2].d,  p[3].d,  p[2].d);
     return f;
 }
 
@@ -1530,7 +1443,6 @@ struct alignas(16) FusedGridCullCtx {
     FrustumSSE frustumSse;
     ObjectManagerRaw* self;
     const void* frustum;
-    const Plane3* planes;
     void* predicator;
     bool predIsFlag;
     uint32_t predMask;
@@ -1543,7 +1455,6 @@ struct alignas(16) FusedGridCullCtx {
     const FlatBinNode* flatNodes;
     const FlatBinLeaf* flatLeaves;
     const FlatGridTask* flatTasks;
-    uint32_t flatTaskCount;
     void* cullerB;
     const QuadMirrorEntry* quadEntries;
     uint32_t quadEntryCount;
@@ -1708,15 +1619,7 @@ inline void fastCullRootWithBounds(void* obj, uint32_t flags, const Vec3& pos, f
         c.radiusThreshold = thr;
 
         if (geom) {
-            if (thr > scaledRadius) {
-                CullConstsRaw sc = ctx->baseConsts;
-                sc.distanceCullConst = ctx->subCullConstVal;
-                sc.minCullDistance = ctx->subMinCullVal;
-                sc.radiusThreshold = thr;
-                if (!fastSetCullFade(obj, geom, pos, scaledRadius, sc)) return;
-            } else {
-                if (!fastSetCullFade(obj, geom, pos, scaledRadius, c)) return;
-            }
+            if (!fastSetCullFade(obj, geom, pos, scaledRadius, c)) return;
         }
     }
 
@@ -1794,15 +1697,7 @@ inline void fastCullFlatLeaf(const FlatBinLeaf& leaf, bool whollyInside,
 
         if (geom) {
             if (!hasPos) pos = objectAbsolutePosition(obj);
-            if (thr > scaledRadius) {
-                CullConstsRaw sc = ctx->baseConsts;
-                sc.distanceCullConst = ctx->subCullConstVal;
-                sc.minCullDistance = ctx->subMinCullVal;
-                sc.radiusThreshold = thr;
-                if (!fastSetCullFade(obj, geom, pos, scaledRadius, sc)) return;
-            } else {
-                if (!fastSetCullFade(obj, geom, pos, scaledRadius, c)) return;
-            }
+            if (!fastSetCullFade(obj, geom, pos, scaledRadius, c)) return;
         }
 
         out.push_back(obj);
@@ -1949,7 +1844,7 @@ void traverseFlatBinSubtree(uint32_t startIdx, const FusedGridCullCtx* ctx, std:
 
 void fusedGridWorkerSlice(uint32_t begin, uint32_t end, uint32_t workerIdx, void* rawCtx) {
     auto* ctx = static_cast<FusedGridCullCtx*>(rawCtx);
-    const uint32_t wIdx = (workerIdx < kMaxGridWorkers) ? workerIdx : 0u;
+    const uint32_t wIdx = (workerIdx < kMaxWorkers) ? workerIdx : 0u;
     std::vector<void*>& wOut = g_gridVecOut[wIdx].v;
 
     for (uint32_t t = begin; t < end; ++t) {
@@ -2509,7 +2404,7 @@ void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const voi
 
     // Fast root-only no-distance-cull path (predFlags & 0x01000000: BF2FrameInterpolator, shadows, etc.).
     if ((predFlags & 0x01000000u) != 0) {
-        const int64_t tr0 = qpcNow();
+        const int64_t tr0 = g_logEnabled ? qpcNow() : 0;
         const bool testEach = (frustumTestEachObject & 0xFFu) != 0;
         // ObjectManager::addObjectToCuller NEVER puts OFHasMobilePhysics (bit 3 = 0x8) objects into
         // BinTreeCuller (cullerA) — they always go into QuadTreeCuller (cullerB). Skipping cullerA
@@ -2537,7 +2432,7 @@ void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const voi
             bool quadMirrorUsed = false;
             if (quadMirrorEligible) {
                 const uint32_t expectedCount = *reinterpret_cast<const uint32_t*>(
-                    static_cast<const uint8_t*>(cullerB) + kQuadTree_ObjectCountOff);
+                    static_cast<const uint8_t*>(cullerB) + proffsets::exe::kQuadTree_ObjectCountOff);
                 SharedSRWGuard lockGuard(&g_quadMirrorLock);
                 if (QuadMirror* m = findQuadMirrorLocked(cullerB)) {
                     if (m->entries.size() == expectedCount) {
@@ -2600,7 +2495,7 @@ void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const voi
             std::memcpy(out->first, tmpOut.data(), totalOut * sizeof(void*));
         }
 
-        g_ticksGridRootOnly += (qpcNow() - tr0);
+        if (g_logEnabled) g_ticksGridRootOnly += (qpcNow() - tr0);
         return;
     }
 
@@ -2611,7 +2506,7 @@ void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const voi
     if (cullerB) {
         if (quadMirrorEligible) {
             const uint32_t expectedCount = *reinterpret_cast<const uint32_t*>(
-                static_cast<const uint8_t*>(cullerB) + kQuadTree_ObjectCountOff);
+                static_cast<const uint8_t*>(cullerB) + proffsets::exe::kQuadTree_ObjectCountOff);
             SharedSRWGuard lockGuard(&g_quadMirrorLock);
             if (QuadMirror* m = findQuadMirrorLocked(cullerB)) {
                 if (m->entries.size() == expectedCount) {
@@ -2626,7 +2521,7 @@ void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const voi
         else ++g_statQuadFb;
     }
 
-    const int64_t t0 = qpcNow();
+    const int64_t t0 = g_logEnabled ? qpcNow() : 0;
     ++g_statGridFusedCalls;
 
     // 1. Ensure FlatBinTree is up to date & split largest visible subtrees into <= 20 balanced tasks.
@@ -2684,8 +2579,8 @@ void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const voi
         }
     }
 
-    const int64_t t1 = qpcNow();
-    g_ticksGridCuller += (t1 - t0);
+    const int64_t t1 = g_logEnabled ? qpcNow() : 0;
+    if (g_logEnabled) g_ticksGridCuller += (t1 - t0);
 
     const uint32_t btCount = static_cast<uint32_t>(g_flatTasks.size());
     const uint32_t extraCount = (flatCache != nullptr) ? static_cast<uint32_t>(flatCache->extraLeaves.size()) : 0u;
@@ -2720,7 +2615,7 @@ void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const voi
     const float cullConstVal = dc * dc * baseConsts.cullConstScale;
     const float cullConstPcoVal = dcPco * dcPco * baseConsts.cullConstScale;
 
-    const uint32_t numSlots = std::min<uint32_t>(kMaxGridWorkers, g_pool->workerCount() + 1u);
+    const uint32_t numSlots = std::min<uint32_t>(kMaxWorkers, g_pool->workerCount() + 1u);
     for (uint32_t w = 0; w < numSlots; ++w) {
         g_gridVecOut[w].v.clear();
     }
@@ -2729,7 +2624,6 @@ void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const voi
     ctx.frustumSse = frustumSse;
     ctx.self = self;
     ctx.frustum = frustum;
-    ctx.planes = planes;
     ctx.predicator = predicator;
     ctx.predIsFlag = predIsFlag;
     ctx.predMask = predMask;
@@ -2742,7 +2636,6 @@ void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const voi
     ctx.flatNodes = flatCache ? flatCache->nodes.data() : nullptr;
     ctx.flatLeaves = flatCache ? flatCache->leaves.data() : nullptr;
     ctx.flatTasks = g_flatTasks.data();
-    ctx.flatTaskCount = btCount;
     ctx.cullerB = hasQuadTask ? cullerB : nullptr;
     ctx.quadEntries = quadEntries;
     ctx.quadEntryCount = quadEntryCount;
@@ -2786,7 +2679,7 @@ void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const voi
     }
 
     if (g_rendCulledObjCount) *g_rendCulledObjCount += totalOut;
-    g_ticksGridPar += (qpcNow() - t1);
+    if (g_logEnabled) g_ticksGridPar += (qpcNow() - t1);
 }
 
 void __attribute__((thiscall)) hookGetObjectsFromGrid(ObjectManagerRaw* self, const void* frustum,
@@ -2807,53 +2700,19 @@ void __attribute__((thiscall)) hookGetNoCollisionObjectsFromGrid(ObjectManagerRa
 // Patching helpers (strict verification before write)
 // ---------------------------------------------------------------------------
 
-bool patchRel32Call(uint8_t* base, uintptr_t callSiteRva, uintptr_t expectedTargetRva,
-                    void* replacement, const char* label, LogFn logFn) {
-    uint8_t* site = base + callSiteRva;
-    if (site[0] != 0xE8) {
-        logFn("skip %s @ +0x%X: opcode 0x%02X != 0xE8", label, static_cast<unsigned>(callSiteRva), site[0]);
-        return false;
-    }
-    int32_t origRel = 0;
-    std::memcpy(&origRel, site + 1, 4);
-    uint8_t* actualTarget = site + 5 + origRel;
-    uint8_t* expectedTarget = base + expectedTargetRva;
-    if (actualTarget != expectedTarget) {
-        logFn("skip %s @ +0x%X: target %p != expected %p", label, static_cast<unsigned>(callSiteRva),
-              actualTarget, expectedTarget);
-        return false;
-    }
-
-    DWORD oldProt = 0;
-    if (!VirtualProtect(site, 5, PAGE_EXECUTE_READWRITE, &oldProt)) {
-        logFn("skip %s @ +0x%X: VirtualProtect failed", label, static_cast<unsigned>(callSiteRva));
-        return false;
-    }
-    int32_t newRel = static_cast<int32_t>(reinterpret_cast<uintptr_t>(replacement) -
-                                          reinterpret_cast<uintptr_t>(site + 5));
-    std::memcpy(site + 1, &newRel, 4);
-    VirtualProtect(site, 5, oldProt, &oldProt);
-    FlushInstructionCache(GetCurrentProcess(), site, 5);
-    return true;
+bool patchRel32CallRva(uint8_t* base, uintptr_t callSiteRva, uintptr_t expectedTargetRva,
+                       void* replacement, const char* label, LogFn logFn) {
+    return patchRel32Call(base + callSiteRva,
+                          reinterpret_cast<uintptr_t>(base + expectedTargetRva),
+                          replacement, nullptr, logFn, label);
 }
 
-bool patchVtableSlot(uint8_t* base, uintptr_t vtableRva, int slotIdx, uintptr_t expectedFnRva,
-                     void* replacement, void** outOrig, const char* label, LogFn logFn) {
-    void** vtbl = reinterpret_cast<void**>(base + vtableRva);
-    void* expectedFn = base + expectedFnRva;
-    if (vtbl[slotIdx] != expectedFn) {
-        logFn("skip vslot %s[%d]: actual %p != expected %p", label, slotIdx, vtbl[slotIdx], expectedFn);
-        return false;
-    }
-    DWORD oldProt = 0;
-    if (!VirtualProtect(&vtbl[slotIdx], sizeof(void*), PAGE_READWRITE, &oldProt)) {
-        logFn("skip vslot %s[%d]: VirtualProtect failed", label, slotIdx);
-        return false;
-    }
-    if (outOrig) *outOrig = vtbl[slotIdx];
-    vtbl[slotIdx] = replacement;
-    VirtualProtect(&vtbl[slotIdx], sizeof(void*), oldProt, &oldProt);
-    return true;
+bool patchVtableSlotRva(uint8_t* base, uintptr_t vtableRva, int slotIdx, uintptr_t expectedFnRva,
+                        void* replacement, void** outOrig, const char* label, LogFn logFn) {
+    return patchVtableSlot(reinterpret_cast<void**>(base + vtableRva),
+                           static_cast<size_t>(slotIdx),
+                           reinterpret_cast<uintptr_t>(base + expectedFnRva),
+                           replacement, outOrig, logFn, label);
 }
 
 } // namespace
@@ -2861,9 +2720,7 @@ bool patchVtableSlot(uint8_t* base, uintptr_t vtableRva, int slotIdx, uintptr_t 
 bool installObjectDrawerHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, ThreadPool* pool, LogFn logFn) {
     if (!rendMod || !cfg.optCullPrep) return false;
 
-    LARGE_INTEGER freq;
-    QueryPerformanceFrequency(&freq);
-    g_qpcFreq = (freq.QuadPart > 0) ? freq.QuadPart : 1;
+    g_logEnabled = cfg.logEnabled;
 
     uint8_t* base = reinterpret_cast<uint8_t*>(rendMod);
     g_visualTickPtr = base + proffsets::renddx9::kGlobal_ObjectDrawerVisualTick;
@@ -2874,7 +2731,7 @@ bool installObjectDrawerHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg
     g_vtableFlagPredicator = base + proffsets::renddx9::kVtable_FlagPredicator;
     g_vtableExeFlagPredicator = exeMod ? (reinterpret_cast<uint8_t*>(exeMod) + proffsets::exe::kVtable_ExeFlagPredicator) : nullptr;
     g_vtableBinTreeCuller = exeMod ? (reinterpret_cast<uint8_t*>(exeMod) + proffsets::exe::kVtable_BinTreeCuller) : nullptr;
-    g_vtableQuadTreeCuller = exeMod ? (reinterpret_cast<uint8_t*>(exeMod) + kVtable_QuadTreeCuller) : nullptr;
+    g_vtableQuadTreeCuller = exeMod ? (reinterpret_cast<uint8_t*>(exeMod) + proffsets::exe::kVtable_QuadTreeCuller) : nullptr;
     if (exeMod) {
         uint8_t* exeBase = reinterpret_cast<uint8_t*>(exeMod);
         g_fnObjGetAbsPos = exeBase + proffsets::exe::kFn_Obj_GetAbsPos;
@@ -2897,7 +2754,7 @@ bool installObjectDrawerHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg
     g_quadMirrorScratch.reserve(256);
     g_btFrustVisScratch.reserve(1024);
     g_btFrustAllScratch.reserve(512);
-    for (uint32_t w = 0; w < kMaxGridWorkers; ++w) {
+    for (uint32_t w = 0; w < kMaxWorkers; ++w) {
         g_gridVecOut[w].v.reserve(2048);
     }
     g_flatPlanes.reserve(512);
@@ -2907,44 +2764,44 @@ bool installObjectDrawerHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg
     int ok = 0;
     using namespace proffsets::renddx9;
 
-    ok += patchRel32Call(base, kCallSite_OD_UpdateVis_Sort, kFn_ObjectDrawer_Sort,
-                         reinterpret_cast<void*>(&hookObjectDrawerSort), "updateVis.sort", logFn);
-    ok += patchRel32Call(base, kCallSite_OD_Draw_Sort, kFn_ObjectDrawer_Sort,
-                         reinterpret_cast<void*>(&hookObjectDrawerSort), "draw.sort", logFn);
+    ok += patchRel32CallRva(base, kCallSite_OD_UpdateVis_Sort, kFn_ObjectDrawer_Sort,
+                            reinterpret_cast<void*>(&hookObjectDrawerSort), "updateVis.sort", logFn);
+    ok += patchRel32CallRva(base, kCallSite_OD_Draw_Sort, kFn_ObjectDrawer_Sort,
+                            reinterpret_cast<void*>(&hookObjectDrawerSort), "draw.sort", logFn);
 
-    ok += patchRel32Call(base, kCallSite_OD_UpdateVis_BuildOcc, kFn_ObjectDrawer_BuildOccluders,
-                         reinterpret_cast<void*>(&hookBuildOccluders), "updateVis.buildOcc", logFn);
+    ok += patchRel32CallRva(base, kCallSite_OD_UpdateVis_BuildOcc, kFn_ObjectDrawer_BuildOccluders,
+                            reinterpret_cast<void*>(&hookBuildOccluders), "updateVis.buildOcc", logFn);
 
-    ok += patchRel32Call(base, kCallSite_OD_UpdateVis_Cull, kFn_ObjectDrawer_CullObjects,
-                         reinterpret_cast<void*>(&hookCullObjects), "updateVis.cull", logFn);
-    ok += patchRel32Call(base, kCallSite_OD_Draw_Cull, kFn_ObjectDrawer_CullObjects,
-                         reinterpret_cast<void*>(&hookCullObjects), "draw.cull", logFn);
+    ok += patchRel32CallRva(base, kCallSite_OD_UpdateVis_Cull, kFn_ObjectDrawer_CullObjects,
+                            reinterpret_cast<void*>(&hookCullObjects), "updateVis.cull", logFn);
+    ok += patchRel32CallRva(base, kCallSite_OD_Draw_Cull, kFn_ObjectDrawer_CullObjects,
+                            reinterpret_cast<void*>(&hookCullObjects), "draw.cull", logFn);
 
-    ok += patchRel32Call(base, kCallSite_OD_UpdateVis_VisDist, kFn_ObjectDrawer_VisualDistUpd,
-                         reinterpret_cast<void*>(&hookVisualDistanceUpdate), "updateVis.visDist", logFn);
-    ok += patchRel32Call(base, kCallSite_OD_Draw_VisDist, kFn_ObjectDrawer_VisualDistUpd,
-                         reinterpret_cast<void*>(&hookVisualDistanceUpdate), "draw.visDist", logFn);
+    ok += patchRel32CallRva(base, kCallSite_OD_UpdateVis_VisDist, kFn_ObjectDrawer_VisualDistUpd,
+                            reinterpret_cast<void*>(&hookVisualDistanceUpdate), "updateVis.visDist", logFn);
+    ok += patchRel32CallRva(base, kCallSite_OD_Draw_VisDist, kFn_ObjectDrawer_VisualDistUpd,
+                            reinterpret_cast<void*>(&hookVisualDistanceUpdate), "draw.visDist", logFn);
 
-    ok += patchVtableSlot(base, kVtable_ObjectDrawer, kSlot_ObjectDrawer_IsGeomOccluded,
-                          kFn_ObjectDrawer_IsGeomOccluded,
-                          reinterpret_cast<void*>(&hookIsGeometryOccluded), nullptr, "OD::isGeomOcc", logFn);
-    ok += patchVtableSlot(base, kVtable_ObjectDrawer, kSlot_ObjectDrawer_IsBndsOccluded,
-                          kFn_ObjectDrawer_IsBndsOccluded,
-                          reinterpret_cast<void*>(&hookIsBoundsOccluded), nullptr, "OD::isBndsOcc", logFn);
+    ok += patchVtableSlotRva(base, kVtable_ObjectDrawer, kSlot_ObjectDrawer_IsGeomOccluded,
+                             kFn_ObjectDrawer_IsGeomOccluded,
+                             reinterpret_cast<void*>(&hookIsGeometryOccluded), nullptr, "OD::isGeomOcc", logFn);
+    ok += patchVtableSlotRva(base, kVtable_ObjectDrawer, kSlot_ObjectDrawer_IsBndsOccluded,
+                             kFn_ObjectDrawer_IsBndsOccluded,
+                             reinterpret_cast<void*>(&hookIsBoundsOccluded), nullptr, "OD::isBndsOcc", logFn);
 
     // QPC wrappers on updateVisible (+0x14), draw (+0x10), and draw.drawObj loop
     void* origVis = nullptr;
-    if (patchVtableSlot(base, kVtable_ObjectDrawer, kSlot_ObjectDrawer_UpdateVisible,
-                        kFn_ObjectDrawer_UpdateVisible,
-                        reinterpret_cast<void*>(&hookObjectDrawerUpdateVisible), &origVis,
-                        "OD::updateVisible", logFn)) {
+    if (patchVtableSlotRva(base, kVtable_ObjectDrawer, kSlot_ObjectDrawer_UpdateVisible,
+                           kFn_ObjectDrawer_UpdateVisible,
+                           reinterpret_cast<void*>(&hookObjectDrawerUpdateVisible), &origVis,
+                           "OD::updateVisible", logFn)) {
         g_origUpdateVisible = reinterpret_cast<FnODFloat>(origVis);
     }
     void* origDraw = nullptr;
-    if (patchVtableSlot(base, kVtable_ObjectDrawer, kSlot_ObjectDrawer_Draw,
-                        kFn_ObjectDrawer_Draw,
-                        reinterpret_cast<void*>(&hookObjectDrawerDraw), &origDraw,
-                        "OD::draw", logFn)) {
+    if (patchVtableSlotRva(base, kVtable_ObjectDrawer, kSlot_ObjectDrawer_Draw,
+                           kFn_ObjectDrawer_Draw,
+                           reinterpret_cast<void*>(&hookObjectDrawerDraw), &origDraw,
+                           "OD::draw", logFn)) {
         g_origDraw = reinterpret_cast<FnODFloat>(origDraw);
     }
 
@@ -2953,27 +2810,24 @@ bool installObjectDrawerHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg
     if (exeMod && g_mtCullPrep) {
         uint8_t* exeBase = reinterpret_cast<uint8_t*>(exeMod);
         using namespace proffsets::exe;
-        g_frustumInside       = reinterpret_cast<FnFrustumInside>(exeBase + kFn_Frustum_Inside);
-        g_objMgrSetCullConsts = reinterpret_cast<FnObjMgrSetCullConsts>(exeBase + kFn_ObjMgr_SetCullConsts);
-        g_objMgrCullHierarchy = reinterpret_cast<FnObjMgrCullHierarchy>(exeBase + kFn_ObjMgr_CullHierarchy);
-        g_ptrVecResize        = reinterpret_cast<FnPtrVecResize>(exeBase + kFn_PtrVec_Resize);
-        g_exeRendererPtr      = reinterpret_cast<void**>(exeBase + kGlobal_ExeRenderer);
-        g_rendWhollyVisCount  = reinterpret_cast<uint32_t*>(exeBase + kGlobal_RendWhollyVisCount);
-        g_rendCulledObjCount  = reinterpret_cast<uint32_t*>(exeBase + kGlobal_RendCulledObjCount);
+        g_ptrVecResize       = reinterpret_cast<FnPtrVecResize>(exeBase + kFn_PtrVec_Resize);
+        g_exeRendererPtr     = reinterpret_cast<void**>(exeBase + kGlobal_ExeRenderer);
+        g_rendWhollyVisCount = reinterpret_cast<uint32_t*>(exeBase + kGlobal_RendWhollyVisCount);
+        g_rendCulledObjCount = reinterpret_cast<uint32_t*>(exeBase + kGlobal_RendCulledObjCount);
 
         void* origG1 = nullptr;
         void* origG2 = nullptr;
-        if (patchVtableSlot(exeBase, kVtable_ObjectManager, kSlot_ObjMgr_GetFromGrid,
-                            kFn_ObjMgr_GetFromGrid,
-                            reinterpret_cast<void*>(&hookGetObjectsFromGrid), &origG1,
-                            "ObjMgr::getFromGrid", logFn)) {
+        if (patchVtableSlotRva(exeBase, kVtable_ObjectManager, kSlot_ObjMgr_GetFromGrid,
+                               kFn_ObjMgr_GetFromGrid,
+                               reinterpret_cast<void*>(&hookGetObjectsFromGrid), &origG1,
+                               "ObjMgr::getFromGrid", logFn)) {
             g_origGetFromGrid = reinterpret_cast<FnGetFromGrid>(origG1);
             ++okGrid;
         }
-        if (patchVtableSlot(exeBase, kVtable_ObjectManager, kSlot_ObjMgr_GetNoCollFromGrid,
-                            kFn_ObjMgr_GetNoCollFromGrid,
-                            reinterpret_cast<void*>(&hookGetNoCollisionObjectsFromGrid), &origG2,
-                            "ObjMgr::getNoCollFromGrid", logFn)) {
+        if (patchVtableSlotRva(exeBase, kVtable_ObjectManager, kSlot_ObjMgr_GetNoCollFromGrid,
+                               kFn_ObjMgr_GetNoCollFromGrid,
+                               reinterpret_cast<void*>(&hookGetNoCollisionObjectsFromGrid), &origG2,
+                               "ObjMgr::getNoCollFromGrid", logFn)) {
             g_origGetNoCollFromGrid = reinterpret_cast<FnGetFromGrid>(origG2);
             ++okGrid;
         }
@@ -2986,47 +2840,47 @@ bool installObjectDrawerHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg
         void* oClear = nullptr;
         void* oDtor = nullptr;
         void* oFrust = nullptr;
-        if (patchVtableSlot(exeBase, kVtable_BinTreeCuller, kSlot_BinTree_CreateObject,
-                            kFn_BinTree_CreateObject, reinterpret_cast<void*>(&hookBinTreeCreateObject),
-                            &oCreate, "BinTree::createObj", logFn)) {
+        if (patchVtableSlotRva(exeBase, kVtable_BinTreeCuller, kSlot_BinTree_CreateObject,
+                               kFn_BinTree_CreateObject, reinterpret_cast<void*>(&hookBinTreeCreateObject),
+                               &oCreate, "BinTree::createObj", logFn)) {
             g_origBinTreeCreate = reinterpret_cast<FnBinTreeCreate>(oCreate);
             ++okBt;
         }
-        if (patchVtableSlot(exeBase, kVtable_BinTreeCuller, kSlot_BinTree_DestroyObject,
-                            kFn_BinTree_DestroyObject, reinterpret_cast<void*>(&hookBinTreeDestroyObject),
-                            &oDestroy, "BinTree::destroyObj", logFn)) {
+        if (patchVtableSlotRva(exeBase, kVtable_BinTreeCuller, kSlot_BinTree_DestroyObject,
+                               kFn_BinTree_DestroyObject, reinterpret_cast<void*>(&hookBinTreeDestroyObject),
+                               &oDestroy, "BinTree::destroyObj", logFn)) {
             g_origBinTreeDestroy = reinterpret_cast<FnBinTreeDestroy>(oDestroy);
             ++okBt;
         }
-        if (patchVtableSlot(exeBase, kVtable_BinTreeCuller, kSlot_BinTree_UpdateObject,
-                            kFn_BinTree_UpdateObject, reinterpret_cast<void*>(&hookBinTreeUpdateObject),
-                            &oUpdate, "BinTree::updateObj", logFn)) {
+        if (patchVtableSlotRva(exeBase, kVtable_BinTreeCuller, kSlot_BinTree_UpdateObject,
+                               kFn_BinTree_UpdateObject, reinterpret_cast<void*>(&hookBinTreeUpdateObject),
+                               &oUpdate, "BinTree::updateObj", logFn)) {
             g_origBinTreeUpdate = reinterpret_cast<FnBinTreeUpdate>(oUpdate);
             ++okBt;
         }
-        if (patchVtableSlot(exeBase, kVtable_BinTreeCuller, kSlot_BinTree_Optimize,
-                            kFn_BinTree_Optimize, reinterpret_cast<void*>(&hookBinTreeOptimize),
-                            &oOpt, "BinTree::optimize", logFn)) {
+        if (patchVtableSlotRva(exeBase, kVtable_BinTreeCuller, kSlot_BinTree_Optimize,
+                               kFn_BinTree_Optimize, reinterpret_cast<void*>(&hookBinTreeOptimize),
+                               &oOpt, "BinTree::optimize", logFn)) {
             g_origBinTreeOptimize = reinterpret_cast<FnBinTreeVoid>(oOpt);
             ++okBt;
         }
-        if (patchVtableSlot(exeBase, kVtable_BinTreeCuller, kSlot_BinTree_Clear,
-                            kFn_BinTree_Clear, reinterpret_cast<void*>(&hookBinTreeClear),
-                            &oClear, "BinTree::clear", logFn)) {
+        if (patchVtableSlotRva(exeBase, kVtable_BinTreeCuller, kSlot_BinTree_Clear,
+                               kFn_BinTree_Clear, reinterpret_cast<void*>(&hookBinTreeClear),
+                               &oClear, "BinTree::clear", logFn)) {
             g_origBinTreeClear = reinterpret_cast<FnBinTreeVoid>(oClear);
             ++okBt;
         }
-        if (patchVtableSlot(exeBase, kVtable_BinTreeCuller, kSlot_BinTree_Dtor,
-                            kFn_BinTree_Dtor, reinterpret_cast<void*>(&hookBinTreeDtor),
-                            &oDtor, "BinTree::dtor", logFn)) {
+        if (patchVtableSlotRva(exeBase, kVtable_BinTreeCuller, kSlot_BinTree_Dtor,
+                               kFn_BinTree_Dtor, reinterpret_cast<void*>(&hookBinTreeDtor),
+                               &oDtor, "BinTree::dtor", logFn)) {
             g_origBinTreeDtor = reinterpret_cast<FnBinTreeDtor>(oDtor);
             ++okBt;
         }
         if (okBt == 6) {
             g_binTreeHooksInstalled = true;
-            if (patchVtableSlot(exeBase, kVtable_BinTreeCuller, kSlot_BinTree_GetObjFrustum,
-                                kFn_BinTree_GetObjFrustum, reinterpret_cast<void*>(&hookBinTreeGetObjectsFrustum),
-                                &oFrust, "BinTree::getObjFrust", logFn)) {
+            if (patchVtableSlotRva(exeBase, kVtable_BinTreeCuller, kSlot_BinTree_GetObjFrustum,
+                                   kFn_BinTree_GetObjFrustum, reinterpret_cast<void*>(&hookBinTreeGetObjectsFrustum),
+                                   &oFrust, "BinTree::getObjFrust", logFn)) {
                 g_origBinTreeGetFrust = reinterpret_cast<FnBinTreeGetFrust>(oFrust);
                 ++okBt;
             }
@@ -3039,27 +2893,27 @@ bool installObjectDrawerHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg
         void* oQDestroy = nullptr;
         void* oQClear = nullptr;
         void* oQDtor = nullptr;
-        if (patchVtableSlot(exeBase, kVtable_QuadTreeCuller, kSlot_QuadTree_CreateObject,
-                            kFn_QuadTree_CreateObject, reinterpret_cast<void*>(&hookQuadTreeCreateObject),
-                            &oQCreate, "QuadTree::createObj", logFn)) {
+        if (patchVtableSlotRva(exeBase, kVtable_QuadTreeCuller, kSlot_QuadTree_CreateObject,
+                               kFn_QuadTree_CreateObject, reinterpret_cast<void*>(&hookQuadTreeCreateObject),
+                               &oQCreate, "QuadTree::createObj", logFn)) {
             g_origQuadCreate = reinterpret_cast<FnQuadTreeCreate>(oQCreate);
             ++okQt;
         }
-        if (patchVtableSlot(exeBase, kVtable_QuadTreeCuller, kSlot_QuadTree_DestroyObject,
-                            kFn_QuadTree_DestroyObject, reinterpret_cast<void*>(&hookQuadTreeDestroyObject),
-                            &oQDestroy, "QuadTree::destroyObj", logFn)) {
+        if (patchVtableSlotRva(exeBase, kVtable_QuadTreeCuller, kSlot_QuadTree_DestroyObject,
+                               kFn_QuadTree_DestroyObject, reinterpret_cast<void*>(&hookQuadTreeDestroyObject),
+                               &oQDestroy, "QuadTree::destroyObj", logFn)) {
             g_origQuadDestroy = reinterpret_cast<FnQuadTreeDestroy>(oQDestroy);
             ++okQt;
         }
-        if (patchVtableSlot(exeBase, kVtable_QuadTreeCuller, kSlot_QuadTree_Clear,
-                            kFn_QuadTree_Clear, reinterpret_cast<void*>(&hookQuadTreeClear),
-                            &oQClear, "QuadTree::clear", logFn)) {
+        if (patchVtableSlotRva(exeBase, kVtable_QuadTreeCuller, kSlot_QuadTree_Clear,
+                               kFn_QuadTree_Clear, reinterpret_cast<void*>(&hookQuadTreeClear),
+                               &oQClear, "QuadTree::clear", logFn)) {
             g_origQuadClear = reinterpret_cast<FnQuadTreeVoid>(oQClear);
             ++okQt;
         }
-        if (patchVtableSlot(exeBase, kVtable_QuadTreeCuller, kSlot_QuadTree_Dtor,
-                            kFn_QuadTree_Dtor, reinterpret_cast<void*>(&hookQuadTreeDtor),
-                            &oQDtor, "QuadTree::dtor", logFn)) {
+        if (patchVtableSlotRva(exeBase, kVtable_QuadTreeCuller, kSlot_QuadTree_Dtor,
+                               kFn_QuadTree_Dtor, reinterpret_cast<void*>(&hookQuadTreeDtor),
+                               &oQDtor, "QuadTree::dtor", logFn)) {
             g_origQuadDtor = reinterpret_cast<FnQuadTreeDtor>(oQDtor);
             ++okQt;
         }
@@ -3097,7 +2951,7 @@ bool objectDrawerIsSphereBoxOccluded(const float worldMat[16], const float boxMi
 
         for (uint32_t i = 0; i < pCount; ++i) {
             const Plane3& pl = p[i];
-            const float dist = pl.normal.x * cx + pl.normal.y * cy + pl.normal.z * cz + pl.d;
+            const float dist = pl.nx * cx + pl.ny * cy + pl.nz * cz + pl.d;
             if (dist > 0.0f) {
                 hidden = false;
                 break;
@@ -3113,8 +2967,8 @@ bool objectDrawerIsSphereBoxOccluded(const float worldMat[16], const float boxMi
                     boxBuilt = true;
                 }
                 for (uint32_t c = 0; c < 8; ++c) {
-                    if (corners[c].x * pl.normal.x + corners[c].y * pl.normal.y +
-                        corners[c].z * pl.normal.z + pl.d > 0.0f) {
+                    if (corners[c].x * pl.nx + corners[c].y * pl.ny +
+                        corners[c].z * pl.nz + pl.d > 0.0f) {
                         hidden = false;
                         break;
                     }
@@ -3144,8 +2998,8 @@ bool objectDrawerWasSoldierVisibleRecently(void* soldier) {
 }
 
 void resetObjectDrawerCaches() {
-    std::memset(g_soldierAnimCache, 0, sizeof(g_soldierAnimCache));
-    std::memset(g_ragDollVisCache, 0, sizeof(g_ragDollVisCache));
+    std::fill(std::begin(g_soldierAnimCache), std::end(g_soldierAnimCache), SoldierAnimCacheSlot{});
+    std::fill(std::begin(g_ragDollVisCache), std::end(g_ragDollVisCache), RagDollVisCacheSlot{});
 }
 
 void logObjectDrawerStats(LogFn logFn) {
@@ -3161,9 +3015,9 @@ void logObjectDrawerStats(LogFn logFn) {
           static_cast<unsigned long long>(g_statCullHidden),
           static_cast<unsigned long long>(g_statMtCullDispatches));
     if (g_statUpdateVisCalls > 0) {
-        const double toMs = 1000.0 / static_cast<double>(g_qpcFreq);
+        const double toMs = 1000.0 / static_cast<double>(qpcFreq());
         const double inv = 1.0 / static_cast<double>(g_statUpdateVisCalls);
-        logFn("ObjectDrawer QPC/f: updateVis=%.3fms draw=%.3fms (total=%.3fms) | gridSplit=%.3f gridFused=%.3f rootOnly=%.3f (fused=%llu rootMob=%llu rootFull=%llu fb=%llu par=%llu flatReb=%llu flatFrust=%llu quadFast=%llu quadFb=%llu) sort=%.3f buildOcc=%.3f cull=%.3f visDist=%.3f (sFar=%.3f/%.1f skip=%.1f sClose=%.3f/%.1f sOth=%.3f/%.1f[m=%.1f,r=%.1f,rSkip=%.1f,v=%.1f] nonS=%.3f/%.1f)",
+        logFn("ObjectDrawer QPC/f: updateVis=%.3fms draw=%.3fms (total=%.3fms) | gridSplit=%.3f gridFused=%.3f rootOnly=%.3f (fused=%llu rootMob=%llu rootFull=%llu fb=%llu par=%llu flatReb=%llu flatFrust=%llu quadFast=%llu quadFb=%llu) sort=%.3f buildOcc=%.3f cull=%.3f visDist=%.3f (sFar=%.1f skip=%.1f sClose=%.1f sOth=%.1f[m=%.1f,r=%.1f,rSkip=%.1f,v=%.1f] nonS=%.1f)",
               g_ticksUpdateVis * toMs * inv,
               g_ticksDraw * toMs * inv,
               (g_ticksUpdateVis + g_ticksDraw) * toMs * inv,
@@ -3183,34 +3037,15 @@ void logObjectDrawerStats(LogFn logFn) {
               g_ticksBuildOcc * toMs * inv,
               g_ticksCull * toMs * inv,
               g_ticksVisDist * toMs * inv,
-              g_ticksVisSoldFar * toMs * inv,
               g_statVisSoldiersRun * inv,
               g_statVisSoldiersSkipped * inv,
-              g_ticksVisSoldClose * toMs * inv,
               g_statVisSoldiersClose * inv,
-              g_ticksVisSoldOther * toMs * inv,
               g_statVisSoldiersOther * inv,
               g_statVisSoldOthMode * inv,
               g_statVisSoldOthRag * inv,
               g_statVisRagSkipped * inv,
               g_statVisSoldOthVeh * inv,
-              g_ticksVisNonSold * toMs * inv,
               g_statVisNonSoldiers * inv);
-        if (g_visVtblStatCount > 0) {
-            std::sort(g_visVtblStats, g_visVtblStats + g_visVtblStatCount,
-                      [](const VisVtblStat& a, const VisVtblStat& b) { return a.ticks > b.ticks; });
-            char buf[512];
-            int pos = 0;
-            const uint32_t show = std::min<uint32_t>(g_visVtblStatCount, 6u);
-            for (uint32_t i = 0; i < show; ++i) {
-                pos += std::snprintf(buf + pos, sizeof(buf) - static_cast<size_t>(pos),
-                                     "%s%p(%.3fms/%.1f)", i ? " " : "",
-                                     g_visVtblStats[i].vtbl,
-                                     g_visVtblStats[i].ticks * toMs * inv,
-                                     g_visVtblStats[i].calls * inv);
-            }
-            logFn("ObjectDrawer visDist non-soldier vtables: %s", buf);
-        }
     }
 }
 

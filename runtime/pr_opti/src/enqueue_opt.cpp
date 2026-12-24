@@ -10,6 +10,9 @@
 
 #include "overlap_opt.h"
 #include "pr_offsets.h"
+#include "pr_patch.h"
+#include "pr_vc71.h"
+#include "timing.h"
 
 namespace propti {
 
@@ -18,35 +21,6 @@ namespace {
 // ---------------------------------------------------------------------------
 // Retail VC7.1 / RendDX9.dll ABI structs (verified via disassembly)
 // ---------------------------------------------------------------------------
-
-template <typename T>
-struct VC71Vector {
-    uint32_t alval;
-    T* first;
-    T* last;
-    T* end;
-
-    size_t size() const {
-        return first ? static_cast<size_t>(last - first) : 0;
-    }
-    bool empty() const {
-        return !first || first == last;
-    }
-};
-static_assert(sizeof(VC71Vector<void*>) == 16, "VC7.1 std::vector is 16 bytes");
-
-struct Vec3 {
-    float x, y, z;
-};
-
-struct Plane3 {
-    Vec3 normal;
-    float d;
-};
-
-struct Mat4 {
-    float m[16];
-};
 
 struct LocalBoundingBoxRaw {
     Vec3 minPt;              // +0x00
@@ -144,6 +118,7 @@ uint8_t* g_rendBase = nullptr;
 uint8_t* g_exeBase = nullptr;
 ThreadPool* g_pool = nullptr;
 bool g_mtEnqueue = false;
+bool g_logEnabled = false;
 
 FnEnqueueOrig         g_origEnqueue = nullptr;
 FnPoolAcquire         g_poolAcquire = nullptr;
@@ -229,7 +204,6 @@ struct FrameSnapshot {
     Mat4 dupCamMat;
     Mat4 viewProj;
     double dupCamPosD[3] = {0.0, 0.0, 0.0};
-    double camRelViewProjD[16] = {};
     alignas(16) float camRelViewProjF[16] = {};
     bool hasCamRelViewProjD = false;
     FrustumRaw frustum;
@@ -285,8 +259,6 @@ struct FrameSnapshot {
     // BundledMesh snapshot fields (Wave 4D)
     bool bmEnabled = false;
     bool bmUseShaderLod = false;
-    Mat4 bmViewProj{};
-    Vec3 bmAnimCamPos{};
     const uint32_t* bmQualityMasksFirst = nullptr;
     uint32_t bmQualityMasksCount = 0;
     EngineTextureRaw* bmEnvTex = nullptr;
@@ -334,7 +306,6 @@ struct PendingQueueItem {
     void* desiredLightMap; // IDirect3DBaseTexture9* (COM swap on main thread)
 };
 
-constexpr uint32_t kMaxWorkers = 17; // main thread (0) + up to 16 workers
 constexpr uint32_t kPoolChunkSize = 32u;
 constexpr uint32_t kShaderCacheMask = 63u;
 
@@ -408,7 +379,6 @@ struct EnqueueWorkCtx {
 // Telemetry (QPC breakdown)
 // ---------------------------------------------------------------------------
 
-int64_t g_qpcFreq = 1;
 uint64_t g_statCalls = 0;
 uint64_t g_statStaticFast = 0;
 uint64_t g_statStaticEntries = 0;
@@ -543,19 +513,9 @@ int64_t g_ticksMerge = 0;
 int64_t g_ticksFallbackStatic = 0;
 int64_t g_ticksFallbackLoop = 0;
 
-inline int64_t qpcNow() {
-    LARGE_INTEGER li;
-    QueryPerformanceCounter(&li);
-    return li.QuadPart;
-}
-
 // ---------------------------------------------------------------------------
 // Helper inline accessors
 // ---------------------------------------------------------------------------
-
-inline void** vtblOf(void* obj) {
-    return *reinterpret_cast<void***>(obj);
-}
 
 template <typename T>
 inline T& fieldAt(void* base, uintptr_t off) {
@@ -654,9 +614,9 @@ inline bool obbOutsideFrustum(const LocalBoundingBoxRaw& bounds, const Mat4& wor
 
     for (int p = 0; p < 6; ++p) {
         const Plane3& pl = frustum.planes[p];
-        const float nx = pl.normal.x;
-        const float ny = pl.normal.y;
-        const float nz = pl.normal.z;
+        const float nx = pl.nx;
+        const float ny = pl.ny;
+        const float nz = pl.nz;
 
         const float lx = m[0] * nx + m[1] * ny + m[2]  * nz;
         const float ly = m[4] * nx + m[5] * ny + m[6]  * nz;
@@ -1179,9 +1139,10 @@ bool captureFrameSnapshot(FrameSnapshot& snap,
     snap.viewProj  = *static_cast<const Mat4*>(reinterpret_cast<FnGetPtr>(vtblOf(viewDup)[0x84 / 4])(viewDup));
     const Mat4* dupProj = static_cast<const Mat4*>(reinterpret_cast<FnGetPtr>(vtblOf(viewDup)[0x6C / 4])(viewDup));
     if (dupProj) {
-        computeCamRelViewProjD(snap.dupCamMat, *dupProj, snap.dupCamPosD, snap.camRelViewProjD);
+        double camRelViewProjD[16] = {};
+        computeCamRelViewProjD(snap.dupCamMat, *dupProj, snap.dupCamPosD, camRelViewProjD);
         for (int i = 0; i < 16; ++i) {
-            snap.camRelViewProjF[i] = static_cast<float>(snap.camRelViewProjD[i]);
+            snap.camRelViewProjF[i] = static_cast<float>(camRelViewProjD[i]);
         }
         snap.hasCamRelViewProjD = true;
     } else {
@@ -1334,20 +1295,136 @@ bool captureFrameSnapshot(FrameSnapshot& snap,
     }
     uint8_t* envOwner = g_bmEnvTexOwnerPtr ? *g_bmEnvTexOwnerPtr : nullptr;
     snap.bmEnvTex = envOwner ? cfieldAt<EngineTextureRaw*>(envOwner, 0x64) : nullptr;
-    void* bmView = reinterpret_cast<FnGetPtr>(vtblOf(rendererBase)[0x50 / 4])(rendererBase);
-    if (bmView) {
-        using FnGetMat4Ref = const Mat4& (__attribute__((thiscall)) *)(void*);
-        using FnGetMat4Ptr = const Mat4* (__attribute__((thiscall)) *)(void*);
-        snap.bmViewProj = reinterpret_cast<FnGetMat4Ref>(vtblOf(bmView)[0x84 / 4])(bmView);
-        const Mat4* bmCam = reinterpret_cast<FnGetMat4Ptr>(vtblOf(bmView)[0x64 / 4])(bmView);
-        if (bmCam) {
-            snap.bmAnimCamPos = Vec3{bmCam->m[12], bmCam->m[13], bmCam->m[14]};
-        }
-    } else {
-        snap.bmViewProj = snap.viewProj;
-        snap.bmAnimCamPos = Vec3{snap.dupCamMat.m[12], snap.dupCamMat.m[13], snap.dupCamMat.m[14]};
-    }
     snap.valid = true;
+    return true;
+}
+
+inline bool isStaticMeshEligibleForFastPath(uint8_t* sm,
+                                            const FrameSnapshot& snap,
+                                            bool noDynamicLights,
+                                            uint32_t& outMatCount,
+                                            bool* outWindOk = nullptr,
+                                            bool* outLmOk = nullptr) {
+    using FnGetBool = uint8_t (__attribute__((thiscall)) *)(void*);
+
+    const uint8_t* tmpl = cfieldAt<const uint8_t*>(sm, 0x280);
+    const auto* matVec = cfieldAt<const VC71Vector<uint8_t>*>(sm, 0x310);
+    const Mat4* smTransform = cfieldAt<const Mat4*>(sm, 0x284);
+    const bool isVeg = (tmpl != nullptr && cfieldAt<uint8_t>(tmpl, 0x29E) != 0);
+    const bool lmOk = (cfieldAt<uintptr_t>(sm, 0x26C) != 0 || cfieldAt<uint8_t>(sm, 0x35A) != 0 || isVeg);
+    const bool windOk = (!isVeg || !pointInsideActiveWindAffector(snap, smTransform));
+    if (outWindOk) *outWindOk = windOk;
+    if (outLmOk) *outLmOk = lmOk;
+
+    bool canFast = noDynamicLights && snap.smrEnabled && tmpl != nullptr &&
+                   cfieldAt<void*>(tmpl, 0x154) != nullptr &&
+                   cfieldAt<uint8_t>(tmpl, 0x29C) == 0 && // !isRoad
+                   cfieldAt<uint8_t>(tmpl, 0x2A4) == 0 && // !isWater
+                   windOk &&
+                   cfieldAt<uint32_t>(sm, 0x308) == 0xBF800000u && // fov == -1.0f
+                   cfieldAt<uint8_t>(sm, 0x356) == 0 && // !materialOverride
+                   lmOk &&
+                   smTransform != nullptr &&
+                   matVec != nullptr && !matVec->empty() &&
+                   snap.qualityMasksFirst != nullptr;
+
+    if (canFast && !snap.allowOvergrowth) {
+        void* owner = cfieldAt<void*>(sm, 0x330);
+        if (owner && reinterpret_cast<FnGetBool>(vtblOf(owner)[0x12C / 4])(owner)) {
+            canFast = false;
+        }
+    }
+
+    if (!canFast) return false;
+    outMatCount = fastStaticMatCount(static_cast<size_t>(matVec->last - matVec->first));
+    return true;
+}
+
+bool dispatchStaticAndSkinnedBatch(FrameSnapshot& snap,
+                                   RenderEntryPoolRaw* pool,
+                                   uint8_t* smr,
+                                   uint32_t maxPooledEntries,
+                                   uint32_t staticCount,
+                                   uint32_t skinnedCount,
+                                   uint32_t numSlots,
+                                   uint32_t minParallelJobs,
+                                   uint32_t staticGrain,
+                                   uint32_t staticGrainDiv,
+                                   bool capSkinnedGrain,
+                                   bool& outPoolReady,
+                                   uint64_t* outMergedEntries,
+                                   int64_t* outAfterParallelQpc,
+                                   int64_t* outAfterMergeQpc) {
+    const uint32_t savedPoolNext = pool->next;
+    const uint32_t neededEntries = savedPoolNext + maxPooledEntries + numSlots * kPoolChunkSize;
+    outPoolReady = true;
+    if (pool->entries.size() < neededEntries) {
+        while (pool->entries.size() < neededEntries) {
+            const size_t prevSize = pool->entries.size();
+            pool->next = static_cast<uint32_t>(prevSize);
+            g_poolAcquire(pool);
+            if (pool->entries.size() <= prevSize) {
+                outPoolReady = false;
+                break;
+            }
+        }
+        pool->next = savedPoolNext;
+    }
+    if (!outPoolReady || pool->entries.size() < neededEntries || !pool->entries.first) {
+        outPoolReady = false;
+        return false;
+    }
+    snap.poolEntries = pool->entries.first;
+
+    const uint32_t totalJobs = staticCount + skinnedCount;
+    for (uint32_t w = 0; w < numSlots; ++w) {
+        g_workerScratch[w].items.clear();
+        g_workerScratch[w].fallbackStatic.clear();
+        g_workerScratch[w].culledMaterials = 0;
+        g_workerScratch[w].poolCur = 0;
+        g_workerScratch[w].poolEnd = 0;
+    }
+
+    EnqueueWorkCtx workCtx{};
+    workCtx.snap = &snap;
+    workCtx.staticMeshes = g_staticBatch.data();
+    workCtx.staticCount = staticCount;
+    workCtx.skinnedMeshes = (skinnedCount > 0u) ? g_skinnedBatch.data() : nullptr;
+    workCtx.skinnedCount = skinnedCount;
+    workCtx.nextPoolSlot.store(savedPoolNext, std::memory_order_relaxed);
+
+    if (totalJobs > 0u) {
+        if (g_mtEnqueue && g_pool && g_pool->active() &&
+            (totalJobs >= minParallelJobs || skinnedCount >= 12u)) {
+            uint32_t grain = std::max<uint32_t>(staticGrain, totalJobs / (numSlots * staticGrainDiv));
+            if (capSkinnedGrain && skinnedCount >= 12u && grain > 16u) grain = 16u;
+            g_pool->parallelFor(totalJobs, grain, &enqueueWorkerSlice, &workCtx);
+        } else {
+            enqueueWorkerSlice(0u, totalJobs, 0u, &workCtx);
+        }
+    }
+
+    pool->next = workCtx.nextPoolSlot.load(std::memory_order_relaxed);
+    if (outAfterParallelQpc && g_logEnabled) *outAfterParallelQpc = qpcNow();
+
+    uint32_t totalCulled = 0;
+    uint64_t mergedEntries = 0;
+    for (uint32_t w = 0; w < numSlots; ++w) {
+        totalCulled += g_workerScratch[w].culledMaterials;
+        const auto& items = g_workerScratch[w].items;
+        mergedEntries += items.size();
+        for (const PendingQueueItem& it : items) {
+            if (it.desiredLightMap) {
+                swapD3DTextureMainThread(fieldAt<void*>(it.entry, 0x30), it.desiredLightMap);
+            }
+            if (it.queue) {
+                g_renderQueueAdd(it.queue, it.entry);
+            }
+        }
+    }
+    fieldAt<uint32_t>(smr, 0x5C) += totalCulled;
+    if (outMergedEntries) *outMergedEntries = mergedEntries;
+    if (outAfterMergeQpc && g_logEnabled) *outAfterMergeQpc = qpcNow();
     return true;
 }
 
@@ -1528,7 +1605,8 @@ bool tryFastBundledMeshDraw(uint8_t* bm, const FrameSnapshot& snap, RenderEntryP
     auto& lightsVec = fieldAt<VC71Vector<void*>>(bm, 0x2BC);
     lightsVec.last = lightsVec.first;
 
-    const uint32_t animIdx = (hasKind1 && g_bmAnimIndex) ? g_bmAnimIndex(bm, &snap.bmAnimCamPos) : 0u;
+    const Vec3 animCamPos{snap.dupCamMat.m[12], snap.dupCamMat.m[13], snap.dupCamMat.m[14]};
+    const uint32_t animIdx = (hasKind1 && g_bmAnimIndex) ? g_bmAnimIndex(bm, &animCamPos) : 0u;
     const uint32_t primType = hasKind1 ? cfieldAt<uint32_t>(tmpl, 0xAC) : 0u;
 
     // O(1) worldHeight from template LocalBoundingBox (+0x19C)
@@ -1543,7 +1621,7 @@ bool tryFastBundledMeshDraw(uint8_t* bm, const FrameSnapshot& snap, RenderEntryP
     fieldAt<float>(bm, 0x22C) = cfieldAt<float>(bm, 0x26C); // heightOverTerrain
     fieldAt<uintptr_t>(bm, 0x1D8) = reinterpret_cast<uintptr_t>(parts);
     fieldAt<uint32_t>(bm, 0x1DC) = cfieldAt<uint32_t>(lodRec, 0x00);
-    std::memcpy(bm + 0x84, snap.bmViewProj.m, 64);
+    std::memcpy(bm + 0x84, snap.viewProj.m, 64);
     fieldAt<float>(bm, 0x234) = snap.skmSkyColor.x;
     fieldAt<float>(bm, 0x238) = snap.skmSkyColor.y;
     fieldAt<float>(bm, 0x23C) = snap.skmSkyColor.z;
@@ -1682,7 +1760,7 @@ void __attribute__((thiscall)) hookObjectDrawerEnqueue(ObjectDrawerRaw* self, fl
         return;
     }
 
-    const int64_t t0 = qpcNow();
+    const int64_t t0 = g_logEnabled ? qpcNow() : 0;
     ++g_statCalls;
 
     void* rendererBase = g_rendererBasePtr ? *g_rendererBasePtr : nullptr;
@@ -1713,7 +1791,8 @@ void __attribute__((thiscall)) hookObjectDrawerEnqueue(ObjectDrawerRaw* self, fl
 
     using FnGetBool = uint8_t (__attribute__((thiscall)) *)(void*);
     using FnGetPtr  = void* (__attribute__((thiscall)) *)(void*);
-    const uint32_t skmLightDebugMode = *reinterpret_cast<const uint32_t*>(g_rendBase + 0x264C48);
+    const uint32_t skmLightDebugMode = *reinterpret_cast<const uint32_t*>(
+        g_rendBase + proffsets::renddx9::kGlobal_SkmLightDebugMode);
     const bool allowSkinnedFast =
         noDynamicLights && (snap.frameOrdinal > 5) && snap.skmEnabled && snap.skmLitPath &&
         !snap.skmFlag69C && skmLightDebugMode == 0 &&
@@ -1759,35 +1838,8 @@ void __attribute__((thiscall)) hookObjectDrawerEnqueue(ObjectDrawerRaw* self, fl
 
                 if (vptr == g_vtableStaticMesh) {
                     uint8_t* sm = static_cast<uint8_t*>(geom);
-                    const uint8_t* tmpl = cfieldAt<const uint8_t*>(sm, 0x280);
-                    const auto* matVec = cfieldAt<const VC71Vector<uint8_t>*>(sm, 0x310);
-
-                    const Mat4* smTransform = cfieldAt<const Mat4*>(sm, 0x284);
-                    const bool isVeg = (tmpl != nullptr && cfieldAt<uint8_t>(tmpl, 0x29E) != 0);
-                    const bool windOk = (!isVeg || !pointInsideActiveWindAffector(snap, smTransform));
-
-                    bool canFast = noDynamicLights && snap.smrEnabled && tmpl != nullptr &&
-                                   cfieldAt<void*>(tmpl, 0x154) != nullptr &&
-                                   cfieldAt<uint8_t>(tmpl, 0x29C) == 0 && // !isRoad
-                                   cfieldAt<uint8_t>(tmpl, 0x2A4) == 0 && // !isWater
-                                   windOk &&
-                                   cfieldAt<uint32_t>(sm, 0x308) == 0xBF800000u && // fov == -1.0f
-                                   cfieldAt<uint8_t>(sm, 0x356) == 0 && // !materialOverride
-                                   (cfieldAt<uintptr_t>(sm, 0x26C) != 0 || cfieldAt<uint8_t>(sm, 0x35A) != 0 || isVeg) &&
-                                   smTransform != nullptr &&
-                                   matVec != nullptr && !matVec->empty() &&
-                                   snap.qualityMasksFirst != nullptr;
-
-                    if (canFast && !snap.allowOvergrowth) {
-                        void* owner = cfieldAt<void*>(sm, 0x330);
-                        if (owner && reinterpret_cast<FnGetBool>(vtblOf(owner)[0x12C / 4])(owner)) {
-                            canFast = false;
-                        }
-                    }
-
-                    if (canFast) {
-                        const uint32_t matCount = fastStaticMatCount(
-                            static_cast<size_t>(matVec->last - matVec->first));
+                    uint32_t matCount = 0;
+                    if (isStaticMeshEligibleForFastPath(sm, snap, noDynamicLights, matCount)) {
                         maxPooledEntries += matCount;
                         g_staticBatch.push_back(sm);
                     } else {
@@ -1833,9 +1885,9 @@ void __attribute__((thiscall)) hookObjectDrawerEnqueue(ObjectDrawerRaw* self, fl
                                                          xform->m[12], xform->m[13], xform->m[14],
                                                          isNew, probesThisFrame)) {
                                     if (g_skinnedUpdateHeight) {
-                                        const int64_t th0 = qpcNow();
+                                        const int64_t th0 = g_logEnabled ? qpcNow() : 0;
                                         g_skinnedUpdateHeight(skm);
-                                        g_ticksHeightProbe += (qpcNow() - th0);
+                                        if (g_logEnabled) g_ticksHeightProbe += (qpcNow() - th0);
                                     }
                                 }
                                 // Check dynamic shadow-caster status on main thread (safe owner/parent deref)
@@ -1875,27 +1927,23 @@ void __attribute__((thiscall)) hookObjectDrawerEnqueue(ObjectDrawerRaw* self, fl
     classifySet(self->visibleSet);
     classifySet(self->drawSet);
 
-    const int64_t tClassify = qpcNow();
-    g_ticksClassify += (tClassify - t0);
+    const int64_t tClassify = g_logEnabled ? qpcNow() : 0;
+    if (g_logEnabled) g_ticksClassify += (tClassify - t0);
 
-    // 3. Pre-grow g_renderEntryPool on main thread (including per-worker chunk headroom; 0 allocs after warmup)
+    // 3-5. Pre-grow pool, run parallel workers over SkinnedMesh[] + StaticMesh[], and merge on main thread
     const uint32_t numSlots = std::min<uint32_t>(kMaxWorkers, (g_pool ? g_pool->workerCount() : 0) + 1u);
-    const uint32_t savedPoolNext = pool->next;
-    const uint32_t neededEntries = savedPoolNext + maxPooledEntries + numSlots * kPoolChunkSize;
+    uint32_t staticCount = static_cast<uint32_t>(g_staticBatch.size());
+    uint32_t skinnedCount = static_cast<uint32_t>(g_skinnedBatch.size());
     bool poolReady = true;
-    if (pool->entries.size() < neededEntries) {
-        while (pool->entries.size() < neededEntries) {
-            const size_t prevSize = pool->entries.size();
-            pool->next = static_cast<uint32_t>(prevSize);
-            g_poolAcquire(pool);
-            if (pool->entries.size() <= prevSize) {
-                poolReady = false;
-                break;
-            }
-        }
-        pool->next = savedPoolNext;
-    }
-    if (!poolReady || pool->entries.size() < neededEntries || !pool->entries.first) {
+    uint64_t mergedEntries = 0;
+    int64_t tParallel = tClassify;
+    int64_t tMerge = tClassify;
+
+    if (!dispatchStaticAndSkinnedBatch(snap, pool, smr, maxPooledEntries,
+                                       staticCount, skinnedCount, numSlots,
+                                       /*minParallelJobs=*/64u, /*staticGrain=*/16u, /*staticGrainDiv=*/6u,
+                                       /*capSkinnedGrain=*/true,
+                                       poolReady, &mergedEntries, &tParallel, &tMerge)) {
         for (uint8_t* sm : g_staticBatch) {
             g_mainFallback.push_back(sm);
             g_mainFallbackKind.push_back(1);
@@ -1906,82 +1954,33 @@ void __attribute__((thiscall)) hookObjectDrawerEnqueue(ObjectDrawerRaw* self, fl
         }
         g_staticBatch.clear();
         g_skinnedBatch.clear();
-    }
-    snap.poolEntries = pool->entries.first;
-
-    // 4. Parallel worker pass over SkinnedMesh[] + StaticMesh[]
-    const uint32_t staticCount = static_cast<uint32_t>(g_staticBatch.size());
-    const uint32_t skinnedCount = static_cast<uint32_t>(g_skinnedBatch.size());
-    const uint32_t totalJobs = staticCount + skinnedCount;
-
-    for (uint32_t w = 0; w < numSlots; ++w) {
-        g_workerScratch[w].items.clear();
-        g_workerScratch[w].fallbackStatic.clear();
-        g_workerScratch[w].culledMaterials = 0;
-        g_workerScratch[w].poolCur = 0;
-        g_workerScratch[w].poolEnd = 0;
-    }
-
-    EnqueueWorkCtx workCtx{};
-    workCtx.snap = &snap;
-    workCtx.staticMeshes = g_staticBatch.data();
-    workCtx.staticCount = staticCount;
-    workCtx.skinnedMeshes = g_skinnedBatch.data();
-    workCtx.skinnedCount = skinnedCount;
-    workCtx.nextPoolSlot.store(savedPoolNext, std::memory_order_relaxed);
-
-    if (totalJobs > 0) {
-        if (g_mtEnqueue && g_pool && g_pool->active() && (totalJobs >= 64 || skinnedCount >= 12)) {
-            uint32_t grain = std::max<uint32_t>(16u, totalJobs / (numSlots * 6u));
-            if (skinnedCount >= 12 && grain > 16u) grain = 16u;
-            g_pool->parallelFor(totalJobs, grain, &enqueueWorkerSlice, &workCtx);
-        } else {
-            enqueueWorkerSlice(0, totalJobs, 0, &workCtx);
+        staticCount = 0;
+        skinnedCount = 0;
+        if (g_logEnabled) {
+            tParallel = qpcNow();
+            tMerge = tParallel;
         }
     }
 
-    pool->next = workCtx.nextPoolSlot.load(std::memory_order_relaxed);
-
-    const int64_t tParallel = qpcNow();
-    g_ticksParallel += (tParallel - tClassify);
+    if (g_logEnabled) g_ticksParallel += (tParallel - tClassify);
     g_statStaticFast += staticCount;
     g_statSkinnedPrepped += skinnedCount;
-
-    // 5. Main-thread merge: COM lightmap swap + deterministic RenderQueue::add + StaticMesh fallbacks
-    uint32_t totalCulled = 0;
-    uint64_t mergedEntries = 0;
-    for (uint32_t w = 0; w < numSlots; ++w) {
-        totalCulled += g_workerScratch[w].culledMaterials;
-        const auto& items = g_workerScratch[w].items;
-        mergedEntries += items.size();
-        for (const PendingQueueItem& it : items) {
-            if (it.desiredLightMap) {
-                swapD3DTextureMainThread(fieldAt<void*>(it.entry, 0x30), it.desiredLightMap);
-            }
-            if (it.queue) {
-                g_renderQueueAdd(it.queue, it.entry);
-            }
-        }
-    }
-    fieldAt<uint32_t>(smr, 0x5C) += totalCulled;
     g_statStaticEntries += mergedEntries;
-
-    const int64_t tMerge = qpcNow();
-    g_ticksMerge += (tMerge - tParallel);
+    if (g_logEnabled) g_ticksMerge += (tMerge - tParallel);
 
     // 6. Main-thread fallback for rare LOD-changed StaticMeshes, plus BundledMesh / SkinnedMesh / Other
     void* renderView = self->renderView;
     void* occluder = self->occluder;
 
-    int64_t tFb0 = tMerge;
+    const int64_t tFb0 = tMerge;
     for (uint32_t w = 0; w < numSlots; ++w) {
         for (uint8_t* fb : g_workerScratch[w].fallbackStatic) {
             reinterpret_cast<FnGeomDraw>(vtblOf(fb)[0x18 / 4])(fb, renderView, occluder, 1);
             ++g_statStaticFallback;
         }
     }
-    int64_t tFb1 = qpcNow();
-    g_ticksFallbackStatic += (tFb1 - tFb0);
+    const int64_t tFb1 = g_logEnabled ? qpcNow() : 0;
+    if (g_logEnabled) g_ticksFallbackStatic += (tFb1 - tFb0);
 
     const size_t fbCount = g_mainFallback.size();
     for (size_t i = 0; i < fbCount; ++i) {
@@ -2039,31 +2038,22 @@ void __attribute__((thiscall)) hookObjectDrawerEnqueue(ObjectDrawerRaw* self, fl
             }
         }
     }
-    const int64_t tEnd = qpcNow();
-    g_ticksFallbackLoop += (tEnd - tFb1);
-    g_ticksTotal += (tEnd - t0);
+    if (g_logEnabled) {
+        const int64_t tEnd = qpcNow();
+        g_ticksFallbackLoop += (tEnd - tFb1);
+        g_ticksTotal += (tEnd - t0);
+    }
 
     // Trigger Phase 2C Stage 1 join + Stage 2 (BfSound::update) async launch right before Terrain::worldBegin / flushWorld.
     onEnqueueEndOverlapHook();
 }
 
-bool patchVtableSlot(uint8_t* base, uintptr_t vtableRva, int slotIdx, uintptr_t expectedFnRva,
-                     void* replacement, void** outOrig, const char* label, LogFn logFn) {
-    void** vtbl = reinterpret_cast<void**>(base + vtableRva);
-    void* expectedFn = base + expectedFnRva;
-    if (vtbl[slotIdx] != expectedFn) {
-        logFn("skip vslot %s[%d]: actual %p != expected %p", label, slotIdx, vtbl[slotIdx], expectedFn);
-        return false;
-    }
-    DWORD oldProt = 0;
-    if (!VirtualProtect(&vtbl[slotIdx], sizeof(void*), PAGE_READWRITE, &oldProt)) {
-        logFn("skip vslot %s[%d]: VirtualProtect failed", label, slotIdx);
-        return false;
-    }
-    if (outOrig) *outOrig = vtbl[slotIdx];
-    vtbl[slotIdx] = replacement;
-    VirtualProtect(&vtbl[slotIdx], sizeof(void*), oldProt, &oldProt);
-    return true;
+bool patchVtableSlotRva(uint8_t* base, uintptr_t vtableRva, int slotIdx, uintptr_t expectedFnRva,
+                        void* replacement, void** outOrig, const char* label, LogFn logFn) {
+    return patchVtableSlot(reinterpret_cast<void**>(base + vtableRva),
+                           static_cast<size_t>(slotIdx),
+                           reinterpret_cast<uintptr_t>(base + expectedFnRva),
+                           replacement, outOrig, logFn, label);
 }
 
 } // namespace
@@ -2071,10 +2061,7 @@ bool patchVtableSlot(uint8_t* base, uintptr_t vtableRva, int slotIdx, uintptr_t 
 bool installEnqueueHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, ThreadPool* pool, LogFn logFn) {
     if (!rendMod || !cfg.mtEnqueue) return false;
 
-    LARGE_INTEGER freq;
-    QueryPerformanceFrequency(&freq);
-    g_qpcFreq = (freq.QuadPart > 0) ? freq.QuadPart : 1;
-
+    g_logEnabled = cfg.logEnabled;
     g_rendBase = reinterpret_cast<uint8_t*>(rendMod);
     g_exeBase  = reinterpret_cast<uint8_t*>(exeMod);
     g_pool = pool;
@@ -2131,9 +2118,9 @@ bool installEnqueueHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Thr
     }
 
     void* orig = nullptr;
-    bool ok = patchVtableSlot(g_rendBase, kVtable_ObjectDrawer, kSlot_ObjectDrawer_Enqueue,
-                              kFn_ObjectDrawer_Enqueue, reinterpret_cast<void*>(&hookObjectDrawerEnqueue),
-                              &orig, "ObjectDrawer::enqueue", logFn);
+    bool ok = patchVtableSlotRva(g_rendBase, kVtable_ObjectDrawer, kSlot_ObjectDrawer_Enqueue,
+                                 kFn_ObjectDrawer_Enqueue, reinterpret_cast<void*>(&hookObjectDrawerEnqueue),
+                                 &orig, "ObjectDrawer::enqueue", logFn);
     if (ok) {
         g_origEnqueue = reinterpret_cast<FnEnqueueOrig>(orig);
         logFn("enqueue hooks installed (mt=%d workers=%u)",
@@ -2174,8 +2161,6 @@ bool enqueueStaticMeshBatch(void* const* geometries, uint32_t count, void* rende
         }
     }
 
-    using FnGetBool = uint8_t (__attribute__((thiscall)) *)(void*);
-
     g_staticBatch.clear();
     g_mainFallback.clear();
     uint32_t maxStaticEntries = 0;
@@ -2186,36 +2171,10 @@ bool enqueueStaticMeshBatch(void* const* geometries, uint32_t count, void* rende
         void* vptr = *reinterpret_cast<void**>(geom);
         if (vptr == g_vtableStaticMesh) {
             uint8_t* sm = static_cast<uint8_t*>(geom);
-            const uint8_t* tmpl = cfieldAt<const uint8_t*>(sm, 0x280);
-            const auto* matVec = cfieldAt<const VC71Vector<uint8_t>*>(sm, 0x310);
-
-            const Mat4* smTransform = cfieldAt<const Mat4*>(sm, 0x284);
-            const bool isVeg = (tmpl != nullptr && cfieldAt<uint8_t>(tmpl, 0x29E) != 0);
-            const bool lmOk = (cfieldAt<uintptr_t>(sm, 0x26C) != 0 || cfieldAt<uint8_t>(sm, 0x35A) != 0 || isVeg);
-            const bool windOk = (!isVeg || !pointInsideActiveWindAffector(snap, smTransform));
-
-            bool canFast = noDynamicLights && snap.smrEnabled && tmpl != nullptr &&
-                           cfieldAt<void*>(tmpl, 0x154) != nullptr &&
-                           cfieldAt<uint8_t>(tmpl, 0x29C) == 0 && // !isRoad
-                           cfieldAt<uint8_t>(tmpl, 0x2A4) == 0 && // !isWater
-                           windOk &&
-                           cfieldAt<uint32_t>(sm, 0x308) == 0xBF800000u && // fov == -1.0f
-                           cfieldAt<uint8_t>(sm, 0x356) == 0 && // !materialOverride
-                           lmOk &&
-                           smTransform != nullptr &&
-                           matVec != nullptr && !matVec->empty() &&
-                           snap.qualityMasksFirst != nullptr;
-
-            if (canFast && !snap.allowOvergrowth) {
-                void* owner = cfieldAt<void*>(sm, 0x330);
-                if (owner && reinterpret_cast<FnGetBool>(vtblOf(owner)[0x12C / 4])(owner)) {
-                    canFast = false;
-                }
-            }
-
-            if (canFast) {
-                const uint32_t matCount = fastStaticMatCount(
-                    static_cast<size_t>(matVec->last - matVec->first));
+            uint32_t matCount = 0;
+            bool windOk = true;
+            bool lmOk = true;
+            if (isStaticMeshEligibleForFastPath(sm, snap, noDynamicLights, matCount, &windOk, &lmOk)) {
                 maxStaticEntries += matCount;
                 g_staticBatch.push_back(sm);
             } else {
@@ -2231,65 +2190,14 @@ bool enqueueStaticMeshBatch(void* const* geometries, uint32_t count, void* rende
     const uint32_t staticCount = static_cast<uint32_t>(g_staticBatch.size());
     if (staticCount > 0) {
         const uint32_t numSlots = std::min<uint32_t>(kMaxWorkers, (g_pool ? g_pool->workerCount() : 0) + 1u);
-        const uint32_t savedPoolNext = pool->next;
-        const uint32_t neededEntries = savedPoolNext + maxStaticEntries + numSlots * kPoolChunkSize;
         bool poolReady = true;
-        if (pool->entries.size() < neededEntries) {
-            while (pool->entries.size() < neededEntries) {
-                const size_t prevSize = pool->entries.size();
-                pool->next = static_cast<uint32_t>(prevSize);
-                g_poolAcquire(pool);
-                if (pool->entries.size() <= prevSize) {
-                    poolReady = false;
-                    break;
-                }
-            }
-            pool->next = savedPoolNext;
-        }
-        if (!poolReady || pool->entries.size() < neededEntries || !pool->entries.first) {
+        if (!dispatchStaticAndSkinnedBatch(snap, pool, smr, maxStaticEntries,
+                                           staticCount, /*skinnedCount=*/0u, numSlots,
+                                           /*minParallelJobs=*/64u, /*staticGrain=*/32u, /*staticGrainDiv=*/4u,
+                                           /*capSkinnedGrain=*/false,
+                                           poolReady, nullptr, nullptr, nullptr)) {
             return false;
         }
-        snap.poolEntries = pool->entries.first;
-
-        for (uint32_t w = 0; w < numSlots; ++w) {
-            g_workerScratch[w].items.clear();
-            g_workerScratch[w].fallbackStatic.clear();
-            g_workerScratch[w].culledMaterials = 0;
-            g_workerScratch[w].poolCur = 0;
-            g_workerScratch[w].poolEnd = 0;
-        }
-
-        EnqueueWorkCtx workCtx{};
-        workCtx.snap = &snap;
-        workCtx.staticMeshes = g_staticBatch.data();
-        workCtx.staticCount = staticCount;
-        workCtx.skinnedMeshes = nullptr;
-        workCtx.skinnedCount = 0;
-        workCtx.nextPoolSlot.store(savedPoolNext, std::memory_order_relaxed);
-
-        if (g_mtEnqueue && g_pool && g_pool->active() && staticCount >= 64) {
-            const uint32_t grain = std::max<uint32_t>(32u, staticCount / (numSlots * 4u));
-            g_pool->parallelFor(staticCount, grain, &enqueueWorkerSlice, &workCtx);
-        } else {
-            enqueueWorkerSlice(0, staticCount, 0, &workCtx);
-        }
-
-        pool->next = workCtx.nextPoolSlot.load(std::memory_order_relaxed);
-
-        uint32_t totalCulled = 0;
-        for (uint32_t w = 0; w < numSlots; ++w) {
-            totalCulled += g_workerScratch[w].culledMaterials;
-            const auto& items = g_workerScratch[w].items;
-            for (const PendingQueueItem& it : items) {
-                if (it.desiredLightMap) {
-                    swapD3DTextureMainThread(fieldAt<void*>(it.entry, 0x30), it.desiredLightMap);
-                }
-                if (it.queue) {
-                    g_renderQueueAdd(it.queue, it.entry);
-                }
-            }
-        }
-        fieldAt<uint32_t>(smr, 0x5C) += totalCulled;
 
         g_statExtFast += staticCount;
         for (uint32_t w = 0; w < numSlots; ++w) {
@@ -2327,7 +2235,7 @@ void resetEnqueueCaches() {
 
 void logEnqueueStats(LogFn logFn) {
     if (!logFn || g_statCalls == 0) return;
-    const double toMs = 1000.0 / static_cast<double>(g_qpcFreq);
+    const double toMs = 1000.0 / static_cast<double>(qpcFreq());
     const double invCalls = 1.0 / static_cast<double>(g_statCalls);
     logFn("enqueue stats: calls=%llu avgTotal=%.3fms (classify=%.3f heightProbe=%.3f par=%.3f merge=%.3f staticFb=%.3f fbLoop=%.3f)",
           static_cast<unsigned long long>(g_statCalls),

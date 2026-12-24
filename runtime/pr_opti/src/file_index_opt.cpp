@@ -11,56 +11,25 @@
 
 #include "lifecycle.h"
 #include "pr_offsets.h"
+#include "pr_patch.h"
+#include "pr_vc71.h"
 #include "tex_prefetch_opt.h"
 
 namespace propti {
 
 namespace {
 
-struct Vc71String {
-    uint32_t allocPad;
-    union {
-        char buf[16];
-        const char* ptr;
-    } bx;
-    uint32_t size;
-    uint32_t capacity;
-
-    const char* c_str() const {
-        return (capacity >= 16u) ? bx.ptr : bx.buf;
-    }
-};
-
-struct Vc71VectorPtr {
-    uint32_t allocPad;
-    void** first;
-    void** last;
-    void** end;
-};
-
-struct Vc71TreeNode {
-    Vc71TreeNode* left;
-    Vc71TreeNode* parent;
-    Vc71TreeNode* right;
-};
-
-struct Vc71MapHead {
-    uint32_t compPad;
-    Vc71TreeNode* head;
-    uint32_t size;
-};
-
-using FnOpen = void*(__thiscall*)(void* self, const Vc71String* name, int mode, int access, uint32_t a6);
-using FnFileExists = bool(__thiscall*)(void* self, const Vc71String* name);
-using FnDeleteFile = bool(__thiscall*)(void* self, const Vc71String* name);
-using FnMoveFile = bool(__thiscall*)(void* self, const Vc71String* from, const Vc71String* to);
-using FnCopyFile = bool(__thiscall*)(void* self, const Vc71String* from, const Vc71String* to, bool overwrite);
-using FnWriteFile = bool(__thiscall*)(void* self, const Vc71String* name, const void* buf, uint32_t size, bool append);
-using FnMountArchive = void*(__thiscall*)(void* self, const Vc71String* arcName, const Vc71String* mountPath, bool contentCheck);
-using FnUnmountArchive = bool(__thiscall*)(void* self, const Vc71String* name);
+using FnOpen = void*(__thiscall*)(void* self, const VC71String* name, int mode, int access, uint32_t a6);
+using FnFileExists = bool(__thiscall*)(void* self, const VC71String* name);
+using FnDeleteFile = bool(__thiscall*)(void* self, const VC71String* name);
+using FnMoveFile = bool(__thiscall*)(void* self, const VC71String* from, const VC71String* to);
+using FnCopyFile = bool(__thiscall*)(void* self, const VC71String* from, const VC71String* to, bool overwrite);
+using FnWriteFile = bool(__thiscall*)(void* self, const VC71String* name, const void* buf, uint32_t size, bool append);
+using FnMountArchive = void*(__thiscall*)(void* self, const VC71String* arcName, const VC71String* mountPath, bool contentCheck);
+using FnUnmountArchive = bool(__thiscall*)(void* self, const VC71String* name);
 using FnUnmountAll = void(__thiscall*)(void* self);
-using FnAddPath = void(__thiscall*)(void* self, const Vc71String* path);
-using FnRemovePath = void(__thiscall*)(void* self, const Vc71String* path);
+using FnAddPath = void(__thiscall*)(void* self, const VC71String* path);
+using FnRemovePath = void(__thiscall*)(void* self, const VC71String* path);
 using FnRemoveAllPaths = void(__thiscall*)(void* self);
 
 FnOpen g_origOpen = nullptr;
@@ -142,22 +111,10 @@ std::atomic<uint64_t> g_existsArcHits{0};
 std::atomic<uint64_t> g_existsNegHits{0};
 std::atomic<uint64_t> g_existsFallbacks{0};
 
-bool isReadable(const void* ptr, size_t len) {
-    if (!ptr) return false;
-    MEMORY_BASIC_INFORMATION mbi{};
-    if (VirtualQuery(ptr, &mbi, sizeof(mbi)) == 0) return false;
-    if (mbi.State != MEM_COMMIT) return false;
-    if (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) return false;
-    uintptr_t p = reinterpret_cast<uintptr_t>(ptr);
-    uintptr_t end = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
-    return (p + len) <= end;
-}
-
-bool readVc71String(const Vc71String* s, std::string& out) {
-    if (!s || s->size > 4096u || s->capacity > 65536u) return false;
-    const char* p = s->c_str();
-    if (!p) return false;
-    out.assign(p, s->size);
+bool readVc71StdString(const VC71String* s, std::string& out) {
+    char buf[4097];
+    if (!readVc71String(s, buf, sizeof(buf))) return false;
+    out.assign(buf, s->size);
     return true;
 }
 
@@ -224,35 +181,6 @@ bool normalizeVirtualPath(const char* raw, size_t len, std::string& out, bool& c
     return !out.empty();
 }
 
-// In-order traversal of a VC7.1 std::map RB-tree (caller provides callback on each node)
-template <typename Fn>
-void walkVc71Tree(const Vc71MapHead* mapHead, uint32_t maxNodes, Fn&& cb) {
-    if (!mapHead || !mapHead->head || mapHead->size == 0 || mapHead->size > maxNodes) return;
-    Vc71TreeNode* head = mapHead->head;
-    if (!isReadable(head, sizeof(Vc71TreeNode))) return;
-    Vc71TreeNode* root = head->parent;
-    if (!root || root == head) return;
-
-    std::vector<Vc71TreeNode*> stack;
-    stack.reserve(64);
-    Vc71TreeNode* cur = root;
-    uint32_t visited = 0;
-
-    while ((cur && cur != head) || !stack.empty()) {
-        while (cur && cur != head) {
-            if (visited >= maxNodes) return;
-            ++visited;
-            stack.push_back(cur);
-            cur = cur->left;
-        }
-        if (stack.empty()) break;
-        cur = stack.back();
-        stack.pop_back();
-        cb(cur);
-        cur = cur->right;
-    }
-}
-
 void rebuildIndexLocked(void* fileMgr) {
     if (!fileMgr || fileMgr != g_fileMgr) return;
     g_archiveIndex.clear();
@@ -274,9 +202,9 @@ void rebuildIndexLocked(void* fileMgr) {
 
     walkVc71Tree(archivesMap, 1024u, [&](Vc71TreeNode* mountNode) {
         auto* nodeBytes = reinterpret_cast<uint8_t*>(mountNode);
-        const auto* keyStr = reinterpret_cast<const Vc71String*>(nodeBytes + 0x0C);
-        const auto* vec = reinterpret_cast<const Vc71VectorPtr*>(nodeBytes + 0x28);
-        if (!readVc71String(keyStr, mountKey)) return;
+        const auto* keyStr = reinterpret_cast<const VC71String*>(nodeBytes + 0x0C);
+        const auto* vec = reinterpret_cast<const VC71Vector<void*>*>(nodeBytes + 0x28);
+        if (!readVc71StdString(keyStr, mountKey)) return;
         if (!vec->first || !vec->last || vec->last < vec->first) return;
         size_t nArcs = static_cast<size_t>(vec->last - vec->first);
         if (nArcs == 0 || nArcs > 256) return;
@@ -299,8 +227,8 @@ void rebuildIndexLocked(void* fileMgr) {
             const auto* entriesMap = reinterpret_cast<const Vc71MapHead*>(arcBytes + proffsets::exe::kZipArchive_EntriesOff);
 
             walkVc71Tree(entriesMap, 250000u, [&](Vc71TreeNode* entNode) {
-                const auto* entStr = reinterpret_cast<const Vc71String*>(reinterpret_cast<uint8_t*>(entNode) + 0x0C);
-                if (!readVc71String(entStr, entryKey) || entryKey.empty()) return;
+                const auto* entStr = reinterpret_cast<const VC71String*>(reinterpret_cast<uint8_t*>(entNode) + 0x0C);
+                if (!readVc71StdString(entStr, entryKey) || entryKey.empty()) return;
 
                 fullPath.clear();
                 fullPath.reserve(normMount.size() + entryKey.size());
@@ -336,7 +264,7 @@ void invalidateLooseOnly() {
     LeaveCriticalSection(&g_cs);
 }
 
-void* __fastcall hookOpen(void* self, void* /*edx*/, const Vc71String* name, int mode, int access, uint32_t a6) {
+void* __fastcall hookOpen(void* self, void* /*edx*/, const VC71String* name, int mode, int access, uint32_t a6) {
     // BF2 IFileSystem::FILEMODE_READ == 2; access 1 or 2 are write modes.
     if (mode != 2 || access == 1 || access == 2 || !name) {
         invalidateLooseOnly();
@@ -417,7 +345,7 @@ void* __fastcall hookOpen(void* self, void* /*edx*/, const Vc71String* name, int
     return res;
 }
 
-bool __fastcall hookFileExists(void* self, void* /*edx*/, const Vc71String* name) {
+bool __fastcall hookFileExists(void* self, void* /*edx*/, const VC71String* name) {
     if (!name) return g_origFileExists(self, name);
     if (self != g_fileMgr || t_arcExclDepth > 0) {
         g_existsFallbacks.fetch_add(1, std::memory_order_relaxed);
@@ -472,38 +400,38 @@ bool __fastcall hookFileExists(void* self, void* /*edx*/, const Vc71String* name
     return exists;
 }
 
-bool __fastcall hookDeleteFile(void* self, void* /*edx*/, const Vc71String* name) {
+bool __fastcall hookDeleteFile(void* self, void* /*edx*/, const VC71String* name) {
     invalidateLooseOnly();
     bool r = g_origDeleteFile(self, name);
     invalidateLooseOnly();
     return r;
 }
-bool __fastcall hookMoveFile(void* self, void* /*edx*/, const Vc71String* from, const Vc71String* to) {
+bool __fastcall hookMoveFile(void* self, void* /*edx*/, const VC71String* from, const VC71String* to) {
     invalidateLooseOnly();
     bool r = g_origMoveFile(self, from, to);
     invalidateLooseOnly();
     return r;
 }
-bool __fastcall hookCopyFile(void* self, void* /*edx*/, const Vc71String* from, const Vc71String* to, bool overwrite) {
+bool __fastcall hookCopyFile(void* self, void* /*edx*/, const VC71String* from, const VC71String* to, bool overwrite) {
     invalidateLooseOnly();
     bool r = g_origCopyFile(self, from, to, overwrite);
     invalidateLooseOnly();
     return r;
 }
-bool __fastcall hookWriteFile(void* self, void* /*edx*/, const Vc71String* name, const void* buf, uint32_t sz, bool append) {
+bool __fastcall hookWriteFile(void* self, void* /*edx*/, const VC71String* name, const void* buf, uint32_t sz, bool append) {
     invalidateLooseOnly();
     bool r = g_origWriteFile(self, name, buf, sz, append);
     invalidateLooseOnly();
     return r;
 }
-void* __fastcall hookMountArchive(void* self, void* /*edx*/, const Vc71String* arcName, const Vc71String* mountPath, bool cc) {
+void* __fastcall hookMountArchive(void* self, void* /*edx*/, const VC71String* arcName, const VC71String* mountPath, bool cc) {
     ArcExclGuard arcGuard;
     invalidateAll();
     void* r = g_origMountArchive(self, arcName, mountPath, cc);
     invalidateAll();
     return r;
 }
-bool __fastcall hookUnmountArchive(void* self, void* /*edx*/, const Vc71String* name) {
+bool __fastcall hookUnmountArchive(void* self, void* /*edx*/, const VC71String* name) {
     ArcExclGuard arcGuard;
     invalidateAll();
     bool r = g_origUnmountArchive(self, name);
@@ -519,30 +447,17 @@ void __fastcall hookUnmountAll(void* self, void* /*edx*/) {
     }
     propti::notifyLevelReset();
 }
-void __fastcall hookAddPath(void* self, void* /*edx*/, const Vc71String* path) {
+void __fastcall hookAddPath(void* self, void* /*edx*/, const VC71String* path) {
     g_origAddPath(self, path);
     invalidateLooseOnly();
 }
-void __fastcall hookRemovePath(void* self, void* /*edx*/, const Vc71String* path) {
+void __fastcall hookRemovePath(void* self, void* /*edx*/, const VC71String* path) {
     g_origRemovePath(self, path);
     invalidateLooseOnly();
 }
 void __fastcall hookRemoveAllPaths(void* self, void* /*edx*/) {
     g_origRemoveAllPaths(self);
     invalidateLooseOnly();
-}
-
-template <typename T>
-bool patchSlot(void** vtable, int slot, void* hookFn, T& outOrig) {
-    if (!vtable || !isReadable(&vtable[slot], sizeof(void*))) return false;
-    void* orig = vtable[slot];
-    if (!orig) return false;
-    DWORD oldProt = 0;
-    if (!VirtualProtect(&vtable[slot], sizeof(void*), PAGE_READWRITE, &oldProt)) return false;
-    outOrig = reinterpret_cast<T>(orig);
-    vtable[slot] = hookFn;
-    VirtualProtect(&vtable[slot], sizeof(void*), oldProt, &oldProt);
-    return true;
 }
 
 } // namespace
@@ -610,7 +525,10 @@ void installFileIndexHooks(HMODULE exeMod, const Config& cfg, FileIndexLogFn log
     // Phase 2: patch all 12 verified slots.
     int ok = 0;
     for (const auto& s : kSlots) {
-        if (patchSlot(vt, s.slot, s.hookFn, *s.outOrig)) ++ok;
+        const uintptr_t expectedFn = exeBase + s.expectedRva;
+        if (patchVtableSlot(vt, static_cast<size_t>(s.slot), expectedFn, s.hookFn, s.outOrig, logFn, s.name)) {
+            ++ok;
+        }
     }
 
     g_installed = (ok == 12);
@@ -632,10 +550,10 @@ bool lookupArchiveEntry(const std::string& normPath, std::string& outZipDiskPath
         if (it != g_archiveIndex.end()) {
             void* arc = it->second.arc;
             mountLen = it->second.mountLen;
-            if (arc && isReadable(arc, proffsets::exe::kZipArchive_FilenameOff + sizeof(Vc71String))) {
-                const auto* fnStr = reinterpret_cast<const Vc71String*>(
+            if (arc && isReadable(arc, proffsets::exe::kZipArchive_FilenameOff + sizeof(VC71String))) {
+                const auto* fnStr = reinterpret_cast<const VC71String*>(
                     reinterpret_cast<const uint8_t*>(arc) + proffsets::exe::kZipArchive_FilenameOff);
-                if (readVc71String(fnStr, outZipDiskPath) && !outZipDiskPath.empty() && mountLen <= normPath.size()) {
+                if (readVc71StdString(fnStr, outZipDiskPath) && !outZipDiskPath.empty() && mountLen <= normPath.size()) {
                     ok = true;
                 }
             }
