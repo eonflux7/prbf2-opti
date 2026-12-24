@@ -1,4 +1,4 @@
-# Runtime CPU Optimization & Targeted Multithreading (`pr_opti.dll` v1.1.0 & OpenBF2)
+# Runtime CPU Optimization & Targeted Multithreading (`pr_opti.dll` v1.2.0 & OpenBF2)
 
 Evidence-based architecture for boosting real-battle CPU frame rates and frametime smoothness in **Project Reality: BF2** (`PRBF2.exe` + `RendDX9.dll`, Refractor 2) — shipped today as client-side `runtime/pr_opti/pr_opti.dll` + thread-safe `runtime/memory_dll/Memory.dll`, with direct 1:1 portability to **OpenBF2** (`runtime/openbf2/`).
 
@@ -19,6 +19,7 @@ Every priority, cost estimate, and threading boundary below is grounded in live 
 - **Measured retail impact (Wave 5 & Wave 6, real 100-player battle maps):**
   - **Wave 5 baseline (`pr_opti.dll` alone, 1440p60 High, 8 maps):** **+86% to +202% Avg FPS** (1.9×–3.0×) on CPU-bound maps (e.g. `omaha_beach` `63.5 → 157.7 FPS`, `fallujah_west` `82.5 → 204.7 FPS`, `donbas` `118.7 → 358.9 FPS`), with zero map or netcode changes. Full table in [benchmark_results.md](../benchmarks/benchmark_results.md).
   - **Wave 6 (`v1.1.0`, frametime smoothness, slim `RaShader` hot path & zero-rebuild `sim_opt`):** On back-to-back Wine 11.23 + DXVK 3.2.1 1080p60 benchmarks vs pre-Wave 6 (`pr_opti.dll` alone), delivers **+3.2% to +3.4% Avg FPS** and **+8.5% to +16.9% 1% low FPS** (`omaha_beach` `148.8/98.5 → 153.8/115.1 FPS`, `p99 10.15 → 8.69 ms`; `donbas` `291.0/173.4 → 300.4/188.1 FPS`, `0.1% low 153.8 → 172.9 FPS`), **-96.4% to -99.996% `ID3DXEffect` fallback ops**, **-99.97% `ObjectMgr` tree rebuilds** (`3,463 → 1` Omaha, `2,330 → 1` Donbas), and **-20.4% to -24.0% `sim_opt` tick time**.
+  - **Wave 7–8, Audit & Stutter Pass (`v1.2.0`):** Adds `PrQol_GetRaFastLoopBridge` interop, `FusedMat4Pair` + `UserData` direct upload (`0` remaining `effectFallbackOps`), flat `QuadTree` mirror, incremental `FlatBinTree`, SSE2 `enqueue_opt`, `OverGrowth::update` replacement with cached fast low-LOD builder, `terrain_opt`, `hud_render`, 4-stage lifecycle/concurrency/hook-guard hardening (`-1,250+` net LOC), and 3-stage tail-latency pass (**Wave 7:** `omaha_beach` `163.7/112.8 → 172.7/126.8 FPS`, `donbas` `310.3/191.1 → 347.4/210.2 FPS`; **stutter pass on Omaha:** 1% low `116.7 → 124.9 FPS` `+7.1%`, 0.1% low `77.3 → 109.8 FPS` `+42.0%`, max `15.71 → 11.85 ms` `-24.6%`). Full telemetry in [benchmark_results.md](../benchmarks/benchmark_results.md).
 
 ---
 

@@ -1,4 +1,4 @@
-# PR QoL Runtime DLL (`pr_qol.dll` v0.3.0)
+# PR QoL Runtime DLL (`pr_qol.dll` v0.4.0)
 
 Client-side 32-bit Windows quality-of-life & verified retail bugfix DLL for **Project Reality: BF2 v1.9.0.1** (`PRBF2.exe` + `RendDX9.dll`), shipped as a standalone sibling DLL alongside `pr_opti.dll` and auto-loaded by `runtime/loader/d3d9.dll`.
 
