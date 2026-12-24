@@ -510,13 +510,29 @@ void installConsoleOptHooks(HMODULE exeMod, const Config& cfg, ConsoleOptLogFn l
     }
 
     void** vt = *reinterpret_cast<void***>(*conGlobal);
+    void** expectedVt = reinterpret_cast<void**>(g_exeBase + proffsets::exe::kVtable_OldConsole);
+    if (vt != expectedVt) {
+        if (logFn) {
+            logFn("L6 fast_console: OldConsole vtable mismatch (actual=%p expected=%p)",
+                  vt, expectedVt);
+        }
+        return;
+    }
+
     int slot = proffsets::exe::kSlot_OldConsole_ExecLine;
-    if (!isReadable(&vt[slot], sizeof(void*)) || !vt[slot]) return;
+    void* expectedFn = reinterpret_cast<void*>(g_exeBase + proffsets::exe::kFn_OldConsole_ExecuteLine);
+    if (!isReadable(&vt[slot], sizeof(void*)) || vt[slot] != expectedFn) {
+        if (logFn) {
+            logFn("L6 fast_console: OldConsole::executeLine mismatch (actual=%p expected=%p)",
+                  isReadable(&vt[slot], sizeof(void*)) ? vt[slot] : nullptr, expectedFn);
+        }
+        return;
+    }
 
     DWORD oldProt = 0;
     if (!VirtualProtect(&vt[slot], sizeof(void*), PAGE_READWRITE, &oldProt)) return;
     g_origExecLine = reinterpret_cast<FnExecLine>(vt[slot]);
-    vt[slot] = reinterpret_cast<void*>(&hookExecuteLine);
+    InterlockedExchangePointer(&vt[slot], reinterpret_cast<void*>(&hookExecuteLine));
     VirtualProtect(&vt[slot], sizeof(void*), oldProt, &oldProt);
 
     g_coCache.reserve(4096);

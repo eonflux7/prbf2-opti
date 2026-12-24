@@ -13,6 +13,9 @@ using LogFn = void (*)(const char* fmt, ...);
 // whose parameters all resolve cleanly in VS/PS CTAB.
 bool installRaShaderHooks(HMODULE rendMod, const Config& cfg, LogFn logFn);
 
+// Invalidate cached pass plans and per-pass constant/texture/state caches.
+void resetRaShaderCaches();
+
 // Log summary statistics at shutdown.
 void logRaShaderStats(LogFn logFn);
 

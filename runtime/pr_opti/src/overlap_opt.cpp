@@ -213,6 +213,7 @@ using FnSoundUpdateLive   = void (__attribute__((thiscall)) *)(void*, int);
 
 bool g_enabled = false;
 uint8_t* g_rendBase = nullptr;
+LogFn g_logFn = nullptr;
 AsyncLane g_psmLane;
 AsyncLane g_soundLane;
 
@@ -226,6 +227,8 @@ FnPsmApplySettings  g_origPsmApplySettings = nullptr;
 FnPsmVoid           g_origPsmClearMeshList = nullptr;
 
 FnTerrainWorldBegin g_origTerrainWorldBegin = nullptr;
+void** g_hookedTerrainVtbl = nullptr;
+void** g_lastRejectedTerrainVtbl = nullptr;
 bool g_terrainHooked = false;
 
 FnSoundUpdateDemo   g_origSoundUpdateDemo = nullptr;
@@ -358,23 +361,47 @@ void __attribute__((thiscall)) hookTerrainWorldBegin(void* self) {
 }
 
 void ensureTerrainHooked() {
-    if (g_terrainHooked || !g_rendBase) return;
+    if (!g_rendBase) return;
     void* terrain = *reinterpret_cast<void**>(g_rendBase + proffsets::renddx9::kGlobal_Terrain);
     if (!terrain) return;
     void** vtbl = *reinterpret_cast<void***>(terrain);
-    if (!vtbl) return;
+    if (!vtbl || vtbl == g_hookedTerrainVtbl || vtbl == g_lastRejectedTerrainVtbl) return;
+
     constexpr int slot = proffsets::renddx9::kSlot_Terrain_WorldBegin;
     void* cur = vtbl[slot];
-    if (!cur || cur == reinterpret_cast<void*>(&hookTerrainWorldBegin)) {
+    if (cur == reinterpret_cast<void*>(&hookTerrainWorldBegin)) {
+        g_hookedTerrainVtbl = vtbl;
         g_terrainHooked = true;
         return;
     }
+
+    void* expectedFn = g_rendBase + proffsets::renddx9::kFn_Terrain_WorldBegin;
+    if (cur != expectedFn) {
+        if (g_logFn) {
+            g_logFn("skip Terrain::worldBegin hook: vtbl=%p (base=%p) slot[%d]=%p != expected %p",
+                    vtbl, g_rendBase + proffsets::renddx9::kVtable_Terrain, slot, cur, expectedFn);
+        }
+        g_lastRejectedTerrainVtbl = vtbl;
+        g_terrainHooked = false;
+        return;
+    }
+
     DWORD oldProt = 0;
-    if (VirtualProtect(&vtbl[slot], sizeof(void*), PAGE_READWRITE, &oldProt)) {
-        g_origTerrainWorldBegin = reinterpret_cast<FnTerrainWorldBegin>(cur);
-        vtbl[slot] = reinterpret_cast<void*>(&hookTerrainWorldBegin);
-        VirtualProtect(&vtbl[slot], sizeof(void*), oldProt, &oldProt);
-        g_terrainHooked = true;
+    if (!VirtualProtect(&vtbl[slot], sizeof(void*), PAGE_READWRITE, &oldProt)) {
+        if (g_logFn) {
+            g_logFn("skip Terrain::worldBegin hook: VirtualProtect failed (vtbl=%p)", vtbl);
+        }
+        g_lastRejectedTerrainVtbl = vtbl;
+        g_terrainHooked = false;
+        return;
+    }
+    g_origTerrainWorldBegin = reinterpret_cast<FnTerrainWorldBegin>(cur);
+    InterlockedExchangePointer(&vtbl[slot], reinterpret_cast<void*>(&hookTerrainWorldBegin));
+    VirtualProtect(&vtbl[slot], sizeof(void*), oldProt, &oldProt);
+    g_hookedTerrainVtbl = vtbl;
+    g_terrainHooked = true;
+    if (g_logFn) {
+        g_logFn("Terrain::worldBegin hook installed (vtbl=%p orig=%p)", vtbl, cur);
     }
 }
 
@@ -519,6 +546,7 @@ bool installOverlapHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Log
     g_qpcFreq = (freq.QuadPart > 0) ? freq.QuadPart : 1;
 
     g_rendBase = reinterpret_cast<uint8_t*>(rendMod);
+    g_logFn = logFn;
     uint8_t* exeBase = reinterpret_cast<uint8_t*>(exeMod);
 
     int psmOk = 0;

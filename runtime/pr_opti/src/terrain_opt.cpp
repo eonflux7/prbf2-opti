@@ -456,64 +456,135 @@ uint8_t* buildColorStub(uint8_t disp8, void* helper) {
     return s;
 }
 
-int installParamDedupHooks(uint8_t* rendBase, TerrainOptLogFn logFn) {
-    int ok = 0;
-    bool mainOk = patchRel32Call(
-        rendBase,
-        proffsets::renddx9::kCallSite_Terrain_DrawMain,
-        proffsets::renddx9::kFn_Terrain_DrawMain,
-        reinterpret_cast<void*>(&hookTerrainDrawMain),
-        reinterpret_cast<void**>(&g_origDrawMain),
-        "Terrain::drawMain",
-        logFn);
-    bool finalOk = patchRel32Call(
-        rendBase,
-        proffsets::renddx9::kCallSite_Terrain_DrawFinal,
-        proffsets::renddx9::kFn_Terrain_DrawFinal,
-        reinterpret_cast<void*>(&hookTerrainDrawFinal),
-        reinterpret_cast<void**>(&g_origDrawFinal),
-        "Terrain::drawFinal",
-        logFn);
-    if (!mainOk && !finalOk) return 0;
+bool validateRel32Call(uint8_t* base, uintptr_t callSiteRva, uintptr_t expectedTargetRva,
+                       const char* label, TerrainOptLogFn logFn) {
+    uint8_t* site = base + callSiteRva;
+    if (site[0] != 0xE8) {
+        if (logFn) {
+            logFn("terrain_opt skip %s @ +0x%X: opcode 0x%02X != 0xE8",
+                  label, static_cast<unsigned>(callSiteRva), site[0]);
+        }
+        return false;
+    }
+    int32_t origRel = 0;
+    std::memcpy(&origRel, site + 1, 4);
+    uint8_t* actualTarget = site + 5 + origRel;
+    uint8_t* expectedTarget = base + expectedTargetRva;
+    if (actualTarget != expectedTarget) {
+        if (logFn) {
+            logFn("terrain_opt skip %s @ +0x%X: target %p != expected %p",
+                  label, static_cast<unsigned>(callSiteRva), actualTarget, expectedTarget);
+        }
+        return false;
+    }
+    return true;
+}
 
+bool validateBytes(uint8_t* site, const uint8_t* expected, size_t len,
+                   const char* label, TerrainOptLogFn logFn) {
+    if (len < 5 || std::memcmp(site, expected, len) != 0) {
+        if (logFn) logFn("terrain_opt skip %s: byte mismatch at %p", label, site);
+        return false;
+    }
+    return true;
+}
+
+int installParamDedupHooks(uint8_t* rendBase, TerrainOptLogFn logFn) {
     static const uint8_t kTexSite[6] = {0x6A, 0x00, 0x50, 0xFF, 0x52, 0x18};
     static const uint8_t kScaleSite[6] = {0xD9, 0x1C, 0x24, 0xFF, 0x52, 0x24};
     static const uint8_t kColorDrawSite[7] = {0x8D, 0x55, 0xC4, 0x52, 0xFF, 0x50, 0x18};
     static const uint8_t kColorFinalSite[7] = {0x8D, 0x55, 0x98, 0x52, 0xFF, 0x50, 0x18};
 
-    uint8_t* tex0Stub = buildTexStub(reinterpret_cast<void*>(&terrainSetTex0Cached));
-    uint8_t* tex5Stub = buildTexStub(reinterpret_cast<void*>(&terrainSetTex5Cached));
-    uint8_t* scaleStub = buildScaleStub(reinterpret_cast<void*>(&terrainSetScaleUVCached));
-    uint8_t* colorDrawStub = buildColorStub(0xC4, reinterpret_cast<void*>(&terrainSetColorLightCached));
-    uint8_t* colorFinalStub = buildColorStub(0x98, reinterpret_cast<void*>(&terrainSetColorLightCached));
+    // Phase 1: validate all call sites and byte-patch sites before patching anything.
+    const bool mainCallValid = validateRel32Call(
+        rendBase,
+        proffsets::renddx9::kCallSite_Terrain_DrawMain,
+        proffsets::renddx9::kFn_Terrain_DrawMain,
+        "Terrain::drawMain",
+        logFn);
+    const bool finalCallValid = validateRel32Call(
+        rendBase,
+        proffsets::renddx9::kCallSite_Terrain_DrawFinal,
+        proffsets::renddx9::kFn_Terrain_DrawFinal,
+        "Terrain::drawFinal",
+        logFn);
 
-    if (mainOk && tex0Stub) {
-        ok += patchBytesToCall(rendBase + proffsets::renddx9::kPatch_Terrain_DrawMainTex0,
-                               kTexSite, sizeof(kTexSite), tex0Stub, "drawMain tex0", logFn) ? 1 : 0;
+    const bool mainTex0Valid = validateBytes(
+        rendBase + proffsets::renddx9::kPatch_Terrain_DrawMainTex0,
+        kTexSite, sizeof(kTexSite), "drawMain tex0", logFn);
+    const bool mainScaleValid = validateBytes(
+        rendBase + proffsets::renddx9::kPatch_QuadPatch_DrawScaleUV,
+        kScaleSite, sizeof(kScaleSite), "QP::draw scaleBaseUV", logFn);
+    const bool mainColorValid = validateBytes(
+        rendBase + proffsets::renddx9::kPatch_QuadPatch_DrawColorLight,
+        kColorDrawSite, sizeof(kColorDrawSite), "QP::draw colorLightTex", logFn);
+
+    const bool finalTex0Valid = validateBytes(
+        rendBase + proffsets::renddx9::kPatch_Terrain_DrawFinalTex0,
+        kTexSite, sizeof(kTexSite), "drawFinal tex0", logFn);
+    const bool finalTex5Valid = validateBytes(
+        rendBase + proffsets::renddx9::kPatch_Terrain_DrawFinalTex5,
+        kTexSite, sizeof(kTexSite), "drawFinal tex5", logFn);
+    const bool finalScaleValid = validateBytes(
+        rendBase + proffsets::renddx9::kPatch_QuadPatch_DrawFinalScale,
+        kScaleSite, sizeof(kScaleSite), "QP::drawFinal scaleBaseUV", logFn);
+    const bool finalColorValid = validateBytes(
+        rendBase + proffsets::renddx9::kPatch_QuadPatch_DrawFinalColor,
+        kColorFinalSite, sizeof(kColorFinalSite), "QP::drawFinal colorLightTex", logFn);
+
+    const bool mainGroupReady = mainCallValid && mainTex0Valid && mainScaleValid && mainColorValid;
+    const bool finalGroupReady = finalCallValid && finalTex0Valid && finalTex5Valid && finalScaleValid && finalColorValid;
+    if (!mainGroupReady && !finalGroupReady) return 0;
+
+    uint8_t* tex0Stub = buildTexStub(reinterpret_cast<void*>(&terrainSetTex0Cached));
+    uint8_t* tex5Stub = finalGroupReady ? buildTexStub(reinterpret_cast<void*>(&terrainSetTex5Cached)) : nullptr;
+    uint8_t* scaleStub = buildScaleStub(reinterpret_cast<void*>(&terrainSetScaleUVCached));
+    uint8_t* colorDrawStub = mainGroupReady ? buildColorStub(0xC4, reinterpret_cast<void*>(&terrainSetColorLightCached)) : nullptr;
+    uint8_t* colorFinalStub = finalGroupReady ? buildColorStub(0x98, reinterpret_cast<void*>(&terrainSetColorLightCached)) : nullptr;
+
+    const bool mainStubsOk = mainGroupReady && tex0Stub && scaleStub && colorDrawStub;
+    const bool finalStubsOk = finalGroupReady && tex0Stub && tex5Stub && scaleStub && colorFinalStub;
+    if (!mainStubsOk && !finalStubsOk) return 0;
+
+    // Phase 2: apply validated patches.
+    int ok = 0;
+    if (mainStubsOk) {
+        const bool mainOk = patchRel32Call(
+            rendBase,
+            proffsets::renddx9::kCallSite_Terrain_DrawMain,
+            proffsets::renddx9::kFn_Terrain_DrawMain,
+            reinterpret_cast<void*>(&hookTerrainDrawMain),
+            reinterpret_cast<void**>(&g_origDrawMain),
+            "Terrain::drawMain",
+            logFn);
+        if (mainOk) {
+            ok += patchBytesToCall(rendBase + proffsets::renddx9::kPatch_Terrain_DrawMainTex0,
+                                   kTexSite, sizeof(kTexSite), tex0Stub, "drawMain tex0", logFn) ? 1 : 0;
+            ok += patchBytesToCall(rendBase + proffsets::renddx9::kPatch_QuadPatch_DrawScaleUV,
+                                   kScaleSite, sizeof(kScaleSite), scaleStub, "QP::draw scaleBaseUV", logFn) ? 1 : 0;
+            ok += patchBytesToCall(rendBase + proffsets::renddx9::kPatch_QuadPatch_DrawColorLight,
+                                   kColorDrawSite, sizeof(kColorDrawSite), colorDrawStub, "QP::draw colorLightTex", logFn) ? 1 : 0;
+        }
     }
-    if (finalOk && tex0Stub) {
-        ok += patchBytesToCall(rendBase + proffsets::renddx9::kPatch_Terrain_DrawFinalTex0,
-                               kTexSite, sizeof(kTexSite), tex0Stub, "drawFinal tex0", logFn) ? 1 : 0;
-    }
-    if (finalOk && tex5Stub) {
-        ok += patchBytesToCall(rendBase + proffsets::renddx9::kPatch_Terrain_DrawFinalTex5,
-                               kTexSite, sizeof(kTexSite), tex5Stub, "drawFinal tex5", logFn) ? 1 : 0;
-    }
-    if (mainOk && scaleStub) {
-        ok += patchBytesToCall(rendBase + proffsets::renddx9::kPatch_QuadPatch_DrawScaleUV,
-                               kScaleSite, sizeof(kScaleSite), scaleStub, "QP::draw scaleBaseUV", logFn) ? 1 : 0;
-    }
-    if (finalOk && scaleStub) {
-        ok += patchBytesToCall(rendBase + proffsets::renddx9::kPatch_QuadPatch_DrawFinalScale,
-                               kScaleSite, sizeof(kScaleSite), scaleStub, "QP::drawFinal scaleBaseUV", logFn) ? 1 : 0;
-    }
-    if (mainOk && colorDrawStub) {
-        ok += patchBytesToCall(rendBase + proffsets::renddx9::kPatch_QuadPatch_DrawColorLight,
-                               kColorDrawSite, sizeof(kColorDrawSite), colorDrawStub, "QP::draw colorLightTex", logFn) ? 1 : 0;
-    }
-    if (finalOk && colorFinalStub) {
-        ok += patchBytesToCall(rendBase + proffsets::renddx9::kPatch_QuadPatch_DrawFinalColor,
-                               kColorFinalSite, sizeof(kColorFinalSite), colorFinalStub, "QP::drawFinal colorLightTex", logFn) ? 1 : 0;
+    if (finalStubsOk) {
+        const bool finalOk = patchRel32Call(
+            rendBase,
+            proffsets::renddx9::kCallSite_Terrain_DrawFinal,
+            proffsets::renddx9::kFn_Terrain_DrawFinal,
+            reinterpret_cast<void*>(&hookTerrainDrawFinal),
+            reinterpret_cast<void**>(&g_origDrawFinal),
+            "Terrain::drawFinal",
+            logFn);
+        if (finalOk) {
+            ok += patchBytesToCall(rendBase + proffsets::renddx9::kPatch_Terrain_DrawFinalTex0,
+                                   kTexSite, sizeof(kTexSite), tex0Stub, "drawFinal tex0", logFn) ? 1 : 0;
+            ok += patchBytesToCall(rendBase + proffsets::renddx9::kPatch_Terrain_DrawFinalTex5,
+                                   kTexSite, sizeof(kTexSite), tex5Stub, "drawFinal tex5", logFn) ? 1 : 0;
+            ok += patchBytesToCall(rendBase + proffsets::renddx9::kPatch_QuadPatch_DrawFinalScale,
+                                   kScaleSite, sizeof(kScaleSite), scaleStub, "QP::drawFinal scaleBaseUV", logFn) ? 1 : 0;
+            ok += patchBytesToCall(rendBase + proffsets::renddx9::kPatch_QuadPatch_DrawFinalColor,
+                                   kColorFinalSite, sizeof(kColorFinalSite), colorFinalStub, "QP::drawFinal colorLightTex", logFn) ? 1 : 0;
+        }
     }
     return ok;
 }
@@ -545,11 +616,22 @@ bool installTerrainOptHooks(HMODULE rendMod, const Config& cfg, TerrainOptLogFn 
     const bool t2Ok = installEffectSetTechniqueDetour(g_rendBase, logFn);
     const int t3Ok = installParamDedupHooks(g_rendBase, logFn);
 
+    if (g_stubPage) {
+        DWORD oldProt = 0;
+        VirtualProtect(g_stubPage, 4096, PAGE_EXECUTE_READ, &oldProt);
+    }
+
     if (logFn) {
         logFn("terrain_opt hooks installed: t1_detail=%d t2_tech=%d t3_params=%d/7",
               t1Ok ? 1 : 0, t2Ok ? 1 : 0, t3Ok);
     }
     return t1Ok || t2Ok || (t3Ok > 0);
+}
+
+void resetTerrainCaches() {
+    std::memset(g_techCache, 0, sizeof(g_techCache));
+    resetParamCache();
+    g_paramCache.active = false;
 }
 
 void logTerrainOptStats(TerrainOptLogFn logFn) {

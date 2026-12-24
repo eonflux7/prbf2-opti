@@ -2162,6 +2162,13 @@ bool installFrameOptHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Lo
     return (ok + okInterp + okSkel + okSprite + okSoldAnim + okRag) > 0;
 }
 
+void resetFrameCaches() {
+    std::memset(g_interpRotCache, 0, sizeof(g_interpRotCache));
+    std::memset(g_soldierFrameAnimCache, 0, sizeof(g_soldierFrameAnimCache));
+    std::memset(g_ragThrottleCache, 0, sizeof(g_ragThrottleCache));
+    g_streamHasLast = false;
+}
+
 void logFrameOptStats(LogFn logFn) {
     if (!logFn || (g_statGasCalls == 0 && g_statStreamRun == 0 && g_statInterpVisited == 0)) return;
     const double skelTotalMs = static_cast<double>(g_ticksSkelExec) * 1000.0 / static_cast<double>(g_skelQpcFreq);

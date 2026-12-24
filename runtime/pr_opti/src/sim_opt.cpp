@@ -6,6 +6,7 @@
 #include <emmintrin.h>
 #include <vector>
 
+#include "lifecycle.h"
 #include "pr_offsets.h"
 
 namespace propti {
@@ -517,6 +518,7 @@ void __attribute__((thiscall)) hookDeleteAllRegisteredObjects(void* objMgr) {
     g_flatLiveCount = 0;
     g_flatTombstones = 0;
     g_flatDirty = true;
+    propti::notifyLevelReset();
     g_origDeleteAllReg(objMgr);
 }
 
@@ -1174,6 +1176,10 @@ bool installSimOptHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, SimO
               omOk, pnOk, fiOk);
     }
     return (omOk > 0 || pnOk > 0 || fiOk > 0);
+}
+
+void resetSimCaches() {
+    std::memset(g_rotCache, 0, sizeof(g_rotCache));
 }
 
 void logSimOptStats(SimOptLogFn logFn) {

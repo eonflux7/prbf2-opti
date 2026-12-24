@@ -2307,6 +2307,24 @@ bool enqueueStaticMeshBatch(void* const* geometries, uint32_t count, void* rende
     return true;
 }
 
+void resetEnqueueCaches() {
+    for (auto& slot : g_bmShaderCache) {
+        slot = BmShaderCacheSlot{};
+    }
+    for (uint32_t w = 0; w < kMaxWorkers; ++w) {
+        for (auto& e : g_workerScratch[w].staticShaderCache) {
+            e = ShaderLookupEntry{};
+        }
+        for (auto& e : g_workerScratch[w].skinnedShaderCache) {
+            e = ShaderLookupEntry{};
+        }
+    }
+    for (auto& s : g_heightCache) {
+        s = HeightProbeSlot{};
+    }
+    g_cachedSnap.valid = false;
+}
+
 void logEnqueueStats(LogFn logFn) {
     if (!logFn || g_statCalls == 0) return;
     const double toMs = 1000.0 / static_cast<double>(g_qpcFreq);

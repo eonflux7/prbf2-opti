@@ -1310,6 +1310,10 @@ bool installOverGrowthHooks(HMODULE rendMod, const Config& cfg, ThreadPool* pool
     return ok;
 }
 
+void resetOverGrowthCaches() {
+    g_ogCellCache.valid = false;
+}
+
 void logOverGrowthStats(LogFn logFn) {
     if (!logFn || g_statCalls == 0) return;
     const double toMs = 1000.0 / static_cast<double>(g_qpcFreq);

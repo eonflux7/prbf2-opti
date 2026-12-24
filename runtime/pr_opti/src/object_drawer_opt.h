@@ -22,6 +22,9 @@ bool objectDrawerIsSphereBoxOccluded(const float worldMat[16], const float boxMi
 void objectDrawerGetLastCamera(float& x, float& y, float& z, uint32_t& visFrame);
 bool objectDrawerWasSoldierVisibleRecently(void* soldier);
 
+// Invalidate per-soldier animation and ragdoll visibility caches.
+void resetObjectDrawerCaches();
+
 // Log summary statistics at shutdown.
 void logObjectDrawerStats(LogFn logFn);
 

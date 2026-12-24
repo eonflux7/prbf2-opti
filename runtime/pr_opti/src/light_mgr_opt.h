@@ -8,9 +8,10 @@ namespace propti {
 
 using LogFn = void (*)(const char* fmt, ...);
 
-// Configure Phase 1B LightManager::gatherLightsForGeometry empty-visible-lights fast path.
+// Configure Phase 1B LightManager::gatherLightsForGeometry empty-visible-lights fast path
+// and Phase 4C inline bilinear SimpleShadowMap samplers.
 // Because g_LightManager is constructed after Direct3DCreate9, tryAttachLightManagerHook()
-// installs the vtable patch lazily on the first frame once *g_LightManager != nullptr.
+// verifies expected retail RVAs and installs the vtable patches lazily once *g_LightManager != nullptr.
 void initLightManagerOpt(HMODULE rendMod, const Config& cfg, LogFn logFn);
 void tryAttachLightManagerHook();
 void logLightManagerStats(LogFn logFn);

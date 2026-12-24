@@ -9,6 +9,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "lifecycle.h"
 #include "pr_offsets.h"
 #include "tex_prefetch_opt.h"
 
@@ -510,10 +511,13 @@ bool __fastcall hookUnmountArchive(void* self, void* /*edx*/, const Vc71String* 
     return r;
 }
 void __fastcall hookUnmountAll(void* self, void* /*edx*/) {
-    ArcExclGuard arcGuard;
-    invalidateAll();
-    g_origUnmountAll(self);
-    invalidateAll();
+    {
+        ArcExclGuard arcGuard;
+        invalidateAll();
+        g_origUnmountAll(self);
+        invalidateAll();
+    }
+    propti::notifyLevelReset();
 }
 void __fastcall hookAddPath(void* self, void* /*edx*/, const Vc71String* path) {
     g_origAddPath(self, path);
@@ -559,22 +563,57 @@ void installFileIndexHooks(HMODULE exeMod, const Config& cfg, FileIndexLogFn log
     }
     g_fileMgr = *fmGlobal;
     void** vt = *reinterpret_cast<void***>(*fmGlobal);
+    void** expectedVt = reinterpret_cast<void**>(exeBase + proffsets::exe::kVtable_FileManager);
+    if (vt != expectedVt) {
+        if (logFn) {
+            logFn("L5 fast_archive_index: FileManager vtable mismatch (actual=%p expected=%p)",
+                  vt, expectedVt);
+        }
+        return;
+    }
 
+    struct SlotSpec {
+        int slot;
+        uintptr_t expectedRva;
+        const char* name;
+        void* hookFn;
+        void** outOrig;
+    };
+    using namespace proffsets::exe;
+    const SlotSpec kSlots[12] = {
+        {0x18 / 4, kFn_FileMgr_Open,           "Open",           reinterpret_cast<void*>(&hookOpen),           reinterpret_cast<void**>(&g_origOpen)},
+        {0x1C / 4, kFn_FileMgr_FileExists,     "FileExists",     reinterpret_cast<void*>(&hookFileExists),     reinterpret_cast<void**>(&g_origFileExists)},
+        {0x20 / 4, kFn_FileMgr_DeleteFile,     "DeleteFile",     reinterpret_cast<void*>(&hookDeleteFile),     reinterpret_cast<void**>(&g_origDeleteFile)},
+        {0x24 / 4, kFn_FileMgr_MoveFile,       "MoveFile",       reinterpret_cast<void*>(&hookMoveFile),       reinterpret_cast<void**>(&g_origMoveFile)},
+        {0x28 / 4, kFn_FileMgr_CopyFile,       "CopyFile",       reinterpret_cast<void*>(&hookCopyFile),       reinterpret_cast<void**>(&g_origCopyFile)},
+        {0x30 / 4, kFn_FileMgr_WriteFile,      "WriteFile",      reinterpret_cast<void*>(&hookWriteFile),      reinterpret_cast<void**>(&g_origWriteFile)},
+        {0x7C / 4, kFn_FileMgr_MountArchive,   "MountArchive",   reinterpret_cast<void*>(&hookMountArchive),   reinterpret_cast<void**>(&g_origMountArchive)},
+        {0x80 / 4, kFn_FileMgr_UnmountArchive, "UnmountArchive", reinterpret_cast<void*>(&hookUnmountArchive), reinterpret_cast<void**>(&g_origUnmountArchive)},
+        {0x84 / 4, kFn_FileMgr_UnmountAll,     "UnmountAll",     reinterpret_cast<void*>(&hookUnmountAll),     reinterpret_cast<void**>(&g_origUnmountAll)},
+        {0x98 / 4, kFn_FileMgr_AddPath,        "AddPath",        reinterpret_cast<void*>(&hookAddPath),        reinterpret_cast<void**>(&g_origAddPath)},
+        {0x9C / 4, kFn_FileMgr_RemovePath,     "RemovePath",     reinterpret_cast<void*>(&hookRemovePath),     reinterpret_cast<void**>(&g_origRemovePath)},
+        {0xA0 / 4, kFn_FileMgr_RemoveAllPaths, "RemoveAllPaths", reinterpret_cast<void*>(&hookRemoveAllPaths), reinterpret_cast<void**>(&g_origRemoveAllPaths)},
+    };
+
+    // Phase 1: validate every slot against expected retail RVAs before modifying any slot.
+    for (const auto& s : kSlots) {
+        void* expectedFn = reinterpret_cast<void*>(exeBase + s.expectedRva);
+        if (!isReadable(&vt[s.slot], sizeof(void*)) || vt[s.slot] != expectedFn) {
+            if (logFn) {
+                logFn("L5 fast_archive_index: slot %s[%d] mismatch (actual=%p expected=%p), aborting",
+                      s.name, s.slot, isReadable(&vt[s.slot], sizeof(void*)) ? vt[s.slot] : nullptr, expectedFn);
+            }
+            return;
+        }
+    }
+
+    // Phase 2: patch all 12 verified slots.
     int ok = 0;
-    ok += patchSlot(vt, 0x18 / 4, reinterpret_cast<void*>(&hookOpen), g_origOpen) ? 1 : 0;
-    ok += patchSlot(vt, 0x1C / 4, reinterpret_cast<void*>(&hookFileExists), g_origFileExists) ? 1 : 0;
-    ok += patchSlot(vt, 0x20 / 4, reinterpret_cast<void*>(&hookDeleteFile), g_origDeleteFile) ? 1 : 0;
-    ok += patchSlot(vt, 0x24 / 4, reinterpret_cast<void*>(&hookMoveFile), g_origMoveFile) ? 1 : 0;
-    ok += patchSlot(vt, 0x28 / 4, reinterpret_cast<void*>(&hookCopyFile), g_origCopyFile) ? 1 : 0;
-    ok += patchSlot(vt, 0x30 / 4, reinterpret_cast<void*>(&hookWriteFile), g_origWriteFile) ? 1 : 0;
-    ok += patchSlot(vt, 0x7C / 4, reinterpret_cast<void*>(&hookMountArchive), g_origMountArchive) ? 1 : 0;
-    ok += patchSlot(vt, 0x80 / 4, reinterpret_cast<void*>(&hookUnmountArchive), g_origUnmountArchive) ? 1 : 0;
-    ok += patchSlot(vt, 0x84 / 4, reinterpret_cast<void*>(&hookUnmountAll), g_origUnmountAll) ? 1 : 0;
-    ok += patchSlot(vt, 0x98 / 4, reinterpret_cast<void*>(&hookAddPath), g_origAddPath) ? 1 : 0;
-    ok += patchSlot(vt, 0x9C / 4, reinterpret_cast<void*>(&hookRemovePath), g_origRemovePath) ? 1 : 0;
-    ok += patchSlot(vt, 0xA0 / 4, reinterpret_cast<void*>(&hookRemoveAllPaths), g_origRemoveAllPaths) ? 1 : 0;
+    for (const auto& s : kSlots) {
+        if (patchSlot(vt, s.slot, s.hookFn, *s.outOrig)) ++ok;
+    }
 
-    g_installed = (ok >= 2);
+    g_installed = (ok == 12);
     if (logFn) logFn("L5 fast_archive_index installed: %d/12 FileManager vtable slots (fm=%p vt=%p)", ok, *fmGlobal, vt);
 }
 

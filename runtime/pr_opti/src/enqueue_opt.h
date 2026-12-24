@@ -18,6 +18,9 @@ bool installEnqueueHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Thr
 // should fall back to sequential geometry->draw(view, 0, 1).
 bool enqueueStaticMeshBatch(void* const* geometries, uint32_t count, void* renderView);
 
+// Invalidate cached shader lookups, height probe cache, and frame snapshot.
+void resetEnqueueCaches();
+
 // Emit Phase 2B telemetry summary to pr_opti.log.
 void logEnqueueStats(LogFn logFn);
 

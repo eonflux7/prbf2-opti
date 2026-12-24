@@ -13,6 +13,7 @@ using TerrainOptLogFn = void (*)(const char* fmt, ...);
 //   T2: Global Effect::setTechnique 64-entry direct-mapped cache (skips redundant std::map lookup + ID3DXEffect::SetTechnique)
 //   T3: Per-patch EffectParameter::setValue deduplication in Terrain::drawMain & Terrain::drawFinal
 bool installTerrainOptHooks(HMODULE rendMod, const Config& cfg, TerrainOptLogFn logFn);
+void resetTerrainCaches();
 void logTerrainOptStats(TerrainOptLogFn logFn);
 
 } // namespace propti

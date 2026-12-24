@@ -102,8 +102,18 @@ bool installFastGameSpyCheck(uintptr_t exeBase, LoadOptLogFn logFn) {
 // Custom-shader maps still reload because 0x10043A90 returns true when shader archives change.
 bool applySkipFirstShaderReload(uintptr_t rendBase, LoadOptLogFn logFn) {
     uint8_t* flag = reinterpret_cast<uint8_t*>(rendBase + proffsets::renddx9::kGlobal_FirstLevelShaderReload);
-    if (!isReadable(flag, 1)) return false;
+    if (!isReadable(flag, sizeof(uint32_t))) {
+        if (logFn) logFn("L2a skip_first_shader_reload: target %p unreadable", flag);
+        return false;
+    }
     uint8_t prev = *flag;
+    if (prev > 1u) {
+        if (logFn) {
+            logFn("L2a skip_first_shader_reload: unexpected value %u at %p, skipping",
+                  static_cast<unsigned>(prev), flag);
+        }
+        return false;
+    }
     *flag = 0;
     g_l2aApplied = true;
     if (logFn) logFn("L2a skip_first_shader_reload applied at %p (was %u -> 0)", flag, static_cast<unsigned>(prev));
@@ -113,11 +123,12 @@ bool applySkipFirstShaderReload(uintptr_t rendBase, LoadOptLogFn logFn) {
 // L2b: Eliminate shipped .cfx double-read in EffectManager::compileEffect (call at 0x10035FA9).
 // When useCache == true, compileEffect calls readEffectFile(cachePath, &source), discards source,
 // and immediately opens & reads cachePath a second time into a D3DXCreateBuffer.
-bool endsWithCfx(const Vc71String* s) {
-    if (!s || s->size < 4 || s->size > 4096) return false;
-    const char* p = s->c_str();
-    if (!p) return false;
-    size_t n = s->size;
+bool endsWithCfx(const Vc71String* path) {
+    if (!path || !isReadable(path, sizeof(Vc71String)) || path->capacity > 65536u) return false;
+    if (path->size < 4 || path->size > 4096) return false;
+    const char* p = path->c_str();
+    if (!p || !isReadable(p, path->size)) return false;
+    size_t n = path->size;
     return p[n - 4] == '.' &&
            std::tolower(static_cast<unsigned char>(p[n - 3])) == 'c' &&
            std::tolower(static_cast<unsigned char>(p[n - 2])) == 'f' &&
@@ -174,13 +185,19 @@ bool applyDeferredShaders(uintptr_t rendBase, LoadOptLogFn logFn) {
         {proffsets::renddx9::kPatch_DeferredShaderDef2, {0xC6, 0x45, 0x0B, 0x00}},
     };
 
-    int patched = 0;
+    // Phase 1: validate both sites before modifying either.
     for (const auto& s : kSites) {
         uint8_t* p = reinterpret_cast<uint8_t*>(rendBase + s.rva);
         if (!isReadable(p, 4) || std::memcmp(p, s.expected, 4) != 0) {
-            if (logFn) logFn("L2c deferred_shaders: byte mismatch at %p", p);
-            continue;
+            if (logFn) logFn("L2c deferred_shaders: byte mismatch at %p, aborting", p);
+            return false;
         }
+    }
+
+    // Phase 2: patch both sites.
+    int patched = 0;
+    for (const auto& s : kSites) {
+        uint8_t* p = reinterpret_cast<uint8_t*>(rendBase + s.rva);
         DWORD oldProt = 0;
         if (!VirtualProtect(p + 3, 1, PAGE_EXECUTE_READWRITE, &oldProt)) continue;
         p[3] = 0x01;

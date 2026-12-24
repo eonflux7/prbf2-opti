@@ -177,6 +177,18 @@ constexpr uintptr_t kGlobal_GSIAvailResult      = 0x5EBD70; // 0x009EBD70 (GSIAC
 constexpr uintptr_t kGlobal_GSIAvailGameName    = 0x5EBD78; // 0x009EBD78 (char[64])
 constexpr uintptr_t kGlobal_FileManager         = 0x5FFCA8; // 0x009FFCA8
 constexpr uintptr_t kVtable_FileManager         = 0x510950; // 0x00910950
+constexpr uintptr_t kFn_FileMgr_Open            = 0x29A7D0;
+constexpr uintptr_t kFn_FileMgr_FileExists      = 0x2988F0;
+constexpr uintptr_t kFn_FileMgr_DeleteFile      = 0x298F00;
+constexpr uintptr_t kFn_FileMgr_MoveFile        = 0x298F50;
+constexpr uintptr_t kFn_FileMgr_CopyFile        = 0x298FC0;
+constexpr uintptr_t kFn_FileMgr_WriteFile       = 0x299040;
+constexpr uintptr_t kFn_FileMgr_MountArchive    = 0x29C300;
+constexpr uintptr_t kFn_FileMgr_UnmountArchive  = 0x29A140;
+constexpr uintptr_t kFn_FileMgr_UnmountAll      = 0x29C6F0;
+constexpr uintptr_t kFn_FileMgr_AddPath         = 0x29B1C0;
+constexpr uintptr_t kFn_FileMgr_RemovePath      = 0x29B220;
+constexpr uintptr_t kFn_FileMgr_RemoveAllPaths  = 0x29B2B0;
 constexpr uintptr_t kFileMgr_ArchivesOff        = 0x08;     // VC7.1 std::map (+0x0C _Myhead, +0x10 _Mysize)
 constexpr uintptr_t kFileMgr_LastFromArchiveOff = 0x6C;     // bool m_isLastFileOpenedFromArchive
 constexpr uintptr_t kZipArchive_FilenameOff     = 0x0C;     // VC7.1 std::string m_filename (disk path)
@@ -185,6 +197,8 @@ constexpr uintptr_t kZipArchive_EntriesOff      = 0x60;     // VC7.1 std::map (+
 
 // L6 OldConsole & ConsoleObjects RVAs (PRBF2.exe)
 constexpr uintptr_t kGlobal_OldConsole          = 0x578F14; // 0x00978F14
+constexpr uintptr_t kVtable_OldConsole          = 0x511320;
+constexpr uintptr_t kFn_OldConsole_ExecuteLine  = 0x2A0D50;
 constexpr uintptr_t kGlobal_ConsoleObjects      = 0x578DA0; // 0x00978DA0
 constexpr uintptr_t kGlobal_ActiveConsole       = 0x60390C; // 0x00A0390C
 constexpr uintptr_t kFn_ConsoleObj_Get          = 0x0C3D60; // 0x004C3D60 (ConsoleObjects::getConsoleObject)
@@ -211,9 +225,20 @@ constexpr uintptr_t kFn_MemeOpNew               = 0x337D60; // 0x00737D60 (__cde
 constexpr uintptr_t kVtable_NameTreeContainer   = 0x549850; // 0x00949850
 constexpr uintptr_t kVtable_NameTreeRoot        = 0x5498B0; // 0x009498B0
 constexpr uintptr_t kVtable_NameTreeObjEntry    = 0x54ECE0; // 0x0094ECE0
+constexpr uintptr_t kFn_NameTreeContainer_Dtor  = 0x429D70;
+constexpr uintptr_t kFn_NameTreeRoot_Dtor       = 0x42A560;
+constexpr uintptr_t kFn_NameTree_Insert         = 0x43A5B0;
+constexpr uintptr_t kFn_NameTree_EraseObject    = 0x43A7E0;
+constexpr uintptr_t kFn_NameTree_EraseNode      = 0x43A870;
+constexpr uintptr_t kFn_NameTreeContainer_Close = 0x43A940;
+constexpr uintptr_t kFn_NameTreeRoot_Close      = 0x43AC90;
+constexpr uintptr_t kFn_NameTree_FindObject     = 0x43A980;
 constexpr uintptr_t kVtableSlot_Ref2_Close      = 0x535454; // 0x00935454 (Ref2System::close)
 constexpr uintptr_t kVtableSlot_Ref2_LoadTex    = 0x53549C; // 0x0093549C (Ref2System::loadTexture)
 constexpr uintptr_t kVtableSlot_Ref2_ReleaseTex = 0x5354A0; // 0x009354A0 (Ref2System::releaseTexture)
+constexpr uintptr_t kFn_Ref2_Close              = 0x3AEF10;
+constexpr uintptr_t kFn_Ref2_LoadTex            = 0x3AD240;
+constexpr uintptr_t kFn_Ref2_ReleaseTex         = 0x3AD1D0;
 
 // Wave 8C: H1-H4 per-frame Ref2System/BF2HudManager/SplitNode/CullNode RVAs (PRBF2.exe)
 constexpr uintptr_t kVtable_Ref2System          = 0x535410; // 0x00935410 (+0xB0 preRender, +0xB4 postRender, +0xB8 preUpdate)
@@ -541,8 +566,12 @@ constexpr uintptr_t kVtable_RaParam_Mat4               = 0x1E1E94;
 constexpr uintptr_t kVtable_RaParam_Bytes              = 0x1E1E9C;
 constexpr uintptr_t kVtable_RaParam_LightRecordPtr     = 0x1DD3FC;
 
-// LightManager vtable slots
-constexpr int kSlot_LightMgr_GatherForGeometry  = 0x20 / 4;
+// LightManager vtable & slots
+constexpr uintptr_t kVtable_LightManager           = 0x21AAF0;
+constexpr uintptr_t kFn_LightMgr_GatherForGeometry = 0x0F1EB0; // slot +0x020
+constexpr uintptr_t kFn_LightMgr_SampleShadow      = 0x0F23D0; // slot +0x2C4
+constexpr uintptr_t kFn_LightMgr_SampleShadowIO    = 0x0F2130; // slot +0x2C8
+constexpr int kSlot_LightMgr_GatherForGeometry     = 0x20 / 4;
 
 constexpr int kSlot_Undergrowth_Render          = 0x20 / 4;
 constexpr int kSlot_Undergrowth_Update          = 0x24 / 4;
@@ -557,6 +586,8 @@ constexpr int kSlot_ParticleMgr_Draw            = 0x2C / 4;
 
 constexpr int kSlot_DecalMgr_Update             = 0x30 / 4;
 
+constexpr uintptr_t kVtable_Terrain             = 0x21A198;
+constexpr uintptr_t kFn_Terrain_WorldBegin      = 0x0E14B0; // slot +0x0B8
 constexpr int kSlot_Terrain_WorldBegin          = 0xB8 / 4;
 constexpr int kSlot_Terrain_WorldEnd            = 0xBC / 4;
 
@@ -583,8 +614,9 @@ constexpr uintptr_t kPatch_DeferredShaderDef2      = 0x042D3F; // C6 45 0B 00 ->
 
 // PR QoL RVAs (verified in retail RendDX9.dll)
 constexpr uintptr_t kFn_GpuInfo_IsNvidia           = 0x0011C0; // 0x100011C0 (cmp dword ptr [ecx+0x558], 0x10de)
-constexpr uintptr_t kPatch_VideoOpt_DynOptCrash    = 0x00FAA4; // 0x1000FAA4 (Unknown DynamicOption value fatal path)
+constexpr uintptr_t kPatch_VideoOpt_DynOptCrash    = 0x00FAA0; // 0x1000FAA0 (Unknown DynamicOption value fatal path)
 constexpr uintptr_t kCallSite_AtocVendorCheck1     = 0x023D29; // 0x10023D29 (call 0x100011C0 for Alpha2Mask macro table)
+constexpr uintptr_t kVtableSlot_StateMgr_OnResetDevice = 0x1DFE9C; // holds 0x10026C20 = kFn_StateMgr_OnResetDevice
 constexpr uintptr_t kFn_StateMgr_OnResetDevice     = 0x026C20; // 0x10026C20 (StateManager::onResetDevice)
 constexpr uintptr_t kFn_StateMgr_RenderStateIssue  = 0x027A40; // 0x10027A40 (RenderStateBlock::issue -> SetRenderState)
 constexpr uintptr_t kFn_StateMgr_SamplerIssue      = 0x027B70; // 0x10027B70 (SamplerBlock::issue -> SetSamplerState)
@@ -593,7 +625,7 @@ constexpr uintptr_t kCallSite_AtocVendorCheck2     = 0x034158; // 0x10034158 (ca
 constexpr uintptr_t kFn_RaConst_SetCamMat          = 0x038C30; // 0x10038C30 (raConstantsSetCameraMatrix)
 constexpr uintptr_t kFn_RaConst_AddGlobalTime      = 0x039120; // 0x10039120 (raConstantsAddGlobalTime, GlobalTime +0x94)
 constexpr uintptr_t kFn_Terrain_UpdateWaterConst   = 0x0DC1AC; // 0x100DC1AC (frac(GlobalTime / waterAnimSpeed))
-constexpr uintptr_t kPatch_Terrain_DrawWaterCell   = 0x0DCCA1; // 0x100DCCA1 (256-cell water ring guard)
+constexpr uintptr_t kPatch_Terrain_DrawWaterCell   = 0x0DCCC8; // 0x100DCCC8 (256-cell water ring guard)
 constexpr uintptr_t kFn_RenderView_SetAdjustedFov  = 0x1C2B80; // 0x101C2B80 (Hor+ FOV clamp)
 constexpr uintptr_t kFn_RenderView_GetInvView      = 0x1C2E80; // 0x101C2E80 (RenderView::getInverseViewMatrixPtr)
 constexpr uintptr_t kFn_RenderView_GetViewProj     = 0x1C2EE0; // 0x101C2EE0 (RenderView::getViewProjectionMatrixPtr)

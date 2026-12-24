@@ -14,6 +14,7 @@
 #include "frame_arena.h"
 #include "frame_opt.h"
 #include "hud_opt.h"
+#include "lifecycle.h"
 #include "light_mgr_opt.h"
 #include "load_opt.h"
 #include "object_drawer_opt.h"
@@ -36,6 +37,18 @@ std::atomic<bool> g_shutdownDone{false};
 SRWLOCK g_logLock = SRWLOCK_INIT;
 std::string g_logPath;
 std::atomic<bool> g_statsLogged{false};
+
+using FnStateMgrOnResetDevice = void (__attribute__((thiscall)) *)(void* self);
+FnStateMgrOnResetDevice g_origStateMgrOnResetDevice = nullptr;
+
+void __attribute__((thiscall)) hookStateMgrOnResetDevice(void* self) {
+    propti::notifyDeviceReset();
+    if (g_origStateMgrOnResetDevice) {
+        g_origStateMgrOnResetDevice(self);
+    }
+}
+
+bool installStateMgrResetVtableHook(HMODULE rendMod);
 
 void logLine(const char* fmt, ...) {
     if (!g_cfg.logEnabled || g_logPath.empty()) return;
@@ -151,6 +164,7 @@ BOOL CALLBACK initOnceCallback(PINIT_ONCE, PVOID, PVOID*) {
     // Hook modules (Phase 1A/2A ObjectDrawer, Phase 1B LightManager, Phase 1C RaShader,
     // Phase 2B parallel enqueue, Phase 2C async overlap) attach here.
     if (rendMod) {
+        installStateMgrResetVtableHook(rendMod);
         if (g_cfg.optCullPrep) {
             propti::installObjectDrawerHooks(exeMod, rendMod, g_cfg, &g_pool, &logLine);
             propti::installFrameOptHooks(exeMod, rendMod, g_cfg, &logLine);
@@ -180,6 +194,27 @@ BOOL CALLBACK initOnceCallback(PINIT_ONCE, PVOID, PVOID*) {
     return TRUE;
 }
 
+bool installStateMgrResetVtableHook(HMODULE rendMod) {
+    if (!rendMod) return false;
+    auto* rendBase = reinterpret_cast<uint8_t*>(rendMod);
+    void** slot = reinterpret_cast<void**>(rendBase + proffsets::renddx9::kVtableSlot_StateMgr_OnResetDevice);
+    void* expected = rendBase + proffsets::renddx9::kFn_StateMgr_OnResetDevice;
+    if (*slot != expected) {
+        logLine("skip StateManager::onResetDevice vtable hook: actual %p != expected %p", *slot, expected);
+        return false;
+    }
+    DWORD oldProt = 0;
+    if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &oldProt)) {
+        logLine("skip StateManager::onResetDevice vtable hook: VirtualProtect failed");
+        return false;
+    }
+    g_origStateMgrOnResetDevice = reinterpret_cast<FnStateMgrOnResetDevice>(*slot);
+    *slot = reinterpret_cast<void*>(&hookStateMgrOnResetDevice);
+    VirtualProtect(slot, sizeof(void*), oldProt, &oldProt);
+    logLine("StateManager::onResetDevice vtable hook installed (slot=%p orig=%p)", slot, expected);
+    return true;
+}
+
 void initOnce() {
     InitOnceExecuteOnce(&g_initOnce, initOnceCallback, nullptr, nullptr);
 }
@@ -192,6 +227,27 @@ void shutdownOnce() {
 }
 
 } // namespace
+
+namespace propti {
+
+void notifyLevelReset() {
+    resetRaShaderCaches();
+    resetTerrainCaches();
+    resetEnqueueCaches();
+    resetObjectDrawerCaches();
+    resetOverGrowthCaches();
+    resetSimCaches();
+    resetFrameCaches();
+    invalidateConsoleCache();
+}
+
+void notifyDeviceReset() {
+    resetRaShaderCaches();
+    resetTerrainCaches();
+    resetEnqueueCaches();
+}
+
+} // namespace propti
 
 extern "C" {
 

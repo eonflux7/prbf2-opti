@@ -3143,6 +3143,11 @@ bool objectDrawerWasSoldierVisibleRecently(void* soldier) {
     return false;
 }
 
+void resetObjectDrawerCaches() {
+    std::memset(g_soldierAnimCache, 0, sizeof(g_soldierAnimCache));
+    std::memset(g_ragDollVisCache, 0, sizeof(g_ragDollVisCache));
+}
+
 void logObjectDrawerStats(LogFn logFn) {
     if (!logFn || g_statCullCalls == 0) return;
     logFn("ObjectDrawer stats: sortCalls=%llu sortObjs=%llu buildCalls=%llu occluders=%llu "

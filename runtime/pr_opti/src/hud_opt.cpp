@@ -608,8 +608,10 @@ bool installHudOptHooks(HMODULE exeMod, const Config& cfg, HudOptLogFn logFn) {
     int texOk = 0;
     bool closeHooked = false;
 
-    if (patchSlot(reinterpret_cast<void**>(g_exeBase + proffsets::exe::kVtableSlot_Ref2_Close),
-                  reinterpret_cast<void*>(&hookRef2Close), reinterpret_cast<void**>(&g_origRef2Close))) {
+    if (patchSlotExpected(reinterpret_cast<void**>(g_exeBase + proffsets::exe::kVtableSlot_Ref2_Close),
+                          reinterpret_cast<void*>(g_exeBase + proffsets::exe::kFn_Ref2_Close),
+                          reinterpret_cast<void*>(&hookRef2Close),
+                          reinterpret_cast<void**>(&g_origRef2Close))) {
         closeHooked = true;
         ++texOk;
     }
@@ -621,25 +623,38 @@ bool installHudOptHooks(HMODULE exeMod, const Config& cfg, HudOptLogFn logFn) {
         void** vtCont = reinterpret_cast<void**>(g_exeBase + proffsets::exe::kVtable_NameTreeContainer);
         void** vtRoot = reinterpret_cast<void**>(g_exeBase + proffsets::exe::kVtable_NameTreeRoot);
 
-        if (patchSlot(&vtCont[0], reinterpret_cast<void*>(&hookContainerDtor), reinterpret_cast<void**>(&g_origContainerDtor))) ++ok;
-        if (patchSlot(&vtCont[10], reinterpret_cast<void*>(&hookInsert), reinterpret_cast<void**>(&g_origInsert))) ++ok;
-        if (patchSlot(&vtCont[12], reinterpret_cast<void*>(&hookEraseObject), reinterpret_cast<void**>(&g_origEraseObj))) ++ok;
-        if (patchSlot(&vtCont[13], reinterpret_cast<void*>(&hookEraseNode), reinterpret_cast<void**>(&g_origEraseNode))) ++ok;
-        if (patchSlot(&vtCont[15], reinterpret_cast<void*>(&hookContainerClose), reinterpret_cast<void**>(&g_origContainerClose))) ++ok;
-        if (patchSlot(&vtCont[16], reinterpret_cast<void*>(&hookFindObject), reinterpret_cast<void**>(&g_origFindObj))) ++ok;
+        void* expContDtor  = reinterpret_cast<void*>(g_exeBase + proffsets::exe::kFn_NameTreeContainer_Dtor);
+        void* expRootDtor  = reinterpret_cast<void*>(g_exeBase + proffsets::exe::kFn_NameTreeRoot_Dtor);
+        void* expInsert    = reinterpret_cast<void*>(g_exeBase + proffsets::exe::kFn_NameTree_Insert);
+        void* expEraseObj  = reinterpret_cast<void*>(g_exeBase + proffsets::exe::kFn_NameTree_EraseObject);
+        void* expEraseNode = reinterpret_cast<void*>(g_exeBase + proffsets::exe::kFn_NameTree_EraseNode);
+        void* expContClose = reinterpret_cast<void*>(g_exeBase + proffsets::exe::kFn_NameTreeContainer_Close);
+        void* expRootClose = reinterpret_cast<void*>(g_exeBase + proffsets::exe::kFn_NameTreeRoot_Close);
+        void* expFindObj   = reinterpret_cast<void*>(g_exeBase + proffsets::exe::kFn_NameTree_FindObject);
+
+        if (patchSlotExpected(&vtCont[0],  expContDtor,  reinterpret_cast<void*>(&hookContainerDtor),  reinterpret_cast<void**>(&g_origContainerDtor))) ++ok;
+        if (patchSlotExpected(&vtCont[10], expInsert,    reinterpret_cast<void*>(&hookInsert),         reinterpret_cast<void**>(&g_origInsert))) ++ok;
+        if (patchSlotExpected(&vtCont[12], expEraseObj,  reinterpret_cast<void*>(&hookEraseObject),    reinterpret_cast<void**>(&g_origEraseObj))) ++ok;
+        if (patchSlotExpected(&vtCont[13], expEraseNode, reinterpret_cast<void*>(&hookEraseNode),      reinterpret_cast<void**>(&g_origEraseNode))) ++ok;
+        if (patchSlotExpected(&vtCont[15], expContClose, reinterpret_cast<void*>(&hookContainerClose), reinterpret_cast<void**>(&g_origContainerClose))) ++ok;
+        if (patchSlotExpected(&vtCont[16], expFindObj,   reinterpret_cast<void*>(&hookFindObject),     reinterpret_cast<void**>(&g_origFindObj))) ++ok;
 
         void* dummy = nullptr;
-        if (patchSlot(&vtRoot[0], reinterpret_cast<void*>(&hookRootDtor), reinterpret_cast<void**>(&g_origRootDtor))) ++ok;
-        if (patchSlot(&vtRoot[10], reinterpret_cast<void*>(&hookInsert), &dummy)) ++ok;
-        if (patchSlot(&vtRoot[12], reinterpret_cast<void*>(&hookEraseObject), &dummy)) ++ok;
-        if (patchSlot(&vtRoot[13], reinterpret_cast<void*>(&hookEraseNode), &dummy)) ++ok;
-        if (patchSlot(&vtRoot[15], reinterpret_cast<void*>(&hookRootClose), reinterpret_cast<void**>(&g_origRootClose))) ++ok;
-        if (patchSlot(&vtRoot[16], reinterpret_cast<void*>(&hookFindObject), &dummy)) ++ok;
+        if (patchSlotExpected(&vtRoot[0],  expRootDtor,  reinterpret_cast<void*>(&hookRootDtor),  reinterpret_cast<void**>(&g_origRootDtor))) ++ok;
+        if (patchSlotExpected(&vtRoot[10], expInsert,    reinterpret_cast<void*>(&hookInsert),    &dummy)) ++ok;
+        if (patchSlotExpected(&vtRoot[12], expEraseObj,  reinterpret_cast<void*>(&hookEraseObject), &dummy)) ++ok;
+        if (patchSlotExpected(&vtRoot[13], expEraseNode, reinterpret_cast<void*>(&hookEraseNode), &dummy)) ++ok;
+        if (patchSlotExpected(&vtRoot[15], expRootClose, reinterpret_cast<void*>(&hookRootClose), reinterpret_cast<void**>(&g_origRootClose))) ++ok;
+        if (patchSlotExpected(&vtRoot[16], expFindObj,   reinterpret_cast<void*>(&hookFindObject), &dummy)) ++ok;
 
-        if (patchSlot(reinterpret_cast<void**>(g_exeBase + proffsets::exe::kVtableSlot_Ref2_LoadTex),
-                      reinterpret_cast<void*>(&hookLoadTexture), reinterpret_cast<void**>(&g_origLoadTex))) ++texOk;
-        if (patchSlot(reinterpret_cast<void**>(g_exeBase + proffsets::exe::kVtableSlot_Ref2_ReleaseTex),
-                      reinterpret_cast<void*>(&hookReleaseTexture), reinterpret_cast<void**>(&g_origReleaseTex))) ++texOk;
+        if (patchSlotExpected(reinterpret_cast<void**>(g_exeBase + proffsets::exe::kVtableSlot_Ref2_LoadTex),
+                              reinterpret_cast<void*>(g_exeBase + proffsets::exe::kFn_Ref2_LoadTex),
+                              reinterpret_cast<void*>(&hookLoadTexture),
+                              reinterpret_cast<void**>(&g_origLoadTex))) ++texOk;
+        if (patchSlotExpected(reinterpret_cast<void**>(g_exeBase + proffsets::exe::kVtableSlot_Ref2_ReleaseTex),
+                              reinterpret_cast<void*>(g_exeBase + proffsets::exe::kFn_Ref2_ReleaseTex),
+                              reinterpret_cast<void*>(&hookReleaseTexture),
+                              reinterpret_cast<void**>(&g_origReleaseTex))) ++texOk;
 
         g_l8Installed = (ok == 12);
         if (logFn) {
@@ -730,7 +745,7 @@ bool installHudOptHooks(HMODULE exeMod, const Config& cfg, HudOptLogFn logFn) {
         if (patchSlotExpected(reinterpret_cast<void**>(vtSplitB + 0x58), expSplitUpdate,
                               reinterpret_cast<void*>(&hookSplitNodeUpdate), &dummy)) ++h4Ok;
 
-        g_hInstalled = (h1Ok == 1 || h2Ok == 2 || h3Ok > 0 || h4Ok == 4);
+        g_hInstalled = (h1Ok > 0 || h2Ok > 0 || h3Ok > 0 || h4Ok > 0);
         if (logFn) {
             logFn("hud_render installed: H1=%d/1 H2=%d/2(close=%d) H3=%d/4 H4=%d/4",
                   h1Ok, h2Ok, closeHooked ? 1 : 0, h3Ok, h4Ok);

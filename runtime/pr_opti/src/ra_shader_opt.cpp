@@ -313,11 +313,12 @@ struct DirectOp {
     uint16_t psCount2;    // FusedMat4Pair second matrix
     uint32_t byteOffset2; // FusedMat4Pair second matrix
     D3DXHANDLE fallbackHandle; // used only when kind == EffectFallback / Dedup*
-    const char* debugName;     // borrowed bp.desc.Name for telemetry
+    char debugName[48]{};      // bounded copy of bp.desc.Name for telemetry
 };
 
 struct PassPlan {
     RaShaderRaw* shader = nullptr;
+    ID3DXEffect* effect = nullptr;
     D3DXHANDLE technique = nullptr;
     bool canBypass = false;
     bool isStm = false;
@@ -591,7 +592,12 @@ bool compileParamSet(RaShaderRaw* self,
             op.samplerStage = -1;
             op.dedupTag = 0;
             op.fallbackHandle = bp.handle;
-            op.debugName = rawName;
+            if (rawName && rawName[0]) {
+                std::strncpy(op.debugName, rawName, sizeof(op.debugName) - 1);
+                op.debugName[sizeof(op.debugName) - 1] = '\0';
+            } else {
+                op.debugName[0] = '\0';
+            }
 
             bool resolved = false;
             bool resolvedPreDrawRs = false;
@@ -953,12 +959,13 @@ const PassPlan* getOrCompilePlan(RaShaderRaw* self, RenderQueueEntryRaw* entry) 
     const uint64_t key = (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(self)) << 32) |
                          static_cast<uint64_t>(reinterpret_cast<uintptr_t>(self->activeTechnique));
     auto it = g_planCache.find(key);
-    if (it != g_planCache.end()) {
+    if (it != g_planCache.end() && it->second.effect == self->effect) {
         return &it->second;
     }
 
     PassPlan plan;
     plan.shader = self;
+    plan.effect = self->effect;
     plan.technique = self->activeTechnique;
     plan.canBypass = false;
     ++g_statPlansCompiled;
@@ -1099,6 +1106,10 @@ const PassPlan* getOrCompilePlan(RaShaderRaw* self, RenderQueueEntryRaw* entry) 
         g_compiledPlanSummary.emplace_back(buf);
     }
 
+    if (it != g_planCache.end()) {
+        it->second = std::move(plan);
+        return &it->second;
+    }
     auto res = g_planCache.emplace(key, std::move(plan));
     return &res.first->second;
 }
@@ -1284,7 +1295,7 @@ alignas(16) float g_bonePackBuf[26 * 16];
     }
     g_effectDirty = true;
     ++g_statEffectFallbackOps;
-    if (op.debugName) ++g_fallbackNameCounts[std::string(op.debugName)];
+    if (op.debugName[0]) ++g_fallbackNameCounts[std::string(op.debugName)];
 }
 
 void executeDirectOps(IDirect3DDevice9* dev,
@@ -1303,6 +1314,32 @@ void executeDirectOps(IDirect3DDevice9* dev,
         entry->lightArray
     };
 
+    // Pre-pass: run any unaligned HolderKind::Bytes fallbacks and CommitChanges()
+    // BEFORE issuing any direct D3D9 uploads so CommitChanges() never runs mid-loop.
+    bool didBytesFallback = false;
+    for (size_t i = 0; i < n; ++i) {
+        const DirectOp& op = arr[i];
+        if (op.kind != HolderKind::Bytes) continue;
+        uint8_t* block = blocks[op.blockIdx];
+        if (!block) continue;
+        uint8_t* holder = block + op.byteOffset;
+        const uint8_t* payload = holder + 4;
+        const uint8_t* first = *reinterpret_cast<const uint8_t* const*>(holder + 0x08);
+        const uint8_t* last  = *reinterpret_cast<const uint8_t* const*>(holder + 0x0C);
+        if (!first || last <= first) continue;
+        const uint32_t byteSize = static_cast<uint32_t>(last - first);
+        const bool needTranspose = (op.vsReg >= 0 && op.vsTranspose) || (op.psReg >= 0 && op.psTranspose);
+        if ((byteSize & 15u) != 0u || (needTranspose && (byteSize & 63u) != 0u)) {
+            executeFallbackOp(effect, op, holder, payload);
+            didBytesFallback = true;
+        }
+    }
+    if (didBytesFallback && effect) {
+        effect->CommitChanges();
+        g_effectDirty = false;
+        resetDirectCachesAfterPreDraw();
+    }
+
     uint32_t localConstWrites = 0;
     uint32_t localConstSkipped = 0;
     uint32_t localTexWrites = 0;
@@ -1310,13 +1347,17 @@ void executeDirectOps(IDirect3DDevice9* dev,
 
     for (size_t i = 0; i < n; ++i) {
         const DirectOp& op = arr[i];
-        uint8_t* holder = blocks[op.blockIdx] + op.byteOffset;
+        uint8_t* block = blocks[op.blockIdx];
+        if (!block) continue;
+        uint8_t* holder = block + op.byteOffset;
         const uint8_t* payload = holder + 4;
 
         switch (op.kind) {
         case HolderKind::FusedMat4Pair: {
+            uint8_t* block2 = blocks[op.blockIdx2];
+            if (!block2) break;
             const float* m1 = reinterpret_cast<const float*>(payload);
-            const float* m2 = reinterpret_cast<const float*>(blocks[op.blockIdx2] + op.byteOffset2 + 4);
+            const float* m2 = reinterpret_cast<const float*>(block2 + op.byteOffset2 + 4);
             if (op.vsTranspose) {
                 if (op.vsCount == 3) transpose4x3(m1, g_fusedMatBuf);
                 else transpose4x4(m1, g_fusedMatBuf);
@@ -1409,12 +1450,7 @@ void executeDirectOps(IDirect3DDevice9* dev,
             const uint32_t byteSize = static_cast<uint32_t>(last - first);
             const bool needTranspose = (op.vsReg >= 0 && op.vsTranspose) || (op.psReg >= 0 && op.psTranspose);
             if ((byteSize & 15u) != 0u || (needTranspose && (byteSize & 63u) != 0u)) {
-                executeFallbackOp(effect, op, holder, payload);
-                if (effect) {
-                    effect->CommitChanges();
-                    g_effectDirty = false;
-                    resetDirectCachesAfterPreDraw();
-                }
+                // Already handled in pre-pass before any direct D3D9 uploads.
                 break;
             }
             const uint32_t totalRegs = byteSize >> 4u;
@@ -1708,7 +1744,7 @@ uint32_t __attribute__((thiscall)) hookRaShaderBegin(RaShaderRaw* self, RenderQu
         const uint64_t key = (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(self)) << 32) |
                              static_cast<uint64_t>(reinterpret_cast<uintptr_t>(self->activeTechnique));
         auto it = g_planCache.find(key);
-        if (it != g_planCache.end()) {
+        if (it != g_planCache.end() && it->second.effect == self->effect) {
             g_activePlan = &it->second;
         } else {
             // Compile on first applyTemplate/applyInstance (after BeginPass(0) binds VS/PS!)
@@ -2519,18 +2555,32 @@ bool patchVtableSlot(uint8_t* base, uintptr_t vtableRva, int slotIdx, uintptr_t 
     void** vtbl = reinterpret_cast<void**>(base + vtableRva);
     void* expectedFn = base + expectedFnRva;
     if (vtbl[slotIdx] != expectedFn) {
-        logFn("skip RaShader vslot %s[%d]: actual %p != expected %p", label, slotIdx, vtbl[slotIdx], expectedFn);
+        if (logFn) {
+            logFn("skip RaShader vslot %s[%d]: actual %p != expected %p", label, slotIdx, vtbl[slotIdx], expectedFn);
+        }
         return false;
     }
     DWORD oldProt = 0;
     if (!VirtualProtect(&vtbl[slotIdx], sizeof(void*), PAGE_READWRITE, &oldProt)) {
-        logFn("skip RaShader vslot %s[%d]: VirtualProtect failed", label, slotIdx);
+        if (logFn) {
+            logFn("skip RaShader vslot %s[%d]: VirtualProtect failed", label, slotIdx);
+        }
         return false;
     }
     *outOrig = vtbl[slotIdx];
     vtbl[slotIdx] = replacement;
     VirtualProtect(&vtbl[slotIdx], sizeof(void*), oldProt, &oldProt);
     return true;
+}
+
+void restoreVtableSlot(uint8_t* base, uintptr_t vtableRva, int slotIdx, void* origFn) {
+    if (!origFn) return;
+    void** vtbl = reinterpret_cast<void**>(base + vtableRva);
+    DWORD oldProt = 0;
+    if (VirtualProtect(&vtbl[slotIdx], sizeof(void*), PAGE_READWRITE, &oldProt)) {
+        vtbl[slotIdx] = origFn;
+        VirtualProtect(&vtbl[slotIdx], sizeof(void*), oldProt, &oldProt);
+    }
 }
 
 } // namespace
@@ -2572,16 +2622,52 @@ bool installRaShaderHooks(HMODULE rendMod, const Config& cfg, LogFn logFn) {
     void* origTmpl = nullptr;
     void* origDraw = nullptr;
 
-    ok += patchVtableSlot(base, kVtable_RaShader, kSlot_RaShader_Begin, kFn_RaShader_Begin,
-                          reinterpret_cast<void*>(&hookRaShaderBegin), &origBegin, "begin", logFn);
-    ok += patchVtableSlot(base, kVtable_RaShader, kSlot_RaShader_End, kFn_RaShader_End,
-                          reinterpret_cast<void*>(&hookRaShaderEnd), &origEnd, "end", logFn);
-    ok += patchVtableSlot(base, kVtable_RaShader, kSlot_RaShader_ApplyInstance, kFn_RaShader_ApplyInstance,
-                          reinterpret_cast<void*>(&hookRaShaderApplyInstance), &origInst, "applyInstance", logFn);
-    ok += patchVtableSlot(base, kVtable_RaShader, kSlot_RaShader_ApplyTemplate, kFn_RaShader_ApplyTemplate,
-                          reinterpret_cast<void*>(&hookRaShaderApplyTemplate), &origTmpl, "applyTemplate", logFn);
-    ok += patchVtableSlot(base, kVtable_RaShader, kSlot_RaShader_Draw, kFn_RaShader_Draw,
-                          reinterpret_cast<void*>(&hookRaShaderDraw), &origDraw, "draw", logFn);
+    struct RaSlotSpec {
+        int slotIdx;
+        uintptr_t expectedFnRva;
+        void* replacement;
+        void** outOrig;
+        const char* label;
+    };
+    const RaSlotSpec specs[5] = {
+        {kSlot_RaShader_Begin,         kFn_RaShader_Begin,         reinterpret_cast<void*>(&hookRaShaderBegin),         &origBegin, "begin"},
+        {kSlot_RaShader_End,           kFn_RaShader_End,           reinterpret_cast<void*>(&hookRaShaderEnd),           &origEnd,   "end"},
+        {kSlot_RaShader_ApplyInstance, kFn_RaShader_ApplyInstance, reinterpret_cast<void*>(&hookRaShaderApplyInstance), &origInst,  "applyInstance"},
+        {kSlot_RaShader_ApplyTemplate, kFn_RaShader_ApplyTemplate, reinterpret_cast<void*>(&hookRaShaderApplyTemplate), &origTmpl,  "applyTemplate"},
+        {kSlot_RaShader_Draw,          kFn_RaShader_Draw,          reinterpret_cast<void*>(&hookRaShaderDraw),          &origDraw,  "draw"},
+    };
+
+    // Phase 1: validate all 5 vtable slots before patching any slot.
+    void** raVtbl = reinterpret_cast<void**>(base + kVtable_RaShader);
+    bool allValid = true;
+    for (const auto& s : specs) {
+        void* expectedFn = base + s.expectedFnRva;
+        if (raVtbl[s.slotIdx] != expectedFn) {
+            if (logFn) {
+                logFn("skip RaShader vslot %s[%d]: actual %p != expected %p",
+                      s.label, s.slotIdx, raVtbl[s.slotIdx], expectedFn);
+            }
+            allValid = false;
+        }
+    }
+
+    // Phase 2: patch all 5 slots, rolling back on any failure.
+    if (allValid) {
+        for (int i = 0; i < 5; ++i) {
+            const auto& s = specs[i];
+            if (patchVtableSlot(base, kVtable_RaShader, s.slotIdx, s.expectedFnRva,
+                                s.replacement, s.outOrig, s.label, logFn)) {
+                ++ok;
+            } else {
+                for (int r = i - 1; r >= 0; --r) {
+                    restoreVtableSlot(base, kVtable_RaShader, specs[r].slotIdx, *specs[r].outOrig);
+                    *specs[r].outOrig = nullptr;
+                }
+                ok = 0;
+                break;
+            }
+        }
+    }
 
     g_origBegin = reinterpret_cast<FnBegin>(origBegin);
     g_origEnd = reinterpret_cast<FnEnd>(origEnd);
@@ -2607,9 +2693,20 @@ bool installRaShaderHooks(HMODULE rendMod, const Config& cfg, LogFn logFn) {
         g_origDrawWalkDefault = reinterpret_cast<FnDrawWalkDefault>(origWalkDef);
     }
 
-    logFn("RaShader Phase 1C/1D/1E hooks installed: %d/5 vtable slots, walkNear=%d walkDef=%d",
-          ok, okWalk ? 1 : 0, okDef ? 1 : 0);
+    if (logFn) {
+        logFn("RaShader Phase 1C/1D/1E hooks installed: %d/5 vtable slots, walkNear=%d walkDef=%d",
+              ok, okWalk ? 1 : 0, okDef ? 1 : 0);
+    }
     return ok == 5;
+}
+
+void resetRaShaderCaches() {
+    g_planCache.clear();
+    g_activePlan = nullptr;
+    g_pendingShader = nullptr;
+    g_pendingTech = nullptr;
+    g_cachedMat = CachedMaterialDip{};
+    resetAllPassCaches();
 }
 
 void logRaShaderStats(LogFn logFn) {
