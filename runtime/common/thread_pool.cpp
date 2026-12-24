@@ -160,16 +160,17 @@ void ThreadPool::start(uint32_t numWorkers) {
 #ifdef _WIN32
     impl_ = new Impl();
     impl_->qpcFreq = qpcFreq();
-    // Keep workers warm briefly (~30us) across tight intra-frame dispatches without contending with flushWorld.
-    impl_->workerSpinTicks = std::max<int64_t>(1, impl_->qpcFreq / 33000);
-    impl_->mainSpinTicks   = std::max<int64_t>(1, impl_->qpcFreq / 20000);
+    // Keep workers warm across tight intra-frame barriers (cullPrep -> enqueue -> OverGrowth)
+    // to avoid Wine CV wake latency, while still parking before the long flushWorld + Present tail.
+    impl_->workerSpinTicks = std::max<int64_t>(1, impl_->qpcFreq / 2850);  // ~350us
+    impl_->mainSpinTicks   = std::max<int64_t>(1, impl_->qpcFreq / 4000);  // ~250us
 
     // Reuse process-wide calibrated TSC ticks/us; fall back to QPC if unavailable.
     const uint64_t tscPerUs = calibrateTscPerUs();
     if (tscPerUs > 1u) {
         const double ticksPerSec = static_cast<double>(tscPerUs) * 1000000.0;
-        impl_->tscWorkerSpin = std::max<uint64_t>(1u, static_cast<uint64_t>(ticksPerSec / 33000.0));
-        impl_->tscMainSpin   = std::max<uint64_t>(1u, static_cast<uint64_t>(ticksPerSec / 20000.0));
+        impl_->tscWorkerSpin = std::max<uint64_t>(1u, static_cast<uint64_t>(ticksPerSec / 2850.0));
+        impl_->tscMainSpin   = std::max<uint64_t>(1u, static_cast<uint64_t>(ticksPerSec / 4000.0));
         impl_->useTsc = true;
     } else {
         impl_->useTsc = false;

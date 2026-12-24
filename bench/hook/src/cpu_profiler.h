@@ -68,6 +68,7 @@ enum CpuScopeId : int {
     kCpuSkyDomeRender,
     kCpuDecalRender,
     kCpuTranspPassFlush,
+    kCpuQueueFlushWithArg,
     kCpuParticleDraw,
     kCpuPostProd,
     kCpuHudRender,

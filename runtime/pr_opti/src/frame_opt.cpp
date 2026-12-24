@@ -184,6 +184,8 @@ float g_lastCamFwd[3] = {0.0f, 0.0f, 1.0f};
 
 uint64_t g_statStreamRun = 0;
 uint64_t g_statStreamSkip = 0;
+int64_t g_ticksOrigGeomStream = 0;
+int64_t g_maxTicksOrigGeomStream = 0;
 
 void __attribute__((thiscall)) hookGeomStreamTick(void* renderer) {
     // Join deferred Stage 2 audio lane strictly at the end of Renderer::renderFrame()
@@ -228,7 +230,15 @@ void __attribute__((thiscall)) hookGeomStreamTick(void* renderer) {
         g_lastCamFwd[2] = vm->m[10];
     }
     ++g_statStreamRun;
-    g_origGeomStreamTick(renderer);
+    if (g_logEnabled) {
+        const int64_t t0 = qpcNow();
+        g_origGeomStreamTick(renderer);
+        const int64_t dt = qpcNow() - t0;
+        g_ticksOrigGeomStream += dt;
+        if (dt > g_maxTicksOrigGeomStream) g_maxTicksOrigGeomStream = dt;
+    } else {
+        g_origGeomStreamTick(renderer);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2124,8 +2134,11 @@ void resetFrameCaches() {
 
 void logFrameOptStats(LogFn logFn) {
     if (!logFn || (g_statGasCalls == 0 && g_statStreamRun == 0 && g_statInterpVisited == 0)) return;
+    const double origGsMs = 1000.0 / static_cast<double>(qpcFreq());
+    const double origGsAvg = g_statStreamRun ? (g_ticksOrigGeomStream * origGsMs / g_statStreamRun) : 0.0;
+    const double origGsMax = g_maxTicksOrigGeomStream * origGsMs;
     logFn("frame_opt stats: gasClouds(calls=%llu scans=%llu empty=%llu cached=%llu blurs=%llu) "
-          "geomStream(run=%llu skip=%llu) interpObj(vis=%llu skipSame=%llu transOnly=%llu slerp=%llu) "
+          "geomStream(run=%llu skip=%llu origAvg=%.3fms origMax=%.3fms) interpObj(vis=%llu skipSame=%llu transOnly=%llu slerp=%llu) "
           "skelExec(calls=%llu bones=%llu cSkip=%llu nlerp=%llu slerp=%llu)",
           static_cast<unsigned long long>(g_statGasCalls),
           static_cast<unsigned long long>(g_statGasScans),
@@ -2134,6 +2147,7 @@ void logFrameOptStats(LogFn logFn) {
           static_cast<unsigned long long>(g_statGasBlursTriggered),
           static_cast<unsigned long long>(g_statStreamRun),
           static_cast<unsigned long long>(g_statStreamSkip),
+          origGsAvg, origGsMax,
           static_cast<unsigned long long>(g_statInterpVisited),
           static_cast<unsigned long long>(g_statInterpSkipSame),
           static_cast<unsigned long long>(g_statInterpTransOnly),

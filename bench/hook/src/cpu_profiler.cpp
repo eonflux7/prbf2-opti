@@ -80,6 +80,7 @@ static const ScopeMeta kScopeMeta[kCpuScopeCount] = {
     {"SkyDome::render",            "RenderDraw"},
     {"DecalMgr::render",           "RenderDraw"},
     {"RenderQueues::flushTransp",  "RenderDraw"},
+    {"RenderQueues::flushWithArg", "RenderDraw"},
     {"ParticleMgr::draw",          "RenderDraw"},
     {"PostProd::pass",             "RenderDraw"},
     {"HudMgr::render",             "RenderDraw"},
@@ -895,6 +896,7 @@ void CpuProfiler::ensureHooksInstalled() {
         if (renderQueues && isReadableRange(reinterpret_cast<uint8_t*>(renderQueues) + 0x08, sizeof(void*))) {
             void* transpQueue = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(renderQueues) + 0x08);
             tryVhook(28, transpQueue, R::kSlot_RenderQueue_Flush, rendBase + R::kFn_RenderQueue_Flush, kCpuTranspPassFlush, "RenderQueues::flushTransp");
+            tryVhook(34, transpQueue, R::kSlot_RenderQueue_FlushWithArg, rendBase + R::kFn_RenderQueue_FlushWithArg, kCpuQueueFlushWithArg, "RenderQueues::flushWithArg");
         }
 
         void* undergrowth = readPtr(rendBase, R::kGlobal_Undergrowth);

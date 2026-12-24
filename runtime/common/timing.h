@@ -5,6 +5,7 @@
 #endif
 #include <windows.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <intrin.h>
 
@@ -44,25 +45,35 @@ inline BOOL WINAPI initTscPerUs(PINIT_ONCE, PVOID param, PVOID*) noexcept {
     const int64_t freq = cachedQpcFreq();
     const int64_t qpcTarget = (freq / 1000 > 0) ? (freq / 1000) : 1;
 
-    const int64_t q0 = qpcNow();
-    const uint64_t t0 = rdtscNow();
-    int64_t q1 = q0;
-    do {
-        _mm_pause();
-        q1 = qpcNow();
-    } while ((q1 - q0) < qpcTarget);
-    const uint64_t t1 = rdtscNow();
+    // Median of 5 ~1ms samples prevents a startup OS preemption from shrinking spin windows.
+    double samples[5] = {};
+    int validCount = 0;
+    for (int s = 0; s < 5; ++s) {
+        const int64_t q0 = qpcNow();
+        const uint64_t t0 = rdtscNow();
+        int64_t q1 = q0;
+        do {
+            _mm_pause();
+            q1 = qpcNow();
+        } while ((q1 - q0) < qpcTarget);
+        const uint64_t t1 = rdtscNow();
 
-    const int64_t dq = q1 - q0;
-    const uint64_t dt = (t1 > t0) ? (t1 - t0) : 0u;
-    uint64_t perUs = 1u;
-    if (dq > 0 && dt > 0u) {
-        const double ticksPerSec =
-            static_cast<double>(dt) * (static_cast<double>(freq) / static_cast<double>(dq));
-        const double ticksPerUs = ticksPerSec / 1000000.0;
-        if (ticksPerUs >= 1.0) {
-            perUs = static_cast<uint64_t>(ticksPerUs);
+        const int64_t dq = q1 - q0;
+        const uint64_t dt = (t1 > t0) ? (t1 - t0) : 0u;
+        if (dq > 0 && dt > 0u) {
+            const double ticksPerSec =
+                static_cast<double>(dt) * (static_cast<double>(freq) / static_cast<double>(dq));
+            const double ticksPerUs = ticksPerSec / 1000000.0;
+            if (ticksPerUs >= 1.0) {
+                samples[validCount++] = ticksPerUs;
+            }
         }
+    }
+
+    uint64_t perUs = 1u;
+    if (validCount > 0) {
+        std::sort(samples, samples + validCount);
+        perUs = static_cast<uint64_t>(samples[validCount / 2]);
     }
     *static_cast<uint64_t*>(param) = (perUs > 0u) ? perUs : 1u;
     return TRUE;

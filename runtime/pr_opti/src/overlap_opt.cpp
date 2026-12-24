@@ -26,13 +26,13 @@ public:
     void start(int threadPriority = THREAD_PRIORITY_NORMAL) {
         if (thread_) return;
         const int64_t f = qpcFreq();
-        // Brief ~35us main-thread join spin avoids kernel sleep when an async job is nearly done.
-        spinTicks_ = std::max<int64_t>(1, f / 28000);
+        // ~150us main-thread join spin avoids kernel sleep under Wine when an async job is nearly done.
+        spinTicks_ = std::max<int64_t>(1, f / 6667);
         // Reuse process-wide calibrated TSC ticks/us; fall back to QPC if unavailable.
         const uint64_t tscPerUs = calibrateTscPerUs();
         if (tscPerUs > 1u) {
             const double ticksPerSec = static_cast<double>(tscPerUs) * 1000000.0;
-            tscSpinTicks_ = std::max<uint64_t>(1u, static_cast<uint64_t>(ticksPerSec / 28000.0));
+            tscSpinTicks_ = std::max<uint64_t>(1u, static_cast<uint64_t>(ticksPerSec / 6667.0));
             useTsc_ = true;
         } else {
             useTsc_ = false;
@@ -237,19 +237,25 @@ bool g_renderEndBarrierActive = false;
 uint64_t g_statPsmAsync = 0;
 uint64_t g_statPsmJoinWaits = 0;
 int64_t  g_ticksPsmJoinWait = 0;
+int64_t  g_maxTicksPsmJoinWait = 0;
 int64_t  g_ticksPsmWorker = 0;
+int64_t  g_maxTicksPsmWorker = 0;
 
 uint64_t g_statSoundAsync = 0;
 uint64_t g_statSoundSync = 0;
 uint64_t g_statSoundJoinWaits = 0;
 int64_t  g_ticksSoundJoinWait = 0;
+int64_t  g_maxTicksSoundJoinWait = 0;
 int64_t  g_ticksSoundWorker = 0;
+int64_t  g_maxTicksSoundWorker = 0;
 
 void runPsmJob(void* raw) {
     auto* job = static_cast<PsmJobCtx*>(raw);
     const int64_t t0 = qpcNow();
     g_origPsmUpdate(job->self, job->dt);
-    g_ticksPsmWorker += (qpcNow() - t0);
+    const int64_t dt = qpcNow() - t0;
+    g_ticksPsmWorker += dt;
+    if (dt > g_maxTicksPsmWorker) g_maxTicksPsmWorker = dt;
 }
 
 void runSoundJob(void* raw) {
@@ -260,7 +266,9 @@ void runSoundJob(void* raw) {
     } else {
         g_origSoundUpdateLive(job->self, job->steps);
     }
-    g_ticksSoundWorker += (qpcNow() - t0);
+    const int64_t dt = qpcNow() - t0;
+    g_ticksSoundWorker += dt;
+    if (dt > g_maxTicksSoundWorker) g_maxTicksSoundWorker = dt;
 }
 
 inline void joinPsmIfNeeded() {
@@ -274,8 +282,10 @@ inline void joinPsmIfNeeded() {
     const int res = g_psmLane.join();
     if (res < 0) return;
     if (res > 0) {
+        const int64_t dt = qpcNow() - t0;
         ++g_statPsmJoinWaits;
-        g_ticksPsmJoinWait += (qpcNow() - t0);
+        g_ticksPsmJoinWait += dt;
+        if (dt > g_maxTicksPsmJoinWait) g_maxTicksPsmJoinWait = dt;
     }
     g_psmInFlight = false;
 }
@@ -291,8 +301,10 @@ inline void joinSoundIfNeeded() {
     const int res = g_soundLane.join();
     if (res < 0) return;
     if (res > 0) {
+        const int64_t dt = qpcNow() - t0;
         ++g_statSoundJoinWaits;
-        g_ticksSoundJoinWait += (qpcNow() - t0);
+        g_ticksSoundJoinWait += dt;
+        if (dt > g_maxTicksSoundJoinWait) g_maxTicksSoundJoinWait = dt;
     }
     g_soundInFlight = false;
 }
@@ -544,7 +556,7 @@ bool installOverlapHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Log
     }
 
     if (psmOk == 8) {
-        g_psmLane.start();
+        g_psmLane.start(THREAD_PRIORITY_ABOVE_NORMAL);
     }
 
     int soundOk = 0;
@@ -563,7 +575,7 @@ bool installOverlapHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Log
             ++soundOk;
         }
         if (soundOk == 2) {
-            g_soundLane.start();
+            g_soundLane.start(THREAD_PRIORITY_ABOVE_NORMAL);
         }
     }
 
@@ -575,11 +587,13 @@ bool installOverlapHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Log
 
 void onEnqueueEndOverlapHook() {
     if (!g_enabled) return;
+    // Safe earliest launch for BfSound::update (BF2Audio raycasts share CollisionManager's
+    // scratch vector with enqueue's SkinnedMesh/BundledMesh height probes).
+    launchPendingSoundAsync();
     // When Terrain::worldBegin is hooked, defer Stage 1 join until right after Terrain::worldBegin
     // (strictly before OverGrowth::render) for +0.2-0.4ms extra ParticleMgr::update overlap.
     if (g_terrainHooked) return;
     joinPsmIfNeeded();
-    launchPendingSoundAsync();
 }
 
 void setRenderEndBarrierActive(bool active) {
@@ -614,12 +628,15 @@ void logOverlapStats(LogFn logFn) {
         ? (g_ticksSoundWorker * toMs / g_statSoundAsync) : 0.0;
     const double sndAvgWait   = g_statSoundAsync
         ? (g_ticksSoundJoinWait * toMs / g_statSoundAsync) : 0.0;
-    logFn("overlap stats: psmAsync=%llu (worker=%.3fms wait=%.3fms waits=%llu) soundAsync=%llu sync=%llu (worker=%.3fms wait=%.3fms waits=%llu)",
-          static_cast<unsigned long long>(g_statPsmAsync), psmAvgWorker, psmAvgWait,
+    logFn("overlap stats: psmAsync=%llu (worker=%.3fms maxW=%.2fms wait=%.3fms maxWait=%.2fms waits=%llu) "
+          "soundAsync=%llu sync=%llu (worker=%.3fms maxW=%.2fms wait=%.3fms maxWait=%.2fms waits=%llu)",
+          static_cast<unsigned long long>(g_statPsmAsync), psmAvgWorker, g_maxTicksPsmWorker * toMs,
+          psmAvgWait, g_maxTicksPsmJoinWait * toMs,
           static_cast<unsigned long long>(g_statPsmJoinWaits),
           static_cast<unsigned long long>(g_statSoundAsync),
           static_cast<unsigned long long>(g_statSoundSync),
-          sndAvgWorker, sndAvgWait,
+          sndAvgWorker, g_maxTicksSoundWorker * toMs,
+          sndAvgWait, g_maxTicksSoundJoinWait * toMs,
           static_cast<unsigned long long>(g_statSoundJoinWaits));
 }
 
