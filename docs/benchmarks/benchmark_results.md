@@ -244,3 +244,41 @@ Measured apples-to-apples with `--fps 60 --opt-dll runtime/build/pr_opti.dll --q
   - Fixed `precision_qol.cpp` stale projection fields on `RenderView` slot eviction, `graphics_qol.cpp` `g_injectedAtoc` reset, `input_qol.cpp` two-phase MouseDevice verification + `g_rawCs` around `g_sampleQueue` + `kDIERR_INPUTLOST` deferred-key reset, `window_hook.cpp` redundant `forceReRegister`, `net_qol.cpp` `InitOnceExecuteOnce` resolvers + `count == 0` guard, and `bugfixes_qol.cpp` percent-encoded traversal filter.
   - Exported idempotent `PrQol_FlushStats()` from `pr_qol.dll` and updated `bench/hook/src/dllmain.cpp` so `lpvReserved != nullptr` exits flush stats without joining COM threads under the OS loader lock.
   - Hardened `config.cpp` (dynamic line read, UTF-8 BOM, inline comments, `strtol` for `threads`, removed dead `optStaticInv`), synced `manager/` (`terrain`, `hud_render`, `audio_hrtf_id`, BOM/inline comments; `cargo test` **13/13** passing), and improved `runtime/build.sh` (`zlib/*.h` + `.def` staleness checks, `-msse2 -mfpmath=sse`, safe parameterized env vars). `offline/tests`: **31 passed, 18 skipped**.
+
+---
+
+## 9. Stutter / Tail-Latency Reduction Pass (`1920×1080`, Wine 11.23, `pr_opti.dll + pr_qol.dll`, 1,800 Frames)
+
+3-stage tail-latency pass targeting the top CPU frame-time spikes across `omaha_beach` and `donbas` (`--fps 60`, `pr_opti.dll + pr_qol.dll`):
+
+### Clean Non-Profiled Before/After (`ref_s4c → st_final`)
+
+| Map (100p Battle) | Run | Avg FPS | 1% Low FPS | 0.1% Low FPS | p99 (ms) | Max (ms) | CPU Submit (ms) | GPU (ms) | Avg DCs | Avg Tris |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`omaha_beach`** *(AAS 64)* | `ref_s4c_omaha` | 170.7 | 116.7 | 77.3 | 8.57 | 15.71 | 3.72 | 3.07 | 4,189 | 779.6K |
+| | **`st_final_omaha`** | **170.8** | **124.9** *(+7.1%)* | **109.8** *(+42.0%)* | **8.00** *(-6.6%)* | **11.85** *(-24.6%)* | **3.69** | **3.01** | 4,188 | 779.5K |
+| **`donbas`** *(AAS 64)* | `ref_s4c_donbas` | 352.1 | 214.9 | 192.9 | 4.65 | 5.53 | 1.60 | 1.38 | 1,861 | 712.9K |
+| | **`st_final_donbas`** | 344.6 | 211.9 | 168.0 *(1 outlier)* | 4.72 | 7.30 | 1.63 | 1.41 | 1,861 | 712.9K |
+
+### CPU-Profiled Top Spike Scopes (`ref_s4_*_cpu → st_s3_*_cpu`, avg / max self ms)
+
+| Map | Overall (Avg / 1% / 0.1% FPS, p99 / Max ms) | `geomStreamTick` | `OverGrowth::render` | `ObjectDrawer::enqueue` | `RagDoll::update` | `Terrain::worldBegin` | `ObjectDrawer::cullPrep` |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Omaha `ref_s4`** | 151.5 / 109.1 / 75.6, 9.17 / 16.31 | 0.113 / 6.37 | 0.156 / 1.53 | 0.446 / 3.54 | 0.202 / 1.51 | 0.181 / 0.79 | 0.588 / 1.92 |
+| **Omaha `st_s3`** | **169.0 / 124.6 / 106.2, 8.02 / 9.71** | **0.086 / 4.86** | **0.141 / 0.27** *(-82%)* | **0.420 / 1.37** *(-61%)* | **0.124 / 0.58** *(-62%)* | **0.153 / 0.31** *(-61%)* | **0.601 / 0.99** *(-48%)* |
+| **Donbas `ref_s4`** | 276.9 / 153.9 / 128.0, 6.50 / 8.40 | 0.198 / 4.61 | 0.358 / 2.82 | 0.074 / 0.29 | 0.126 / 1.53 | 0.147 / 0.97 | 0.124 / 0.48 |
+| **Donbas `st_s3`** | **334.0 / 203.8 / 175.3, 4.91 / 6.34** | **0.061 / 2.93** *(-69% avg)* | **0.202 / 1.07** *(-62%)* | **0.087 / 0.21** | **0.080 / 0.41** *(-73%)* | **0.069 / 0.28** *(-72%)* | **0.155 / 0.31** |
+
+### Changes Implemented
+- **Stage 1 (`77cd513`) — Scheduler spin, async overlap & profiler attribution:**
+  - `runtime/common/timing.h`: median-of-5 ~1 ms TSC calibration (prevents startup preemption from shrinking spin windows).
+  - `runtime/common/thread_pool.cpp`: raised worker/main spin windows `30/50 µs → 350/250 µs` to avoid Wine CV wake stalls across intra-frame barriers.
+  - `runtime/pr_opti/src/overlap_opt.cpp`: `THREAD_PRIORITY_ABOVE_NORMAL` + `150 µs` join spin on `g_psmLane`/`g_soundLane`, `maxW`/`maxWait` telemetry, and `launchPendingSoundAsync()` moved to `onEnqueueEndOverlapHook()`. *(Concurrency boundary discovered via Wine crash backtrace: `BF2Audio` runs occlusion raycasts against `CollisionManager`'s shared non-thread-safe ray scratch vector during `BfSound::update`, so `g_soundLane` must never overlap `ObjectDrawer::enqueue`'s height probes.)*
+  - `runtime/pr_opti/src/frame_opt.cpp` & `bench/hook/src/cpu_profiler.{h,cpp}`: split `origGeomStreamTick` timing (`origAvg`/`origMax`) from `joinSoundIfNeeded()` and added `RenderQueues::flushWithArg` (`slot +0x08`).
+- **Stage 2 (`49b99a3`) — Dynamic-light sphere filtering, `RagDoll` hardening & `sim_opt` mid-add batching:**
+  - `runtime/pr_opti/src/enqueue_opt.cpp`: snapshot `LightManager+0x1D0` visible point lights once/frame (exact `0x100F1EB0` sphere test) so only meshes intersecting a visible dynamic light fall back to retail (`dynLights: frames=6 keptFast=17,018 hitFb=206`, `staticFb` `7.6 → 1.1`/f, `skinnedFb` `0.2 → 0.0`/f); enlarged worker shader caches `64 → 256`.
+  - `runtime/pr_opti/src/frame_opt.cpp`: capped `m_stepAccumulator` (`rag+0x4C`) to 1 substep for all awake ragdolls (including `stride == 1`), enforced `deadline` with `0.35 ms` floor + `prevAge` anti-starvation guard, and tightened sleeping strides (`6/10/20/30`).
+  - `runtime/pr_opti/src/sim_opt.cpp`: batched `g_pendingMidAdds` into a single O(N+M) merge + one `rebuildNonEbIndices()`.
+- **Stage 3 — `OverGrowth` cached fast low-LOD cell builder (`overgrowth_opt.cpp`):**
+  - Disassembled `OverGrowthCell::addMesh` (`0x100D2090`), `StaticMesh::getTemplate` (`0x101040D0`), and `OverGrowthBatch` (`0x10219498`) to build a zero-alloc, per-`(geomIdx, submesh)` cached atlas/submesh lookup with SSE2 16-byte vertex packing (parallelized across `g_pool` for `>= 2` dirty cells), partial-range `Lock(0, usedBytes, ..., 0)`, empty-batch lock skip, O(1) patch stamp deduplication, and split `lod[diff/reb/maxReb]` telemetry.
+  - Hit rates: **59/61 (`96.7%`)** Omaha (`reb` `0.010 → 0.002 ms/f`, `maxReb` `0.76 → 0.13 ms`), **496/530 (`93.6%`)** Donbas (`reb` `0.082 → 0.017 ms/f`, `cells` `0.134 → 0.069 ms/f`); remaining fallbacks are strictly initial VC7.1 `lowLodInsts` capacity growth (`cap=2`/`34`, `geom=0`, `ovf=0`, `upl=0`).

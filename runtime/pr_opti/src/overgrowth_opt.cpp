@@ -98,8 +98,9 @@ struct OverGrowthCellRaw {
     VC71Vector<OverGrowthInstanceRaw*> lowLodInsts;// +0x28C..+0x29B
     uint8_t pad29C[4];                             // +0x29C..+0x29F
     OverGrowthPatchRaw* lastPatch;                 // +0x2A0
-    uint8_t pad2A4[8];                             // +0x2A4..+0x2AB
+    void* batches[2];                              // +0x2A4 = m_meshA (non-tile_), +0x2A8 = m_meshB (tile_)
 };
+static_assert(offsetof(OverGrowthCellRaw, batches) == 0x2A4, "cell batches");
 static_assert(offsetof(OverGrowthCellRaw, visible) == 0x04, "cell visible");
 static_assert(offsetof(OverGrowthCellRaw, built) == 0x05, "cell built");
 static_assert(offsetof(OverGrowthCellRaw, empty) == 0x06, "cell empty");
@@ -178,6 +179,63 @@ static_assert(offsetof(OverGrowthRaw, lodTimer) == 0xF8, "lodTimer");
 // Function pointer types & globals
 // ---------------------------------------------------------------------------
 
+struct OverGrowthBatchRaw {
+    void* vptr;              // +0x00
+    void* vb;                // +0x04 (IDirect3DVertexBuffer9*)
+    void* ib;                // +0x08 (IDirect3DIndexBuffer9*)
+    uint8_t pad0C[0x168];    // +0x0C..+0x173
+    uint8_t isLocked;        // +0x174
+    uint8_t pad175[3];       // +0x175..+0x177
+    void* vbPtr;             // +0x178
+    void* ibPtr;             // +0x17C
+    uint8_t pad180[8];       // +0x180..+0x187
+    int32_t curIdxCount;     // +0x188
+    int32_t curVertCount;    // +0x18C
+    int32_t maxVertCount;    // +0x190
+    int32_t maxIdxCount;     // +0x194
+};
+static_assert(offsetof(OverGrowthBatchRaw, vb) == 0x04, "batch vb");
+static_assert(offsetof(OverGrowthBatchRaw, ib) == 0x08, "batch ib");
+static_assert(offsetof(OverGrowthBatchRaw, curIdxCount) == 0x188, "batch curIdxCount");
+static_assert(offsetof(OverGrowthBatchRaw, curVertCount) == 0x18C, "batch curVertCount");
+static_assert(offsetof(OverGrowthBatchRaw, maxVertCount) == 0x190, "batch maxVertCount");
+static_assert(offsetof(OverGrowthBatchRaw, maxIdxCount) == 0x194, "batch maxIdxCount");
+
+struct OgPackedVert {
+    int16_t px, py, pz, shadow;
+    uint8_t nz, ny, nx, pad;
+    int16_t u, v;
+};
+static_assert(sizeof(OgPackedVert) == 16, "OgPackedVert is 16 bytes");
+
+struct OgCachedSubmesh {
+    const float* verts = nullptr;      // stride 0x20: pos(3), norm(3), uv(2)
+    const uint16_t* indices = nullptr;
+    int32_t vertCount = 0;
+    int32_t idxCount = 0;
+    float atlas[4] = {1.0f, 1.0f, 0.0f, 0.0f};
+    uint8_t batchIdx = 0;
+};
+
+struct OgCachedLodGeom {
+    void* lodGeom = nullptr;
+    bool resolved = false;
+    bool valid = false;
+    std::vector<OgCachedSubmesh> submeshes;
+};
+
+struct LowLodJob;
+
+struct OgFastRebuildJob {
+    LowLodJob* job = nullptr;
+    Vec3 origin{};
+    uint8_t useRetail = 0;
+    uint8_t overflowed = 0;
+    std::vector<OverGrowthInstanceRaw*> newInsts;
+    std::vector<OgPackedVert> verts[2];
+    std::vector<uint16_t> idxs[2];
+};
+
 using FnOgUpdate          = void (__attribute__((thiscall)) *)(OverGrowthRaw*, void*);
 using FnOgResetPools      = void (__attribute__((thiscall)) *)(OverGrowthRaw*);
 using FnOgAcquireGeom     = void* (__attribute__((thiscall)) *)(OverGrowthGeometryRecordRaw*, OverGrowthInstanceRaw*);
@@ -185,6 +243,11 @@ using FnOgSetDistFade     = void (__attribute__((thiscall)) *)(void*, float);
 using FnAttachShadowRecv  = void (__attribute__((thiscall)) *)(void*, void*);
 using FnIsMultisample     = uint8_t (__attribute__((thiscall)) *)(void*);
 using FnGeomDraw          = void (__attribute__((thiscall)) *)(void*, void*, void*, int);
+using FnAtlasLookup       = const float* (__attribute__((thiscall)) *)(void*, const void*);
+using FnStrCtorCstr       = void* (__attribute__((thiscall)) *)(void*, const char*);
+using FnStrDtor           = void (__attribute__((thiscall)) *)(void*);
+using FnD3DBufLock        = int32_t (__stdcall *)(void*, uint32_t, uint32_t, void**, uint32_t);
+using FnD3DBufUnlock      = int32_t (__stdcall *)(void*);
 
 uint8_t* g_rendBase = nullptr;
 ThreadPool* g_pool = nullptr;
@@ -198,6 +261,9 @@ FnOgAcquireGeom    g_ogAcquireGeom = nullptr;
 FnOgSetDistFade    g_ogSetDistFade = nullptr;
 FnAttachShadowRecv g_attachShadowRecv = nullptr;
 FnIsMultisample    g_isMultisample = nullptr;
+FnAtlasLookup      g_atlasLookup = nullptr;
+FnStrCtorCstr*     g_iatStrCtorCstr = nullptr;
+FnStrDtor*         g_iatStrDtor = nullptr;
 
 void** g_rendererBasePtr = nullptr;
 void** g_lightManagerPtr = nullptr;
@@ -216,10 +282,22 @@ uint64_t g_statShadowSkips = 0;
 uint64_t g_statShadowCalls = 0;
 uint64_t g_statParallelBatches = 0;
 uint64_t g_statLowLodRebuilds = 0;
+uint64_t g_statLowLodFastReb = 0;
+uint64_t g_statLowLodFbReb = 0;
+uint64_t g_statFbCap = 0;
+uint64_t g_statFbBatchNull = 0;
+uint64_t g_statFbGeom = 0;
+uint64_t g_statFbOverflow = 0;
+uint64_t g_statFbUpload = 0;
+uint64_t g_statFbOther = 0;
+uint32_t g_geomFailStage = 0;
 int64_t g_ticksTotal = 0;
 int64_t g_ticksUpdateCells = 0;
 int64_t g_ticksOgBase = 0;
 int64_t g_ticksOgLod = 0;
+int64_t g_ticksOgLodDiff = 0;
+int64_t g_ticksOgLodReb = 0;
+int64_t g_maxTicksOgLodReb = 0;
 int64_t g_ticksOgCull = 0;
 int64_t g_ticksOgRnd = 0;
 int64_t g_ticksCull = 0;
@@ -541,11 +619,302 @@ struct LowLodCtx {
 
 std::vector<TypeCullMeta> g_typeMeta;
 std::vector<PatchSlice> g_patchSlices;
-std::vector<OverGrowthPatchRaw*> g_seenPatches;
+std::vector<uint32_t> g_patchStamp;
+uint32_t g_patchStampGen = 0;
 std::vector<LowLodJob> g_lowLodJobs;
+std::vector<OgCachedLodGeom> g_cachedLodGeoms;
+std::vector<OgFastRebuildJob> g_fastRebJobs;
+std::vector<uint32_t> g_fastPackIndices;
 std::vector<OverGrowthCellRaw*> g_visCells;
 AlignedVisVec g_workerVis[kMaxWorkers];
 std::vector<void*> g_queuedGeoms;
+
+// Resolve per-(geometryIndex, submesh) atlas UV rect & batch index ONCE per map load,
+// using RendDX9's own MSVCP71 std::string ctor/dtor and TextureAtlas::getRect (0x10015910).
+const OgCachedLodGeom* ensureCachedLodGeom(const OverGrowthRaw* self, int32_t gIdx) {
+    const uint32_t typeCount = static_cast<uint32_t>(self->geometries.size());
+    if (static_cast<uint32_t>(gIdx) >= typeCount) return nullptr;
+    if (g_cachedLodGeoms.size() < typeCount) {
+        g_cachedLodGeoms.resize(typeCount);
+    }
+    OgCachedLodGeom& cache = g_cachedLodGeoms[gIdx];
+    void* lodGeom = self->geometries.first[gIdx].lod.geometry;
+    if (cache.resolved && cache.lodGeom == lodGeom) {
+        return cache.valid ? &cache : nullptr;
+    }
+
+    cache.lodGeom = lodGeom;
+    cache.resolved = true;
+    cache.valid = false;
+    cache.submeshes.clear();
+
+    if (!lodGeom || !g_atlasLookup || !g_iatStrCtorCstr || !g_iatStrDtor) { g_geomFailStage = 1; return nullptr; }
+    FnStrCtorCstr fnStrCtor = *g_iatStrCtorCstr;
+    FnStrDtor fnStrDtor = *g_iatStrDtor;
+    if (!fnStrCtor || !fnStrDtor) { g_geomFailStage = 2; return nullptr; }
+
+    using FnGetPtr = void* (__attribute__((thiscall)) *)(void*);
+    void* lodTmpl = reinterpret_cast<FnGetPtr>(vtblOf(lodGeom)[0x38 / 4])(lodGeom);
+    if (!lodTmpl) { g_geomFailStage = 3; return nullptr; }
+    const auto* lgb = static_cast<const uint8_t*>(lodTmpl);
+    if (!isReadable(lgb + 0xD0, sizeof(void*))) { g_geomFailStage = 3; return nullptr; }
+    const uint8_t* pD0 = *reinterpret_cast<const uint8_t* const*>(lgb + 0xD0);
+    if (!pD0 || !isReadable(pD0 + 0x04, sizeof(void*))) { g_geomFailStage = 4; return nullptr; }
+    const uint8_t* pD4 = *reinterpret_cast<const uint8_t* const*>(pD0 + 0x04);
+    if (!pD4 || !isReadable(pD4 + 0x04, 8)) { g_geomFailStage = 5; return nullptr; }
+    const uint8_t* matFirst = *reinterpret_cast<const uint8_t* const*>(pD4 + 0x04);
+    const uint8_t* matLast  = *reinterpret_cast<const uint8_t* const*>(pD4 + 0x08);
+    if (!matFirst || matLast < matFirst) { g_geomFailStage = 6; return nullptr; }
+
+    const ptrdiff_t matBytes = matLast - matFirst;
+    const size_t subCount = static_cast<size_t>(matBytes) / 0x204u;
+    if (subCount == 0u || subCount > 64u) { g_geomFailStage = 7; return nullptr; }
+
+    void* atlas = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(self) + 0xFC);
+    cache.submeshes.reserve(subCount);
+
+    for (size_t s = 0; s < subCount; ++s) {
+        const uint8_t* mat = matFirst + s * 0x204u;
+        if (!isReadable(mat, 0x1ECu)) { g_geomFailStage = 8; return nullptr; }
+
+        OgCachedSubmesh sm{};
+        sm.verts = *reinterpret_cast<const float* const*>(mat + 0x1DC);
+        sm.indices = *reinterpret_cast<const uint16_t* const*>(mat + 0x1E0);
+        sm.vertCount = *reinterpret_cast<const int32_t*>(mat + 0x1E4);
+        sm.idxCount = *reinterpret_cast<const int32_t*>(mat + 0x1E8);
+        if (sm.vertCount < 0 || sm.idxCount < 0) { g_geomFailStage = 9; return nullptr; }
+        if (sm.vertCount > 0 && (!sm.verts || !isReadable(sm.verts, static_cast<size_t>(sm.vertCount) * 0x20u))) {
+            g_geomFailStage = 10; return nullptr;
+        }
+        if (sm.idxCount > 0 && (!sm.indices || !isReadable(sm.indices, static_cast<size_t>(sm.idxCount) * 2u))) {
+            g_geomFailStage = 11; return nullptr;
+        }
+
+        const uint8_t* m28 = *reinterpret_cast<const uint8_t* const*>(mat + 0x28);
+        if (!m28 || !isReadable(m28 + 0x2C, sizeof(void*))) { g_geomFailStage = 12; return nullptr; }
+        const uint8_t* m2c = *reinterpret_cast<const uint8_t* const*>(m28 + 0x2C);
+        if (!m2c || !isReadable(m2c + 0x58, sizeof(VC71String))) { g_geomFailStage = 13; return nullptr; }
+
+        // Read & normalize slashes -> '/', lowercase (matches 0x100753E0/0x10076120), check "tile_"
+        char norm[260];
+        if (!readVc71String(reinterpret_cast<const VC71String*>(m2c + 0x58), norm, sizeof(norm) - 5u)) {
+            g_geomFailStage = 14; return nullptr;
+        }
+        size_t rawLen = 0;
+        for (; norm[rawLen] != '\0'; ++rawLen) {
+            char c = norm[rawLen];
+            if (c == '\\') norm[rawLen] = '/';
+            else if (c >= 'A' && c <= 'Z') norm[rawLen] = static_cast<char>(c + ('a' - 'A'));
+        }
+        sm.batchIdx = (std::strstr(norm, "tile_") != nullptr) ? 1u : 0u;
+
+        // Strip extension after last '/' and append ".dds" for atlas lookup
+        const char* slash = std::strrchr(norm, '/');
+        const char* base = slash ? (slash + 1) : norm;
+        const char* dot = std::strrchr(base, '.');
+        char ddsKey[264];
+        const size_t stemLen = dot ? static_cast<size_t>(dot - norm) : rawLen;
+        std::memcpy(ddsKey, norm, stemLen);
+        std::memcpy(ddsKey + stemLen, ".dds", 5);
+
+        if (atlas) {
+            alignas(8) uint8_t vcStr[32]{};
+            fnStrCtor(vcStr, ddsKey);
+            const float* rect = g_atlasLookup(atlas, vcStr);
+            if (rect && isReadable(rect, 16)) {
+                sm.atlas[0] = rect[0];
+                sm.atlas[1] = rect[1];
+                sm.atlas[2] = rect[2];
+                sm.atlas[3] = rect[3];
+            }
+            fnStrDtor(vcStr);
+        }
+
+        cache.submeshes.push_back(sm);
+    }
+
+    cache.valid = true;
+    return &cache;
+}
+
+inline int16_t truncToI16(float v) {
+    return static_cast<int16_t>(_mm_cvttss_si32(_mm_set_ss(v)));
+}
+
+inline uint8_t truncToU8(float v) {
+    return static_cast<uint8_t>(_mm_cvttss_si32(_mm_set_ss(v)));
+}
+
+void packFastRebuildJob(OgFastRebuildJob& rj, const OgCachedLodGeom* lodGeoms, uint32_t typeCount) {
+    rj.overflowed = 0u;
+    rj.verts[0].clear();
+    rj.verts[1].clear();
+    rj.idxs[0].clear();
+    rj.idxs[1].clear();
+
+    OverGrowthCellRaw* cell = rj.job->cell;
+    auto* batchA = static_cast<OverGrowthBatchRaw*>(cell->batches[0]);
+    auto* batchB = static_cast<OverGrowthBatchRaw*>(cell->batches[1]);
+    if (!batchA || !batchB) {
+        rj.useRetail = 1u;
+        return;
+    }
+
+    const float ox = rj.origin.x;
+    const float oy = rj.origin.y;
+    const float oz = rj.origin.z;
+    constexpr float kPosScale = 109.22333526611328f;
+    constexpr float kUvScale = 32767.0f;
+    constexpr float kNormScale = 127.5f;
+
+    const int32_t maxV[2] = {batchA->maxVertCount, batchB->maxVertCount};
+    const int32_t maxI[2] = {batchA->maxIdxCount, batchB->maxIdxCount};
+
+    for (const OverGrowthInstanceRaw* inst : rj.newInsts) {
+        const uint32_t gIdx = static_cast<uint32_t>(inst->geometryIndex);
+        if (gIdx >= typeCount) {
+            rj.useRetail = 1u;
+            return;
+        }
+        const OgCachedLodGeom& lg = lodGeoms[gIdx];
+        if (!lg.valid) {
+            rj.useRetail = 1u;
+            return;
+        }
+
+        // Scaled 3x3 basis + translation (matches 0x10077FA0)
+        const float* srcM = inst->transform.m;
+        const float sc = inst->scale;
+        const float m00 = srcM[0] * sc, m01 = srcM[1] * sc, m02 = srcM[2] * sc;
+        const float m10 = srcM[4] * sc, m11 = srcM[5] * sc, m12 = srcM[6] * sc;
+        const float m20 = srcM[8] * sc, m21 = srcM[9] * sc, m22 = srcM[10] * sc;
+        const float tx = srcM[12], ty = srcM[13], tz = srcM[14];
+        const int16_t shadowI16 = truncToI16(inst->shadow * kUvScale);
+
+        for (const OgCachedSubmesh& sm : lg.submeshes) {
+            const uint8_t b = sm.batchIdx;
+            auto& outV = rj.verts[b];
+            auto& outI = rj.idxs[b];
+            const size_t baseV = outV.size();
+            const size_t baseI = outI.size();
+            if (static_cast<int32_t>(baseV + sm.vertCount) > maxV[b] ||
+                static_cast<int32_t>(baseI + sm.idxCount) > maxI[b]) {
+                rj.overflowed = 1u;
+                return;
+            }
+
+            if (sm.vertCount > 0) {
+                outV.resize(baseV + static_cast<size_t>(sm.vertCount));
+                OgPackedVert* dst = outV.data() + baseV;
+                const float* src = sm.verts;
+                const float a0 = sm.atlas[0], a1 = sm.atlas[1], a2 = sm.atlas[2], a3 = sm.atlas[3];
+                for (int32_t v = 0; v < sm.vertCount; ++v, src += 8) {
+                    const float px = src[0], py = src[1], pz = src[2];
+                    const float wx = px * m00 + py * m10 + pz * m20 + tx - ox;
+                    const float wy = px * m01 + py * m11 + pz * m21 + ty - oy;
+                    const float wz = px * m02 + py * m12 + pz * m22 + tz - oz;
+
+                    const float su = clampFloat(src[6], -1.0f, 1.0f);
+                    const float sv = clampFloat(src[7], -1.0f, 1.0f);
+
+                    const float nx = src[3], ny = src[4], nz = src[5];
+                    float wnx = nx * m00 + ny * m10 + nz * m20;
+                    float wny = nx * m01 + ny * m11 + nz * m21;
+                    float wnz = nx * m02 + ny * m12 + nz * m22;
+                    const float nLenSq = wnx * wnx + wny * wny + wnz * wnz;
+                    if (nLenSq > 1.0e-12f) {
+                        const float invLen = 1.0f / std::sqrt(nLenSq);
+                        wnx *= invLen;
+                        wny *= invLen;
+                        wnz *= invLen;
+                    }
+
+                    OgPackedVert& pv = dst[v];
+                    pv.px = truncToI16(wx * kPosScale);
+                    pv.py = truncToI16(wy * kPosScale);
+                    pv.pz = truncToI16(wz * kPosScale);
+                    pv.shadow = shadowI16;
+                    pv.nz = truncToU8((wnz + 1.0f) * kNormScale);
+                    pv.ny = truncToU8((wny + 1.0f) * kNormScale);
+                    pv.nx = truncToU8((wnx + 1.0f) * kNormScale);
+                    pv.pad = 0u;
+                    pv.u = truncToI16((su * a0 + a2) * kUvScale);
+                    pv.v = truncToI16((sv * a1 + a3) * kUvScale);
+                }
+            }
+
+            if (sm.idxCount > 0) {
+                outI.resize(baseI + static_cast<size_t>(sm.idxCount));
+                uint16_t* dstI = outI.data() + baseI;
+                const uint16_t* srcI = sm.indices;
+                const uint16_t vOff = static_cast<uint16_t>(baseV);
+                for (int32_t k = 0; k < sm.idxCount; ++k) {
+                    dstI[k] = static_cast<uint16_t>(srcI[k] + vOff);
+                }
+            }
+        }
+    }
+}
+
+struct OgPackCtx {
+    OgFastRebuildJob* jobs;
+    const uint32_t* indices;
+    const OgCachedLodGeom* lodGeoms;
+    uint32_t typeCount;
+};
+
+void ogPackCellWorkerSlice(uint32_t begin, uint32_t end, uint32_t /*workerIdx*/, void* rawCtx) {
+    auto* ctx = static_cast<const OgPackCtx*>(rawCtx);
+    for (uint32_t i = begin; i < end; ++i) {
+        packFastRebuildJob(ctx->jobs[ctx->indices[i]], ctx->lodGeoms, ctx->typeCount);
+    }
+}
+
+bool uploadBatchBuffers(OverGrowthBatchRaw* batch,
+                        const std::vector<OgPackedVert>& verts,
+                        const std::vector<uint16_t>& idxs) {
+    if (!batch) return false;
+    if (verts.empty() || idxs.empty()) {
+        batch->curVertCount = 0;
+        batch->curIdxCount = 0;
+        return true;
+    }
+    if (!batch->vb || !batch->ib) return false;
+    const uint32_t vCount = static_cast<uint32_t>(verts.size());
+    const uint32_t iCount = static_cast<uint32_t>(idxs.size());
+    if (static_cast<int32_t>(vCount) > batch->maxVertCount ||
+        static_cast<int32_t>(iCount) > batch->maxIdxCount) {
+        return false;
+    }
+
+    const uint32_t vBytes = vCount * sizeof(OgPackedVert);
+    const uint32_t iBytes = iCount * sizeof(uint16_t);
+    void* vbDst = nullptr;
+    void* ibDst = nullptr;
+    void** vbVt = vtblOf(batch->vb);
+    void** ibVt = vtblOf(batch->ib);
+    auto vbLock = reinterpret_cast<FnD3DBufLock>(vbVt[0x2C / 4]);
+    auto vbUnlock = reinterpret_cast<FnD3DBufUnlock>(vbVt[0x30 / 4]);
+    auto ibLock = reinterpret_cast<FnD3DBufLock>(ibVt[0x2C / 4]);
+    auto ibUnlock = reinterpret_cast<FnD3DBufUnlock>(ibVt[0x30 / 4]);
+
+    if (vbLock(batch->vb, 0u, vBytes, &vbDst, 0u) < 0 || !vbDst) {
+        return false;
+    }
+    if (ibLock(batch->ib, 0u, iBytes, &ibDst, 0u) < 0 || !ibDst) {
+        vbUnlock(batch->vb);
+        return false;
+    }
+
+    std::memcpy(vbDst, verts.data(), vBytes);
+    std::memcpy(ibDst, idxs.data(), iBytes);
+    ibUnlock(batch->ib);
+    vbUnlock(batch->vb);
+
+    batch->curVertCount = static_cast<int32_t>(vCount);
+    batch->curIdxCount = static_cast<int32_t>(iCount);
+    return true;
+}
 
 // Exact world-space 6-plane p-vertex test matching retail 0x101C8040 (called via 0x101C5B50).
 inline bool boxIntersectsFrustumAll6(const LocalBoundingBoxRaw& b, const FrustumRaw& f) {
@@ -751,7 +1120,7 @@ void updateOverGrowthFast(OverGrowthRaw* self, void* view, bool& outTypeMetaHois
     }
 
     const uint32_t jobCount = static_cast<uint32_t>(g_lowLodJobs.size());
-    if (g_pool && g_pool->workerCount() > 0 && totalInsts >= 1024u && g_lowLodJobs.size() >= 4u) {
+    if (g_mtOverGrowth && g_pool && g_pool->workerCount() > 0 && totalInsts >= 1024u && g_lowLodJobs.size() >= 4u) {
         LowLodCtx lodCtx{g_lowLodJobs.data(), camPos, &g_typeMeta};
         const uint32_t numSlots = g_pool->workerCount() + 1u;
         const uint32_t grain = std::max<uint32_t>(1u, jobCount / (numSlots * 2u));
@@ -763,18 +1132,152 @@ void updateOverGrowthFast(OverGrowthRaw* self, void* view, bool& outTypeMetaHois
                 : (cellLowLodMatchesExact(job.cell, job.patch, camPos, g_typeMeta) ? 0u : 1u);
         }
     }
+    const int64_t tDiff = g_logEnabled ? qpcNow() : 0;
+    if (g_logEnabled) g_ticksOgLodDiff += (tDiff - tBase);
 
-    for (const LowLodJob& job : g_lowLodJobs) {
-        if (job.needsRebuild) {
-            reinterpret_cast<FnUpdateCellLowLod>(vtblOf(self)[0x3C / 4])(
-                self, job.cell, &job.patch->instances, job.patchChanged);
-            job.cell->lastPatch = job.patch;
+    // Collect dirty cells and rebuild via cached zero-alloc SSE2 packer (parallel when >= 2 cells).
+    uint32_t dirtyCount = 0;
+    for (LowLodJob& job : g_lowLodJobs) {
+        if (!job.needsRebuild) continue;
+        if (dirtyCount >= g_fastRebJobs.size()) {
+            g_fastRebJobs.emplace_back();
+        }
+        OgFastRebuildJob& rj = g_fastRebJobs[dirtyCount++];
+        rj.job = &job;
+        rj.useRetail = 0u;
+        rj.overflowed = 0u;
+        rj.newInsts.clear();
+    }
+
+    if (dirtyCount > 0u) {
+        const uint32_t typeCount = static_cast<uint32_t>(self->geometries.size());
+        g_fastPackIndices.clear();
+        for (uint32_t di = 0; di < dirtyCount; ++di) {
+            OgFastRebuildJob& rj = g_fastRebJobs[di];
+            OverGrowthCellRaw* cell = rj.job->cell;
+            OverGrowthPatchRaw* patch = rj.job->patch;
+            OverGrowthInstanceRaw* instBeg = patch->instances.first;
+            const size_t patchInstCount = instBeg ? static_cast<size_t>(patch->instances.last - instBeg) : 0u;
+            const size_t cellCap = cell->lowLodInsts.first
+                ? static_cast<size_t>(cell->lowLodInsts.end - cell->lowLodInsts.first)
+                : 0u;
+            if (!cell->batches[0] || !cell->batches[1]) {
+                rj.useRetail = 1u;
+                ++g_statFbBatchNull;
+                continue;
+            }
+            if (rj.newInsts.capacity() < patchInstCount) {
+                rj.newInsts.reserve(patchInstCount);
+            }
+            for (size_t i = 0; i < patchInstCount; ++i) {
+                OverGrowthInstanceRaw* inst = &instBeg[i];
+                const uint32_t gIdx = static_cast<uint32_t>(inst->geometryIndex);
+                if (gIdx >= typeCount) {
+                    rj.useRetail = 1u;
+                    ++g_statFbOther;
+                    break;
+                }
+                const TypeCullMeta& tm = g_typeMeta[gIdx];
+                const float drawRad = tm.cullRadiusScale * inst->cullRadius + tm.extraDist;
+                const float drawRadSq = drawRad * drawRad;
+                const float dx = camPos.x - inst->transform.m[12];
+                const float dy = camPos.y - inst->transform.m[13];
+                const float dz = camPos.z - inst->transform.m[14];
+                const float distSq = dx * dx + dy * dy + dz * dz;
+                const bool inClose = (drawRadSq > 0.0f) && (distSq <= drawRadSq);
+                if (!inClose) {
+                    rj.newInsts.push_back(inst);
+                }
+            }
+            if (rj.useRetail) continue;
+            if (rj.newInsts.size() > cellCap) {
+                // Never reallocate VC7.1 vectors with MinGW's heap; let retail grow capacity.
+                rj.useRetail = 1u;
+                ++g_statFbCap;
+                continue;
+            }
+            // Ensure cached atlas/submesh metadata on main thread before any parallel packing.
+            for (const OverGrowthInstanceRaw* inst : rj.newInsts) {
+                if (!ensureCachedLodGeom(self, inst->geometryIndex)) {
+                    rj.useRetail = 1u;
+                    ++g_statFbGeom;
+                    break;
+                }
+            }
+            if (rj.useRetail) continue;
+
+            const float halfSz = cell->size * 0.5f;
+            rj.origin = Vec3{cell->pos.x + halfSz, cell->pos.y, cell->pos.z + halfSz};
+            if (!rj.newInsts.empty()) {
+                g_fastPackIndices.push_back(di);
+            }
+        }
+
+        const uint32_t packCount = static_cast<uint32_t>(g_fastPackIndices.size());
+        if (packCount >= 2u && g_mtOverGrowth && g_pool && g_pool->active()) {
+            OgPackCtx pCtx{g_fastRebJobs.data(), g_fastPackIndices.data(), g_cachedLodGeoms.data(), typeCount};
+            g_pool->parallelFor(packCount, 1u, &ogPackCellWorkerSlice, &pCtx);
+        } else {
+            for (uint32_t pi = 0; pi < packCount; ++pi) {
+                packFastRebuildJob(g_fastRebJobs[g_fastPackIndices[pi]], g_cachedLodGeoms.data(), typeCount);
+            }
+        }
+
+        for (uint32_t di = 0; di < dirtyCount; ++di) {
+            OgFastRebuildJob& rj = g_fastRebJobs[di];
+            OverGrowthCellRaw* cell = rj.job->cell;
+            OverGrowthPatchRaw* patch = rj.job->patch;
+            bool okFast = false;
+            if (!rj.useRetail && !rj.overflowed) {
+                OverGrowthInstanceRaw* instBeg = patch->instances.first;
+                const size_t patchInstCount = instBeg ? static_cast<size_t>(patch->instances.last - instBeg) : 0u;
+                const size_t newCount = rj.newInsts.size();
+                if (newCount == 0u) {
+                    rj.verts[0].clear();
+                    rj.verts[1].clear();
+                    rj.idxs[0].clear();
+                    rj.idxs[1].clear();
+                }
+                auto* batchA = static_cast<OverGrowthBatchRaw*>(cell->batches[0]);
+                auto* batchB = static_cast<OverGrowthBatchRaw*>(cell->batches[1]);
+                if (uploadBatchBuffers(batchA, rj.verts[0], rj.idxs[0]) &&
+                    uploadBatchBuffers(batchB, rj.verts[1], rj.idxs[1])) {
+                    if (newCount > 0u) {
+                        std::memcpy(cell->lowLodInsts.first, rj.newInsts.data(),
+                                    newCount * sizeof(OverGrowthInstanceRaw*));
+                    }
+                    if (cell->lowLodInsts.first) {
+                        cell->lowLodInsts.last = cell->lowLodInsts.first + newCount;
+                    }
+                    cell->hasCloseOverride = (patchInstCount != newCount) ? 1u : 0u;
+                    cell->empty = (newCount == 0u || patchInstCount == 0u) ? 1u : 0u;
+                    cell->bounds = patch->bounds;
+                    cell->lastPatch = patch;
+                    okFast = true;
+                    ++g_statLowLodFastReb;
+                } else {
+                    ++g_statFbUpload;
+                }
+            } else if (rj.overflowed) {
+                ++g_statFbOverflow;
+            }
+            if (!okFast) {
+                reinterpret_cast<FnUpdateCellLowLod>(vtblOf(self)[0x3C / 4])(
+                    self, cell, &patch->instances, rj.job->patchChanged);
+                cell->lastPatch = patch;
+                ++g_statLowLodFbReb;
+            }
             ++lowLodReb;
         }
     }
     g_statLowLodRebuilds += lowLodReb;
     const int64_t tLod = g_logEnabled ? qpcNow() : 0;
-    if (g_logEnabled) g_ticksOgLod += (tLod - tBase);
+    if (g_logEnabled) {
+        const int64_t rebDt = tLod - tDiff;
+        g_ticksOgLodReb += rebDt;
+        if (rebDt > g_maxTicksOgLodReb) g_maxTicksOgLodReb = rebDt;
+        g_ticksOgLod += (tLod - tBase);
+    }
 
     // Step D: cellCull — persistent vector, hoisted flags/frustum/farPlane, skip occlusion when no occluders
     const Vec3 cullCam = camPos;
@@ -1028,7 +1531,16 @@ void __attribute__((thiscall)) hookOverGrowthRender(OverGrowthRaw* self, void* v
     const Vec3 camPos = self->cameraPosition;
 
     g_patchSlices.clear();
-    g_seenPatches.clear();
+    const size_t totalPatches = static_cast<size_t>(patchesX) * static_cast<size_t>(patchesZ);
+    if (g_patchStamp.size() < totalPatches) {
+        g_patchStamp.assign(totalPatches, 0u);
+        g_patchStampGen = 0u;
+    }
+    if (++g_patchStampGen == 0u) {
+        std::fill(g_patchStamp.begin(), g_patchStamp.end(), 0u);
+        g_patchStampGen = 1u;
+    }
+    const uint32_t stampGen = g_patchStampGen;
     uint32_t totalInsts = 0;
 
     if (self->cells) {
@@ -1040,15 +1552,14 @@ void __attribute__((thiscall)) hookOverGrowthRender(OverGrowthRaw* self, void* v
                 const int z = halfZ + cell->cellZ;
                 if (x < 0 || z < 0 || x >= patchesX || z >= patchesZ) continue;
 
-                OverGrowthPatchRaw* patch = self->patches + (x + z * patchesX);
+                const size_t pIdx = static_cast<size_t>(x + z * patchesX);
+                if (g_patchStamp[pIdx] == stampGen) continue;
+                OverGrowthPatchRaw* patch = self->patches + pIdx;
                 if (!boxIntersectsSphere(patch->bounds, camPos, reach)) continue;
 
                 const uint32_t cnt = static_cast<uint32_t>(patch->instances.size());
                 if (cnt == 0) continue;
-                if (std::find(g_seenPatches.begin(), g_seenPatches.end(), patch) != g_seenPatches.end()) {
-                    continue;
-                }
-                g_seenPatches.push_back(patch);
+                g_patchStamp[pIdx] = stampGen;
                 g_patchSlices.push_back(PatchSlice{patch->instances.first, cnt, totalInsts});
                 totalInsts += cnt;
             }
@@ -1222,6 +1733,10 @@ bool installOverGrowthHooks(HMODULE rendMod, const Config& cfg, ThreadPool* pool
     g_ogSetDistFade     = reinterpret_cast<FnOgSetDistFade>(g_rendBase + kFn_OverGrowth_SetDistanceFade);
     g_attachShadowRecv  = reinterpret_cast<FnAttachShadowRecv>(g_rendBase + kFn_LightMgr_AttachShadowReceiver);
     g_isMultisample     = reinterpret_cast<FnIsMultisample>(g_rendBase + kFn_RendBase_IsMultisampleActive);
+    // Verified RendDX9.dll RVAs for one-time low-LOD atlas lookup (0x10015910) & MSVCP71 string IAT
+    g_atlasLookup       = reinterpret_cast<FnAtlasLookup>(g_rendBase + 0x015910);
+    g_iatStrCtorCstr    = reinterpret_cast<FnStrCtorCstr*>(g_rendBase + 0x1DB19C);
+    g_iatStrDtor        = reinterpret_cast<FnStrDtor*>(g_rendBase + 0x1DB190);
 
     g_rendererBasePtr   = reinterpret_cast<void**>(g_rendBase + kGlobal_RendererBase);
     g_lightManagerPtr   = reinterpret_cast<void**>(g_rendBase + kGlobal_LightManager);
@@ -1251,22 +1766,28 @@ bool installOverGrowthHooks(HMODULE rendMod, const Config& cfg, ThreadPool* pool
 
 void resetOverGrowthCaches() {
     g_ogCellCache.valid = false;
+    g_cachedLodGeoms.clear();
 }
 
 void logOverGrowthStats(LogFn logFn) {
     if (!logFn || g_statCalls == 0) return;
     const double toMs = 1000.0 / static_cast<double>(qpcFreq());
     const double invCalls = 1.0 / static_cast<double>(g_statCalls);
-    logFn("OverGrowth QPC/f: calls=%llu total=%.3fms (cells=%.3f (base=%.3f lod=%.3f cull=%.3f rnd=%.3f reb=%llu) cull=%.3f acq=%.3f enq=%.3f) | "
+    logFn("OverGrowth QPC/f: calls=%llu total=%.3fms (cells=%.3f (base=%.3f lod=%.3f[diff=%.3f reb=%.3f maxReb=%.2fms] cull=%.3f rnd=%.3f reb=%llu[fast=%llu fb=%llu]) cull=%.3f acq=%.3f enq=%.3f) | "
           "patches=%.1f tested=%.1f vis=%.1f geoms=%.1f shadow(skip=%llu call=%llu) parBatches=%llu",
           static_cast<unsigned long long>(g_statCalls),
           g_ticksTotal * toMs * invCalls,
           g_ticksUpdateCells * toMs * invCalls,
           g_ticksOgBase * toMs * invCalls,
           g_ticksOgLod * toMs * invCalls,
+          g_ticksOgLodDiff * toMs * invCalls,
+          g_ticksOgLodReb * toMs * invCalls,
+          g_maxTicksOgLodReb * toMs,
           g_ticksOgCull * toMs * invCalls,
           g_ticksOgRnd * toMs * invCalls,
           static_cast<unsigned long long>(g_statLowLodRebuilds),
+          static_cast<unsigned long long>(g_statLowLodFastReb),
+          static_cast<unsigned long long>(g_statLowLodFbReb),
           g_ticksCull * toMs * invCalls,
           g_ticksAcquire * toMs * invCalls,
           g_ticksEnqueue * toMs * invCalls,
@@ -1277,6 +1798,16 @@ void logOverGrowthStats(LogFn logFn) {
           static_cast<unsigned long long>(g_statShadowSkips),
           static_cast<unsigned long long>(g_statShadowCalls),
           static_cast<unsigned long long>(g_statParallelBatches));
+    if (g_statLowLodFbReb > 0) {
+        logFn("OverGrowth fbReasons: cap=%llu batchNull=%llu geom=%llu(stage=%u) ovf=%llu upl=%llu oth=%llu",
+              static_cast<unsigned long long>(g_statFbCap),
+              static_cast<unsigned long long>(g_statFbBatchNull),
+              static_cast<unsigned long long>(g_statFbGeom),
+              g_geomFailStage,
+              static_cast<unsigned long long>(g_statFbOverflow),
+              static_cast<unsigned long long>(g_statFbUpload),
+              static_cast<unsigned long long>(g_statFbOther));
+    }
 }
 
 } // namespace propti
