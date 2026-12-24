@@ -549,7 +549,11 @@ void __attribute__((thiscall)) hookOverGrowthRender(OverGrowthRaw* self, void* v
         }
     }
 
-    const float invCloseDistFade = (self->closeDistFade != 0.0f) ? (1.0f / self->closeDistFade) : 0.0f;
+    // Retail RendDX9 (0x100CAFFF) performs IEEE float division `(1 - sqrt(ratio)) / closeDistFade`.
+    // Maps such as Beirut and Iron Ridge set `Overgrowth.closeDistFade 0` for an instant switch:
+    // dividing a positive numerator by +0.0f yields +INF, which clamps to fade=1.0f (full 3D mesh).
+    const bool instantCloseSwitch = (self->closeDistFade == 0.0f);
+    const float invCloseDistFade = instantCloseSwitch ? 0.0f : (1.0f / self->closeDistFade);
     const float lodTimer = self->lodTimer;
     const bool useLodTimer = (lodTimer > 0.0f);
     const float lodRateDt = useLodTimer ? ((1.0f / lodTimer) * time) : 0.0f;
@@ -566,8 +570,10 @@ void __attribute__((thiscall)) hookOverGrowthRender(OverGrowthRaw* self, void* v
             OverGrowthGeometryPairRaw* pair = types + inst->geometryIndex;
             const TypeCullMeta& tm = g_typeMeta[inst->geometryIndex];
 
-            float fade = clampFloat(((1.0f - std::sqrt(vi.ratio)) * invCloseDistFade) * tm.sqrtDistScale,
-                                    0.0f, 1.0f);
+            float fade = instantCloseSwitch
+                ? ((tm.sqrtDistScale > 0.0f && vi.ratio < 1.0f) ? 1.0f : 0.0f)
+                : clampFloat(((1.0f - std::sqrt(vi.ratio)) * invCloseDistFade) * tm.sqrtDistScale,
+                             0.0f, 1.0f);
             if (useLodTimer) {
                 if (fade < 1.0f) {
                     float& state = inst->lodFadeState;
