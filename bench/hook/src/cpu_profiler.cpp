@@ -650,7 +650,7 @@ uint8_t* CpuProfiler::emitStub(int scopeId, void* origTarget) {
     return s;
 }
 
-bool CpuProfiler::patchDirectCall(uint8_t* callSite, uint8_t* expectedTarget, int scopeId, const char* label) {
+bool CpuProfiler::patchDirectCall(uint8_t* callSite, uint8_t* expectedTarget, int scopeId, const char* label, bool allowChained) {
     if (!isReadableRange(callSite, 5)) {
         logLine("skip direct %s: unreadable site %p", label, callSite);
         return false;
@@ -663,8 +663,11 @@ bool CpuProfiler::patchDirectCall(uint8_t* callSite, uint8_t* expectedTarget, in
     std::memcpy(&origRel, callSite + 1, 4);
     uint8_t* actualTarget = callSite + 5 + origRel;
     if (actualTarget != expectedTarget) {
-        logLine("skip direct %s @ %p: target %p != expected %p", label, callSite, actualTarget, expectedTarget);
-        return false;
+        if (!allowChained) {
+            logLine("skip direct %s @ %p: target %p != expected %p", label, callSite, actualTarget, expectedTarget);
+            return false;
+        }
+        logLine("chain direct %s @ %p: target %p (expected %p)", label, callSite, actualTarget, expectedTarget);
     }
 
     uint8_t* stub = emitStub(scopeId, actualTarget);
@@ -783,7 +786,7 @@ void CpuProfiler::ensureHooksInstalled() {
             rendCall(R::kCallSite_PsmEndFrame,       R::kFn_PsmEndFrame,       kCpuPsmBracket,        "ParticleMgr::endFrame");
             rendCall(R::kCallSite_QueryIssueEnd,     R::kFn_QueryIssueEnd,     kCpuGpuFenceWait,      "Renderer::gpuFenceIssue");
             rendCall(R::kCallSite_QueryWaitDone,     R::kFn_QueryWaitDone,     kCpuGpuFenceWait,      "Renderer::gpuFenceWait");
-            rendCall(R::kCallSite_GeomStreamTick,    R::kFn_GeomStreamTick,    kCpuGeomStreamTick,    "Renderer::geomStreamTick");
+            patchDirectCall(rendBase + R::kCallSite_GeomStreamTick, rendBase + R::kFn_GeomStreamTick, kCpuGeomStreamTick, "Renderer::geomStreamTick", true);
         }
         logLine("core direct hooks installed: %d", installedHooks_);
     }

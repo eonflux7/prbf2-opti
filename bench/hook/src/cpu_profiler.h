@@ -132,7 +132,7 @@ private:
     };
 
     uint8_t* emitStub(int scopeId, void* origTarget);
-    bool patchDirectCall(uint8_t* callSite, uint8_t* expectedTarget, int scopeId, const char* label);
+    bool patchDirectCall(uint8_t* callSite, uint8_t* expectedTarget, int scopeId, const char* label, bool allowChained = false);
     bool patchVtableSlot(void* objPtr, int slotIndex, void* expectedFnOrNull, int scopeId, const char* label);
     void logLine(const char* fmt, ...) const;
 
