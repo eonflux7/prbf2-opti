@@ -37,7 +37,7 @@ BUILD_DLL = BENCH_DIR / "build" / "d3d9.dll"
 RUNTIME_DIR = BENCH_DIR / "runtime"
 RESULTS_DIR = BENCH_DIR / "results"
 
-DEFAULT_PR_ROOT = Path("/run/media/eon/ssd1/games/prbf2")
+DEFAULT_PR_ROOT = Path(os.environ.get("PRBENCH_PR_ROOT") or os.environ.get("PRBF2_ROOT") or "prbf2")
 DEFAULT_STEAM_ROOT = Path.home() / ".local" / "share" / "Steam"
 DEFAULT_COMPATDATA = Path.home() / ".local" / "share" / "pr-bench" / "compatdata"
 
@@ -687,10 +687,21 @@ def cmd_timedemo(args: argparse.Namespace) -> int:
     if getattr(args, "hotzone", None):
         hz_path = Path(args.hotzone).expanduser().resolve()
         hz = json.loads(hz_path.read_text(encoding="utf-8"))
+
+        def _resolve_hz_path(raw: str) -> str:
+            p = Path(raw).expanduser()
+            if p.is_absolute():
+                return str(p)
+            for base in (REPO_ROOT, hz_path.parent):
+                cand = (base / p).resolve()
+                if cand.exists():
+                    return str(cand)
+            return str((REPO_ROOT / p).resolve())
+
         if not args.demo:
-            args.demo = hz["demo"]["demo_path"]
+            args.demo = _resolve_hz_path(hz["demo"]["demo_path"])
         if not args.cam:
-            args.cam = hz["cam"]["cam_path"]
+            args.cam = _resolve_hz_path(hz["cam"]["cam_path"])
         args.sync_camera = True
         fps_scale = float(args.fps) / 30.0
         if not args.skip_render_frames:

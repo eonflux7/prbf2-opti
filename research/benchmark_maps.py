@@ -1,6 +1,6 @@
 import os, zipfile, re
 
-levels_dir = "/run/media/eon/ssd1/games/prbf2/mods/pr/levels"
+levels_dir = os.path.join(os.environ.get("PRBF2_DIR", "mods/pr"), "levels")
 rows = []
 for lvl in sorted(os.listdir(levels_dir)):
     p = os.path.join(levels_dir, lvl)

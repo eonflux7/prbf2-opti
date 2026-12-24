@@ -1,7 +1,7 @@
 {
   "base_name": "omaha_beach_battle_gpm_cq_64",
   "cam": {
-    "cam_path": "/home/eon/Projects/prbf2-opti-concept/bench/demos/battle/omaha_beach_battle_gpm_cq_64.bf2cam",
+    "cam_path": "bench/demos/battle/omaha_beach_battle_gpm_cq_64.bf2cam",
     "cam_start_tick": 26850,
     "cam_end_tick": 30150,
     "samples": 3301,
@@ -48,7 +48,7 @@
     ]
   },
   "demo": {
-    "demo_path": "/home/eon/Projects/prbf2-opti-concept/bench/demos/battle/omaha_beach_battle_gpm_cq_64.bf2demo",
+    "demo_path": "bench/demos/battle/omaha_beach_battle_gpm_cq_64.bf2demo",
     "kept_frames": 0,
     "cutoff_tick": 30300,
     "compressed_mb": 19.9

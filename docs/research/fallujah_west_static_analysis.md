@@ -1,7 +1,7 @@
 # Deep Static Analysis: PR:BF2 — Fallujah West (`fallujah_west`)
 
-Target installation: `/run/media/eon/ssd1/games/prbf2/`  
-Target map: [fallujah_west](file:///run/media/eon/ssd1/games/prbf2/mods/pr/levels/fallujah_west)  
+Target installation: retail PR:BF2 (`mods/pr/`)  
+Target map: `fallujah_west`  
 Engine: Battlefield 2 **Refractor 2** (`PRBF2.exe` + `RendDX9.dll`, DirectX 9, single-threaded render submission, no hardware occlusion culling / PVS / portals).
 
 ---
@@ -37,15 +37,15 @@ flowchart TD
 
 ## 2. Map File Structure & Formats
 
-Every PR:BF2 level splits assets into client/server archives mounted onto the mod's virtual filesystem (defined by [clientarchives.con](file:///run/media/eon/ssd1/games/prbf2/mods/pr/clientarchives.con) and [serverarchives.con](file:///run/media/eon/ssd1/games/prbf2/mods/pr/serverarchives.con)), plus map-local archives and metadata:
+Every PR:BF2 level splits assets into client/server archives mounted onto the mod's virtual filesystem (defined by `clientarchives.con` and `serverarchives.con`), plus map-local archives and metadata:
 
 | File / Folder | Compressed Size | Uncompressed | Contents & Role |
 |---|---:|---:|---|
-| [server.zip](file:///run/media/eon/ssd1/games/prbf2/mods/pr/levels/fallujah_west/server.zip) | 9.70 MB | 24.5 MB (65 files) | Logic, scripts (`.con`), heightmaps (`.raw`/`.mat`), static/gameplay object placements, overgrowth collision, AI navmeshes (`.qtr`/`.clb`/`.ahm`), insurgency cache `.json`s. |
-| [client.zip](file:///run/media/eon/ssd1/games/prbf2/mods/pr/levels/fallujah_west/client.zip) | 27.38 MB | 116.0 MB (192 files) | Render-only data: terrain vertex/patch cache (`terraindata.raw`), 24 object lightmap atlases + 16 terrain lightmaps (`.dds`), colormaps/detailmaps/lowdetailmaps, 62 compiled road `.mesh` files, undergrowth/overgrowth atlases & `.cfg`/`.dat`/`.raw`. |
-| [objects_client.zip](file:///run/media/eon/ssd1/games/prbf2/mods/pr/levels/fallujah_west/objects_client.zip) | 11.01 MB | 29.6 MB (11 files) | Map-specific visual overrides mounted to `Objects/`: 4 giant grass-field `.staticmesh` files (`19.8 MB`) + 4 unused `_lod.staticmesh` files + 3 `2K`/`1K` textures for `dead_us_soldier` (`9.8 MB`). |
-| [objects_server.zip](file:///run/media/eon/ssd1/games/prbf2/mods/pr/levels/fallujah_west/objects_server.zip) | 5.0 KB | 3.2 KB (12 files) | `.con` template definitions for `fallujah_field01..04`, `_col`, and `_lod` (all referencing **missing** `.tweak` files). |
-| [info/](file:///run/media/eon/ssd1/games/prbf2/mods/pr/levels/fallujah_west/info) | 4.46 MB | 4.46 MB (16 files) | [fallujah_west.desc](file:///run/media/eon/ssd1/games/prbf2/mods/pr/levels/fallujah_west/info/fallujah_west.desc) (gamemode/layer XML) + loading screens and minimap PNGs. |
+| `server.zip` | 9.70 MB | 24.5 MB (65 files) | Logic, scripts (`.con`), heightmaps (`.raw`/`.mat`), static/gameplay object placements, overgrowth collision, AI navmeshes (`.qtr`/`.clb`/`.ahm`), insurgency cache `.json`s. |
+| `client.zip` | 27.38 MB | 116.0 MB (192 files) | Render-only data: terrain vertex/patch cache (`terraindata.raw`), 24 object lightmap atlases + 16 terrain lightmaps (`.dds`), colormaps/detailmaps/lowdetailmaps, 62 compiled road `.mesh` files, undergrowth/overgrowth atlases & `.cfg`/`.dat`/`.raw`. |
+| `objects_client.zip` | 11.01 MB | 29.6 MB (11 files) | Map-specific visual overrides mounted to `Objects/`: 4 giant grass-field `.staticmesh` files (`19.8 MB`) + 4 unused `_lod.staticmesh` files + 3 `2K`/`1K` textures for `dead_us_soldier` (`9.8 MB`). |
+| `objects_server.zip` | 5.0 KB | 3.2 KB (12 files) | `.con` template definitions for `fallujah_field01..04`, `_col`, and `_lod` (all referencing **missing** `.tweak` files). |
+| `info/` | 4.46 MB | 4.46 MB (16 files) | `fallujah_west.desc` (gamemode/layer XML) + loading screens and minimap PNGs. |
 
 ### Format Reference (What Each Format Entails)
 
@@ -155,7 +155,7 @@ Two single `128m × 128m` blocks contain **567** and **529** static objects resp
 * **Missing `geom0` LOD distances (`3,944` multi-LOD instances / `42.2%`):** For example, `wall_v3_nondestroyable.tweak` (400 instances) sets `GeometryTemplate.setSubGeometryLodDistance 1 1 75` (on `geom1`, which a `SimpleObject` never renders!) while leaving `geom0` unset.
 
 ### 4.3 Map-Specific `fallujah_field01..04.staticmesh` Defect (`19.8 MB`)
-Inside [objects_client.zip](file:///run/media/eon/ssd1/games/prbf2/mods/pr/levels/fallujah_west/objects_client.zip) and loaded via `fields.con`:
+Inside `objects_client.zip` and loaded via `fields.con`:
 
 | Mesh | File Size | LOD0 Tris | LOD1 Tris | Bounding Box (W × H × L) | Issue |
 |---|---:|---:|---:|---|---|

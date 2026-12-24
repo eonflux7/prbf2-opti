@@ -1,7 +1,7 @@
 {
   "base_name": "donbas_battle_gpm_cq_64",
   "cam": {
-    "cam_path": "/home/eon/Projects/prbf2-opti-concept/bench/demos/battle/donbas_battle_gpm_cq_64.bf2cam",
+    "cam_path": "bench/demos/battle/donbas_battle_gpm_cq_64.bf2cam",
     "cam_start_tick": 39150,
     "cam_end_tick": 42450,
     "samples": 3301,
@@ -48,7 +48,7 @@
     ]
   },
   "demo": {
-    "demo_path": "/home/eon/Projects/prbf2-opti-concept/bench/demos/battle/donbas_battle_gpm_cq_64.bf2demo",
+    "demo_path": "bench/demos/battle/donbas_battle_gpm_cq_64.bf2demo",
     "kept_frames": 35421,
     "cutoff_tick": 42600,
     "compressed_mb": 28.06

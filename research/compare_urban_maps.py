@@ -4,7 +4,7 @@ from collections import Counter, defaultdict
 sys.path.insert(0, os.path.dirname(__file__))
 from bf2_mesh_parser import parse_bf2_mesh
 
-MOD_DIR = "/run/media/eon/ssd1/games/prbf2/mods/pr"
+MOD_DIR = os.environ.get("PRBF2_DIR", "mods/pr")
 LEVELS_DIR = os.path.join(MOD_DIR, "levels")
 
 # List available urban/comparable maps

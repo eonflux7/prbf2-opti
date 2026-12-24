@@ -1,6 +1,6 @@
 # Input, Network & Latency QoL Audit (`PRBF2.exe` v1.9.0.1 + `RendDX9.dll`)
 
-Forensic audit of client-side input responsiveness, network smoothness, and frame-to-photon latency across OpenBF2 (`/home/eon/Projects/OpenBF2`), retail **`PRBF2.exe` v1.9.0.1**, retail **`RendDX9.dll`**, and **`rhooks.dll`** (build `2026-03-09`).
+Forensic audit of client-side input responsiveness, network smoothness, and frame-to-photon latency across OpenBF2, retail **`PRBF2.exe` v1.9.0.1**, retail **`RendDX9.dll`**, and **`rhooks.dll`** (build `2026-03-09`).
 
 Every RVA, instruction sequence, and struct offset below was verified directly in the retail PR binaries before designing the `pr_qol.dll` patches.
 

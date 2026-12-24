@@ -1,8 +1,8 @@
 # PR:BF2 Mod-Wide Performance Audit (All 85 Maps)
 
-Target installation: `/run/media/eon/ssd1/games/prbf2/mods/pr/`  
-Engine reference: Refractor 2 (`PRBF2.exe` + `RendDX9.dll`) verified directly against [OpenBF2](file:///home/eon/Projects/OpenBF2).  
-Scanner tool & dataset: [audit_all_maps.py](file:///home/eon/Projects/prbf2-opti-concept/tools/audit_all_maps.py) → [all_maps_audit.json](file:///home/eon/Projects/prbf2-opti-concept/tools/all_maps_audit.json).
+Target installation: retail PR:BF2 (`mods/pr/`)  
+Engine reference: Refractor 2 (`PRBF2.exe` + `RendDX9.dll`) verified directly against OpenBF2.  
+Scanner tool & dataset: [audit_all_maps.py](../../research/audit_all_maps.py) → [all_maps_audit.json](../../research/all_maps_audit.json).
 
 ---
 
@@ -30,7 +30,7 @@ Scanning all **85 PR:BF2 maps** (`48,642` server files, `7,567` shared meshes, `
 
 ## 2. Critical Refractor 2 Engine Facts Verified in OpenBF2
 
-Before ranking maps, six engine truths verified directly in [OpenBF2](file:///home/eon/Projects/OpenBF2/Code/BF2) govern what actually impacts retail `PRBF2.exe` + `RendDX9.dll` FPS:
+Before ranking maps, six engine truths verified directly in OpenBF2 (`Code/BF2/`) govern what actually impacts retail `PRBF2.exe` + `RendDX9.dll` FPS:
 
 1. **`OverGrowth::addStaticObjects()` (`OverGrowthLoad.cpp:258-306`):** Any `staticobjects.con` object with `Object.isOvergrowth 1` **and** a loaded `<geom>_lod` template has its `StaticMesh` stripped (`setComponent(IID_IGeometry, 0)`) and is adopted into Overgrowth's 2-DC/cell GPU batching (`OverGrowthCell::leaf` + `trunk`) beyond `closeDist = zoom * qualityScale * closeDistPercentage * OG_VD`. Inside `closeDist`, trees render **individually** (and draw **both** full + `_lod` during crossfade, `OverGrowthRender.cpp:605-621`). Only **page 0** of `OvergrowthAtlas.tai` is ever rendered (`OverGrowthCells.cpp:858-871`).
 2. **`UndergrowthSystem` Quadratic Scaling (`UndergrowthSystemLoad.cpp:523-750`):** `PatchSubdivide` in `undergrowth.cfg` is **parsed and discarded** (hardcoded to `15`). Preallocated patch count, VRAM, and draw calls scale **quadratically** as `(2 * ceil(ViewDistance / cellSize) + 1)^2 + 4` — so `ViewDistance 200m` costs **16×** and `400m` costs **64×** more patches than BF2's `50m` default!
@@ -181,4 +181,4 @@ flowchart TD
     A5 --> T5["pr-opti config-sweep + destr-audit"]
 ```
 
-See [mass_optimization_tools_plan.md](mass_optimization_tools_plan.md) for the complete architecture, CLI specification, safety invariants, and phased implementation roadmap for the **`pr-opti`** mass optimization toolchain.
+See [offline_toolchain.md](../architecture/offline_toolchain.md) for the complete architecture, CLI specification, safety invariants, and implementation details of the **`pr-opti`** offline asset optimization toolchain.

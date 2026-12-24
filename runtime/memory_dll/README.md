@@ -1,14 +1,11 @@
-# Drop-In Thread-Safe `Memory.dll` (Phase 0)
+# Drop-In Thread-Safe `Memory.dll`
 
-Prerequisite for all Tier 2 multithreading optimizations (`docs/plans/openbf2_cpu_optimization_plan.md` §4).
+Prerequisite for all Tier 2 multithreading optimizations in `pr_opti.dll` ([docs/architecture/runtime_cpu_optimization.md](../../docs/architecture/runtime_cpu_optimization.md)).
 
 ## Why Needed
-Retail `Memory.dll` (`OpenBF2/Code/BF2/Memory/Memory.cpp`) allocates main-thread blocks from unsynchronized `ChunkPools` (`pooled = 1`) and **fatally aborts** if any worker thread ever calls `bf_free` on main-thread memory.
+Retail `Memory.dll` (`Code/BF2/Memory/Memory.cpp` in OpenBF2) allocates main-thread blocks from unsynchronized `ChunkPools` (`pooled = 1`) and **fatally aborts** if any worker thread ever calls `bf_free` on main-thread memory.
 
-## ABI Surface
-Unlike `RendDX9.dll`, `Memory.dll` passes **zero STL containers** across its export boundary (`bf_malloc`, `bf_free`, `addMemoryName`, and 29 other plain C/MSVC-mangled memory utility exports), making it a clean true drop-in replacement for retail `PRBF2.exe` + `RendDX9.dll` + `rhooks.dll`.
-
-## Planned Implementation
-- Export the complete retail `Memory.dll` 32-symbol table (`Memory.def`, verified via `objdump -p` against retail `Memory.dll`).
-- Back `bf_malloc` / `bf_free` / `bf_realloc` with a lock-free thread-local slab allocator (`rpmalloc` or `mimalloc`), keeping all diagnostic/query exports ABI-compatible.
-- A/B test via `bench/prbench.py timedemo --memory-dll runtime/build/Memory.dll`.
+## ABI Surface & Implementation
+- Unlike `RendDX9.dll`, `Memory.dll` passes **zero STL containers** across its export boundary (`bf_malloc`, `bf_free`, `getSizeOfAllocation`, `addMemoryName`, and 28 other plain C/MSVC-mangled memory utility exports), making it a clean drop-in replacement for retail `PRBF2.exe` + `RendDX9.dll` + `rhooks.dll`.
+- `Memory.def` exports the complete 32-symbol retail export table (verified against retail `Memory.dll`), backed by thread-safe allocation in `memory_dll.cpp` while keeping all diagnostic/query exports ABI-compatible.
+- Built automatically by `bash runtime/build.sh` into `runtime/build/Memory.dll` and A/B testable via `bench/prbench.py timedemo --memory-dll runtime/build/Memory.dll`.

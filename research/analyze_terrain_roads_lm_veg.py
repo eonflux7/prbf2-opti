@@ -1,8 +1,8 @@
 import os, zipfile, struct, re
 from collections import Counter
 
-LVL_DIR = "/run/media/eon/ssd1/games/prbf2/mods/pr/levels/fallujah_west"
-MOD_DIR = "/run/media/eon/ssd1/games/prbf2/mods/pr"
+LVL_DIR = os.path.join(os.environ.get("PRBF2_DIR", "mods/pr"), "levels", "fallujah_west")
+MOD_DIR = os.environ.get("PRBF2_DIR", "mods/pr")
 
 def dds_info(data):
     if data[:4] != b"DDS ":

@@ -30,8 +30,11 @@ jobs:
           name: runtime-dlls
           path: |
             runtime/build/pr_opti.dll
+            runtime/build/pr_qol.dll
             runtime/build/Memory.dll
             runtime/build/d3d9.dll
+            runtime/build/version.txt
+            runtime/build/qol_version.txt
 
   build-manager-linux:
     runs-on: ubuntu-latest

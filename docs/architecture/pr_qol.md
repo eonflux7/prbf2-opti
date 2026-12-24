@@ -1,0 +1,70 @@
+# PR QoL Runtime DLL (`pr_qol.dll`)
+
+Client-side 32-bit Windows quality-of-life & verified retail bugfix DLL for **Project Reality: BF2 v1.9.0.1** (`PRBF2.exe` + `RendDX9.dll`), shipped as a standalone sibling DLL alongside `pr_opti.dll` and auto-loaded by `runtime/loader/d3d9.dll`.
+
+Every target RVA, patch boundary, and coexistence constraint below was verified directly against retail `PRBF2.exe` (`v1.9.0.1`), `RendDX9.dll`, `rhooks.dll`, and OpenBF2 reference source. Deep forensic audits live in [input_network_latency_qol.md](../research/input_network_latency_qol.md) and [mouse_sensitivity_and_optics.md](../research/mouse_sensitivity_and_optics.md).
+
+---
+
+## 1. Architecture & Coexistence Policy
+
+- **Standalone & zero-dependency:** `pr_qol.dll` has zero dependency on `pr_opti.dll` or `Memory.dll` and can be installed, versioned, and toggled independently via PR Opti Manager (`manager/`).
+- **Safe prologue verification:** Every inline hook and byte patch verifies exact retail prologue bytes before modifying code (standing down cleanly on mismatched binaries) and logs full status to `pr_qol.log`.
+- **Configuration:** `pr_qol.ini` next to `pr_qol.dll` (canonical defaults in [`runtime/pr_qol/pr_qol.ini`](../../runtime/pr_qol/pr_qol.ini)), overlaid by optional `PR_QOL_FLAGS` env var. Set `PR_QOL_DISABLE=1` to bypass loading.
+
+### `PRBF2.exe` & `rhooks.dll` Coexistence Matrix
+
+| Area | Retail PR / `rhooks.dll` Status | `pr_qol.dll` Policy |
+|---|---|---|
+| **Axis Resolution (`PlayerAction::setAxis`)** | Already patched in `PRBF2.exe` (`2048.0f`) | Leave untouched; Raw Input feeds into this directly. |
+| **Hardware OS Cursor & `ClipCursor`** | Owned by `rhooks.dll` (`HardwareMouseEnabled`) | Never fight `rhooks.dll` over `ClipCursor` or 2D menu cursor; Raw Input only supplies 3D `MouseDevice` deltas/buttons. |
+| **Crouch Toggle & `InputManager` Hook** | Owned by `rhooks.dll` (`CrouchToggleSetting`) | Hook lower at `MouseDevice`/`KeyboardDevice`; never conflict with `InputManager`. |
+| **Packet-Loss HUD Telemetry** | Owned by `rhooks.dll` (`0x004D4048`, `0x005AE805/26`) | Untouched (`setConnectionType` at `0x004D3F00` is separate). |
+| **`BF2Audio.dll` Obstruction** | Owned by `rhooks.dll` | Never hook `BF2Audio.dll`; use process-level WASAPI `ISimpleAudioVolume` for focus-loss ducking. |
+| **`NametagManager` 100-Player Patch** | Owned by `rhooks.dll` | Untouched. |
+| **Spawn-Map LAA (>2 GB) Icon Fix** | Half-patched: `Bf2MenuMapNode` patched (`je`), **`Bf2MiniMenuMapNode` (`0x007CF032`) still `jle`** | Patch only `0x007CF032` (`0f 8e → 0f 84`). |
+| **`HudChat::addPlayerMessage` & PNG Alpha** | Already patched in retail PR | Skipped. |
+| **Borderless Fullscreen** | Managed externally by `PRLauncher` | Never interfere with launcher window management. |
+
+---
+
+## 2. Implemented Feature Modules (`runtime/pr_qol/src/`)
+
+### Phase 1 — Input Modernization (`input_qol.cpp`, `window_hook.cpp`)
+- **3D Mouse Raw Input (`raw_input = 1`):** Replaces DirectInput 128-event mouse buffering (`DI_BUFFEROVERFLOW` wipes axes/buttons on 1000–8000 Hz mice and quantizes timestamps via 15.6 ms `GetTickCount`) with `WM_INPUT` + `GetRawInputBuffer` stamped via `QueryPerformanceCounter`. Automatically reclaims Raw Input after `DirectInput8` init and Alt-Tab focus restoration, matches retail `peakXYAxis` sequence filtering, and yields cleanly to `rhooks.dll`'s 2D cursor in menus/spawn map.
+- **Keyboard DirectInput Overflow Fix (`kbd_overflow_fix = 1`):** Raises `KeyboardDevice` buffer size (`0x64 → 0x400`) and drains in a loop instead of wiping active keys on `DI_BUFFEROVERFLOW`.
+- **Look Deadzone Fix (`fix_look_deadzone = 1`):** Removes the `0.001f` sim-tick deadzone mismatch in `Soldier::handlePlayerInput` (which caused visual micro-drift and 33 ms snap-back for low-sens / high-DPI players).
+- **Sub-33ms Dropped Click/Tap Fix (`fix_dropped_taps = 1`):** Latches rapid `0 → 1 → 0` mouse clicks and key taps that occur within a single 30 Hz sim tick for exactly 1 standard tick so semi-auto fire, reloads, jumps, and weapon switches are never silently swallowed.
+- **Joystick Disconnect Freeze Fix (`fix_joystick_freeze = 1`):** Patches `GameControllerDevice::update` (`0x006D6DEF`: `74 F0 → 90 90`) to eliminate the unbounded `while (Acquire() == DIERR_INPUTLOST)` hard-freeze when a USB joystick/HOTAS disconnects or loses focus.
+
+### Phase 2 — Network Compensation, Socket Tuning & Remote Smoothing (`net_qol.cpp`)
+- **`setConnectionType` Clobber Fix (`net_interp_fix = 1`, `force_lan_rate = 1`, `interp_ms = 100`, `extrap_ms = 200`):** Prevents `GameClient::setConnectionType` from unconditionally overwriting `GSInterpolationTime` with `200 ms`, promotes connection tier to T1/LAN (`30 Hz` client send, `20 Hz` server update, `640 B` packet cap), and strictly preserves fairness by keeping client visual interpolation and server-reported `m_playerInterpolationTime` locked together.
+- **UDP Socket Buffer Tuning (`net_socket_tuning = 1`):** Hooks `UDPSocket::create` to set `SO_RCVBUF = 512 KB`, `SO_SNDBUF = 256 KB`, and `SIO_UDP_CONNRESET = FALSE`.
+- **Remote Soldier Rotation Smoothing (`fix_remote_soldier_interp = 1`):** Fixes `SoldierNetworkable::predict` / `setPredictedState` so remote soldiers interpolate smoothly across the 360° yaw wrap seam and look angles instead of snapping at 20 Hz.
+
+### Phase 3 — Hybrid Frame Pacer, Display Latency & Long-Session Precision (`frame_pacer.cpp`)
+- **Hybrid High-Resolution Frame Pacer (`frame_pacer = 1`, `fps_cap_game = 0`, `fps_cap_menu = 60`, `fps_cap_unfocused = 30`):** Replaces `BF2Engine::mainLoop`'s 100% CPU busy-wait `lockFPS` spin loop with a high-resolution waitable timer (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`) + short QPC finish spin, with separate caps for gameplay, menus, and unfocused windows.
+- **Polite GPU Fence Wait & Opt-In 0-Queue Sync (`render_ahead_limit = 0`):** Always replaces `RendDX9.dll`'s 100% CPU `queryWaitDone` spin loop with `_mm_pause()` / `SwitchToThread()`. Default `0` keeps engine pipelining (`2`, zero FPS loss); setting `1` enables strict 0-queue GPU sync for minimum input-to-photon latency.
+- **Long-Session Interpolation Precision (`fix_interp_time_precision = 1`):** Computes `exactTime - prevTickTime` in 64-bit `double` before narrowing to `float32` in `BF2FrameInterpolator::interpolate`, eliminating progressive micro-stutter after 2–5+ hour sessions.
+
+### Phase 4 — Verified Retail PR Bugfixes & Large-Map Precision (`bugfixes_qol.cpp`, `precision_qol.cpp`)
+- `fix_minimap_laa = 1`: Completes PR's LAA (`>2 GB`) pointer-sign fix on `Bf2MiniMenuMapNode::paintMapIcon`.
+- `fix_audio_ram = 1`: Uses 64-bit `GlobalMemoryStatusEx` instead of overflowing 32-bit `GlobalMemoryStatus` on 4 GB+ systems.
+- `fix_video_fallback = 1`: Selects the closest supported display mode instead of crashing (`int 3`) on monitor/refresh-rate changes.
+- `fix_water_snap = 1`: Advances 3D water animation continuously in `double` precision to eliminate the 25–30 s phase snap.
+- `fix_water_ring_guard = 1`: Guards `Terrain::drawWaterCell` against `>= 256`-cell heap overwrite at wide views.
+- `fix_ground_fx_mat = 1`: Passes actual raycast hit material instead of hardcoded `0` to `GroundEffectBundle`.
+- `fix_logo_url = 1` & `fix_first_spawn_kit = 1`: Rejects path traversal/control characters in `ServerLogoManager::parseUrl` and transmits shown kit on first spawn.
+- **Large-Map 4km–8km Precision Fix (`fix_large_map_jitter = 1`, `precision_qol.cpp`):** Double-precision camera-relative `WorldViewProj` computation, camera-relative `RaShader` BundledMesh matrices for 1P weapons, and unquantized 1P weapon object-space bone capture — eliminating vertex/weapon jitter and positional snapping near 4km–8km map borders.
+
+### Phase 5 — Alt-Tab & Opt-In Ergonomics (`ergonomics_qol.cpp`, `input_qol.cpp`)
+- `flash_on_load = 1`: Flashes the Windows taskbar (`FlashWindowEx`) when map loading finishes while tabbed out.
+- `unfocused_volume = 1.0`: Process-level WASAPI `ISimpleAudioVolume` ducking on focus loss (e.g. `0.2`), leaving PRMumble untouched.
+- `ultrawide_fov = 0` *(opt-in)*: Hor+ FOV beyond 16:9 (`21:9` / `32:9`), paired automatically with `fix_water_ring_guard`.
+- `zoom_sens_scale = 0`, `zoom_sens_coeff = 0.00`, `ads_sens_scale = 1.00` *(opt-in)*: Uniform Soldier Aiming / focal-length optic & ADS sensitivity scaling hooked strictly at the 2 mouse-look call sites (zero crouch-speed or vehicle-turret impact) and clamped `<= retail` ceiling so deployed LMGs/heavy weapons can never turn faster than retail.
+
+---
+
+## 3. Complete `pr_qol.ini` Reference
+
+See [`runtime/pr_qol/pr_qol.ini`](../../runtime/pr_qol/pr_qol.ini) for the shipped template with all 29 configurable keys and default values.

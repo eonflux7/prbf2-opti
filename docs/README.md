@@ -1,21 +1,20 @@
 # Documentation Index
 
-Documentation is organized by lifecycle across three areas:
+Documentation is organized across three areas:
 
-## Active Plans (`docs/plans/`)
-- [pr_qol_plan.md](plans/pr_qol_plan.md) — **Client-side QoL & retail bugfix DLL plan (`pr_qol.dll`)** (Raw Input, keyboard overflow fix, `setConnectionType` net-interp clobber fix, hybrid frame pacer, verified unpatched retail PR bugfix pack, and `rhooks.dll` coexistence audit).
-- [load_time_optimization_plan.md](plans/load_time_optimization_plan.md) — **Load-time & benchmark iteration optimization plan** (measured 80 s retail load + 165–225 s battle fast-forward profiles, Tier 1–3 roadmap targeting ~18–25 s game load and ~5× faster battle benchmark iteration).
-- [openbf2_cpu_optimization_plan.md](plans/openbf2_cpu_optimization_plan.md) — **Active runtime CPU optimization & targeted multithreading plan** (Tier 1 single-threaded algorithmic fixes + Tier 2 worker-thread culling/enqueue/overlap, backed by live retail `PRBF2.exe` + `RendDX9.dll` per-subsystem CPU profiles and OpenBF2 source audit).
-- [next_wave_optimization_plan.md](plans/next_wave_optimization_plan.md) — **Offline Wave A–C optimization roadmap & native C++ (`meshoptimizer` + `rgbcx`) accelerator** (UV4-baked HLODs, `.collisionmesh` merging, terrain pruning, decorative destructible conversion).
-- [mass_optimization_tools_plan.md](plans/mass_optimization_tools_plan.md) — **Offline M1–M3 `pr-opti` toolchain architecture** (14 passes, OpenBF2 binary caps, non-destructive deterministic zip staging).
+## Architecture & Implementation (`docs/architecture/`)
+- [runtime_cpu_optimization.md](architecture/runtime_cpu_optimization.md) — **Runtime CPU optimization & targeted multithreading (`pr_opti.dll` + `Memory.dll`)** — measured per-subsystem CPU profiles, Tier 1 algorithmic fixes, Tier 2 worker-thread culling/enqueue/OverGrowth/overlap, Wave 3–5 frametime stability passes, and OpenBF2 porting guide.
+- [load_time_optimization.md](architecture/load_time_optimization.md) — **Load-time & benchmark fast-forward architecture (`L1`–`L8`)** — measured 80.0 s → 26.0 s (`3.1×`) retail load reduction across GameSpy bypass, shader `.cfx` caching, O(1) archive/console/HUD caches, and parallel ZIP DDS prefetch.
+- [pr_qol.md](architecture/pr_qol.md) — **Client-side QoL & verified retail PR bugfix DLL (`pr_qol.dll`)** — `rhooks.dll` coexistence audit, Raw Input, dropped-tap/deadzone/joystick fixes, network compensation & UDP socket tuning, hybrid frame pacer, 4km–8km double-precision WVP/1P weapon fixes, retail bugfixes, USA/ADS optics scaling, and full `pr_qol.ini` reference.
+- [offline_toolchain.md](architecture/offline_toolchain.md) — **Mod-wide offline asset optimization toolchain (`offline/`)** — 7 safety invariants, 14 implemented passes across M1–M3 & Wave C, C++20 `pybind11` (`meshoptimizer` + `rgbcx` + SAH BSP) native accelerator, and automated `verify` gate.
 
 ## Benchmarks & Profiling (`docs/benchmarks/`)
-- [benchmark_results.md](benchmarks/benchmark_results.md) — **Measured retail `PRBF2.exe` A/B results** across the 5 pilot maps and 4 real 100-player battle demos (`omaha_beach`, `donbas`, `burning_sands`, `operation_falcon`), plus per-subsystem CPU profiling findings and safety verification logs.
-- [benchmark_harness.md](benchmarks/benchmark_harness.md) — **Steam Proton (`GE-Proton10-34`) automated timedemo & 32-bit `d3d9.dll` metrics/CPU profiler harness guide** (including `--cpu-profile`, `--opt-dll`, and `--memory-dll` runtime A/B flags).
+- [benchmark_results.md](benchmarks/benchmark_results.md) — **Measured retail `PRBF2.exe` v1.9.0.1 A/B results** — Wave 5 8-map 1440p60 100-player battle 3-way benchmarks, load-time progression, dense-area & pilot offline results, and empirical safety guardrails.
+- [benchmark_harness.md](benchmarks/benchmark_harness.md) — **Steam Proton automated timedemo & 32-bit `d3d9.dll` metrics/CTAB/CPU profiler harness guide** (`bench/prbench.py`, `bench/analyze_demo.py`, `bench/hook/`).
 
-## Historical Static Analysis & Audits (`docs/research/`)
-- [input_network_latency_qol.md](research/input_network_latency_qol.md) — Forensic audit of retail `PRBF2.exe` + `RendDX9.dll` input responsiveness, GPU render-ahead latency, UDP socket buffering, long-session interpolation precision, remote soldier rotation interpolation, and joystick disconnect freezes.
-- [mouse_sensitivity_and_optics.md](research/mouse_sensitivity_and_optics.md) — Forensic audit of retail `PRBF2.exe` mouse scaling, the `0x005A61EC` FOV-scaling binary patch, weapon `.tweak` `mouseSpeedMod` distributions, and `pr_qol.dll` USA/ADS design.
+## Forensic Audits & Research (`docs/research/`)
+- [input_network_latency_qol.md](research/input_network_latency_qol.md) — Forensic binary audit of retail `PRBF2.exe` + `RendDX9.dll` GPU render-ahead/fence spin, sub-33ms dropped taps, UDP socket buffers, long-session interpolation precision, remote soldier rotation, and joystick disconnect freezes.
+- [mouse_sensitivity_and_optics.md](research/mouse_sensitivity_and_optics.md) — Forensic audit of retail mouse scaling, PR's `0x005A61EC` FOV-scaling binary patch, weapon `.tweak` `mouseSpeedMod` distributions, and `pr_qol.dll` USA/ADS design.
 - [prbf2_all_maps_audit.md](research/prbf2_all_maps_audit.md) — Mod-wide 85-map forensic audit (root causes, shared-asset offenders, ranked worst maps).
 - [fallujah_west_static_analysis.md](research/fallujah_west_static_analysis.md) — Deep single-map archive/binary format & 13-map urban analysis.
 - [fallujah_west_optimization_blueprint.md](research/fallujah_west_optimization_blueprint.md) — OpenBF2-verified optimization blueprint for `fallujah_west`.

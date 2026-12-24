@@ -1,8 +1,8 @@
 import os, zipfile, struct, re
 from collections import Counter
 
-LVL_DIR = "/run/media/eon/ssd1/games/prbf2/mods/pr/levels/fallujah_west"
-MOD_DIR = "/run/media/eon/ssd1/games/prbf2/mods/pr"
+LVL_DIR = os.path.join(os.environ.get("PRBF2_DIR", "mods/pr"), "levels", "fallujah_west")
+MOD_DIR = os.environ.get("PRBF2_DIR", "mods/pr")
 
 with zipfile.ZipFile(os.path.join(LVL_DIR, "server.zip")) as sz, \
      zipfile.ZipFile(os.path.join(LVL_DIR, "client.zip")) as cz:

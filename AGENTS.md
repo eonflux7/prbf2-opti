@@ -1,22 +1,23 @@
 # AGENTS.md
 
-Runtime CPU optimization DLLs, offline asset optimization toolchain, and automated Proton benchmark harness for **Project Reality: BF2** (Refractor 2), targeting 100% compatibility with unmodified retail `PRBF2.exe` + `RendDX9.dll` (and direct portability to OpenBF2).
+Runtime CPU/renderer optimization DLLs, client-side QoL DLL, cross-platform Rust+egui manager, offline asset optimization toolchain, and automated Proton benchmark harness for **Project Reality: BF2** (Refractor 2), targeting 100% compatibility with unmodified retail `PRBF2.exe` + `RendDX9.dll` (and direct portability to OpenBF2).
 
 ## Environment & Paths
-- **Retail PR:BF2 data (READ-ONLY):** `/run/media/eon/ssd1/games/prbf2/mods/pr/` — **never mutate in place**; all offline passes write non-destructively to `--out staging/...`.
-- **Engine reference source:** `/home/eon/Projects/OpenBF2` (verify engine behavior/caps/layouts here before assuming).
+- **Retail PR:BF2 data (READ-ONLY):** Configure via `PRBF2_DIR=/path/to/prbf2/mods/pr` (`--pr-dir`) and `PRBENCH_PR_ROOT=/path/to/prbf2` (`--pr-root`) — **never mutate retail files in place**; all offline passes write non-destructively to `--out staging/...`.
+- **Engine reference:** Verify Refractor 2 engine behavior, caps, and struct layouts against OpenBF2 source before assuming.
 - **Offline Runtime:** Python 3.11+ stdlib core (`unittest` for tests) with an optional C++20 `pybind11` native accelerator (`offline.core._prnative` via `bash offline/native/build.sh`, embedding `zeux/meshoptimizer` + `richgel999/rgbcx`, plus `numpy`/`Pillow` for `hlod --bake-albedo`). Core passes keep a graceful pure-Python fallback when `_prnative` is unbuilt.
 - **Windows 32-bit Cross-Toolchain:** `i686-w64-mingw32-g++` (native or `localhost/prbench-mingw:latest` podman image from `bench/hook/Containerfile`), used by both `bench/hook/build.sh` and `runtime/build.sh`.
 
 ## Layout
 - `cli.py` — Thin root CLI shim delegating to `offline.cli:main`.
+- `runtime/` — Client-side 32-bit Windows runtime DLLs (separate from benchmark hook):
+  - `common/` (ABI-agnostic thread pool, frame bump arena, runtime config), `memory_dll/` (drop-in thread-safe `Memory.dll`), `loader/` (zero-overhead `d3d9.dll` loader shim with `d3d9_chain.dll` chaining), `pr_opti/` (`pr_opti.dll` retail CPU/renderer/load-time hooks + shared `include/pr_offsets.h`), `pr_qol/` (standalone `pr_qol.dll` QoL & verified retail PR bugfix pack + `pr_qol.ini`), `openbf2/` (OpenBF2 source-port roadmap), `build.sh`.
+- `manager/` — Lightweight Windows + Linux Rust + `egui` GUI & headless CLI installer/updater/configurator (`PR Opti Manager`), `build.sh`, and `scripts/package_release.py`.
 - `offline/` — Offline asset optimization toolchain:
   - `cli.py` (`list`, 14 passes, `verify`, `build-all`), `core/` (`config.py`, `archive.py`, `con_parser.py`, `meshopt_bridge.py`, `orchestrator.py`, binary I/O modules), `passes/` (M1/M2/M3/Wave C), `verify/` (`validator.py`), `native/` (`_prnative` C++20 accelerator), `tests/` (`unittest` suite).
-- `runtime/` — Client-side 32-bit Windows runtime optimization DLLs (separate from benchmark hook):
-  - `common/` (ABI-agnostic thread pool, frame bump arena, runtime config), `memory_dll/` (drop-in thread-safe `Memory.dll`), `pr_opti/` (`pr_opti.dll` retail hooks + shared `include/pr_offsets.h`), `openbf2/` (OpenBF2 source-port notes/patches), `build.sh`.
-- `bench/` — Retail `PRBF2.exe` Steam Proton benchmark & ImGui profiling harness (`prbench.py`, `analyze_demo.py`, `hook/` measurement-only 32-bit `d3d9.dll` proxy with CTAB shader attribution & 42-scope CPU profiler + `build.sh`, `demos/`, `waypoints/`, `results/`).
+- `bench/` — Retail `PRBF2.exe` Steam Proton benchmark & ImGui profiling harness (`prbench.py`, `analyze_demo.py`, `hook/` measurement-only 32-bit `d3d9.dll` proxy with CTAB shader attribution, 66-scope CPU profiler & load profiler + `build.sh`, `demos/`, `waypoints/`).
 - `research/` — Standalone exploratory analysis/audit scripts (`audit_all_maps.py`, `bf2_mesh_parser.py`, `simulate_static_batching.py`, `render_showcase.py`, etc.).
-- `docs/` — Organized into `docs/plans/` (`openbf2_cpu_optimization_plan.md`, `mass_optimization_tools_plan.md`, `next_wave_optimization_plan.md`), `docs/benchmarks/` (`benchmark_harness.md`, `benchmark_results.md`), and `docs/research/` (85-map audit & `fallujah_west` deep dives), indexed by `docs/README.md`.
+- `docs/` — Organized into `docs/architecture/` (`runtime_cpu_optimization.md`, `load_time_optimization.md`, `pr_qol.md`, `offline_toolchain.md`), `docs/benchmarks/` (`benchmark_harness.md`, `benchmark_results.md`), and `docs/research/` (QoL/input/optics audits, 85-map audit, `fallujah_west` deep dives), indexed by `docs/README.md`.
 
 ## Commands
 ```bash
@@ -26,6 +27,7 @@ python3 -m unittest discover -s offline/tests -v
 bash offline/native/build.sh
 bash bench/hook/build.sh
 bash runtime/build.sh
+cargo test --manifest-path manager/Cargo.toml
 python3 bench/prbench.py timedemo --demo bench/demos/fallujah_west_ins64.bf2demo --cam bench/demos/fallujah_west.bf2cam --label base
 python3 bench/prbench.py compare bench/results/base/prbench_summary.json bench/results/opti/prbench_summary.json
 ```
@@ -34,7 +36,7 @@ python3 bench/prbench.py compare bench/results/base/prbench_summary.json bench/r
 1. **No Z-fighting or prone near-clip regression:** Never disable log-depth, and preserve retail PS log-depth (`shaders --mode keep-depth`, default). VS-only log-depth breaks DX9 clip-space near-plane clipping and screen-space depth interpolation on flat/low-tessellated planes intersecting the camera (verified in retail `PRBF2.exe`: clips foreground terrain into the skybox when prone at `+25cm` on `fallujah_west`, with zero GPU speedup).
 2. **Cover & sightlines:** Never shrink `cullRadiusScale` on cover objects (walls, fences, trenches, sandbags, crates, rocks, vehicles/wrecks, buildings). Lock open boundary edges (windows/doorways/parapets) during QEM LOD simplification.
 3. **Crop field concealment:** Never convert `fields.con` to `Undergrowth` or thin distant LODs into transparent gaps. Slice giant fields to `32–48m` tiles with height-matched canopy LODs.
-4. **Gameplay & physics fidelity (matched server+client builds):** Offline builds ship `server.zip` and `client.zip` together (keep client/server archives in sync and preserve collision shapes, material IDs, navmeshes `.qtr`, capture zones, spawners, and gameplay-referenced objects; mount new static-batch/HLOD templates in late-loaded `_opti` archives so vanilla networkable template IDs never shift). Runtime DLLs (`runtime/`) must stay **100% client-side rendering/CPU only** with zero gameplay, physics, or netcode drift.
+4. **Gameplay & physics fidelity (matched server+client builds):** Offline builds ship `server.zip` and `client.zip` together (keep client/server archives in sync and preserve collision shapes, material IDs, navmeshes `.qtr`, capture zones, spawners, and gameplay-referenced objects; mount new static-batch/HLOD templates in late-loaded `_opti` archives so vanilla networkable template IDs never shift). Runtime DLLs (`runtime/`) must stay **100% client-side only** with zero gameplay, physics, or netcode drift.
 5. **Retail `RendDX9.dll` & Physics binary caps (OpenBF2-verified):**
    - `D3DFMT_INDEX16`: `<= 60,000` verts per `.staticmesh` LOD / road mesh (hard cap `65,535`).
    - `SHORT4` vertex compression: merged chunks `<= 64m` extent (`< 1mm` quantization error); long-span `> 64m` chunks (`<= 128m`) must emit `GeometryTemplate.compressVertexData 0` (float32).
@@ -44,8 +46,7 @@ python3 bench/prbench.py compare bench/results/base/prbench_summary.json bench/r
    - `GhostManager`: hard `1,024` permanent/dynamic ghost limit.
 6. **Pilot-first verification:** Test every milestone on the pilot set (`fallujah_west`, `operation_soul_rebel`, `fields_of_kassel`, `the_falklands`, `burning_sands`) before running `--maps all`.
 7. **Proton benchmark harness (`bench/`, details in [docs/benchmarks/benchmark_harness.md](docs/benchmarks/benchmark_harness.md)):**
-   - Dedicated prefix: `/home/eon/.local/share/pr-bench/compatdata` (`GE-Proton10-34`). Never pass `+noSound 1`, always run windowed (`+fullscreen 0`), and never seed a stub `General.con` with `GeneralSettings.setAutoReady 1` (causes exit code `5`).
+   - Dedicated prefix: `~/.local/share/pr-bench/compatdata` (`GE-Proton10-34`). Never pass `+noSound 1`, always run windowed (`+fullscreen 0`), and never seed a stub `General.con` with `GeneralSettings.setAutoReady 1` (causes exit code `5`).
    - `.bf2cam` tracks are zlib-compressed **36-byte** `<Ii4f3f` records (`tick, mode=0, quat, pos`) with `demo.syncCameraAndDemo 0` and `qz * qx * qy` Euler order.
-   - `LoadGameLogic` ignores `WM_LBUTTONDOWN` and polls DirectInput; `overlay.cpp` waits for post-load transition and sends `SendInput` clicks.
    - Always rebuild `d3d9.dll` via `bash bench/hook/build.sh` (header-timestamp aware) and `runtime/` DLLs via `bash runtime/build.sh`; clean up aborted runs with `wineserver -k`.
 8. **Git hygiene:** Commit all tracked changes cleanly after every turn with a concise, descriptive commit message.

@@ -1,27 +1,27 @@
 # Modern Optimization Blueprint: Fallujah West on Retail PR:BF2
 
-Grounded in direct inspection of retail PR:BF2 assets/shaders and the Refractor 2 engine reconstruction in [OpenBF2](file:///home/eon/Projects/OpenBF2). Every optimization below works with **unmodified retail `PRBF2.exe` + `RendDX9.dll`** (assuming full mod-dev control over level archives, map-local `objects_client.zip`/`objects_server.zip`, `.occ` files, lightmap atlases, `init.con`, and `shaders_client.zip`).
+Grounded in direct inspection of retail PR:BF2 assets/shaders and the Refractor 2 engine reconstruction in OpenBF2. Every optimization below works with **unmodified retail `PRBF2.exe` + `RendDX9.dll`** (assuming full mod-dev control over level archives, map-local `objects_client.zip`/`objects_server.zip`, `.occ` files, lightmap atlases, `init.con`, and `shaders_client.zip`).
 
 ---
 
 ## 1. Engine Ground-Truth Discoveries from OpenBF2
 
-Inspecting [OpenBF2](file:///home/eon/Projects/OpenBF2) revealed **four critical Refractor 2 behaviors** (and one important correction from the earlier static report) that dictate what actually moves the needle on retail `PRBF2.exe`:
+Inspecting OpenBF2 revealed **four critical Refractor 2 behaviors** (and one important correction from the earlier static report) that dictate what actually moves the needle on retail `PRBF2.exe`:
 
-1. **`RenderQueue` sorts opaque StaticMeshes strictly front-to-back by distance — NOT by shader or material** ([RenderQueues.cpp](file:///home/eon/Projects/OpenBF2/Code/BF2/RendDX9/RenderQueues.cpp#L1552-L1637)):
+1. **`RenderQueue` sorts opaque StaticMeshes strictly front-to-back by distance — NOT by shader or material** (`RenderQueues.cpp` (`Code/BF2/RendDX9/RenderQueues.cpp:1552-L1637`)):
    * `drawWalkDefault()` only skips `ID3DXEffect::EndPass`/`BeginPass` when `shader == e->shader && lastKey == e->techniqueKey`, and only skips `materialApplyStreams()` (VB/IB/texture binds) when `!shaderChanged && lastMaterial == e->material`.
    * Because unmerged modular pieces are interleaved at different distances, Fallujah West triggers near-100% shader/material state thrashing on every single draw call.
 2. **PR:BF2's `PR_LOG_DEPTH 1` pixel-shader depth output destroys Hardware Early-Z** (`shaders_high_client.zip::settingsdefines.fxh` + `RaShaderSTM.fx`):
    * `PS_StaticMesh` writes `Output.Depth = RDepth_ApplyLogarithmicDepth(Input.Pos.w)` (`oDepth`). On DirectX 9 GPUs, **any pixel shader writing `DEPTH` disables hardware Early-Z / Hi-Z rejection**, completely nullifying `RenderQueue`'s front-to-back sorting (`sortMode = 1`). Every hidden wall behind front buildings executes the full multi-texture `ps_3_0` shader!
    * Additionally, `PS_StaticMesh` unconditionally computes `RPixel_GetParallaxTex(...)` (sampling `SampleNormalMap`) even though parallax mapping in `GetDiffuseMap` is commented out (`// TODO: Fix parallax mapping`).
-3. **Retail `RendDX9.dll` HAS live CPU Software Occlusion Culling — and 91.9% of Fallujah West isn't using it** ([ObjectDrawer.cpp](file:///home/eon/Projects/OpenBF2/Code/BF2/Geom/ObjectDrawer.cpp#L655-L699), [StaticMeshTemplate.cpp](file:///home/eon/Projects/OpenBF2/Code/BF2/Geom/StaticMeshTemplate.cpp#L800-L811)):
-   * PR:BF2 already enables `objectDrawer.useOcclusion 1` in [init.con](file:///run/media/eon/ssd1/games/prbf2/mods/pr/init.con).
+3. **Retail `RendDX9.dll` HAS live CPU Software Occlusion Culling — and 91.9% of Fallujah West isn't using it** (`ObjectDrawer.cpp` (`Code/BF2/Geom/ObjectDrawer.cpp:655-L699`), `StaticMeshTemplate.cpp` (`Code/BF2/Geom/StaticMeshTemplate.cpp:800-L811`)):
+   * PR:BF2 already enables `objectDrawer.useOcclusion 1` in `init.con`.
    * `ObjectDrawer::updateVisible` builds convex silhouette frustum occluders from `.occ` files (`OCCLUDERPLANESv0.2`) on collision-grid objects within `ObjectDrawer.collectPlanesDistance` (default `60m`), and culls **static objects, non-collision objects, overgrowth cells (`isBoundsOccluded`), AND undergrowth patches** BEFORE visual update and DX9 submission.
    * Only **`737 / 9,144` (`8.1%`)** of Fallujah West objects have `.occ` files (`8,407` PR custom modular walls/buildings have **none**).
 4. **Exact Distance-Culling & Shader-LOD Hooks Exist in Retail `RendDX9.dll`**:
-   * [ObjectManager.cpp](file:///home/eon/Projects/OpenBF2/Code/BF2/Scene/Object/ObjectManager.cpp#L847-L917): Static culling uses `areaTerm = (cullRadiusScale * visualRadius)^2 * PI * (distanceCullConst^2 * cullConstScale)`. Crucially, **`renderer.distanceCullConst` is separate from `renderer.distanceCullConstPCO`** (vehicles & soldiers!).
-   * [StaticMesh.cpp](file:///home/eon/Projects/OpenBF2/Code/BF2/Geom/StaticMesh.cpp#L2105-L2223): Retail `RendDX9.dll` has built-in **distance-based Shader-Quality LODs** (`renderer.qualityLodEnabled 1` + `renderer.setQualityLodDistanceSTM 0..3 <dist>`) that automatically strip normal maps, dirt, and crack layers by distance, AND **per-material frustum culling** (`material->m_bounds`) inside v11 `.staticmesh` files!
-   * *Correction from Phase 1:* Per [BF2Render.cpp](file:///home/eon/Projects/OpenBF2/Code/BF2/RendDX9/BF2Render.cpp#L903) and `RaShaderWaterBase.fx`, Refractor 2 water uses static cubemap envmaps (`EnvMapManager` / `envmap0.dds`), **not** a planar scene double-render pass. Water patches are therefore *not* causing a 2× draw-call penalty.
+   * `ObjectManager.cpp` (`Code/BF2/Scene/Object/ObjectManager.cpp:847-L917`): Static culling uses `areaTerm = (cullRadiusScale * visualRadius)^2 * PI * (distanceCullConst^2 * cullConstScale)`. Crucially, **`renderer.distanceCullConst` is separate from `renderer.distanceCullConstPCO`** (vehicles & soldiers!).
+   * `StaticMesh.cpp` (`Code/BF2/Geom/StaticMesh.cpp:2105-L2223`): Retail `RendDX9.dll` has built-in **distance-based Shader-Quality LODs** (`renderer.qualityLodEnabled 1` + `renderer.setQualityLodDistanceSTM 0..3 <dist>`) that automatically strip normal maps, dirt, and crack layers by distance, AND **per-material frustum culling** (`material->m_bounds`) inside v11 `.staticmesh` files!
+   * *Correction from Phase 1:* Per `BF2Render.cpp` (`Code/BF2/RendDX9/BF2Render.cpp:903`) and `RaShaderWaterBase.fx`, Refractor 2 water uses static cubemap envmaps (`EnvMapManager` / `envmap0.dds`), **not** a planar scene double-render pass. Water patches are therefore *not* causing a 2× draw-call penalty.
 
 ---
 
@@ -49,7 +49,7 @@ flowchart LR
 ### 3.1 Automated Spatial Static Batching (Offline `.staticmesh` Merger)
 **Problem:** `8,597` non-destructible `SimpleObject`s emit `10,935` LOD0 draw calls — yet our exact material-signature scan shows **only `206` unique `(alphamode, technique, texture_set)` combinations** across all 8,597 objects (e.g., `1,433` identical `basedetailndetail + afghan_1_c.dds` draw calls, `607` `basedetail + afghan_1_c.dds`, `558` `basedetaildirt + blockwall.dds`).
 
-**Simulated Impact on Real Fallujah West Data** (strictly obeying Refractor 2's `D3DFMT_INDEX16` 65,535-vertex buffer limit verified in [MeshTemplate.cpp](file:///home/eon/Projects/OpenBF2/Code/BF2/Geom/MeshTemplate.cpp#L603)):
+**Simulated Impact on Real Fallujah West Data** (strictly obeying Refractor 2's `D3DFMT_INDEX16` 65,535-vertex buffer limit verified in `MeshTemplate.cpp` (`Code/BF2/Geom/MeshTemplate.cpp:603`)):
 
 | Spatial Cell Size | Original Objects → Merged Chunks | Original DCs → Merged DCs | Draw Call Reduction |
 |---|---:|---:|---:|
@@ -58,19 +58,19 @@ flowchart LR
 | `128m × 128m` | `8,597` → `110` `.staticmesh` chunks | `10,935` → `2,450` | `-77.6%` |
 
 **Why `64m × 64m` is the sweet spot for Refractor 2:**
-* **Vertex compression precision:** With `GeometryTemplate.compressVertexData 1` ([StaticMeshTemplate.cpp](file:///home/eon/Projects/OpenBF2/Code/BF2/Geom/StaticMeshTemplate.cpp#L562)), positions quantize to `SHORT4` (`±32767`). Over a `±32m` cell radius, quantization error is **`< 1.0 mm`** while cutting VB size by **3×**.
-* **Per-material frustum culling stays granular:** v11 `.staticmesh` stores per-material AABBs (`mmin`/`mmax`), and [StaticMesh.cpp](file:///home/eon/Projects/OpenBF2/Code/BF2/Geom/StaticMesh.cpp#L2236) frustum-culls every material individually!
+* **Vertex compression precision:** With `GeometryTemplate.compressVertexData 1` (`StaticMeshTemplate.cpp` (`Code/BF2/Geom/StaticMeshTemplate.cpp:562`)), positions quantize to `SHORT4` (`±32767`). Over a `±32m` cell radius, quantization error is **`< 1.0 mm`** while cutting VB size by **3×**.
+* **Per-material frustum culling stays granular:** v11 `.staticmesh` stores per-material AABBs (`mmin`/`mmax`), and `StaticMesh.cpp` (`Code/BF2/Geom/StaticMesh.cpp:2236`) frustum-culls every material individually!
 * **Works with `ObjectDrawer` occluder culling:** A `64m` cell is small enough to be occluded by nearby `30m` compound `.occ` volumes, whereas a `128m` cell is too wide to fit behind a single occluder frustum.
 * **Even better — Compound/Block-Aware Clustering:** Instead of a blind `64m` grid, run **connected-component / DBSCAN spatial clustering** (epsilon `~2.5m` on modular wall/pillar/roof AABBs, capped at `48m` extent and `60,000` vertices). Each real Fallujah compound becomes **1 merged `.staticmesh`** with crisp frustum/occluder bounds!
 
 **Handling Physics / Collision Cleanly (Two Zero-Risk Options):**
 * **Option A (Zero physics risk, fastest to ship):** Keep original `staticobjects.con` collision placements using stripped **collision-only** templates (remove `ObjectTemplate.geometry`, keep `ObjectTemplate.collisionMesh` and `hasCollisionPhysics 1` -> invisible to `ObjectDrawer`, zero `StaticMesh` instances, zero lightmaps). Give each merged visual chunk a tiny buried dummy collision triangle (`hasCollisionPhysics 1`) at its center so it enters `m_visibleSet` and builds `.occ` occluders!
-* **Option B (Cleanest, reduces physics quadtree too):** Merge `.collisionmesh` (following [CollisionMeshTemplate.cpp](file:///home/eon/Projects/OpenBF2/Code/BF2/Physics/CollisionMeshTemplate.cpp)) per chunk as well, collapsing both the render and physics `QuadTreeCuller`s from `9,144` objects down to `~600`! *(Leave the `195` `DestroyableObject`s, `83` `Ladder`s, and `7` `AnimatedBundle`s unmerged.)*
+* **Option B (Cleanest, reduces physics quadtree too):** Merge `.collisionmesh` (following `CollisionMeshTemplate.cpp` (`Code/BF2/Physics/CollisionMeshTemplate.cpp`)) per chunk as well, collapsing both the render and physics `QuadTreeCuller`s from `9,144` objects down to `~600`! *(Leave the `195` `DestroyableObject`s, `83` `Ladder`s, and `7` `AnimatedBundle`s unmerged.)*
 
 ---
 
 ### 3.2 Zero-Rebake Lightmap UV Remapping & Spatial Atlas Repacking
-**Problem:** Merging 50 modular objects into 1 `.staticmesh` requires a single lightmap UV rect in `lightmapatlas.tai` ([StaticMesh.cpp](file:///home/eon/Projects/OpenBF2/Code/BF2/Geom/StaticMesh.cpp#L1861-L1906)). Meanwhile, stock `TextureAtlasBuilder` packs by **resolution** rather than **location**, causing a single `128m` city block to bind **`22 / 24`** `2048×2048` atlases (`64 MB` VRAM).
+**Problem:** Merging 50 modular objects into 1 `.staticmesh` requires a single lightmap UV rect in `lightmapatlas.tai` (`StaticMesh.cpp` (`Code/BF2/Geom/StaticMesh.cpp:1861-L1906`)). Meanwhile, stock `TextureAtlasBuilder` packs by **resolution** rather than **location**, causing a single `128m` city block to bind **`22 / 24`** `2048×2048` atlases (`64 MB` VRAM).
 
 **Modern Offline Solution (No 3dsMax / BF2Editor Lightmap Re-Bake Required!):**
 1. Decode all `24` existing `lightmapatlas0..23.dds` textures and parse `lightmapatlas.tai`.
@@ -96,14 +96,14 @@ For every merged `48m–64m` compound/chunk `.staticmesh`:
 * **LOD2 (`150–350m+`):**
   * Aggressive HLOD proxy (`15–25%` triangles, exterior hull only).
   * **Bake / collapse to `Base` technique** (single diffuse + lightmap, 1–2 draw calls per entire city block!).
-* Explicitly emit `GeometryTemplate.setSubGeometryLodDistance 0 0 60` and `0 1 150` in every chunk's `.tweak` (remember [StaticMesh.cpp](file:///home/eon/Projects/OpenBF2/Code/BF2/Geom/StaticMesh.cpp#L2085) computes `lodDistance = inverseZoom * distance - radius`, so account for chunk radius `~25–35m` when setting switch thresholds!).
+* Explicitly emit `GeometryTemplate.setSubGeometryLodDistance 0 0 60` and `0 1 150` in every chunk's `.tweak` (remember `StaticMesh.cpp` (`Code/BF2/Geom/StaticMesh.cpp:2085`) computes `lodDistance = inverseZoom * distance - radius`, so account for chunk radius `~25–35m` when setting switch thresholds!).
 
 ---
 
 ### 3.4 Automated `.occ` Software Occluder Generation (Unlocking Retail `ObjectDrawer`)
-**Problem:** Retail `PRBF2.exe` runs a real-time frustum-volume software occluder in [ObjectDrawer.cpp](file:///home/eon/Projects/OpenBF2/Code/BF2/Geom/ObjectDrawer.cpp#L1009-L1205) — culling static meshes, non-collision props, overgrowth cells, and undergrowth — yet **`91.9%` of Fallujah West objects have no `.occ` file**!
+**Problem:** Retail `PRBF2.exe` runs a real-time frustum-volume software occluder in `ObjectDrawer.cpp` (`Code/BF2/Geom/ObjectDrawer.cpp:1009-L1205`) — culling static meshes, non-collision props, overgrowth cells, and undergrowth — yet **`91.9%` of Fallujah West objects have no `.occ` file**!
 
-**Engine-Verified Rules from [StaticMeshTemplate.cpp](file:///home/eon/Projects/OpenBF2/Code/BF2/Geom/StaticMeshTemplate.cpp#L1171-L1359) & [ObjectDrawer.cpp](file:///home/eon/Projects/OpenBF2/Code/BF2/Geom/ObjectDrawer.cpp#L1030-L1192):**
+**Engine-Verified Rules from `StaticMeshTemplate.cpp` (`Code/BF2/Geom/StaticMeshTemplate.cpp:1171-L1359`) & `ObjectDrawer.cpp` (`Code/BF2/Geom/ObjectDrawer.cpp:1030-L1192`):**
 * Format: plain-text `OCCLUDERPLANESv0.2` file placed at `<template_dir>/<mesh_name>.occ` (omitting `Meshes/`).
 * **Critical engine quirks to obey in our generator:**
   1. Every `GROUP` must be a **closed convex polyhedron of quads** (e.g., an 8-vertex, 6-quad inset box — `ObjectDrawer` takes every face's edge count from `faces[0]`, so all faces MUST be 4-vertex quads!).
@@ -138,7 +138,7 @@ In `shaders_client.zip::RaShaderSTM.fx`:
 2. **Avoid redundant `SampleCrackMap` / `SampleNormalMap` double-sampling** and skip `normalize()` on `WorldTangent`/`WorldBinormal` when `!defined(_PERPIXEL_)`.
 3. **Remove `RDirectXTK_SRGBToLinearEst` + `TonemapAndLinearToSRGBEst` per-layer overhead on distant LODs** (or enable hardware `SRGBTexture = TRUE` / `D3DRS_SRGBWRITEENABLE` if consistent with PR's post-processing pipeline).
 4. **Enable Distance-Based Shader Quality LODs in `init.con`:**
-   Retail `RendDX9.dll` ([StaticMesh.cpp](file:///home/eon/Projects/OpenBF2/Code/BF2/Geom/StaticMesh.cpp#L2106-L2223)) ALREADY supports automatic distance-based shader stripping! Adding to `init.con`:
+   Retail `RendDX9.dll` (`StaticMesh.cpp` (`Code/BF2/Geom/StaticMesh.cpp:2106-L2223`)) ALREADY supports automatic distance-based shader stripping! Adding to `init.con`:
    ```con
    renderer.qualityLodEnabled 1
    renderer.setQualityLodDistanceSTM 0 40

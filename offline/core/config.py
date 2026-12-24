@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import os
 from pathlib import Path
 from typing import Any
 
-DEFAULT_PR_DIR = Path("/run/media/eon/ssd1/games/prbf2/mods/pr")
+DEFAULT_PR_DIR = Path(os.environ.get("PRBF2_DIR", "mods/pr"))
 DEFAULT_OUT_DIR = Path("staging")
 
 PILOT_MAPS: tuple[str, ...] = (
