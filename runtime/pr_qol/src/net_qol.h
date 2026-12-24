@@ -8,6 +8,7 @@
 namespace prqol {
 
 void installNetQol(uintptr_t exeBase, const QolConfig& cfg, LogFn logFn);
+void shutdownNetQol();
 void logNetQolStats(LogFn logFn);
 
 } // namespace prqol

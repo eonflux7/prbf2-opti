@@ -31,16 +31,19 @@ Every target RVA, patch boundary, and coexistence constraint below was verified 
 ## 2. Implemented Feature Modules (`runtime/pr_qol/src/`)
 
 ### Phase 1 — Input Modernization (`input_qol.cpp`, `window_hook.cpp`)
-- **3D Mouse Raw Input (`raw_input = 1`):** Replaces DirectInput 128-event mouse buffering (`DI_BUFFEROVERFLOW` wipes axes/buttons on 1000–8000 Hz mice and quantizes timestamps via 15.6 ms `GetTickCount`) with `WM_INPUT` + `GetRawInputBuffer` stamped via `QueryPerformanceCounter`. Automatically reclaims Raw Input after `DirectInput8` init and Alt-Tab focus restoration, matches retail `peakXYAxis` sequence filtering, and yields cleanly to `rhooks.dll`'s 2D cursor in menus/spawn map.
+- **3D Mouse Raw Input (`raw_input = 1`):** Replaces DirectInput 128-event mouse buffering (`DI_BUFFEROVERFLOW` wipes axes/buttons on 1000–8000 Hz mice and quantizes timestamps via 15.6 ms `GetTickCount`) with single-syscall `WM_INPUT` stamped via `QueryPerformanceCounter`. Automatically reclaims Raw Input after `DirectInput8` init and Alt-Tab focus restoration, clears stuck button/axis state on focus loss, swallows borderless `SC_KEYMENU` Alt-key modal menu stalls, drains pending `WM_INPUT` right after `frame_pacer` sleep and right before `bf2Render->render`, matches retail `peakXYAxis` sequence filtering, and yields cleanly to `rhooks.dll`'s 2D cursor in menus/spawn map.
 - **Keyboard DirectInput Overflow Fix (`kbd_overflow_fix = 1`):** Raises `KeyboardDevice` buffer size (`0x64 → 0x400`) and drains in a loop instead of wiping active keys on `DI_BUFFEROVERFLOW`.
 - **Look Deadzone Fix (`fix_look_deadzone = 1`):** Removes the `0.001f` sim-tick deadzone mismatch in `Soldier::handlePlayerInput` (which caused visual micro-drift and 33 ms snap-back for low-sens / high-DPI players).
+- **Axis Quantization Residual Carry-Over (`fix_axis_quantization = 1`):** Hooks local 30 Hz `PlayerAction::set` (`0x005C0361`) to apply round-to-nearest + delta-sigma residual carry-over (`1/2048` step) on `PIMouseLookX/Y`, eliminating 20%–100% slow micro-tracking loss and 33 ms render-vs-sim snap-back on high-DPI / low-sens / high-zoom optics while keeping local prediction and server packets bit-identical.
 - **Sub-33ms Dropped Click/Tap Fix (`fix_dropped_taps = 1`):** Latches rapid `0 → 1 → 0` mouse clicks and key taps that occur within a single 30 Hz sim tick for exactly 1 standard tick so semi-auto fire, reloads, jumps, and weapon switches are never silently swallowed.
 - **Joystick Disconnect Freeze Fix (`fix_joystick_freeze = 1`):** Patches `GameControllerDevice::update` (`0x006D6DEF`: `74 F0 → 90 90`) to eliminate the unbounded `while (Acquire() == DIERR_INPUTLOST)` hard-freeze when a USB joystick/HOTAS disconnects or loses focus.
 
 ### Phase 2 — Network Compensation, Socket Tuning & Remote Smoothing (`net_qol.cpp`)
 - **`setConnectionType` Clobber Fix (`net_interp_fix = 1`, `force_lan_rate = 1`, `interp_ms = 100`, `extrap_ms = 200`):** Prevents `GameClient::setConnectionType` from unconditionally overwriting `GSInterpolationTime` with `200 ms`, promotes connection tier to T1/LAN (`30 Hz` client send, `20 Hz` server update, `640 B` packet cap), and strictly preserves fairness by keeping client visual interpolation and server-reported `m_playerInterpolationTime` locked together.
 - **UDP Socket Buffer Tuning (`net_socket_tuning = 1`):** Hooks `UDPSocket::create` to set `SO_RCVBUF = 512 KB`, `SO_SNDBUF = 256 KB`, and `SIO_UDP_CONNRESET = FALSE`.
+- **Opt-In Windows qWave QoS (`net_qos_priority = 0`):** Hooks `UDPSocket::connect` (`0x006AD5C0`) to dynamically load `qwave.dll` and attach a `QOSTrafficTypeAudioVideo` (`WMM AC_VI` / DSCP) flow to the game-server UDP socket on shared Wi-Fi/SQM links (degrades gracefully on Wine/Proton).
 - **Remote Soldier Rotation Smoothing (`fix_remote_soldier_interp = 1`):** Fixes `SoldierNetworkable::predict` / `setPredictedState` so remote soldiers interpolate smoothly across the 360° yaw wrap seam and look angles instead of snapping at 20 Hz.
+- **Remote Turret Interpolation & Extrapolation Fix (`fix_remote_turret_interp = 1`):** Detours `RotationalBundleNetworkable::predict` (`0x00631C80`) to fix retail's off-by-one `(m_tail + m_count - 1) & 3 == m_head` extrapolation bug (using actual previous sample `(m_head + 3) & 3` with gentle damping), add shortest-arc 360° wrapping on both interpolation and extrapolation of `rotation`, and remove retail's bogus 360° wrap on angular velocity `speed`.
 
 ### Phase 3 — Hybrid Frame Pacer, Display Latency & Long-Session Precision (`frame_pacer.cpp`)
 - **Hybrid High-Resolution Frame Pacer (`frame_pacer = 1`, `fps_cap_game = 0`, `fps_cap_menu = 60`, `fps_cap_unfocused = 30`):** Replaces `BF2Engine::mainLoop`'s 100% CPU busy-wait `lockFPS` spin loop with a high-resolution waitable timer (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`) + short QPC finish spin, with separate caps for gameplay, menus, and unfocused windows.
@@ -67,4 +70,4 @@ Every target RVA, patch boundary, and coexistence constraint below was verified 
 
 ## 3. Complete `pr_qol.ini` Reference
 
-See [`runtime/pr_qol/pr_qol.ini`](../../runtime/pr_qol/pr_qol.ini) for the shipped template with all 29 configurable keys and default values.
+See [`runtime/pr_qol/pr_qol.ini`](../../runtime/pr_qol/pr_qol.ini) for the shipped template with all 32 configurable keys and default values.

@@ -21,5 +21,7 @@ void requestRawMouseRegistration();
 bool ensureRawMouseRegistered(bool forceReRegister = false);
 uint32_t getFocusGainEpoch();
 uint64_t getLegacyMouseActivity();
+uint32_t drainPendingRawInputMessages();
+uint64_t getSuppressedSysMenuCount();
 
 } // namespace prqol

@@ -11,17 +11,20 @@ struct QolConfig {
     // Phase 1: Input
     bool rawInput = true;
     bool kbdOverflowFix = true;
-    bool fixLookDeadzone = true;   // remove 0.001 sim-tick look deadzone mismatch in Soldier::handlePlayerInput
-    bool fixDroppedTaps = true;    // preserve sub-33ms mouse clicks and key taps at 30Hz sim ticks
-    bool fixJoystickFreeze = true; // prevent infinite DIERR_INPUTLOST Acquire loop in GameControllerDevice::update
+    bool fixLookDeadzone = true;     // remove 0.001 sim-tick look deadzone mismatch in Soldier::handlePlayerInput
+    bool fixAxisQuantization = true; // carry fractional 1/2048 mouse-look residual across 30Hz PlayerAction::set ticks
+    bool fixDroppedTaps = true;      // preserve sub-33ms mouse clicks and key taps at 30Hz sim ticks
+    bool fixJoystickFreeze = true;   // prevent infinite DIERR_INPUTLOST Acquire loop in GameControllerDevice::update
 
     // Phase 2: Network compensation & socket/interpolation polish
     bool netInterpFix = true;
     bool forceLanRate = true;
-    int interpMs = 100;            // 0 = preserve Usersettings.con GSInterpolationTime; else clamped [50, 200]
-    int extrapMs = 200;            // clamped [50, 1200]
-    bool netSocketTuning = true;   // SO_RCVBUF=512KB, SO_SNDBUF=256KB, SIO_UDP_CONNRESET=FALSE
+    int interpMs = 100;              // 0 = preserve Usersettings.con GSInterpolationTime; else clamped [50, 200]
+    int extrapMs = 200;              // clamped [50, 1200]
+    bool netSocketTuning = true;     // SO_RCVBUF=512KB, SO_SNDBUF=256KB, SIO_UDP_CONNRESET=FALSE
+    bool netQosPriority = false;     // opt-in Windows qWave QoS / WMM AudioVideo flow prioritization on UDP socket
     bool fixRemoteSoldierInterp = true; // shortest-arc yaw + smooth look-angle interpolation on remote soldiers
+    bool fixRemoteTurretInterp = true;  // fix RotationalBundleNetworkable::predict off-by-one extrap + 360-deg wrap
 
     // Phase 3: Frame pacer & display latency
     bool framePacer = true;

@@ -20,6 +20,8 @@ std::atomic<bool> g_rawLoggedInitial{false};
 std::atomic<uint32_t> g_rawReclaimCount{0};
 std::atomic<uint32_t> g_focusGainEpoch{0};
 std::atomic<uint64_t> g_legacyMouseActivity{0};
+std::atomic<uint64_t> g_suppressedSysMenu{0};
+std::atomic<uint64_t> g_drainedRawMsgs{0};
 
 RawInputCallback g_rawInputCb = nullptr;
 constexpr int kMaxFocusCbs = 4;
@@ -102,6 +104,14 @@ LRESULT CALLBACK hookWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         }
         // DefWindowProc cleans up WM_INPUT; pass through to original wndProc
         return g_origWndProc(hwnd, msg, wParam, lParam);
+    }
+
+    if (msg == WM_SYSCOMMAND && ((wParam & 0xFFF0u) == SC_KEYMENU) &&
+        g_appFocused.load(std::memory_order_relaxed)) {
+        // Prevent tapping Alt (freelook / Mumble PTT / squad radio) in borderless windowed mode
+        // from activating Win32's modal window-menu loop and stalling rendering/input.
+        g_suppressedSysMenu.fetch_add(1, std::memory_order_relaxed);
+        return 0;
     }
 
     if (msg == WM_MOUSEMOVE || msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN) {
@@ -195,6 +205,34 @@ uint32_t getFocusGainEpoch() {
 
 uint64_t getLegacyMouseActivity() {
     return g_legacyMouseActivity.load(std::memory_order_relaxed);
+}
+
+uint32_t drainPendingRawInputMessages() {
+    if (!g_rawInputCb || !g_rawMouseRegistered.load(std::memory_order_acquire) ||
+        !g_appFocused.load(std::memory_order_acquire)) {
+        return 0;
+    }
+    HWND hwnd = g_gameHwnd.load(std::memory_order_acquire);
+    if (!hwnd || !IsWindow(hwnd)) return 0;
+
+    uint32_t drained = 0;
+    MSG msg{};
+    while (drained < 256 && PeekMessageA(&msg, hwnd, WM_INPUT, WM_INPUT, PM_REMOVE | PM_NOYIELD)) {
+        if (msg.lParam != 0) {
+            g_rawInputCb(reinterpret_cast<HRAWINPUT>(msg.lParam));
+        }
+        // DefWindowProcA releases kernel HRAWINPUT resources cleanly without re-entering hookWndProc.
+        DefWindowProcA(msg.hwnd, msg.message, msg.wParam, msg.lParam);
+        ++drained;
+    }
+    if (drained > 0) {
+        g_drainedRawMsgs.fetch_add(drained, std::memory_order_relaxed);
+    }
+    return drained;
+}
+
+uint64_t getSuppressedSysMenuCount() {
+    return g_suppressedSysMenu.load(std::memory_order_relaxed);
 }
 
 } // namespace prqol

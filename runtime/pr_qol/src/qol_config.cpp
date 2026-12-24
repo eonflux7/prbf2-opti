@@ -57,6 +57,7 @@ void applyKeyValue(QolConfig& cfg, const std::string& rawKey, const std::string&
     else if (k == "raw_input") cfg.rawInput = parseBool(v);
     else if (k == "kbd_overflow_fix") cfg.kbdOverflowFix = parseBool(v);
     else if (k == "fix_look_deadzone") cfg.fixLookDeadzone = parseBool(v);
+    else if (k == "fix_axis_quantization") cfg.fixAxisQuantization = parseBool(v);
     else if (k == "fix_dropped_taps") cfg.fixDroppedTaps = parseBool(v);
     else if (k == "fix_joystick_freeze") cfg.fixJoystickFreeze = parseBool(v);
     else if (k == "net_interp_fix") cfg.netInterpFix = parseBool(v);
@@ -64,7 +65,9 @@ void applyKeyValue(QolConfig& cfg, const std::string& rawKey, const std::string&
     else if (k == "interp_ms") cfg.interpMs = parseInt(v, cfg.interpMs);
     else if (k == "extrap_ms") cfg.extrapMs = parseInt(v, cfg.extrapMs);
     else if (k == "net_socket_tuning") cfg.netSocketTuning = parseBool(v);
+    else if (k == "net_qos_priority") cfg.netQosPriority = parseBool(v);
     else if (k == "fix_remote_soldier_interp") cfg.fixRemoteSoldierInterp = parseBool(v);
+    else if (k == "fix_remote_turret_interp") cfg.fixRemoteTurretInterp = parseBool(v);
     else if (k == "frame_pacer") cfg.framePacer = parseBool(v);
     else if (k == "fps_cap_game") cfg.fpsCapGame = std::max(0, parseInt(v, cfg.fpsCapGame));
     else if (k == "fps_cap_menu") cfg.fpsCapMenu = std::max(0, parseInt(v, cfg.fpsCapMenu));

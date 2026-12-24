@@ -68,12 +68,13 @@ void initOnce() {
 #define PR_QOL_VERSION_STR "0.1.0"
 #endif
 
-    logLine("loaded: version=%s enabled=%d raw_input=%d kbd_fix=%d deadzone_fix=%d dropped_taps=%d joy_fix=%d net_interp=%d(lan=%d,interp=%d,extrap=%d) sock_tune=%d rem_soldier=%d pacer=%d(%d/%d/%d) render_ahead=%d interp_prec=%d flash=%d duck=%.2f uw_fov=%d zoom_sens=%d(coeff=%.2f) ads_sens=%.2f",
+    logLine("loaded: version=%s enabled=%d raw_input=%d kbd_fix=%d deadzone_fix=%d axis_quant=%d dropped_taps=%d joy_fix=%d net_interp=%d(lan=%d,interp=%d,extrap=%d) sock_tune=%d qos=%d rem_soldier=%d rem_turret=%d pacer=%d(%d/%d/%d) render_ahead=%d interp_prec=%d flash=%d duck=%.2f uw_fov=%d zoom_sens=%d(coeff=%.2f) ads_sens=%.2f",
             PR_QOL_VERSION_STR,
             g_cfg.enabled ? 1 : 0,
             g_cfg.rawInput ? 1 : 0,
             g_cfg.kbdOverflowFix ? 1 : 0,
             g_cfg.fixLookDeadzone ? 1 : 0,
+            g_cfg.fixAxisQuantization ? 1 : 0,
             g_cfg.fixDroppedTaps ? 1 : 0,
             g_cfg.fixJoystickFreeze ? 1 : 0,
             g_cfg.netInterpFix ? 1 : 0,
@@ -81,7 +82,9 @@ void initOnce() {
             g_cfg.interpMs,
             g_cfg.extrapMs,
             g_cfg.netSocketTuning ? 1 : 0,
+            g_cfg.netQosPriority ? 1 : 0,
             g_cfg.fixRemoteSoldierInterp ? 1 : 0,
+            g_cfg.fixRemoteTurretInterp ? 1 : 0,
             g_cfg.framePacer ? 1 : 0,
             g_cfg.fpsCapGame,
             g_cfg.fpsCapMenu,
@@ -104,8 +107,8 @@ void initOnce() {
     uintptr_t exeBase = reinterpret_cast<uintptr_t>(exeMod);
     uintptr_t rendBase = reinterpret_cast<uintptr_t>(rendMod);
 
-    // Phase 0: Shared Window::wndProc hook (needed by raw_input, dropped_taps, frame_pacer, focus ducking, taskbar flash)
-    if (exeBase && (g_cfg.rawInput || g_cfg.fixDroppedTaps || g_cfg.framePacer || g_cfg.flashOnLoad || g_cfg.unfocusedVolume < 0.999f)) {
+    // Phase 0: Shared Window::wndProc hook (needed by raw_input, axis_quant, dropped_taps, frame_pacer, focus ducking, taskbar flash)
+    if (exeBase && (g_cfg.rawInput || g_cfg.fixAxisQuantization || g_cfg.fixDroppedTaps || g_cfg.framePacer || g_cfg.flashOnLoad || g_cfg.unfocusedVolume < 0.999f)) {
         prqol::installWindowHook(exeBase, &logLine);
     }
 
@@ -143,6 +146,7 @@ void shutdownOnce() {
     prqol::logErgonomicsQolStats(&logLine);
     prqol::shutdownErgonomicsQol();
     prqol::shutdownFramePacer();
+    prqol::shutdownNetQol();
 }
 
 } // namespace

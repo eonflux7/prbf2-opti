@@ -285,9 +285,14 @@ constexpr uintptr_t kPatch_Soldier_LookDeadzoneX   = 0x1AE242; // 0x005AE242 (7a
 constexpr uintptr_t kPatch_Soldier_LookDeadzoneY   = 0x1AE25B; // 0x005AE25B (7a 07 c7 45 f8 00 00 00 00)
 constexpr uintptr_t kGlobal_BF2Engine              = 0x586F48; // 0x00986F48 (BF2Engine*)
 constexpr uintptr_t kFn_UDPSocket_Create           = 0x2AD0C0; // 0x006AD0C0 (__thiscall bool(UDPSocket*, bool))
+constexpr uintptr_t kFn_UDPSocket_Connect          = 0x2AD5C0; // 0x006AD5C0 (__thiscall bool(UDPSocket*, const Address&, bool))
+constexpr uintptr_t kFn_PlayerAction_Set           = 0x1BC890; // 0x005BC890 (__thiscall void(PlayerAction*, const PlayerInput&))
+constexpr uintptr_t kCallSite_SampleInput_ActSet   = 0x1C0361; // 0x005C0361 (call 0x005BC890 in GameClient::sampleInput)
 constexpr uintptr_t kFn_SoldierNet_SetPredState    = 0x22CF90; // 0x0062CF90 (__thiscall void(this, Soldier*, UPDATE*, UPDATE*, float))
 constexpr uintptr_t kFn_Soldier_UpdateTransform    = 0x1A7410; // 0x005A7410 (__thiscall void(Soldier*))
 constexpr uintptr_t kFn_Soldier_UpdateCamTransform = 0x1A8630; // 0x005A8630 (__thiscall void(Soldier*))
+constexpr uintptr_t kFn_RotBundleNet_Predict       = 0x231C80; // 0x00631C80 (__thiscall void(INetworkableObject*, float now))
+constexpr uintptr_t kFn_RotBundle_SetState         = 0x26CFF0; // 0x0066CFF0 (__thiscall void(RotationalBundle*))
 constexpr uintptr_t kPatch_GameCtrl_AcquireLoop    = 0x2D6DE9; // 0x006D6DE9 (3d 1e 00 07 80 74 f0 -> nop je at +5)
 
 } // namespace exe

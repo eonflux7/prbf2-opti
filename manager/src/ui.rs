@@ -1253,6 +1253,9 @@ impl ManagerApp {
                 .checkbox(&mut self.qol_cfg.fix_look_deadzone, "Remove 0.001 sim-tick look deadzone — fixes high-DPI micro-aim snap-back (fix_look_deadzone)")
                 .changed();
             changed |= ui
+                .checkbox(&mut self.qol_cfg.fix_axis_quantization, "Carry 1/2048 mouse-look quantization residual across 30 Hz ticks (fix_axis_quantization)")
+                .changed();
+            changed |= ui
                 .checkbox(&mut self.qol_cfg.fix_dropped_taps, "Preserve sub-33ms mouse clicks & key taps at 30 Hz sim ticks (fix_dropped_taps)")
                 .changed();
             changed |= ui
@@ -1285,7 +1288,13 @@ impl ManagerApp {
                 .checkbox(&mut self.qol_cfg.net_socket_tuning, "Raise UDP socket buffers (512KB recv / 256KB send) & disable SIO_UDP_CONNRESET (net_socket_tuning)")
                 .changed();
             changed |= ui
+                .checkbox(&mut self.qol_cfg.net_qos_priority, "Windows qWave QoS / WMM AudioVideo prioritization on game UDP flow [opt-in] (net_qos_priority)")
+                .changed();
+            changed |= ui
                 .checkbox(&mut self.qol_cfg.fix_remote_soldier_interp, "Smooth remote soldier yaw & look-angle interpolation + 360-deg seam fix (fix_remote_soldier_interp)")
+                .changed();
+            changed |= ui
+                .checkbox(&mut self.qol_cfg.fix_remote_turret_interp, "Fix remote turret extrapolation ring-index bug & 360-deg seam wrap (fix_remote_turret_interp)")
                 .changed();
         });
 

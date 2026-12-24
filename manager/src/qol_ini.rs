@@ -11,6 +11,7 @@ pub struct PrQolConfig {
     pub raw_input: bool,
     pub kbd_overflow_fix: bool,
     pub fix_look_deadzone: bool,
+    pub fix_axis_quantization: bool,
     pub fix_dropped_taps: bool,
     pub fix_joystick_freeze: bool,
 
@@ -20,7 +21,9 @@ pub struct PrQolConfig {
     pub interp_ms: i32, // 0 = keep Usersettings.con, else 50..=200
     pub extrap_ms: i32, // 50..=1200
     pub net_socket_tuning: bool,
+    pub net_qos_priority: bool,
     pub fix_remote_soldier_interp: bool,
+    pub fix_remote_turret_interp: bool,
 
     // Phase 3: Hybrid frame pacer & display latency
     pub frame_pacer: bool,
@@ -74,6 +77,7 @@ impl PrQolConfig {
             raw_input: true,
             kbd_overflow_fix: true,
             fix_look_deadzone: true,
+            fix_axis_quantization: true,
             fix_dropped_taps: true,
             fix_joystick_freeze: true,
             net_interp_fix: true,
@@ -81,7 +85,9 @@ impl PrQolConfig {
             interp_ms: 100,
             extrap_ms: 200,
             net_socket_tuning: true,
+            net_qos_priority: false,
             fix_remote_soldier_interp: true,
+            fix_remote_turret_interp: true,
             frame_pacer: true,
             fps_cap_game: 0,
             fps_cap_menu: 60,
@@ -111,6 +117,7 @@ impl PrQolConfig {
         let mut c = Self::recommended();
         c.raw_input = false;
         c.net_interp_fix = false;
+        c.net_qos_priority = false;
         c.frame_pacer = false;
         c.render_ahead_limit = 0;
         c.flash_on_load = false;
@@ -166,6 +173,7 @@ impl PrQolConfig {
                 "raw_input" => cfg.raw_input = parse_bool(v),
                 "kbd_overflow_fix" => cfg.kbd_overflow_fix = parse_bool(v),
                 "fix_look_deadzone" => cfg.fix_look_deadzone = parse_bool(v),
+                "fix_axis_quantization" => cfg.fix_axis_quantization = parse_bool(v),
                 "fix_dropped_taps" => cfg.fix_dropped_taps = parse_bool(v),
                 "fix_joystick_freeze" => cfg.fix_joystick_freeze = parse_bool(v),
                 "net_interp_fix" => cfg.net_interp_fix = parse_bool(v),
@@ -181,7 +189,9 @@ impl PrQolConfig {
                     }
                 }
                 "net_socket_tuning" => cfg.net_socket_tuning = parse_bool(v),
+                "net_qos_priority" => cfg.net_qos_priority = parse_bool(v),
                 "fix_remote_soldier_interp" => cfg.fix_remote_soldier_interp = parse_bool(v),
+                "fix_remote_turret_interp" => cfg.fix_remote_turret_interp = parse_bool(v),
                 "frame_pacer" => cfg.frame_pacer = parse_bool(v),
                 "fps_cap_game" => {
                     if let Ok(n) = v.parse::<i32>() {
@@ -258,6 +268,10 @@ impl PrQolConfig {
         out.push_str(&format!("raw_input = {}\n", b(self.raw_input)));
         out.push_str(&format!("kbd_overflow_fix = {}\n", b(self.kbd_overflow_fix)));
         out.push_str(&format!("fix_look_deadzone = {}\n", b(self.fix_look_deadzone)));
+        out.push_str(&format!(
+            "fix_axis_quantization = {}\n",
+            b(self.fix_axis_quantization)
+        ));
         out.push_str(&format!("fix_dropped_taps = {}\n", b(self.fix_dropped_taps)));
         out.push_str(&format!("fix_joystick_freeze = {}\n\n", b(self.fix_joystick_freeze)));
 
@@ -267,9 +281,14 @@ impl PrQolConfig {
         out.push_str(&format!("interp_ms = {}\n", interp));
         out.push_str(&format!("extrap_ms = {}\n", extrap));
         out.push_str(&format!("net_socket_tuning = {}\n", b(self.net_socket_tuning)));
+        out.push_str(&format!("net_qos_priority = {}\n", b(self.net_qos_priority)));
         out.push_str(&format!(
-            "fix_remote_soldier_interp = {}\n\n",
+            "fix_remote_soldier_interp = {}\n",
             b(self.fix_remote_soldier_interp)
+        ));
+        out.push_str(&format!(
+            "fix_remote_turret_interp = {}\n\n",
+            b(self.fix_remote_turret_interp)
         ));
 
         out.push_str("; Phase 3: Hybrid frame pacer & display latency\n");
@@ -354,8 +373,11 @@ mod tests {
         cfg.interp_ms = 75;
         cfg.render_ahead_limit = 1;
         cfg.fix_dropped_taps = false;
+        cfg.fix_axis_quantization = false;
         cfg.net_socket_tuning = false;
+        cfg.net_qos_priority = true;
         cfg.fix_remote_soldier_interp = false;
+        cfg.fix_remote_turret_interp = false;
         cfg.fix_interp_time_precision = false;
         cfg.fix_joystick_freeze = false;
         cfg.unfocused_volume = 0.25;

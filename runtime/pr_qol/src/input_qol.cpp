@@ -70,12 +70,20 @@ double g_sampleTimeMs = 0.0;
 double g_qpcFreqMs = 1.0;
 uint32_t g_deferredBtnUpMask = 0;
 uint8_t g_deferredKeyUp[256] = {};
+std::atomic<bool> g_pendingMouseFocusReset{false};
+
+// Delta-sigma fractional residual state for PlayerAction::set mouse-look axes (PIMouseLookX/Y)
+double g_axisQuantRem[2] = {0.0, 0.0};
+uint32_t g_axisIdleTicks[2] = {0, 0};
 
 std::atomic<uint64_t> g_rawPacketCount{0};
 std::atomic<uint64_t> g_kbdOverflowDrains{0};
 std::atomic<uint64_t> g_zoomSensScaledCalls{0};
 std::atomic<uint64_t> g_preservedMouseTaps{0};
 std::atomic<uint64_t> g_preservedKeyTaps{0};
+std::atomic<uint64_t> g_axisQuantAdjusted{0};
+std::atomic<uint64_t> g_postPacerDrains{0};
+std::atomic<uint64_t> g_preRenderDrains{0};
 
 using FnMouseUpdate = void(__thiscall*)(void* thisPtr, float dt);
 using FnMousePeakXY = void(__thiscall*)(void* thisPtr, float* outX, float* outY);
@@ -83,11 +91,13 @@ using FnKbdUpdate = void(__thiscall*)(void* thisPtr, float dt);
 using FnKbdPushBack = void(__thiscall*)(void* listPtr, const DIDeviceObjectData8* ev);
 using FnListClear = void(__thiscall*)(void* listPtr);
 using FnSoldierGetMouseMod = float(__thiscall*)(void* soldier);
+using FnPlayerActionSet = void(__thiscall*)(void* actionPtr, const void* playerInput);
 
 FnMouseUpdate g_origMouseUpdate = nullptr;
 FnMousePeakXY g_origMousePeakXY = nullptr;
 FnKbdUpdate g_origKbdUpdate = nullptr;
 FnSoldierGetMouseMod g_origSoldierMouseMod = nullptr;
+FnPlayerActionSet g_origPlayerActionSet = nullptr;
 
 double nowMs() {
     LARGE_INTEGER li{};
@@ -96,18 +106,26 @@ double nowMs() {
 }
 
 void onRawInput(HRAWINPUT hRawInput) {
-    UINT size = 0;
-    if (GetRawInputData(hRawInput, RID_INPUT, nullptr, &size, sizeof(RAWINPUTHEADER)) != 0 || size == 0) {
-        return;
-    }
-    uint8_t stackBuf[128];
+    // Fast single-syscall path for standard mouse RAWINPUT packets (40 bytes on x86);
+    // only query required size and allocate heap buffer if the packet exceeds 128 bytes.
+    alignas(8) uint8_t stackBuf[128];
     std::vector<uint8_t> heapBuf;
     uint8_t* buf = stackBuf;
-    if (size > sizeof(stackBuf)) {
-        heapBuf.resize(size);
+    UINT size = sizeof(stackBuf);
+    UINT copied = GetRawInputData(hRawInput, RID_INPUT, stackBuf, &size, sizeof(RAWINPUTHEADER));
+    if (copied == static_cast<UINT>(-1)) {
+        UINT reqSize = 0;
+        if (GetRawInputData(hRawInput, RID_INPUT, nullptr, &reqSize, sizeof(RAWINPUTHEADER)) != 0 ||
+            reqSize == 0) {
+            return;
+        }
+        heapBuf.resize(reqSize);
         buf = heapBuf.data();
-    }
-    if (GetRawInputData(hRawInput, RID_INPUT, buf, &size, sizeof(RAWINPUTHEADER)) != size) {
+        copied = GetRawInputData(hRawInput, RID_INPUT, buf, &reqSize, sizeof(RAWINPUTHEADER));
+        if (copied == static_cast<UINT>(-1) || copied < sizeof(RAWINPUTHEADER)) {
+            return;
+        }
+    } else if (copied < sizeof(RAWINPUTHEADER)) {
         return;
     }
     const auto* ri = reinterpret_cast<const RAWINPUT*>(buf);
@@ -156,8 +174,13 @@ void onRawInput(HRAWINPUT hRawInput) {
 
 void onFocusChanged(bool focused, HWND) {
     if (!focused) {
+        g_pendingMouseFocusReset.store(true, std::memory_order_release);
         g_deferredBtnUpMask = 0;
         std::memset(g_deferredKeyUp, 0, sizeof(g_deferredKeyUp));
+        g_axisQuantRem[0] = 0.0;
+        g_axisQuantRem[1] = 0.0;
+        g_axisIdleTicks[0] = 0;
+        g_axisIdleTicks[1] = 0;
         if (g_rawCsInit) {
             EnterCriticalSection(&g_rawCs);
             g_incomingEvents.clear();
@@ -167,6 +190,22 @@ void onFocusChanged(bool focused, HWND) {
             LeaveCriticalSection(&g_rawCs);
         }
     }
+}
+
+void transferIncomingRawEventsLocked() {
+    if (g_incomingEvents.empty()) return;
+    if (g_sampleQueue.size() > 1024) {
+        g_sampleQueue.clear();
+    }
+    if (g_peakQueue.size() > 1024) {
+        g_peakQueue.clear();
+    }
+    for (auto ev : g_incomingEvents) {
+        ev.seq = ++g_nextSeq;
+        g_sampleQueue.push_back(ev);
+        g_peakQueue.push_back(ev);
+    }
+    g_incomingEvents.clear();
 }
 
 void* getActiveControlMap() {
@@ -316,10 +355,83 @@ bool patchRel32Call(void* callSite, const uint8_t* expected5, const void* target
     return writeBytes(callSite, patch, 5);
 }
 
+// Intercepts ONLY the local 30 Hz input packing call in GameClient::sampleInput (0x005C0361 ->
+// PlayerAction::set 0x005BC890). Retail PR scales axes by 2048.0f and truncates toward zero via
+// _ftol2, losing 20%-100% of slow micro-tracking deltas on high-DPI / low-sens / high-zoom optics
+// while peakXYAxis renders unquantized deltas (causing 33ms snap-back). Carrying the exact 1/2048
+// fractional residual across ticks (delta-sigma error diffusion) preserves 100% of slow movement
+// while keeping local prediction and server packets bit-identical via action.get(input) at 0x005C0370.
+void __fastcall hookSampleInputActionSet(void* actionPtr, void* /*edx*/, const void* playerInput) {
+    if (g_origPlayerActionSet) {
+        g_origPlayerActionSet(actionPtr, playerInput);
+    }
+    if (!actionPtr || !playerInput || isHudPointerActive()) {
+        g_axisQuantRem[0] = 0.0;
+        g_axisQuantRem[1] = 0.0;
+        g_axisIdleTicks[0] = 0;
+        g_axisIdleTicks[1] = 0;
+        return;
+    }
+
+    constexpr double kAxisScale = 2048.0;
+    constexpr double kInvAxisScale = 1.0 / 2048.0;
+    constexpr double kHalfStep = 0.5 / 2048.0;
+
+    const auto* inp = static_cast<const uint8_t*>(playerInput);
+    const uint32_t mapLow = *reinterpret_cast<const uint32_t*>(inp + 0x100);
+    const auto* inputs = reinterpret_cast<const float*>(inp);
+    auto* mAxis = reinterpret_cast<int16_t*>(static_cast<uint8_t*>(actionPtr) + 0x04);
+
+    // Axis 4 = PIMouseLookX (+0x0C), Axis 5 = PIMouseLookY (+0x0E)
+    for (int i = 0; i < 2; ++i) {
+        const int axis = 4 + i;
+        if ((mapLow & (1u << axis)) == 0) {
+            g_axisQuantRem[i] = 0.0;
+            g_axisIdleTicks[i] = 0;
+            continue;
+        }
+        const float rawF = inputs[axis];
+        if (!std::isfinite(rawF)) {
+            g_axisQuantRem[i] = 0.0;
+            g_axisIdleTicks[i] = 0;
+            continue;
+        }
+        const double v = static_cast<double>(rawF);
+        if (std::fabs(v) < 1e-9) {
+            if (++g_axisIdleTicks[i] >= 4) {
+                g_axisQuantRem[i] = 0.0;
+            }
+            continue;
+        }
+        g_axisIdleTicks[i] = 0;
+
+        const double vAdj = v + g_axisQuantRem[i];
+        double scaled = vAdj * kAxisScale;
+        if (scaled > 32767.0) scaled = 32767.0;
+        else if (scaled < -32767.0) scaled = -32767.0;
+
+        const int16_t q = static_cast<int16_t>(std::llround(scaled));
+        const int16_t origQ = mAxis[axis];
+        if (q != origQ) {
+            mAxis[axis] = q;
+            g_axisQuantAdjusted.fetch_add(1, std::memory_order_relaxed);
+        }
+        double newRem = vAdj - static_cast<double>(q) * kInvAxisScale;
+        g_axisQuantRem[i] = std::clamp(newRem, -kHalfStep, kHalfStep);
+    }
+}
+
 void __fastcall hookMousePeakXYAxis(void* thisPtr, void* /*edx*/, float* outX, float* outY) {
     if (!isRawMouseRegistered()) {
         g_origMousePeakXY(thisPtr, outX, outY);
         return;
+    }
+
+    // Drain any WM_INPUT reports that arrived during the simulation/object-update phase so the
+    // rendered camera reflects the freshest mouse deltas right before bf2Render->render().
+    const uint32_t fresh = drainPendingRawInputMessages();
+    if (fresh > 0) {
+        g_preRenderDrains.fetch_add(fresh, std::memory_order_relaxed);
     }
 
     // Match retail MouseDevice::peakXYAxis (0x006D8200): drain the peak queue and sum ONLY
@@ -329,6 +441,7 @@ void __fastcall hookMousePeakXYAxis(void* thisPtr, void* /*edx*/, float* outX, f
     double rx = 0.0;
     double ry = 0.0;
     EnterCriticalSection(&g_rawCs);
+    transferIncomingRawEventsLocked();
     for (const auto& ev : g_peakQueue) {
         if (ev.seq > g_lastConsumedSeq) {
             rx += static_cast<double>(ev.dx);
@@ -373,6 +486,17 @@ void __fastcall hookMouseUpdate(void* thisPtr, void* /*edx*/, float dt) {
     }
 
     auto* self = static_cast<uint8_t*>(thisPtr);
+    // Clear live MouseDevice button/axis state after focus loss so holding LMB/RMB/M4/M5 across
+    // Alt-Tab or overlay focus theft can never stick a button DOWN (Raw Input bypasses DIERR_INPUTLOST).
+    if (g_pendingMouseFocusReset.exchange(false, std::memory_order_acq_rel)) {
+        *reinterpret_cast<uint32_t*>(self + 0x10) = 0;
+        *reinterpret_cast<uint32_t*>(self + 0x14) = 0;
+        auto* axesClr = reinterpret_cast<float*>(self + 0x18);
+        axesClr[0] = 0.0f;
+        axesClr[1] = 0.0f;
+        axesClr[2] = 0.0f;
+        axesClr[3] = 0.0f;
+    }
     static uint8_t s_prevActive = 0;
     static bool s_pendingActiveReclaim = false;
     uint8_t curActive = self[0x30];
@@ -473,7 +597,14 @@ void __fastcall hookMouseUpdate(void* thisPtr, void* /*edx*/, float dt) {
         return;
     }
 
-    // Poll phase (dt <= 0.0f): transfer incoming WM_INPUT events into sample & peak accumulators
+    // Poll phase (dt <= 0.0f): drain any WM_INPUT packets that arrived during frame_pacer sleep
+    // (BF2::handleInGameWinMessages pumps PeekMessage BEFORE mainLoop's frame pacer wait!),
+    // then transfer incoming events into sample & peak accumulators.
+    const uint32_t postPacerFresh = drainPendingRawInputMessages();
+    if (postPacerFresh > 0) {
+        g_postPacerDrains.fetch_add(postPacerFresh, std::memory_order_relaxed);
+    }
+
     double now = nowMs();
 
     // DirectInput8 registers its own hidden window for raw mouse input during MouseDevice init
@@ -533,20 +664,7 @@ void __fastcall hookMouseUpdate(void* thisPtr, void* /*edx*/, float dt) {
     *reinterpret_cast<uint32_t*>(self + 0xC8) = static_cast<uint32_t>(g_pollTimeMs);
 
     EnterCriticalSection(&g_rawCs);
-    if (!g_incomingEvents.empty()) {
-        if (g_sampleQueue.size() > 1024) {
-            g_sampleQueue.clear();
-        }
-        if (g_peakQueue.size() > 1024) {
-            g_peakQueue.clear();
-        }
-        for (auto ev : g_incomingEvents) {
-            ev.seq = ++g_nextSeq;
-            g_sampleQueue.push_back(ev);
-            g_peakQueue.push_back(ev);
-        }
-        g_incomingEvents.clear();
-    }
+    transferIncomingRawEventsLocked();
     LeaveCriticalSection(&g_rawCs);
 }
 
@@ -799,6 +917,23 @@ void installInputQol(uintptr_t exeBase, uintptr_t rendBase, const QolConfig& cfg
         }
     }
 
+    if (cfg.fixAxisQuantization) {
+        // GameClient::sampleInput (0x005C0361): call 0x005BC890 (PlayerAction::set)
+        g_origPlayerActionSet = reinterpret_cast<FnPlayerActionSet>(
+            exeBase + proffsets::exe::kFn_PlayerAction_Set);
+        static const uint8_t kCallActSetExpected[5] = {0xE8, 0x2A, 0xC5, 0xFF, 0xFF};
+        void* actSetSite = reinterpret_cast<void*>(exeBase + proffsets::exe::kCallSite_SampleInput_ActSet);
+        bool okAct = patchRel32Call(actSetSite, kCallActSetExpected,
+                                    reinterpret_cast<const void*>(&hookSampleInputActionSet));
+        if (okAct && !focusRegistered) {
+            registerFocusCallback(&onFocusChanged);
+            focusRegistered = true;
+        }
+        if (logFn) {
+            logFn("fix_axis_quantization: %s at %p", okAct ? "installed" : "mismatch", actSetSite);
+        }
+    }
+
     if (cfg.zoomSensScale || cfg.adsSensScale < 0.9999f) {
         // Patch ONLY the 2 infantry mouse-look call sites to Soldier::getMouseSpeedMod (0x005A61A0),
         // keeping crouch movement speed (0x005A69AC/0x005A7CA7/0x005AC13F) and vehicles untouched.
@@ -822,10 +957,14 @@ void installInputQol(uintptr_t exeBase, uintptr_t rendBase, const QolConfig& cfg
 
 void logInputQolStats(LogFn logFn) {
     if (!logFn) return;
-    logFn("input_stats: raw_registered=%d raw_packets=%llu kbd_overflow_drains=%llu zoom_scaled_calls=%llu preserved_mouse_taps=%llu preserved_key_taps=%llu",
+    logFn("input_stats: raw_registered=%d raw_packets=%llu post_pacer_drains=%llu pre_render_drains=%llu sysmenu_suppressed=%llu kbd_overflow_drains=%llu axis_quant_adjusted=%llu zoom_scaled_calls=%llu preserved_mouse_taps=%llu preserved_key_taps=%llu",
           isRawMouseRegistered() ? 1 : 0,
           static_cast<unsigned long long>(g_rawPacketCount.load(std::memory_order_relaxed)),
+          static_cast<unsigned long long>(g_postPacerDrains.load(std::memory_order_relaxed)),
+          static_cast<unsigned long long>(g_preRenderDrains.load(std::memory_order_relaxed)),
+          static_cast<unsigned long long>(getSuppressedSysMenuCount()),
           static_cast<unsigned long long>(g_kbdOverflowDrains.load(std::memory_order_relaxed)),
+          static_cast<unsigned long long>(g_axisQuantAdjusted.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(g_zoomSensScaledCalls.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(g_preservedMouseTaps.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(g_preservedKeyTaps.load(std::memory_order_relaxed)));
