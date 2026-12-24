@@ -28,8 +28,8 @@ pub struct PrQolConfig {
     // Phase 3: Hybrid frame pacer & display latency
     pub frame_pacer: bool,
     pub fps_cap_game: i32,      // 0 = engine lockFPS
-    pub fps_cap_menu: i32,      // default 60
-    pub fps_cap_unfocused: i32, // default 30
+    pub fps_cap_menu: i32,      // default 0 (opt-in)
+    pub fps_cap_unfocused: i32, // default 0 (opt-in)
     pub render_ahead_limit: i32, // 0 = vanilla (2), 1 = strict 0-queue sync (lowest latency)
     pub fix_interp_time_precision: bool,
 
@@ -90,8 +90,8 @@ impl PrQolConfig {
             fix_remote_turret_interp: true,
             frame_pacer: true,
             fps_cap_game: 0,
-            fps_cap_menu: 60,
-            fps_cap_unfocused: 30,
+            fps_cap_menu: 0,
+            fps_cap_unfocused: 0,
             render_ahead_limit: 0,
             fix_interp_time_precision: true,
             fix_minimap_laa: true,

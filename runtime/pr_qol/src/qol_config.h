@@ -29,8 +29,8 @@ struct QolConfig {
     // Phase 3: Frame pacer & display latency
     bool framePacer = true;
     int fpsCapGame = 0;       // 0 = respect engine lockFPS
-    int fpsCapMenu = 60;      // 0 = uncapped
-    int fpsCapUnfocused = 30; // 0 = engine default
+    int fpsCapMenu = 0;       // 0 = uncapped / opt-in (e.g. 60)
+    int fpsCapUnfocused = 0;  // 0 = uncapped / opt-in (e.g. 30)
     int renderAheadLimit = 0; // 0 = engine default (2, overlapped pipelining + polite wait); 1 = strict 0-queue sync (lowest latency)
     bool fixInterpTimePrecision = true; // subtract double exactTime - prevTickTime before float cast (long sessions)
 
