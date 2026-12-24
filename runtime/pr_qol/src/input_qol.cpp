@@ -238,13 +238,13 @@ bool controlMapGetInvertMouse(void* map) {
 float controlMapGetYawFactor(void* map) {
     auto** vt = *reinterpret_cast<void***>(map);
     using Fn = float(__thiscall*)(void*);
-    return reinterpret_cast<Fn>(vt[0xB8 / 4])(map);
+    return reinterpret_cast<Fn>(vt[0xA8 / 4])(map); // ControlMap::getYawFactor (0x006B0D10: flds 0x68(%ecx))
 }
 
 float controlMapGetPitchFactor(void* map) {
     auto** vt = *reinterpret_cast<void***>(map);
     using Fn = float(__thiscall*)(void*);
-    return reinterpret_cast<Fn>(vt[0xC0 / 4])(map);
+    return reinterpret_cast<Fn>(vt[0xAC / 4])(map); // ControlMap::getPitchFactor (0x006B0D20: flds 0x6C(%ecx))
 }
 
 bool isHudPointerActive() {
