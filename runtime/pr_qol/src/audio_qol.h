@@ -7,7 +7,7 @@
 
 namespace prqol {
 
-void installAudioQol(uintptr_t exeBase, const QolConfig& cfg, LogFn logFn);
+void installAudioQol(uintptr_t exeBase, uintptr_t rendBase, const QolConfig& cfg, LogFn logFn);
 void shutdownAudioQol();
 void logAudioQolStats(LogFn logFn);
 

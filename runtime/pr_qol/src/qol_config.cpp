@@ -132,6 +132,11 @@ void applyKeyValue(QolConfig& cfg, const std::string& rawKey, const std::string&
     else if (k == "shadow_stabilize") cfg.shadowStabilize = parseBool(v);
     else if (k == "fix_audio_doppler") cfg.fixAudioDoppler = parseBool(v);
     else if (k == "audio_hotplug") cfg.audioHotplug = parseBool(v);
+    else if (k == "audio_render_listener") cfg.audioRenderListener = parseBool(v);
+    else if (k == "audio_max_voices") {
+        int req = parseInt(v, cfg.audioMaxVoices);
+        cfg.audioMaxVoices = (req <= 0) ? 0 : std::clamp(req, 16, 128);
+    }
     else if (k == "audio_hrtf") {
         std::string l = toLower(trim(v));
         if (l == "auto" || l == "0" || l == "default") {
@@ -141,6 +146,10 @@ void applyKeyValue(QolConfig& cfg, const std::string& rawKey, const std::string&
         } else if (l == "off" || l == "2" || l == "false" || l == "no" || l == "speakers" || l == "disabled") {
             cfg.audioHrtf = 2;
         }
+    }
+    else if (k == "audio_hrtf_id") {
+        int req = parseInt(v, cfg.audioHrtfId);
+        cfg.audioHrtfId = (req < 0) ? -1 : std::clamp(req, 0, 64);
     }
     else if (k == "audio_limiter") cfg.audioLimiter = parseBool(v);
     else if (k == "flash_on_load") cfg.flashOnLoad = parseBool(v);

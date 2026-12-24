@@ -48,10 +48,13 @@ struct QolConfig {
     int anisotropy = 16;           // 0 = vanilla (2x terrain/static, 4x bundled/road); 2..16 = forced world AF
     int shadowMapSize = 2048;      // 0 = stock 1024; 1024/2048/4096 = dynamic shadow map resolution (clamped to GPU max)
     bool shadowStabilize = true;   // world-space texel-grid snapped sun shadow projection (eliminates crawling/shimmering)
-    bool fixAudioDoppler = true;   // clamp/zero impossible listener velocity spikes on spawn/teleport/deathcam
-    bool audioHotplug = true;      // IMMNotificationClient default-device switch recovery + alcReopenDeviceSOFT
-    int audioHrtf = 1;             // OpenAL Soft HRTF mode: 0 = auto/alsoft.ini, 1 = on (headphones), 2 = off (speakers)
-    bool audioLimiter = true;      // OpenAL Soft output peak limiter (prevents artillery/explosion clipping)
+    bool fixAudioDoppler = true;     // clamp/zero impossible listener velocity spikes on spawn/teleport/deathcam
+    bool audioHotplug = true;        // IMMNotificationClient default-device switch recovery + alcReopenDeviceSOFT
+    bool audioRenderListener = true; // render-rate (120-240Hz) 3D listener orientation smoothing (eliminates 33ms HRTF stepping)
+    int audioMaxVoices = 128;        // 0 = vanilla (16/32/32/128 cap); 32..128 = lift retail voice cap (auto-clamped by provider)
+    int audioHrtf = 1;               // OpenAL Soft HRTF mode: 0 = auto/alsoft.ini, 1 = on (headphones), 2 = off (speakers)
+    int audioHrtfId = -1;            // -1 = default/alsoft.ini; >=0 = select specific ALC_HRTF_ID_SOFT profile index
+    bool audioLimiter = true;        // OpenAL Soft output peak limiter (prevents artillery/explosion clipping)
 
     // Phase 5: Alt-Tab & opt-in ergonomics
     bool flashOnLoad = true;

@@ -1493,6 +1493,31 @@ impl ManagerApp {
             changed |= ui
                 .checkbox(&mut self.qol_cfg.audio_hotplug, "Audio output hot-plug monitor & OpenAL Soft device reopen (audio_hotplug)")
                 .changed();
+            changed |= ui
+                .checkbox(&mut self.qol_cfg.audio_render_listener, "Render-rate 3D audio listener orientation — eliminates 33ms HRTF stepping on 120-240Hz displays (audio_render_listener)")
+                .changed();
+            ui.horizontal(|ui| {
+                ui.label("Simultaneous 3D audio voices (audio_max_voices; retail High caps at 32):");
+                let mv_label = match self.qol_cfg.audio_max_voices {
+                    0 => "Stock (16/32/32/128)".to_string(),
+                    64 => "64 voices".to_string(),
+                    128 => "128 voices (Recommended)".to_string(),
+                    n => format!("{} voices", n),
+                };
+                egui::ComboBox::from_id_salt("qol_audio_max_voices_combo")
+                    .selected_text(mv_label)
+                    .show_ui(ui, |ui| {
+                        for (val, label) in [
+                            (0, "Stock (16/32/32/128)"),
+                            (64, "64 voices"),
+                            (128, "128 voices (Recommended)"),
+                        ] {
+                            changed |= ui
+                                .selectable_value(&mut self.qol_cfg.audio_max_voices, val, label)
+                                .changed();
+                        }
+                    });
+            });
             ui.horizontal(|ui| {
                 ui.label("OpenAL Soft binaural HRTF 3D audio (audio_hrtf; requires OpenAL Soft BF2OpenAL.dll):");
                 let hrtf_label = match self.qol_cfg.audio_hrtf {

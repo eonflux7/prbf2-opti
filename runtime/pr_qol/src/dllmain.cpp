@@ -22,7 +22,8 @@ namespace {
 HMODULE g_self = nullptr;
 prqol::QolConfig g_cfg{};
 bool g_initialized = false;
-bool g_shutdownLogged = false;
+bool g_statsLogged = false;
+bool g_shutdownDone = false;
 std::string g_logPath;
 
 void logLine(const char* fmt, ...) {
@@ -70,7 +71,7 @@ void initOnce() {
 #define PR_QOL_VERSION_STR "0.2.0"
 #endif
 
-    logLine("loaded: version=%s enabled=%d raw_input=%d kbd_fix=%d deadzone_fix=%d axis_quant=%d dropped_taps=%d joy_fix=%d net_interp=%d(lan=%d,interp=%d,extrap=%d) sock_tune=%d qos=%d rem_soldier=%d rem_turret=%d pacer=%d(%d/%d/%d) render_ahead=%d interp_prec=%d gtime=%d af=%dx shadow_res=%d shadow_stab=%d doppler=%d hotplug=%d hrtf=%d limiter=%d flash=%d duck=%.2f load_vol=%.2f earplugs=0x%02X(%.2f) uw_fov=%d zoom_sens=%d(coeff=%.2f) ads_sens=%.2f",
+    logLine("loaded: version=%s enabled=%d raw_input=%d kbd_fix=%d deadzone_fix=%d axis_quant=%d dropped_taps=%d joy_fix=%d net_interp=%d(lan=%d,interp=%d,extrap=%d) sock_tune=%d qos=%d rem_soldier=%d rem_turret=%d pacer=%d(%d/%d/%d) render_ahead=%d interp_prec=%d gtime=%d af=%dx shadow_res=%d shadow_stab=%d doppler=%d hotplug=%d render_listener=%d max_voices=%d hrtf=%d(id=%d) limiter=%d flash=%d duck=%.2f load_vol=%.2f earplugs=0x%02X(%.2f) uw_fov=%d zoom_sens=%d(coeff=%.2f) ads_sens=%.2f",
             PR_QOL_VERSION_STR,
             g_cfg.enabled ? 1 : 0,
             g_cfg.rawInput ? 1 : 0,
@@ -99,7 +100,10 @@ void initOnce() {
             g_cfg.shadowStabilize ? 1 : 0,
             g_cfg.fixAudioDoppler ? 1 : 0,
             g_cfg.audioHotplug ? 1 : 0,
+            g_cfg.audioRenderListener ? 1 : 0,
+            g_cfg.audioMaxVoices,
             g_cfg.audioHrtf,
+            g_cfg.audioHrtfId,
             g_cfg.audioLimiter ? 1 : 0,
             g_cfg.flashOnLoad ? 1 : 0,
             g_cfg.unfocusedVolume,
@@ -144,15 +148,15 @@ void initOnce() {
     prqol::installBugfixQol(exeBase, rendBase, g_cfg, &logLine);
     prqol::installPrecisionQol(exeBase, rendBase, g_cfg, &logLine);
     prqol::installGraphicsQol(rendBase, g_cfg, &logLine);
-    prqol::installAudioQol(exeBase, g_cfg, &logLine);
+    prqol::installAudioQol(exeBase, rendBase, g_cfg, &logLine);
 
     // Phase 5: Alt-Tab & opt-in ergonomics
     prqol::installErgonomicsQol(exeBase, rendBase, g_cfg, &logLine);
 }
 
-void shutdownOnce() {
-    if (!g_initialized || g_shutdownLogged) return;
-    g_shutdownLogged = true;
+void logAllStatsOnce() {
+    if (!g_initialized || g_statsLogged) return;
+    g_statsLogged = true;
     prqol::logInputQolStats(&logLine);
     prqol::logNetQolStats(&logLine);
     prqol::logFramePacerStats(&logLine);
@@ -161,6 +165,12 @@ void shutdownOnce() {
     prqol::logGraphicsQolStats(&logLine);
     prqol::logAudioQolStats(&logLine);
     prqol::logErgonomicsQolStats(&logLine);
+}
+
+void shutdownOnce() {
+    if (!g_initialized || g_shutdownDone) return;
+    g_shutdownDone = true;
+    logAllStatsOnce();
     prqol::shutdownAudioQol();
     prqol::shutdownErgonomicsQol();
     prqol::shutdownFramePacer();
@@ -193,6 +203,10 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
     } else if (fdwReason == DLL_PROCESS_DETACH) {
         if (lpvReserved == nullptr) {
             shutdownOnce();
+        } else {
+            // Normal ExitProcess(): worker threads are already terminated, so never join
+            // threads or touch COM — just flush atomic *_stats summaries to pr_qol.log.
+            logAllStatsOnce();
         }
     }
     return TRUE;

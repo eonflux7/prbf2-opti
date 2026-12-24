@@ -142,6 +142,7 @@ constexpr uintptr_t kCallSite_PlayerGasClouds   = 0x102810; // 0x00502810 inside
 constexpr uintptr_t kFn_Player_HandleGasClouds  = 0x101DA0; // 0x00501DA0
 constexpr uintptr_t kFn_Player_HandleBlurryVis  = 0x0FC920; // 0x004FC920
 constexpr uintptr_t kFn_Player_HasGasImmunity   = 0x0FEF90; // 0x004FEF90
+constexpr uintptr_t kFn_BF2Sound_Open           = 0x3DE290; // 0x007DE290 (slot 19, +0x4C, BfSound::open)
 constexpr uintptr_t kFn_BF2Sound_UpdateDemo     = 0x3DEAE0; // 0x007DEAE0 (slot 5, +0x14, 4-arg)
 constexpr uintptr_t kFn_BF2Sound_UpdateLive     = 0x3DE9A0; // 0x007DE9A0 (slot 6, +0x18, 1-arg)
 constexpr uintptr_t kFn_ObjMgr_GetFromGrid      = 0x3267E0; // 0x007267E0 (slot 16, +0x40)
@@ -557,6 +558,8 @@ constexpr uintptr_t kPatch_DeferredShaderDef2      = 0x042D3F; // C6 45 0B 00 ->
 // PR QoL RVAs (verified in retail RendDX9.dll)
 constexpr uintptr_t kPatch_VideoOpt_DynOptCrash    = 0x00FAA4; // 0x1000FAA4 (Unknown DynamicOption value fatal path)
 constexpr uintptr_t kFn_StateMgr_SamplerIssue      = 0x027B70; // 0x10027B70 (SamplerBlock::issue -> SetSamplerState)
+constexpr uintptr_t kCallSite_Renderer_SetCamMat   = 0x03022D; // 0x1003022D (call 0x10038C30 in Renderer::render, main RenderView)
+constexpr uintptr_t kFn_RaConst_SetCamMat          = 0x038C30; // 0x10038C30 (raConstantsSetCameraMatrix)
 constexpr uintptr_t kFn_RaConst_AddGlobalTime      = 0x039120; // 0x10039120 (raConstantsAddGlobalTime, GlobalTime +0x94)
 constexpr uintptr_t kFn_Terrain_UpdateWaterConst   = 0x0DC1AC; // 0x100DC1AC (frac(GlobalTime / waterAnimSpeed))
 constexpr uintptr_t kPatch_Terrain_DrawWaterCell   = 0x0DCCA1; // 0x100DCCA1 (256-cell water ring guard)

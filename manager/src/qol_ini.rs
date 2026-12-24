@@ -49,7 +49,10 @@ pub struct PrQolConfig {
     pub shadow_stabilize: bool, // world-space texel-grid snapped sun shadow projection
     pub fix_audio_doppler: bool,
     pub audio_hotplug: bool,
-    pub audio_hrtf: i32, // 0 = auto/alsoft.ini, 1 = on (headphones), 2 = off (speakers)
+    pub audio_render_listener: bool, // render-rate 3D listener orientation smoothing
+    pub audio_max_voices: i32,       // 0 = vanilla (16/32/32/128 cap); 16..=128 = lifted voice cap
+    pub audio_hrtf: i32,             // 0 = auto/alsoft.ini, 1 = on (headphones), 2 = off (speakers)
+    pub audio_hrtf_id: i32,          // -1 = default/alsoft.ini; 0..=64 = specific ALC_HRTF_ID_SOFT index
     pub audio_limiter: bool,
 
     // Phase 5: Alt-Tab & opt-in ergonomics
@@ -120,7 +123,10 @@ impl PrQolConfig {
             shadow_stabilize: true,
             fix_audio_doppler: true,
             audio_hotplug: true,
+            audio_render_listener: true,
+            audio_max_voices: 128,
             audio_hrtf: 1,
+            audio_hrtf_id: -1,
             audio_limiter: true,
             flash_on_load: true,
             unfocused_volume: 1.0,
@@ -149,7 +155,10 @@ impl PrQolConfig {
         c.anisotropy = 0;
         c.shadow_map_size = 0;
         c.shadow_stabilize = false;
+        c.audio_render_listener = false;
+        c.audio_max_voices = 0;
         c.audio_hrtf = 0;
+        c.audio_hrtf_id = -1;
         c.audio_limiter = false;
         c.ultrawide_fov = false;
         c.zoom_sens_scale = false;
@@ -274,8 +283,19 @@ impl PrQolConfig {
                 "shadow_stabilize" => cfg.shadow_stabilize = parse_bool(v),
                 "fix_audio_doppler" => cfg.fix_audio_doppler = parse_bool(v),
                 "audio_hotplug" => cfg.audio_hotplug = parse_bool(v),
+                "audio_render_listener" => cfg.audio_render_listener = parse_bool(v),
+                "audio_max_voices" => {
+                    if let Ok(n) = v.parse::<i32>() {
+                        cfg.audio_max_voices = if n <= 0 { 0 } else { n.clamp(16, 128) };
+                    }
+                }
                 "audio_hrtf" => {
                     cfg.audio_hrtf = parse_audio_hrtf(v, cfg.audio_hrtf);
+                }
+                "audio_hrtf_id" => {
+                    if let Ok(n) = v.parse::<i32>() {
+                        cfg.audio_hrtf_id = if n < 0 { -1 } else { n.clamp(0, 64) };
+                    }
                 }
                 "audio_limiter" => cfg.audio_limiter = parse_bool(v),
                 "flash_on_load" => cfg.flash_on_load = parse_bool(v),
@@ -404,7 +424,23 @@ impl PrQolConfig {
         out.push_str(&format!("shadow_stabilize = {}\n", b(self.shadow_stabilize)));
         out.push_str(&format!("fix_audio_doppler = {}\n", b(self.fix_audio_doppler)));
         out.push_str(&format!("audio_hotplug = {}\n", b(self.audio_hotplug)));
+        out.push_str(&format!(
+            "audio_render_listener = {}\n",
+            b(self.audio_render_listener)
+        ));
+        let mv = if self.audio_max_voices <= 0 {
+            0
+        } else {
+            self.audio_max_voices.clamp(16, 128)
+        };
+        out.push_str(&format!("audio_max_voices = {}\n", mv));
         out.push_str(&format!("audio_hrtf = {}\n", self.audio_hrtf.clamp(0, 2)));
+        let hid = if self.audio_hrtf_id < 0 {
+            -1
+        } else {
+            self.audio_hrtf_id.clamp(0, 64)
+        };
+        out.push_str(&format!("audio_hrtf_id = {}\n", hid));
         out.push_str(&format!("audio_limiter = {}\n\n", b(self.audio_limiter)));
 
         out.push_str("; Phase 5: Alt-Tab & opt-in ergonomics\n");
@@ -533,7 +569,10 @@ mod tests {
         cfg.anisotropy = 8;
         cfg.fix_audio_doppler = false;
         cfg.audio_hotplug = false;
+        cfg.audio_render_listener = true;
+        cfg.audio_max_voices = 96;
         cfg.audio_hrtf = 2;
+        cfg.audio_hrtf_id = 1;
         cfg.audio_limiter = true;
         cfg.unfocused_volume = 0.25;
         cfg.loading_volume = 0.40;
