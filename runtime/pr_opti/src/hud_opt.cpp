@@ -225,7 +225,7 @@ bool __fastcall hookInsert(NameTreeContainer* self, void* /*edx*/, void* sys, vo
         self->m_children = reinterpret_cast<NameTreeNode*>(entry);
     }
 
-    idx.objects.emplace(std::string(name), obj);
+    idx.objects[std::string(name)] = obj;
     g_inserts.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
@@ -350,10 +350,11 @@ uint32_t __fastcall hookLoadTexture(void* self, void* /*edx*/, const char* name,
 void __fastcall hookReleaseTexture(void* self, void* /*edx*/, uint32_t handle) {
     auto sit = g_texCache.find(self);
     if (sit != g_texCache.end()) {
-        for (auto it = sit->second.begin(); it != sit->second.end(); ++it) {
+        for (auto it = sit->second.begin(); it != sit->second.end(); ) {
             if (it->second == handle) {
-                sit->second.erase(it);
-                break;
+                it = sit->second.erase(it);
+            } else {
+                ++it;
             }
         }
     }
@@ -660,14 +661,16 @@ bool installHudOptHooks(HMODULE exeMod, const Config& cfg, HudOptLogFn logFn) {
 
         // H2: Ref2System::preRender / postRender QuadDrawer* cache
         int h2Ok = 0;
-        if (patchSlotExpected(reinterpret_cast<void**>(vtRef2 + 0xB0),
-                              reinterpret_cast<void*>(g_exeBase + proffsets::exe::kFn_Ref2_PreRender),
-                              reinterpret_cast<void*>(&hookRef2PreRender),
-                              reinterpret_cast<void**>(&g_origRef2PreRender))) ++h2Ok;
-        if (patchSlotExpected(reinterpret_cast<void**>(vtRef2 + 0xB4),
-                              reinterpret_cast<void*>(g_exeBase + proffsets::exe::kFn_Ref2_PostRender),
-                              reinterpret_cast<void*>(&hookRef2PostRender),
-                              reinterpret_cast<void**>(&g_origRef2PostRender))) ++h2Ok;
+        if (closeHooked) {
+            if (patchSlotExpected(reinterpret_cast<void**>(vtRef2 + 0xB0),
+                                  reinterpret_cast<void*>(g_exeBase + proffsets::exe::kFn_Ref2_PreRender),
+                                  reinterpret_cast<void*>(&hookRef2PreRender),
+                                  reinterpret_cast<void**>(&g_origRef2PreRender))) ++h2Ok;
+            if (patchSlotExpected(reinterpret_cast<void**>(vtRef2 + 0xB4),
+                                  reinterpret_cast<void*>(g_exeBase + proffsets::exe::kFn_Ref2_PostRender),
+                                  reinterpret_cast<void*>(&hookRef2PostRender),
+                                  reinterpret_cast<void**>(&g_origRef2PostRender))) ++h2Ok;
+        }
 
         // H3: 4x/f HudVariables::getBool direct field reads
         g_vtHudInfoLayer = reinterpret_cast<void*>(g_exeBase + proffsets::exe::kVtable_HudInfoLayer);

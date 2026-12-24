@@ -164,9 +164,10 @@ FnBmUpdate            g_bmUpdateLod = nullptr;
 FnBmTmplGetShader     g_bmTmplGetShader = nullptr;
 FnGetZeroMat          g_fnGetZeroMat = nullptr;
 void**                g_bmStateMgrPtr = nullptr;
-const uint32_t* const* g_bmQualityMasksFirstPtr = nullptr;
+const VC71Vector<uint32_t>* g_bmQualityMasks = nullptr;
 uint8_t**             g_bmEnvTexOwnerPtr = nullptr;
 const Mat4*           g_bmZeroMatCached = nullptr;
+SRWLOCK               g_shaderLookupLock = SRWLOCK_INIT;
 
 struct BmShaderCacheSlot {
     void* tmpl = nullptr;
@@ -286,7 +287,8 @@ struct FrameSnapshot {
     bool bmUseShaderLod = false;
     Mat4 bmViewProj{};
     Vec3 bmAnimCamPos{};
-    const uint32_t* bmQualityMasks = nullptr;
+    const uint32_t* bmQualityMasksFirst = nullptr;
+    uint32_t bmQualityMasksCount = 0;
     EngineTextureRaw* bmEnvTex = nullptr;
 
     float globalWindSpeed = 0.0f;
@@ -361,7 +363,9 @@ struct alignas(64) WorkerScratch {
     inline void* lookupStaticShader(uint32_t key) {
         ShaderLookupEntry& e = staticShaderCache[((key ^ (key >> 16) ^ (key >> 7)) * 2654435761u >> 26) & kShaderCacheMask];
         if (e.key == key) return e.shader;
+        AcquireSRWLockExclusive(&g_shaderLookupLock);
         void* s = g_findShaderBits(key);
+        ReleaseSRWLockExclusive(&g_shaderLookupLock);
         e.key = key;
         e.shader = s;
         return s;
@@ -370,7 +374,9 @@ struct alignas(64) WorkerScratch {
     inline void* lookupSkinnedShader(uint32_t key) {
         ShaderLookupEntry& e = skinnedShaderCache[(key * 2654435761u >> 26) & kShaderCacheMask];
         if (e.key == key) return e.shader;
+        AcquireSRWLockExclusive(&g_shaderLookupLock);
         void* s = g_skinnedFindShaderBits(key);
+        ReleaseSRWLockExclusive(&g_shaderLookupLock);
         e.key = key;
         e.shader = s;
         return s;
@@ -998,6 +1004,7 @@ void processSkinnedMeshFullOnWorker(const SkinnedWorkItem& job, const FrameSnaps
     const double elapsed = snap.skmPostTime - cfieldAt<double>(skm, 0x358);
     fieldAt<double>(skm, 0x358) = snap.skmPostTime;
     double t = (snap.skmFadeSeconds > 0.0) ? (elapsed / snap.skmFadeSeconds) : 1.0;
+    if (!(t >= 0.0)) t = 0.0;
     if (t > 1.0) t = 1.0;
     const float cur354 = cfieldAt<float>(skm, 0x354);
     fieldAt<float>(skm, 0x354) = static_cast<float>(cur354 + t * (1.0 - static_cast<double>(cur354)));
@@ -1318,7 +1325,13 @@ bool captureFrameSnapshot(FrameSnapshot& snap,
     void* bmStateMgr = g_bmStateMgrPtr ? *g_bmStateMgrPtr : nullptr;
     snap.bmEnabled = bmStateMgr && (reinterpret_cast<FnGetBool>(vtblOf(bmStateMgr)[0x14 / 4])(bmStateMgr) != 0);
     snap.bmUseShaderLod = cfieldAt<uint8_t>(renderer, 0x708) != 0;
-    snap.bmQualityMasks = g_bmQualityMasksFirstPtr ? *g_bmQualityMasksFirstPtr : nullptr;
+    if (g_bmQualityMasks && g_bmQualityMasks->first && g_bmQualityMasks->last > g_bmQualityMasks->first) {
+        snap.bmQualityMasksFirst = g_bmQualityMasks->first;
+        snap.bmQualityMasksCount = static_cast<uint32_t>(g_bmQualityMasks->last - g_bmQualityMasks->first);
+    } else {
+        snap.bmQualityMasksFirst = nullptr;
+        snap.bmQualityMasksCount = 0u;
+    }
     uint8_t* envOwner = g_bmEnvTexOwnerPtr ? *g_bmEnvTexOwnerPtr : nullptr;
     snap.bmEnvTex = envOwner ? cfieldAt<EngineTextureRaw*>(envOwner, 0x64) : nullptr;
     void* bmView = reinterpret_cast<FnGetPtr>(vtblOf(rendererBase)[0x50 / 4])(rendererBase);
@@ -1345,7 +1358,8 @@ bool captureFrameSnapshot(FrameSnapshot& snap,
 bool tryFastBundledMeshDraw(uint8_t* bm, const FrameSnapshot& snap, RenderEntryPoolRaw* pool,
                             bool noDynamicLights, uint32_t& probesThisFrame) {
     if (!noDynamicLights || !snap.bmEnabled || snap.skmExpansionPack || snap.skmFlag69C ||
-        !snap.bmQualityMasks || !g_bmUpdateLod || !g_bmUpdateHeight || !g_bmTmplGetShader ||
+        !snap.bmQualityMasksFirst || snap.bmQualityMasksCount == 0u ||
+        !g_bmUpdateLod || !g_bmUpdateHeight || !g_bmTmplGetShader ||
         !snap.fnSampleShadow || !snap.fnSampleShadowIO) {
         return false;
     }
@@ -1505,6 +1519,7 @@ bool tryFastBundledMeshDraw(uint8_t* bm, const FrameSnapshot& snap, RenderEntryP
     const double elapsed = snap.skmPostTime - cfieldAt<double>(bm, 0x2F0);
     fieldAt<double>(bm, 0x2F0) = snap.skmPostTime;
     double frac = (snap.skmFadeSeconds > 0.0) ? (elapsed / snap.skmFadeSeconds) : 1.0;
+    if (!(frac >= 0.0)) frac = 0.0;
     if (frac > 1.0) frac = 1.0;
     const float curFade = cfieldAt<float>(bm, 0x2E8);
     fieldAt<float>(bm, 0x2E8) = static_cast<float>(curFade + frac * (1.0 - static_cast<double>(curFade)));
@@ -1533,12 +1548,16 @@ bool tryFastBundledMeshDraw(uint8_t* bm, const FrameSnapshot& snap, RenderEntryP
     fieldAt<float>(bm, 0x238) = snap.skmSkyColor.y;
     fieldAt<float>(bm, 0x23C) = snap.skmSkyColor.z;
 
+    const uint32_t maxBmQIdx = (snap.bmQualityMasksCount > 0u) ? (snap.bmQualityMasksCount - 1u) : 0u;
     uint32_t quality = snap.raPath;
     if (snap.bmUseShaderLod) {
         const uint32_t slod = cfieldAt<uint32_t>(bm, 0x298);
         if (slod > quality) quality = slod;
     }
-    const uint32_t qualityMask = snap.bmQualityMasks[quality];
+    if (quality > maxBmQIdx) quality = maxBmQIdx;
+    const uint32_t qualityMask = (snap.bmQualityMasksFirst && snap.bmQualityMasksCount > 0u)
+        ? snap.bmQualityMasksFirst[quality]
+        : 0u;
     const uint32_t geomIdx = cfieldAt<uint32_t>(bm, 0x28C);
     const uint32_t lodIdx  = cfieldAt<uint32_t>(bm, 0x290);
 
@@ -1863,12 +1882,30 @@ void __attribute__((thiscall)) hookObjectDrawerEnqueue(ObjectDrawerRaw* self, fl
     const uint32_t numSlots = std::min<uint32_t>(kMaxWorkers, (g_pool ? g_pool->workerCount() : 0) + 1u);
     const uint32_t savedPoolNext = pool->next;
     const uint32_t neededEntries = savedPoolNext + maxPooledEntries + numSlots * kPoolChunkSize;
+    bool poolReady = true;
     if (pool->entries.size() < neededEntries) {
         while (pool->entries.size() < neededEntries) {
-            pool->next = static_cast<uint32_t>(pool->entries.size());
+            const size_t prevSize = pool->entries.size();
+            pool->next = static_cast<uint32_t>(prevSize);
             g_poolAcquire(pool);
+            if (pool->entries.size() <= prevSize) {
+                poolReady = false;
+                break;
+            }
         }
         pool->next = savedPoolNext;
+    }
+    if (!poolReady || pool->entries.size() < neededEntries || !pool->entries.first) {
+        for (uint8_t* sm : g_staticBatch) {
+            g_mainFallback.push_back(sm);
+            g_mainFallbackKind.push_back(1);
+        }
+        for (const SkinnedWorkItem& job : g_skinnedBatch) {
+            g_mainFallback.push_back(job.skm);
+            g_mainFallbackKind.push_back(3);
+        }
+        g_staticBatch.clear();
+        g_skinnedBatch.clear();
     }
     snap.poolEntries = pool->entries.first;
 
@@ -2062,7 +2099,8 @@ bool installEnqueueHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Thr
     g_bmTmplGetShader       = reinterpret_cast<FnBmTmplGetShader>(g_rendBase + kFn_BmTmpl_GetShader);
     g_fnGetZeroMat          = reinterpret_cast<FnGetZeroMat>(g_rendBase + kFn_Rend_ZeroMat);
     g_bmStateMgrPtr         = reinterpret_cast<void**>(g_rendBase + kGlobal_BmStateMgr);
-    g_bmQualityMasksFirstPtr = reinterpret_cast<const uint32_t* const*>(g_rendBase + kGlobal_BmQualityMasksFirst);
+    g_bmQualityMasks = reinterpret_cast<const VC71Vector<uint32_t>*>(
+        g_rendBase + kGlobal_BmQualityMasksFirst - offsetof(VC71Vector<uint32_t>, first));
     g_bmEnvTexOwnerPtr      = reinterpret_cast<uint8_t**>(g_rendBase + kGlobal_BmEnvTexOwner);
 
     g_vtableStaticMesh   = g_rendBase + kVtable_StaticMesh;
@@ -2126,6 +2164,7 @@ bool enqueueStaticMeshBatch(void* const* geometries, uint32_t count, void* rende
     FrameSnapshot& snap = g_cachedSnap;
     bool noDynamicLights = false;
     if (snap.valid && snap.frameOrdinal == curFrameOrd &&
+        snap.lightMgr == lightMgr && snap.transparencyQueue == rqTable->slots[1] &&
         renderView != nullptr && (renderView == snap.mainView || renderView == snap.viewDup)) {
         noDynamicLights = cfieldAt<VC71Vector<void*>>(lightMgr, 0x1D0).empty();
     } else {
@@ -2194,12 +2233,21 @@ bool enqueueStaticMeshBatch(void* const* geometries, uint32_t count, void* rende
         const uint32_t numSlots = std::min<uint32_t>(kMaxWorkers, (g_pool ? g_pool->workerCount() : 0) + 1u);
         const uint32_t savedPoolNext = pool->next;
         const uint32_t neededEntries = savedPoolNext + maxStaticEntries + numSlots * kPoolChunkSize;
+        bool poolReady = true;
         if (pool->entries.size() < neededEntries) {
             while (pool->entries.size() < neededEntries) {
-                pool->next = static_cast<uint32_t>(pool->entries.size());
+                const size_t prevSize = pool->entries.size();
+                pool->next = static_cast<uint32_t>(prevSize);
                 g_poolAcquire(pool);
+                if (pool->entries.size() <= prevSize) {
+                    poolReady = false;
+                    break;
+                }
             }
             pool->next = savedPoolNext;
+        }
+        if (!poolReady || pool->entries.size() < neededEntries || !pool->entries.first) {
+            return false;
         }
         snap.poolEntries = pool->entries.first;
 

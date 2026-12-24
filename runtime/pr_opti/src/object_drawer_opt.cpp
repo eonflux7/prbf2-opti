@@ -329,7 +329,7 @@ struct alignas(64) AlignedPtrVec {
     std::vector<void*> v;
 };
 
-constexpr uint32_t kMaxGridWorkers = 8u;
+constexpr uint32_t kMaxGridWorkers = 17u;
 AlignedPtrVec g_gridVecOut[kMaxGridWorkers];
 
 struct FlatBinNode {
@@ -397,7 +397,26 @@ struct QuadMirror {
 
 constexpr uint32_t kMaxQuadMirrors = 4u;
 QuadMirror g_quadMirrors[kMaxQuadMirrors];
+std::vector<QuadMirrorEntry> g_quadMirrorScratch;
 SRWLOCK g_quadMirrorLock = SRWLOCK_INIT;
+
+struct SharedSRWGuard {
+    SRWLOCK* lock = nullptr;
+    explicit SharedSRWGuard(SRWLOCK* l) : lock(l) {
+        if (lock) AcquireSRWLockShared(lock);
+    }
+    ~SharedSRWGuard() {
+        if (lock) ReleaseSRWLockShared(lock);
+    }
+    void release() {
+        if (lock) {
+            ReleaseSRWLockShared(lock);
+            lock = nullptr;
+        }
+    }
+    SharedSRWGuard(const SharedSRWGuard&) = delete;
+    SharedSRWGuard& operator=(const SharedSRWGuard&) = delete;
+};
 
 using FnQuadTreeCreate  = void* (__attribute__((thiscall)) *)(void*, const Vec3*, float, void*);
 using FnQuadTreeDestroy = void  (__attribute__((thiscall)) *)(void*, void*);
@@ -903,7 +922,10 @@ void __attribute__((thiscall)) hookBuildOccluders(ObjectDrawerRaw* self, VC71Vec
                     const uint16_t* refs = face.edgeRefs->first;
                     for (size_t ri = 0; ri < refCount; ++ri) {
                         const uint16_t ref = refs[ri];
-                        edges[ref & 0xFFu].marks[(ref >> 8) ? 0 : 1] = selected;
+                        const uint32_t edgeIdx = ref & 0xFFu;
+                        if (edgeIdx < edgeCount) {
+                            edges[edgeIdx].marks[(ref >> 8) ? 0 : 1] = selected;
+                        }
                     }
                 }
             }
@@ -911,9 +933,14 @@ void __attribute__((thiscall)) hookBuildOccluders(ObjectDrawerRaw* self, VC71Vec
             if (g_flatPlanes.size() == startPlane) continue;
 
             const Vec3* points = rec->points.first;
+            if (!points) continue;
+            const size_t pointCount = (rec->points.last > rec->points.first)
+                ? static_cast<size_t>(rec->points.last - rec->points.first)
+                : 0u;
             for (size_t eIdx = 0; eIdx < edgeCount; ++eIdx) {
                 const StaticMeshOccluderEdgeRaw& edge = edges[eIdx];
                 if (static_cast<uint32_t>(edge.marks[0]) + edge.marks[1] != 1u) continue;
+                if (edge.points[0] >= pointCount || edge.points[1] >= pointCount) continue;
 
                 const Vec3& a = points[edge.points[0]];
                 const Vec3& b = points[edge.points[1]];
@@ -1818,27 +1845,31 @@ inline FlatBinLeaf makeFlatBinLeaf(void* obj) {
     return leaf;
 }
 
-uint32_t buildFlatBinRec(BinTreeNodeRaw* raw, FlatBinCache& cache) {
+bool buildFlatBinRec(BinTreeNodeRaw* raw, FlatBinCache& cache, uint32_t depth, uint32_t& outIdx) {
+    if (!raw || depth > 128u) return false;
+    // Single-child internal node: flatten directly so traversals keep the
+    // invariant that rightIdx != 0xFFFFFFFFu has valid left (idx+1) and right children.
+    if ((raw->left != nullptr) != (raw->right != nullptr)) {
+        return buildFlatBinRec(raw->left ? raw->left : raw->right, cache, depth + 1u, outIdx);
+    }
     const uint32_t idx = static_cast<uint32_t>(cache.nodes.size());
     const uint32_t lBegin = static_cast<uint32_t>(cache.leaves.size());
     cache.nodes.push_back(FlatBinNode{raw->position, raw->radius, 0xFFFFFFFFu, lBegin, lBegin, 0u});
     if (raw->left && raw->right) {
-        buildFlatBinRec(raw->left, cache); // placed at idx + 1
-        const uint32_t rightIdx = buildFlatBinRec(raw->right, cache);
+        uint32_t leftIdx = 0u;
+        uint32_t rightIdx = 0u;
+        if (!buildFlatBinRec(raw->left, cache, depth + 1u, leftIdx)) return false; // placed at idx + 1
+        if (!buildFlatBinRec(raw->right, cache, depth + 1u, rightIdx)) return false;
         cache.nodes[idx].rightIdx = rightIdx;
         cache.nodes[idx].leafEnd = static_cast<uint32_t>(cache.leaves.size());
-    } else if (raw->left || raw->right) {
-        // Single-child internal node: flatten directly so traversals keep the
-        // invariant that rightIdx != 0xFFFFFFFFu has valid left (idx+1) and right children.
-        cache.nodes.pop_back();
-        return buildFlatBinRec(raw->left ? raw->left : raw->right, cache);
     } else {
         const uint32_t leafIdx = static_cast<uint32_t>(cache.leaves.size());
         cache.leaves.push_back(makeFlatBinLeaf(raw->object));
         cache.cullerObjToLeaf[raw] = leafIdx;
         cache.nodes[idx].leafEnd = static_cast<uint32_t>(cache.leaves.size());
     }
-    return idx;
+    outIdx = idx;
+    return true;
 }
 
 FlatBinCache* ensureFlatBinTree(void* culler) {
@@ -1870,7 +1901,11 @@ FlatBinCache* ensureFlatBinTree(void* culler) {
     if (cache->nodes.capacity() < 4096) cache->nodes.reserve(16384);
     if (cache->leaves.capacity() < 2048) cache->leaves.reserve(8192);
     if (cache->cullerObjToLeaf.bucket_count() < 2048) cache->cullerObjToLeaf.reserve(8192);
-    buildFlatBinRec(root, *cache);
+    uint32_t rootIdx = 0u;
+    if (!buildFlatBinRec(root, *cache, 0u, rootIdx)) {
+        invalidateFlatCache(culler, false);
+        return nullptr;
+    }
     cache->cachedRoot = root;
     cache->dirty = false;
     ++g_statFlatRebuilds;
@@ -2133,6 +2168,7 @@ void* __attribute__((thiscall)) hookQuadTreeDtor(void* self, uint32_t flags) {
 // BinTreeCuller vtable hooks (incremental tombstone/extraLeaves + fast FlatBinTree getObjects(Frustum))
 void* __attribute__((thiscall)) hookBinTreeCreateObject(void* self, const Vec3* pos, float radius, void* obj) {
     if (isBinTreeLocked(self)) {
+        invalidateFlatCache(self, false);
         return g_origBinTreeCreate(self, pos, radius, obj);
     }
     void* ret = g_origBinTreeCreate(self, pos, radius, obj);
@@ -2145,7 +2181,26 @@ void* __attribute__((thiscall)) hookBinTreeCreateObject(void* self, const Vec3* 
                 } else {
                     const uint32_t eIdx = static_cast<uint32_t>(cache->extraLeaves.size());
                     cache->extraLeaves.push_back(makeFlatBinLeaf(obj));
-                    cache->cullerObjToLeaf[ret] = kExtraLeafBit | eIdx;
+                    auto existing = cache->cullerObjToLeaf.find(ret);
+                    if (existing != cache->cullerObjToLeaf.end()) {
+                        const uint32_t encoded = existing->second;
+                        if (encoded & kExtraLeafBit) {
+                            const uint32_t ei = encoded & ~kExtraLeafBit;
+                            if (ei < cache->extraLeaves.size() && cache->extraLeaves[ei].obj != nullptr) {
+                                cache->extraLeaves[ei].obj = nullptr;
+                                ++cache->tombstones;
+                            }
+                        } else if (encoded < cache->leaves.size() && cache->leaves[encoded].obj != nullptr) {
+                            cache->leaves[encoded].obj = nullptr;
+                            ++cache->tombstones;
+                        }
+                        existing->second = kExtraLeafBit | eIdx;
+                        if (cache->tombstones >= kMaxFlatTombstones) {
+                            cache->dirty = true;
+                        }
+                    } else {
+                        cache->cullerObjToLeaf[ret] = kExtraLeafBit | eIdx;
+                    }
                 }
             }
         }
@@ -2155,6 +2210,7 @@ void* __attribute__((thiscall)) hookBinTreeCreateObject(void* self, const Vec3* 
 
 void __attribute__((thiscall)) hookBinTreeDestroyObject(void* self, void* cullerObj) {
     if (isBinTreeLocked(self)) {
+        invalidateFlatCache(self, false);
         g_origBinTreeDestroy(self, cullerObj);
         return;
     }
@@ -2195,6 +2251,7 @@ void __attribute__((thiscall)) hookBinTreeDestroyObject(void* self, void* culler
 
 void* __attribute__((thiscall)) hookBinTreeUpdateObject(void* self, void* cullerObj, const Vec3* pos, float radius) {
     if (isBinTreeLocked(self)) {
+        invalidateFlatCache(self, false);
         return g_origBinTreeUpdate(self, cullerObj, pos, radius);
     }
     void* oldObj = nullptr;
@@ -2236,11 +2293,16 @@ void* __attribute__((thiscall)) hookBinTreeUpdateObject(void* self, void* culler
                 cache->tombstones >= kMaxFlatTombstones) {
                 cache->dirty = true;
             } else {
-                void* obj = reinterpret_cast<BinTreeNodeRaw*>(ret)->object;
-                if (!obj) obj = oldObj;
-                const uint32_t eIdx = static_cast<uint32_t>(cache->extraLeaves.size());
-                cache->extraLeaves.push_back(makeFlatBinLeaf(obj));
-                cache->cullerObjToLeaf[ret] = kExtraLeafBit | eIdx;
+                BinTreeNodeRaw* node = reinterpret_cast<BinTreeNodeRaw*>(ret);
+                if (node->left != nullptr || node->right != nullptr) {
+                    cache->dirty = true;
+                } else {
+                    void* obj = node->object;
+                    if (!obj) obj = oldObj;
+                    const uint32_t eIdx = static_cast<uint32_t>(cache->extraLeaves.size());
+                    cache->extraLeaves.push_back(makeFlatBinLeaf(obj));
+                    cache->cullerObjToLeaf[ret] = kExtraLeafBit | eIdx;
+                }
             }
         }
     }
@@ -2437,30 +2499,13 @@ void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const voi
     const Plane3* planes = reinterpret_cast<const Plane3*>(frustum);
     const FrustumSSE frustumSse = buildFrustumSSE(planes);
 
-    // Check if QuadTreeCuller (cullerB) has a synced flat mobile mirror and supported predicate.
-    const QuadMirrorEntry* quadEntries = nullptr;
-    uint32_t quadEntryCount = 0;
-    bool quadMirrorUsed = false;
-    if (cullerB) {
-        if (g_quadTreeHooksInstalled &&
-            g_vtableQuadTreeCuller &&
-            *reinterpret_cast<void**>(cullerB) == g_vtableQuadTreeCuller &&
-            (!predicator || predIsFlag)) {
-            const uint32_t expectedCount = *reinterpret_cast<const uint32_t*>(
-                static_cast<const uint8_t*>(cullerB) + kQuadTree_ObjectCountOff);
-            AcquireSRWLockShared(&g_quadMirrorLock);
-            if (QuadMirror* m = findQuadMirrorLocked(cullerB)) {
-                if (m->entries.size() == expectedCount) {
-                    quadEntries = m->entries.data();
-                    quadEntryCount = expectedCount;
-                    quadMirrorUsed = true;
-                }
-            }
-            ReleaseSRWLockShared(&g_quadMirrorLock);
-        }
-        if (quadMirrorUsed) ++g_statQuadFast;
-        else ++g_statQuadFb;
-    }
+    // Check if QuadTreeCuller (cullerB) can use a synced flat mobile mirror and supported predicate.
+    const bool quadMirrorEligible =
+        cullerB != nullptr &&
+        g_quadTreeHooksInstalled &&
+        g_vtableQuadTreeCuller &&
+        *reinterpret_cast<void**>(cullerB) == g_vtableQuadTreeCuller &&
+        (!predicator || predIsFlag);
 
     // Fast root-only no-distance-cull path (predFlags & 0x01000000: BF2FrameInterpolator, shadows, etc.).
     if ((predFlags & 0x01000000u) != 0) {
@@ -2479,28 +2524,47 @@ void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const voi
 
         if (!skipBinTree && cullerA) {
             FlatBinCache* cache = ensureFlatBinTree(cullerA);
-            if (cache) {
-                traverseFlatBinRootOnly(*cache, frustumSse, predicator, predIsFlag, predMask, testEach, tmpOut, partialCount);
+            if (!cache) {
+                ++g_statGridFallbackCalls;
+                if (collision) g_origGetFromGrid(self, frustum, out, predicator, frustumTestEachObject, unused, fadeStep);
+                else g_origGetNoCollFromGrid(self, frustum, out, predicator, frustumTestEachObject, unused, fadeStep);
+                return;
             }
+            traverseFlatBinRootOnly(*cache, frustumSse, predicator, predIsFlag, predMask, testEach, tmpOut, partialCount);
         }
 
         if (cullerB) {
-            if (quadMirrorUsed) {
-                for (uint32_t i = 0; i < quadEntryCount; ++i) {
-                    if (i + 4u < quadEntryCount && quadEntries[i + 4u].obj) {
-                        _mm_prefetch(static_cast<const char*>(quadEntries[i + 4u].obj), _MM_HINT_T0);
+            bool quadMirrorUsed = false;
+            if (quadMirrorEligible) {
+                const uint32_t expectedCount = *reinterpret_cast<const uint32_t*>(
+                    static_cast<const uint8_t*>(cullerB) + kQuadTree_ObjectCountOff);
+                SharedSRWGuard lockGuard(&g_quadMirrorLock);
+                if (QuadMirror* m = findQuadMirrorLocked(cullerB)) {
+                    if (m->entries.size() == expectedCount) {
+                        quadMirrorUsed = true;
+                        const QuadMirrorEntry* quadEntries = m->entries.data();
+                        const uint32_t quadEntryCount = expectedCount;
+                        for (uint32_t i = 0; i < quadEntryCount; ++i) {
+                            if (i + 4u < quadEntryCount && quadEntries[i + 4u].obj) {
+                                _mm_prefetch(static_cast<const char*>(quadEntries[i + 4u].obj), _MM_HINT_T0);
+                            }
+                            void* obj = quadEntries[i].obj;
+                            if (!obj) continue;
+                            const uint32_t flags = objectFlags(obj);
+                            if (predIsFlag && (flags & predMask) != predMask) continue;
+                            const float visRad = fastObjectVisualBoundingRadius(obj, flags);
+                            const Vec3& pos = fastObjectAbsolutePosition(obj, flags);
+                            if (!frustumInsideSphereSSE(frustumSse, pos, visRad)) continue;
+                            ++partialCount;
+                            tmpOut.push_back(obj);
+                        }
                     }
-                    void* obj = quadEntries[i].obj;
-                    if (!obj) continue;
-                    const uint32_t flags = objectFlags(obj);
-                    if (predIsFlag && (flags & predMask) != predMask) continue;
-                    const float visRad = fastObjectVisualBoundingRadius(obj, flags);
-                    const Vec3& pos = fastObjectAbsolutePosition(obj, flags);
-                    if (!frustumInsideSphereSSE(frustumSse, pos, visRad)) continue;
-                    ++partialCount;
-                    tmpOut.push_back(obj);
                 }
+            }
+            if (quadMirrorUsed) {
+                ++g_statQuadFast;
             } else {
+                ++g_statQuadFb;
                 self->rendAllVisibleObjects.last = self->rendAllVisibleObjects.first;
                 self->rendVisibleObjects.last = self->rendVisibleObjects.first;
                 reinterpret_cast<FnCullerGetObjects>(vtblOf(cullerB)[0x34 / 4])(
@@ -2540,12 +2604,40 @@ void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const voi
         return;
     }
 
+    // For the worker-thread path, snapshot QuadMirror entries into persistent scratch under shared lock.
+    const QuadMirrorEntry* quadEntries = nullptr;
+    uint32_t quadEntryCount = 0;
+    bool quadMirrorUsed = false;
+    if (cullerB) {
+        if (quadMirrorEligible) {
+            const uint32_t expectedCount = *reinterpret_cast<const uint32_t*>(
+                static_cast<const uint8_t*>(cullerB) + kQuadTree_ObjectCountOff);
+            SharedSRWGuard lockGuard(&g_quadMirrorLock);
+            if (QuadMirror* m = findQuadMirrorLocked(cullerB)) {
+                if (m->entries.size() == expectedCount) {
+                    g_quadMirrorScratch.assign(m->entries.begin(), m->entries.end());
+                    quadEntries = g_quadMirrorScratch.data();
+                    quadEntryCount = expectedCount;
+                    quadMirrorUsed = true;
+                }
+            }
+        }
+        if (quadMirrorUsed) ++g_statQuadFast;
+        else ++g_statQuadFb;
+    }
+
     const int64_t t0 = qpcNow();
     ++g_statGridFusedCalls;
 
     // 1. Ensure FlatBinTree is up to date & split largest visible subtrees into <= 20 balanced tasks.
     g_flatTasks.clear();
     FlatBinCache* flatCache = cullerA ? ensureFlatBinTree(cullerA) : nullptr;
+    if (cullerA && !flatCache) {
+        ++g_statGridFallbackCalls;
+        if (collision) g_origGetFromGrid(self, frustum, out, predicator, frustumTestEachObject, unused, fadeStep);
+        else g_origGetNoCollFromGrid(self, frustum, out, predicator, frustumTestEachObject, unused, fadeStep);
+        return;
+    }
     if (flatCache && !flatCache->nodes.empty()) {
         const FlatBinNode* nodes = flatCache->nodes.data();
         bool rootIn = false;
@@ -2802,6 +2894,7 @@ bool installObjectDrawerHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg
     g_sortTmp.reserve(8192);
     g_visDistCandidates.reserve(512);
     g_flatTasks.reserve(32);
+    g_quadMirrorScratch.reserve(256);
     g_btFrustVisScratch.reserve(1024);
     g_btFrustAllScratch.reserve(512);
     for (uint32_t w = 0; w < kMaxGridWorkers; ++w) {

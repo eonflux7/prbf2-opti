@@ -79,6 +79,49 @@ CRITICAL_SECTION g_cs;
 bool g_csInit = false;
 bool g_installed = false;
 bool g_indexDirty = true;
+uint64_t g_looseEpoch = 0;
+
+SRWLOCK g_arcRwLock = SRWLOCK_INIT;
+thread_local int t_arcSharedDepth = 0;
+thread_local int t_arcExclDepth = 0;
+
+struct ArcSharedGuard {
+    bool acquired = false;
+    ArcSharedGuard() {
+        if (t_arcExclDepth == 0 && t_arcSharedDepth == 0) {
+            AcquireSRWLockShared(&g_arcRwLock);
+            acquired = true;
+        }
+        ++t_arcSharedDepth;
+    }
+    ~ArcSharedGuard() {
+        --t_arcSharedDepth;
+        if (acquired) {
+            ReleaseSRWLockShared(&g_arcRwLock);
+        }
+    }
+    ArcSharedGuard(const ArcSharedGuard&) = delete;
+    ArcSharedGuard& operator=(const ArcSharedGuard&) = delete;
+};
+
+struct ArcExclGuard {
+    bool acquired = false;
+    ArcExclGuard() {
+        if (t_arcExclDepth == 0) {
+            AcquireSRWLockExclusive(&g_arcRwLock);
+            acquired = true;
+        }
+        ++t_arcExclDepth;
+    }
+    ~ArcExclGuard() {
+        --t_arcExclDepth;
+        if (acquired) {
+            ReleaseSRWLockExclusive(&g_arcRwLock);
+        }
+    }
+    ArcExclGuard(const ArcExclGuard&) = delete;
+    ArcExclGuard& operator=(const ArcExclGuard&) = delete;
+};
 
 struct ArcIndexEntry {
     void* arc = nullptr;
@@ -196,26 +239,26 @@ void walkVc71Tree(const Vc71MapHead* mapHead, uint32_t maxNodes, Fn&& cb) {
 
     while ((cur && cur != head) || !stack.empty()) {
         while (cur && cur != head) {
-            if (visited > maxNodes) return;
+            if (visited >= maxNodes) return;
+            ++visited;
             stack.push_back(cur);
             cur = cur->left;
         }
         if (stack.empty()) break;
         cur = stack.back();
         stack.pop_back();
-        ++visited;
         cb(cur);
         cur = cur->right;
     }
 }
 
 void rebuildIndexLocked(void* fileMgr) {
+    if (!fileMgr || fileMgr != g_fileMgr) return;
     g_archiveIndex.clear();
     g_looseMissCache.clear();
+    ++g_looseEpoch;
     g_indexDirty = false;
     g_rebuilds.fetch_add(1, std::memory_order_relaxed);
-
-    if (!fileMgr) return;
     auto* fmBytes = reinterpret_cast<uint8_t*>(fileMgr);
     const auto* archivesMap = reinterpret_cast<const Vc71MapHead*>(fmBytes + proffsets::exe::kFileMgr_ArchivesOff);
     if (!isReadable(archivesMap, sizeof(Vc71MapHead)) || archivesMap->size == 0) return;
@@ -278,14 +321,17 @@ void rebuildIndexLocked(void* fileMgr) {
 
 void invalidateAll() {
     EnterCriticalSection(&g_cs);
-    g_indexDirty = true;
+    g_archiveIndex.clear();
     g_looseMissCache.clear();
+    g_indexDirty = true;
+    ++g_looseEpoch;
     LeaveCriticalSection(&g_cs);
 }
 
 void invalidateLooseOnly() {
     EnterCriticalSection(&g_cs);
     g_looseMissCache.clear();
+    ++g_looseEpoch;
     LeaveCriticalSection(&g_cs);
 }
 
@@ -293,6 +339,13 @@ void* __fastcall hookOpen(void* self, void* /*edx*/, const Vc71String* name, int
     // BF2 IFileSystem::FILEMODE_READ == 2; access 1 or 2 are write modes.
     if (mode != 2 || access == 1 || access == 2 || !name) {
         invalidateLooseOnly();
+        void* r = g_origOpen(self, name, mode, access, a6);
+        invalidateLooseOnly();
+        return r;
+    }
+
+    if (self != g_fileMgr || t_arcExclDepth > 0) {
+        g_openFallbacks.fetch_add(1, std::memory_order_relaxed);
         return g_origOpen(self, name, mode, access, a6);
     }
 
@@ -314,29 +367,34 @@ void* __fastcall hookOpen(void* self, void* /*edx*/, const Vc71String* name, int
 
     void* winnerArc = nullptr;
     bool negHit = false;
-    EnterCriticalSection(&g_cs);
-    if (g_indexDirty) {
-        rebuildIndexLocked(self);
-    }
-    if (canArc) {
-        auto it = g_archiveIndex.find(norm);
-        if (it != g_archiveIndex.end()) {
-            winnerArc = it->second.arc;
+    uint64_t epoch = 0;
+    {
+        ArcSharedGuard arcGuard;
+        EnterCriticalSection(&g_cs);
+        if (g_indexDirty) {
+            rebuildIndexLocked(self);
         }
-    }
-    if (!winnerArc && g_looseMissCache.find(norm) != g_looseMissCache.end()) {
-        negHit = true;
-    }
-    LeaveCriticalSection(&g_cs);
+        epoch = g_looseEpoch;
+        if (canArc) {
+            auto it = g_archiveIndex.find(norm);
+            if (it != g_archiveIndex.end()) {
+                winnerArc = it->second.arc;
+            }
+            if (!winnerArc && g_looseMissCache.find(norm) != g_looseMissCache.end()) {
+                negHit = true;
+            }
+        }
+        LeaveCriticalSection(&g_cs);
 
-    if (winnerArc) {
-        void** arcVt = *reinterpret_cast<void***>(winnerArc);
-        auto arcOpen = reinterpret_cast<FnOpen>(arcVt[0x18 / 4]);
-        void* stream = arcOpen(winnerArc, name, mode, access, a6);
-        if (stream) {
-            *reinterpret_cast<uint8_t*>(reinterpret_cast<uint8_t*>(self) + proffsets::exe::kFileMgr_LastFromArchiveOff) = 1;
-            g_openArcHits.fetch_add(1, std::memory_order_relaxed);
-            return stream;
+        if (winnerArc) {
+            void** arcVt = *reinterpret_cast<void***>(winnerArc);
+            auto arcOpen = reinterpret_cast<FnOpen>(arcVt[0x18 / 4]);
+            void* stream = arcOpen(winnerArc, name, mode, access, a6);
+            if (stream) {
+                *reinterpret_cast<uint8_t*>(reinterpret_cast<uint8_t*>(self) + proffsets::exe::kFileMgr_LastFromArchiveOff) = 1;
+                g_openArcHits.fetch_add(1, std::memory_order_relaxed);
+                return stream;
+            }
         }
     }
 
@@ -350,7 +408,7 @@ void* __fastcall hookOpen(void* self, void* /*edx*/, const Vc71String* name, int
     void* res = g_origOpen(self, name, mode, access, a6);
     if (!res && canArc) {
         EnterCriticalSection(&g_cs);
-        if (g_looseMissCache.size() < 65536) {
+        if (g_looseEpoch == epoch && g_looseMissCache.size() < 65536) {
             g_looseMissCache.insert(norm);
         }
         LeaveCriticalSection(&g_cs);
@@ -360,6 +418,10 @@ void* __fastcall hookOpen(void* self, void* /*edx*/, const Vc71String* name, int
 
 bool __fastcall hookFileExists(void* self, void* /*edx*/, const Vc71String* name) {
     if (!name) return g_origFileExists(self, name);
+    if (self != g_fileMgr || t_arcExclDepth > 0) {
+        g_existsFallbacks.fetch_add(1, std::memory_order_relaxed);
+        return g_origFileExists(self, name);
+    }
     const char* raw = (name->size <= 4096u && name->capacity <= 65536u) ? name->c_str() : nullptr;
     std::string norm;
     bool canArc = false;
@@ -370,16 +432,23 @@ bool __fastcall hookFileExists(void* self, void* /*edx*/, const Vc71String* name
 
     bool hitArc = false;
     bool negHit = false;
-    EnterCriticalSection(&g_cs);
-    if (g_indexDirty) {
-        rebuildIndexLocked(self);
+    uint64_t epoch = 0;
+    {
+        ArcSharedGuard arcGuard;
+        EnterCriticalSection(&g_cs);
+        if (g_indexDirty) {
+            rebuildIndexLocked(self);
+        }
+        epoch = g_looseEpoch;
+        if (canArc) {
+            if (g_archiveIndex.find(norm) != g_archiveIndex.end()) {
+                hitArc = true;
+            } else if (g_looseMissCache.find(norm) != g_looseMissCache.end()) {
+                negHit = true;
+            }
+        }
+        LeaveCriticalSection(&g_cs);
     }
-    if (canArc && g_archiveIndex.find(norm) != g_archiveIndex.end()) {
-        hitArc = true;
-    } else if (g_looseMissCache.find(norm) != g_looseMissCache.end()) {
-        negHit = true;
-    }
-    LeaveCriticalSection(&g_cs);
 
     if (hitArc) {
         g_existsArcHits.fetch_add(1, std::memory_order_relaxed);
@@ -394,7 +463,7 @@ bool __fastcall hookFileExists(void* self, void* /*edx*/, const Vc71String* name
     bool exists = g_origFileExists(self, name);
     if (!exists && canArc) {
         EnterCriticalSection(&g_cs);
-        if (g_looseMissCache.size() < 65536) {
+        if (g_looseEpoch == epoch && g_looseMissCache.size() < 65536) {
             g_looseMissCache.insert(norm);
         }
         LeaveCriticalSection(&g_cs);
@@ -404,31 +473,45 @@ bool __fastcall hookFileExists(void* self, void* /*edx*/, const Vc71String* name
 
 bool __fastcall hookDeleteFile(void* self, void* /*edx*/, const Vc71String* name) {
     invalidateLooseOnly();
-    return g_origDeleteFile(self, name);
+    bool r = g_origDeleteFile(self, name);
+    invalidateLooseOnly();
+    return r;
 }
 bool __fastcall hookMoveFile(void* self, void* /*edx*/, const Vc71String* from, const Vc71String* to) {
     invalidateLooseOnly();
-    return g_origMoveFile(self, from, to);
+    bool r = g_origMoveFile(self, from, to);
+    invalidateLooseOnly();
+    return r;
 }
 bool __fastcall hookCopyFile(void* self, void* /*edx*/, const Vc71String* from, const Vc71String* to, bool overwrite) {
     invalidateLooseOnly();
-    return g_origCopyFile(self, from, to, overwrite);
+    bool r = g_origCopyFile(self, from, to, overwrite);
+    invalidateLooseOnly();
+    return r;
 }
 bool __fastcall hookWriteFile(void* self, void* /*edx*/, const Vc71String* name, const void* buf, uint32_t sz, bool append) {
     invalidateLooseOnly();
-    return g_origWriteFile(self, name, buf, sz, append);
+    bool r = g_origWriteFile(self, name, buf, sz, append);
+    invalidateLooseOnly();
+    return r;
 }
 void* __fastcall hookMountArchive(void* self, void* /*edx*/, const Vc71String* arcName, const Vc71String* mountPath, bool cc) {
+    ArcExclGuard arcGuard;
+    invalidateAll();
     void* r = g_origMountArchive(self, arcName, mountPath, cc);
-    if (r) invalidateAll();
+    invalidateAll();
     return r;
 }
 bool __fastcall hookUnmountArchive(void* self, void* /*edx*/, const Vc71String* name) {
+    ArcExclGuard arcGuard;
+    invalidateAll();
     bool r = g_origUnmountArchive(self, name);
     invalidateAll();
     return r;
 }
 void __fastcall hookUnmountAll(void* self, void* /*edx*/) {
+    ArcExclGuard arcGuard;
+    invalidateAll();
     g_origUnmountAll(self);
     invalidateAll();
 }
@@ -496,26 +579,32 @@ void installFileIndexHooks(HMODULE exeMod, const Config& cfg, FileIndexLogFn log
 }
 
 bool lookupArchiveEntry(const std::string& normPath, std::string& outZipDiskPath, std::string& outEntryName) {
-    if (!g_installed || !g_fileMgr || normPath.empty()) return false;
+    if (!g_installed || !g_fileMgr || normPath.empty() || t_arcExclDepth > 0) return false;
 
-    void* arc = nullptr;
     uint16_t mountLen = 0;
-    EnterCriticalSection(&g_cs);
-    if (g_indexDirty) {
-        rebuildIndexLocked(g_fileMgr);
+    bool ok = false;
+    {
+        ArcSharedGuard arcGuard;
+        EnterCriticalSection(&g_cs);
+        if (g_indexDirty) {
+            rebuildIndexLocked(g_fileMgr);
+        }
+        auto it = g_archiveIndex.find(normPath);
+        if (it != g_archiveIndex.end()) {
+            void* arc = it->second.arc;
+            mountLen = it->second.mountLen;
+            if (arc && isReadable(arc, proffsets::exe::kZipArchive_FilenameOff + sizeof(Vc71String))) {
+                const auto* fnStr = reinterpret_cast<const Vc71String*>(
+                    reinterpret_cast<const uint8_t*>(arc) + proffsets::exe::kZipArchive_FilenameOff);
+                if (readVc71String(fnStr, outZipDiskPath) && !outZipDiskPath.empty() && mountLen <= normPath.size()) {
+                    ok = true;
+                }
+            }
+        }
+        LeaveCriticalSection(&g_cs);
     }
-    auto it = g_archiveIndex.find(normPath);
-    if (it != g_archiveIndex.end()) {
-        arc = it->second.arc;
-        mountLen = it->second.mountLen;
-    }
-    LeaveCriticalSection(&g_cs);
 
-    if (!arc || !isReadable(arc, proffsets::exe::kZipArchive_FilenameOff + sizeof(Vc71String))) return false;
-    const auto* fnStr = reinterpret_cast<const Vc71String*>(
-        reinterpret_cast<const uint8_t*>(arc) + proffsets::exe::kZipArchive_FilenameOff);
-    if (!readVc71String(fnStr, outZipDiskPath) || outZipDiskPath.empty()) return false;
-    if (mountLen > normPath.size()) return false;
+    if (!ok) return false;
     outEntryName.assign(normPath.data() + mountLen, normPath.size() - mountLen);
     return !outEntryName.empty();
 }

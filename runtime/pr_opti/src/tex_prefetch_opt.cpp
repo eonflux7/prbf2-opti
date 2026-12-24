@@ -177,9 +177,10 @@ public:
         return 0;
     }
     static int __fastcall vSkip(PrefetchMemStream* s, void*, uint32_t n) {
-        size_t next = s->m_pos + static_cast<size_t>(n);
-        if (next > s->m_data.size()) next = s->m_data.size();
-        s->m_pos = next;
+        if (s->m_pos >= s->m_data.size()) return static_cast<int>(s->m_pos);
+        size_t avail = s->m_data.size() - s->m_pos;
+        size_t delta = (static_cast<size_t>(n) < avail) ? static_cast<size_t>(n) : avail;
+        s->m_pos += delta;
         return static_cast<int>(s->m_pos);
     }
     static int __fastcall vGetAvailableBytes(PrefetchMemStream* s, void*) {
@@ -292,8 +293,11 @@ bool parseZipCentralDirectory(const std::string& zipPath, ZipCdCache& out) {
     int64_t eocdIdx = -1;
     for (int64_t i = static_cast<int64_t>(tailLen) - 22; i >= 0; --i) {
         if (tail[i] == 0x50 && tail[i + 1] == 0x4B && tail[i + 2] == 0x05 && tail[i + 3] == 0x06) {
-            eocdIdx = i;
-            break;
+            uint16_t commentLen = rd16(tail.data() + i + 20);
+            if (static_cast<uint64_t>(i) + 22u + commentLen == tailLen) {
+                eocdIdx = i;
+                break;
+            }
         }
     }
     if (eocdIdx < 0) {
@@ -374,6 +378,7 @@ bool inflateJob(const PrefetchJob& job, std::unordered_map<std::string, HANDLE>&
         return readAt(h, dataOff, outBuf.data(), job.uncompSize);
     }
 
+    if (job.compSize == 0 || job.compSize > 64u * 1024u * 1024u) return false;
     compBuf.resize(job.compSize);
     if (!readAt(h, dataOff, compBuf.data(), job.compSize)) return false;
 
@@ -454,14 +459,14 @@ void walkVc71Map(const Vc71MapHead* mapHead, uint32_t maxNodes, Fn&& cb) {
 
     while ((cur && cur != head) || !stack.empty()) {
         while (cur && cur != head) {
-            if (visited > maxNodes) return;
+            if (visited >= maxNodes) return;
+            ++visited;
             stack.push_back(cur);
             cur = cur->left;
         }
         if (stack.empty()) break;
         cur = stack.back();
         stack.pop_back();
-        ++visited;
         cb(cur);
         cur = cur->right;
     }
@@ -469,6 +474,10 @@ void walkVc71Map(const Vc71MapHead* mapHead, uint32_t maxNodes, Fn&& cb) {
 
 void __fastcall hookSweepPostLoad(void* texMgr, void* /*edx*/) {
     if (!texMgr || !g_origSweepPostLoad) return;
+    if (g_prefetchActive.load(std::memory_order_acquire)) {
+        g_origSweepPostLoad(texMgr);
+        return;
+    }
 
     auto* tmBytes = reinterpret_cast<uint8_t*>(texMgr);
     const auto* texMap = reinterpret_cast<const Vc71MapHead*>(tmBytes + proffsets::renddx9::kTexMgr_TexturesOff);
@@ -498,6 +507,7 @@ void __fastcall hookSweepPostLoad(void* texMgr, void* /*edx*/) {
 
     walkVc71Map(texMap, 65536u, [&](Vc71TreeNode* node) {
         auto* nb = reinterpret_cast<uint8_t*>(node);
+        if (!isReadable(nb, 0x2C)) return;
         const auto* keyStr = reinterpret_cast<const Vc71String*>(nb + 0x0C);
         void* tex = *reinterpret_cast<void**>(nb + 0x28);
         if (!tex || !isReadable(tex, 0x80)) return;
@@ -626,12 +636,18 @@ void __fastcall hookSweepPostLoad(void* texMgr, void* /*edx*/) {
 void* tryTakePrefetchedTextureStream(const std::string& normPath) {
     if (!g_prefetchActive.load(std::memory_order_acquire)) return nullptr;
 
-    auto it = g_pathToJob.find(normPath);
-    if (it == g_pathToJob.end()) return nullptr;
-    size_t idx = it->second;
-
     std::vector<uint8_t> buf;
     EnterCriticalSection(&g_cs);
+    if (!g_prefetchActive.load(std::memory_order_acquire)) {
+        LeaveCriticalSection(&g_cs);
+        return nullptr;
+    }
+    auto it = g_pathToJob.find(normPath);
+    if (it == g_pathToJob.end() || it->second >= g_slots.size()) {
+        LeaveCriticalSection(&g_cs);
+        return nullptr;
+    }
+    size_t idx = it->second;
     PrefetchSlot& slot = g_slots[idx];
     if (slot.state == JobState::InProgress) {
         g_streamWaits.fetch_add(1, std::memory_order_relaxed);
@@ -656,7 +672,7 @@ void* tryTakePrefetchedTextureStream(const std::string& normPath) {
 }
 
 bool installTexPrefetchHooks(HMODULE rendMod, const Config& cfg, TexPrefetchLogFn logFn) {
-    if (!cfg.optTexPrefetch || !cfg.optFastArchiveIndex || !rendMod) return false;
+    if (!cfg.optTexPrefetch || !cfg.optFastArchiveIndex || !rendMod || g_installed) return false;
 
     if (!g_syncInit) {
         InitializeCriticalSection(&g_cs);

@@ -14,6 +14,8 @@
 namespace propti {
 
 namespace {
+thread_local bool g_inWorker = false;
+
 #ifdef _WIN32
 inline int64_t qpcNow() {
     LARGE_INTEGER li{};
@@ -93,6 +95,12 @@ void ThreadPool::Impl::drainSlices(uint32_t workerIdx) {
 }
 
 void ThreadPool::Impl::runWorker(uint32_t workerIdx) {
+    struct InWorkerGuard {
+        bool prev;
+        InWorkerGuard() : prev(g_inWorker) { g_inWorker = true; }
+        ~InWorkerGuard() { g_inWorker = prev; }
+    } inWorkerGuard;
+
     uint64_t seenGen = 0;
     for (;;) {
         uint64_t curGen = dispatch.jobGen.load(std::memory_order_acquire);
@@ -115,14 +123,16 @@ void ThreadPool::Impl::runWorker(uint32_t workerIdx) {
         if (curGen == seenGen && !dispatch.stopFlag.load(std::memory_order_acquire)) {
             AcquireSRWLockExclusive(&work.workLock);
             work.sleepingWorkers.fetch_add(1, std::memory_order_seq_cst);
-            while (!dispatch.stopFlag.load(std::memory_order_seq_cst) &&
-                   (curGen = dispatch.jobGen.load(std::memory_order_seq_cst)) == seenGen) {
+            while ((curGen = dispatch.jobGen.load(std::memory_order_seq_cst)) == seenGen &&
+                   !dispatch.stopFlag.load(std::memory_order_seq_cst)) {
                 SleepConditionVariableSRW(&work.cvWork, &work.workLock, INFINITE, 0);
             }
             work.sleepingWorkers.fetch_sub(1, std::memory_order_seq_cst);
             ReleaseSRWLockExclusive(&work.workLock);
         }
-        if (dispatch.stopFlag.load(std::memory_order_acquire) && curGen == seenGen) {
+        const bool stopping = dispatch.stopFlag.load(std::memory_order_acquire);
+        curGen = dispatch.jobGen.load(std::memory_order_acquire);
+        if (stopping && curGen == seenGen) {
             return;
         }
         seenGen = curGen;
@@ -191,7 +201,8 @@ void ThreadPool::start(uint32_t numWorkers) {
     workerCount_ = numWorkers;
     impl_->threads.reserve(numWorkers);
     for (uint32_t i = 0; i < numWorkers; ++i) {
-        auto* arg = new Impl::WorkerStartArg{impl_, i + 1};
+        const uint32_t workerIdx = static_cast<uint32_t>(impl_->threads.size()) + 1;
+        auto* arg = new Impl::WorkerStartArg{impl_, workerIdx};
         HANDLE h = CreateThread(nullptr, 0, &Impl::workerMain, arg, 0, nullptr);
         if (h) {
             impl_->threads.push_back(h);
@@ -211,6 +222,7 @@ void ThreadPool::start(uint32_t numWorkers) {
 
 void ThreadPool::stop() {
     if (!impl_) return;
+    bool allExited = true;
 #ifdef _WIN32
     AcquireSRWLockExclusive(&impl_->work.workLock);
     impl_->dispatch.stopFlag.store(true, std::memory_order_seq_cst);
@@ -218,18 +230,24 @@ void ThreadPool::stop() {
     WakeAllConditionVariable(&impl_->work.cvWork);
 
     for (HANDLE h : impl_->threads) {
-        WaitForSingleObject(h, 5000);
-        CloseHandle(h);
+        DWORD wr = WaitForSingleObject(h, 5000);
+        if (wr == WAIT_OBJECT_0) {
+            CloseHandle(h);
+        } else {
+            allExited = false;
+        }
     }
 #endif
-    delete impl_;
+    if (allExited) {
+        delete impl_;
+    }
     impl_ = nullptr;
     workerCount_ = 0;
 }
 
 void ThreadPool::parallelFor(uint32_t count, uint32_t minGrain, SliceFn fn, void* userCtx) {
     if (count == 0 || !fn) return;
-    if (!impl_ || workerCount_ == 0 || count < minGrain * 2) {
+    if (!impl_ || workerCount_ == 0 || g_inWorker || minGrain == 0 || (count / 2) < minGrain) {
         fn(0, count, 0, userCtx);
         return;
     }

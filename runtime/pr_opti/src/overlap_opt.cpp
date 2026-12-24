@@ -261,13 +261,13 @@ int64_t g_qpcFreq = 1;
 uint64_t g_statPsmAsync = 0;
 uint64_t g_statPsmJoinWaits = 0;
 int64_t  g_ticksPsmJoinWait = 0;
-std::atomic<int64_t> g_ticksPsmWorker{0};
+int64_t  g_ticksPsmWorker = 0;
 
 uint64_t g_statSoundAsync = 0;
 uint64_t g_statSoundSync = 0;
 uint64_t g_statSoundJoinWaits = 0;
 int64_t  g_ticksSoundJoinWait = 0;
-std::atomic<int64_t> g_ticksSoundWorker{0};
+int64_t  g_ticksSoundWorker = 0;
 
 inline int64_t qpcNow() {
     LARGE_INTEGER li;
@@ -279,7 +279,7 @@ void runPsmJob(void* raw) {
     auto* job = static_cast<PsmJobCtx*>(raw);
     const int64_t t0 = qpcNow();
     g_origPsmUpdate(job->self, job->dt);
-    g_ticksPsmWorker.fetch_add(qpcNow() - t0, std::memory_order_relaxed);
+    g_ticksPsmWorker += (qpcNow() - t0);
 }
 
 void runSoundJob(void* raw) {
@@ -290,7 +290,7 @@ void runSoundJob(void* raw) {
     } else {
         g_origSoundUpdateLive(job->self, job->steps);
     }
-    g_ticksSoundWorker.fetch_add(qpcNow() - t0, std::memory_order_relaxed);
+    g_ticksSoundWorker += (qpcNow() - t0);
 }
 
 inline void joinPsmIfNeeded() {
@@ -618,19 +618,23 @@ void onRenderFrameEndOverlapHook() {
 }
 
 void shutdownOverlapHooks() {
+    g_enabled = false;
     g_psmLane.stop();
     g_soundLane.stop();
+    g_psmInFlight = false;
+    g_soundInFlight = false;
+    g_pendingSound = SoundJobCtx{};
 }
 
 void logOverlapStats(LogFn logFn) {
     if (!logFn || !g_enabled) return;
     const double toMs = 1000.0 / static_cast<double>(g_qpcFreq);
     const double psmAvgWorker = g_statPsmAsync
-        ? (g_ticksPsmWorker.load(std::memory_order_relaxed) * toMs / g_statPsmAsync) : 0.0;
+        ? (g_ticksPsmWorker * toMs / g_statPsmAsync) : 0.0;
     const double psmAvgWait   = g_statPsmAsync
         ? (g_ticksPsmJoinWait * toMs / g_statPsmAsync) : 0.0;
     const double sndAvgWorker = g_statSoundAsync
-        ? (g_ticksSoundWorker.load(std::memory_order_relaxed) * toMs / g_statSoundAsync) : 0.0;
+        ? (g_ticksSoundWorker * toMs / g_statSoundAsync) : 0.0;
     const double sndAvgWait   = g_statSoundAsync
         ? (g_ticksSoundJoinWait * toMs / g_statSoundAsync) : 0.0;
     logFn("overlap stats: psmAsync=%llu (worker=%.3fms wait=%.3fms waits=%llu) soundAsync=%llu sync=%llu (worker=%.3fms wait=%.3fms waits=%llu)",

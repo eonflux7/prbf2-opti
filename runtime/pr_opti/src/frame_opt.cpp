@@ -361,8 +361,13 @@ void __attribute__((thiscall)) hookFrameInterpObject(FrameInterpRaw* self, void*
     for (void* cur = obj; cur != nullptr; cur = *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(cur) + 0x2C)) {
         const auto* cb = static_cast<const uint8_t*>(cur);
         void* const tmpl = *reinterpret_cast<void* const*>(cb + 0x14);
-        const TmplRotCacheEntry& tc = lookupInterpTmplRot(tmpl);
-        const uint32_t classId = tc.classId;
+        uint32_t classId = 0;
+        bool isRotBundle = false;
+        if (tmpl) {
+            const TmplRotCacheEntry& tc = lookupInterpTmplRot(tmpl);
+            classId = tc.classId;
+            isRotBundle = (tc.isRotBundle != 0u);
+        }
         void* const child = reinterpret_cast<FnGetPtr>(vtblOf(cur)[0xEC / 4])(cur);
 
         if (!child &&
@@ -379,7 +384,7 @@ void __attribute__((thiscall)) hookFrameInterpObject(FrameInterpRaw* self, void*
         if (parent) {
             currentTransform = &reinterpret_cast<FnGetMat>(vtblOf(cur)[0xE4 / 4])(cur);
             if (classId != g_cidSoldierTemplate) {
-                eligible = (tc.isRotBundle != 0u);
+                eligible = isRotBundle;
             }
         } else {
             currentTransform = &reinterpret_cast<FnGetMat>(vtblOf(cur)[0x80 / 4])(cur);
@@ -798,7 +803,15 @@ inline void quatSlerpFast(Quat& out, const Quat& a, const Quat& b, float t) {
 }
 
 inline void quatToMatFast(const Quat& q, Mat4& out) {
-    const float s = 2.0f / (q.y * q.y + q.x * q.x + q.z * q.z + q.w * q.w);
+    const float normSq = q.y * q.y + q.x * q.x + q.z * q.z + q.w * q.w;
+    if (normSq <= 1e-12f) {
+        out.m[0] = 1.0f;  out.m[1] = 0.0f;  out.m[2] = 0.0f;  out.m[3] = 0.0f;
+        out.m[4] = 0.0f;  out.m[5] = 1.0f;  out.m[6] = 0.0f;  out.m[7] = 0.0f;
+        out.m[8] = 0.0f;  out.m[9] = 0.0f;  out.m[10] = 1.0f; out.m[11] = 0.0f;
+        out.m[12] = 0.0f; out.m[13] = 0.0f; out.m[14] = 0.0f; out.m[15] = 1.0f;
+        return;
+    }
+    const float s = 2.0f / normSq;
     const float xs = q.x * s, ys = q.y * s, zs = q.z * s;
     const float xx = q.x * xs, yy = q.y * ys, zz = q.z * zs;
     const float xy = q.x * ys, xz = q.x * zs, yz = q.z * ys;
@@ -864,7 +877,9 @@ inline void sampleBoneAnimFast(const DecodedAnimFrame& df, int boneIndex,
     if (!anim || !anim->loaded) return;
 
     const int frameCount = static_cast<int>(anim->frameCount);
-    if (frameCount <= 0 || boneIndex < 0 || boneIndex > static_cast<int>(anim->maxBoneId) ||
+    if (frameCount <= 0 || boneIndex < static_cast<int>(anim->minBoneId) ||
+        boneIndex > static_cast<int>(anim->maxBoneId) ||
+        !anim->boneIdToIndex || !anim->boneData ||
         anim->boneIdToIndex[boneIndex] == 0xFFFFu) {
         outRot = {0.0f, 0.0f, 0.0f, 1.0f};
         outPos = {0.0f, 0.0f, 0.0f};
@@ -1194,7 +1209,9 @@ using FnMat4MultF        = void (__attribute__((thiscall)) *)(Mat4*, const Mat4*
 using FnRendSafeAcos     = float (__stdcall *)(float);
 using FnEmitVecInsert    = void (__attribute__((thiscall)) *)(VC71Vector<void*>*, void**, uint32_t, void**);
 using FnSpritePrepareEmit = void (__attribute__((thiscall)) *)(void*, void*, void*, void*);
+using FnSpritePrep        = void (__attribute__((thiscall)) *)(void*, void*, VC71Vector<void*>*, float, uint32_t);
 
+FnSpritePrep g_origSpritePrep = nullptr;
 void** g_rendBaseGlobalPtr = nullptr;
 const uint32_t* g_spriteScalarPtr = nullptr;
 FnMat4FullInvertF g_fnSpriteMat4Invert = nullptr;
@@ -1458,6 +1475,14 @@ void __attribute__((thiscall)) hookSpriteParticlePrep(
     const int64_t t0 = frameQpcNow();
     ++g_statSpritePrepCalls;
 
+    if (!view) {
+        if (g_origSpritePrep) {
+            g_origSpritePrep(rawSelf, view, emitList, frameDt, flag1P);
+        }
+        g_ticksSpritePrep += (frameQpcNow() - t0);
+        return;
+    }
+
     auto* self = static_cast<uint8_t*>(rawSelf);
     const uint32_t nEmit = (emitList && emitList->first)
         ? static_cast<uint32_t>(emitList->last - emitList->first)
@@ -1476,13 +1501,23 @@ void __attribute__((thiscall)) hookSpriteParticlePrep(
         return;
     }
 
-    *reinterpret_cast<float*>(self + 0x1C3C) = frameDt;
-
     using FnGetMat4 = const Mat4* (__attribute__((thiscall)) *)(void*);
     using FnGetPtr  = const void* (__attribute__((thiscall)) *)(void*);
     using FnGetFlt  = float (__attribute__((thiscall)) *)(void*);
     using FnGetU32  = uint32_t (__attribute__((thiscall)) *)(void*);
     using FnGetType = uint32_t (__attribute__((thiscall)) *)(void*);
+
+    const auto* frustumPlanes = static_cast<const Plane3F*>(
+        reinterpret_cast<FnGetPtr>(vtblOf(view)[0x74 / 4])(view));
+    if (!frustumPlanes) {
+        if (g_origSpritePrep) {
+            g_origSpritePrep(rawSelf, view, emitList, frameDt, flag1P);
+        }
+        g_ticksSpritePrep += (frameQpcNow() - t0);
+        return;
+    }
+
+    *reinterpret_cast<float*>(self + 0x1C3C) = frameDt;
 
     const Mat4* viewMat  = reinterpret_cast<FnGetMat4>(vtblOf(view)[0x68 / 4])(view);
     const Mat4* worldMat = reinterpret_cast<FnGetMat4>(vtblOf(view)[0x64 / 4])(view);
@@ -1503,8 +1538,6 @@ void __attribute__((thiscall)) hookSpriteParticlePrep(
     *reinterpret_cast<float*>(self + 0x1C48) = viewMat->m[10];
     *reinterpret_cast<float*>(self + 0x1C4C) = viewMat->m[14];
 
-    const auto* frustumPlanes = static_cast<const Plane3F*>(
-        reinterpret_cast<FnGetPtr>(vtblOf(view)[0x74 / 4])(view));
     const FrustumSseF frustumSse = buildFrustumSseF(frustumPlanes);
     const float nearPlane = reinterpret_cast<FnGetFlt>(vtblOf(view)[0x34 / 4])(view);
     const Vec3 camPos{worldMat->m[12], worldMat->m[13], worldMat->m[14]};
@@ -1713,6 +1746,8 @@ void __attribute__((thiscall)) hookSoldierUpdateAnimSystems(void* soldier, float
             effDt += slot.accumDt;
             slot.accumDt = 0.0f;
         }
+        if (effDt < 0.0f) effDt = 0.0f;
+        if (effDt > 0.5f) effDt = 0.5f;
         slot.soldier = soldier;
         slot.lastFrame = visFrame;
         slot.seenFrame = visFrame;
@@ -1735,7 +1770,9 @@ void __attribute__((thiscall)) hookSoldierUpdateAnimSystems(void* soldier, float
     const uint32_t age = visFrame - slot.lastFrame;
     const uint32_t phase = static_cast<uint32_t>((reinterpret_cast<uintptr_t>(soldier) >> 6) % stride);
     if (age >= stride || (age >= stride - 1u && (visFrame % stride) == phase)) {
-        const float effDt = slot.accumDt + dt;
+        float effDt = slot.accumDt + dt;
+        if (effDt < 0.0f) effDt = 0.0f;
+        if (effDt > 0.5f) effDt = 0.5f;
         slot.lastFrame = visFrame;
         slot.accumDt = 0.0f;
         ++g_statSoldAnimRun;
@@ -2055,6 +2092,7 @@ bool installFrameOptHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Lo
                                 logFn);
 
     // Wave 3B: SpriteParticleRenderer::prepare + flat LSD radix sort
+    g_origSpritePrep          = reinterpret_cast<FnSpritePrep>(rendBase + proffsets::renddx9::kFn_PSM_SpritePrep);
     g_rendBaseGlobalPtr       = reinterpret_cast<void**>(rendBase + proffsets::renddx9::kGlobal_RendererBase);
     g_spriteScalarPtr         = reinterpret_cast<const uint32_t*>(rendBase + proffsets::renddx9::kGlobal_SpriteParticleScalar);
     g_fnSpriteMat4Invert      = reinterpret_cast<FnMat4FullInvertF>(rendBase + proffsets::renddx9::kFn_Mat4_FullInvert);

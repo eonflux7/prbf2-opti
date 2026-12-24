@@ -95,7 +95,12 @@ BOOL CALLBACK initRealD3D9Callback(PINIT_ONCE, PVOID, PVOID*) {
     if (overridePath && overridePath[0] != '\0') {
         HMODULE m = LoadLibraryA(overridePath);
         if (m && m != g_selfModule) {
-            g_realD3D9 = m;
+            if (GetProcAddress(m, "Direct3DCreate9") != nullptr) {
+                g_realD3D9 = m;
+            } else {
+                FreeLibrary(m);
+                g_realD3D9 = nullptr;
+            }
         }
     }
 
@@ -157,7 +162,17 @@ BOOL CALLBACK initOptDllCallback(PINIT_ONCE, PVOID, PVOID*) {
         optPath = getModuleDir(g_selfModule) + "\\pr_opti.dll";
     }
 
-    g_optDll = LoadLibraryA(optPath.c_str());
+    DWORD attrs = GetFileAttributesA(optPath.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        return TRUE;
+    }
+
+    HMODULE m = LoadLibraryA(optPath.c_str());
+    if (m == g_selfModule) {
+        g_optDll = nullptr;
+        return TRUE;
+    }
+    g_optDll = m;
     if (g_optDll) {
         auto pInit = reinterpret_cast<FnPrOptiInit>(GetProcAddress(g_optDll, "PrOpti_Init"));
         if (pInit) pInit();
@@ -211,10 +226,12 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
             if (g_qolDll) {
                 auto pShutdown = reinterpret_cast<FnPrOptiShutdown>(GetProcAddress(g_qolDll, "PrQol_Shutdown"));
                 if (pShutdown) pShutdown();
+                g_qolDll = nullptr;
             }
             if (g_optDll) {
                 auto pShutdown = reinterpret_cast<FnPrOptiShutdown>(GetProcAddress(g_optDll, "PrOpti_Shutdown"));
                 if (pShutdown) pShutdown();
+                g_optDll = nullptr;
             }
         }
     }
@@ -224,16 +241,16 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
 extern "C" {
 
 IDirect3D9* WINAPI Direct3DCreate9(UINT SDKVersion) {
+    if (!ensureRealD3D9()) return nullptr;
     ensureOptDllLoaded();
     ensureQolDllLoaded();
-    if (!ensureRealD3D9()) return nullptr;
     return pDirect3DCreate9(SDKVersion);
 }
 
 HRESULT WINAPI Direct3DCreate9Ex(UINT SDKVersion, IDirect3D9Ex** ppD3D) {
+    if (!ensureRealD3D9() || !pDirect3DCreate9Ex) return D3DERR_NOTAVAILABLE;
     ensureOptDllLoaded();
     ensureQolDllLoaded();
-    if (!ensureRealD3D9() || !pDirect3DCreate9Ex) return D3DERR_NOTAVAILABLE;
     return pDirect3DCreate9Ex(SDKVersion, ppD3D);
 }
 

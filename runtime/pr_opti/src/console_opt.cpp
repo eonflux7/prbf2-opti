@@ -55,6 +55,15 @@ constexpr int kMaxRecDepth = 16;
 ScratchFrame g_frames[kMaxRecDepth];
 int g_recDepth = 0;
 
+struct RecDepthGuard {
+    int& depth;
+    int idx;
+    explicit RecDepthGuard(int& d) : depth(d), idx(d++) {}
+    ~RecDepthGuard() { --depth; }
+    RecDepthGuard(const RecDepthGuard&) = delete;
+    RecDepthGuard& operator=(const RecDepthGuard&) = delete;
+};
+
 uintptr_t g_exeBase = 0;
 FnExecLine g_origExecLine = nullptr;
 FnGetConsoleObj g_fnGetConsoleObj = nullptr;
@@ -362,8 +371,8 @@ void __fastcall hookExecuteLine(
     size_t totalLen = cmd->size;
     if (!data || totalLen == 0) return;
 
-    int depthIdx = g_recDepth++;
-    ScratchFrame& frame = g_frames[depthIdx];
+    RecDepthGuard depthGuard(g_recDepth);
+    ScratchFrame& frame = g_frames[depthGuard.idx];
     ensureFrameInit(frame);
 
     size_t pos = 0;
@@ -466,11 +475,13 @@ void __fastcall hookExecuteLine(
         g_origExecLine(self, &frame.singleLine, out, outputToConsole, outputError, addToHistory, suppressEcho, fullAccess);
         g_fbTicks.fetch_add(readQpc() - t0, std::memory_order_relaxed);
     }
-
-    --g_recDepth;
 }
 
 } // namespace
+
+void invalidateConsoleCache() {
+    g_coCache.clear();
+}
 
 void installConsoleOptHooks(HMODULE exeMod, const Config& cfg, ConsoleOptLogFn logFn) {
     if (!cfg.optFastConsole || !exeMod || g_installed) return;

@@ -585,6 +585,7 @@ struct LowLodCtx {
 
 std::vector<TypeCullMeta> g_typeMeta;
 std::vector<PatchSlice> g_patchSlices;
+std::vector<OverGrowthPatchRaw*> g_seenPatches;
 std::vector<LowLodJob> g_lowLodJobs;
 std::vector<OverGrowthCellRaw*> g_visCells;
 AlignedVisVec g_workerVis[kMaxOgWorkers];
@@ -825,8 +826,10 @@ void updateOverGrowthFast(OverGrowthRaw* self, void* view, bool& outTypeMetaHois
     const Vec3 cullCam = invView ? Vec3{invView[12], invView[13], invView[14]} : camPos;
     const float terrainH = reinterpret_cast<FnGetHeight>(vtblOf(self->terrain)[0x6C / 4])(
         self->terrain, cullCam.x, cullCam.z);
-    const float fadeMin = clampFloat(std::fabs(cullCam.y - terrainH) / self->heightFadeDivisor,
-                                     self->minHeightFade, 1.0f);
+    const float fadeMin = (self->heightFadeDivisor != 0.0f)
+        ? clampFloat(std::fabs(cullCam.y - terrainH) / self->heightFadeDivisor,
+                     self->minHeightFade, 1.0f)
+        : 1.0f;
 
     const bool checkDist = g_ogDistanceCullPtr && (*g_ogDistanceCullPtr != 0);
     const bool checkFrustCfg = g_ogFrustumCullPtr && (*g_ogFrustumCullPtr != 0);
@@ -837,7 +840,8 @@ void updateOverGrowthFast(OverGrowthRaw* self, void* view, bool& outTypeMetaHois
         : nullptr;
     const bool checkFrust = (frustum != nullptr);
     void* objDrawer = (objectDrawerHasOccluders() && g_objectDrawerPtr) ? *g_objectDrawerPtr : nullptr;
-    const float invNearFade = 1.0f / self->nearFadeDistance;
+    const bool hasNearFade = (self->nearFadeDistance != 0.0f);
+    const float invNearFade = hasNearFade ? (1.0f / self->nearFadeDistance) : 0.0f;
 
     g_visCells.clear();
     for (int32_t row = 0; row < gridSize; ++row) {
@@ -880,7 +884,6 @@ void updateOverGrowthFast(OverGrowthRaw* self, void* view, bool& outTypeMetaHois
                 }
             }
 
-            cell->fade *= clampFloat(cell->distToCam * invNearFade, fadeMin, 1.0f);
             g_visCells.push_back(cell);
         }
     }
@@ -895,7 +898,13 @@ void updateOverGrowthFast(OverGrowthRaw* self, void* view, bool& outTypeMetaHois
                   });
     }
     for (OverGrowthCellRaw* cell : g_visCells) {
-        reinterpret_cast<FnOgCellRender>(vtblOf(cell)[0x10 / 4])(cell, view, &cell->pos, cell->fade);
+        const float origFade = cell->fade;
+        const float renderFade = hasNearFade
+            ? (origFade * clampFloat(cell->distToCam * invNearFade, fadeMin, 1.0f))
+            : origFade;
+        cell->fade = renderFade;
+        reinterpret_cast<FnOgCellRender>(vtblOf(cell)[0x10 / 4])(cell, view, &cell->pos, renderFade);
+        cell->fade = origFade;
     }
     const int64_t tRnd = qpcNow();
     g_ticksOgRnd += (tRnd - tCull);
@@ -1066,6 +1075,7 @@ void __attribute__((thiscall)) hookOverGrowthRender(OverGrowthRaw* self, void* v
     const Vec3 camPos = self->cameraPosition;
 
     g_patchSlices.clear();
+    g_seenPatches.clear();
     uint32_t totalInsts = 0;
 
     if (self->cells) {
@@ -1082,6 +1092,10 @@ void __attribute__((thiscall)) hookOverGrowthRender(OverGrowthRaw* self, void* v
 
                 const uint32_t cnt = static_cast<uint32_t>(patch->instances.size());
                 if (cnt == 0) continue;
+                if (std::find(g_seenPatches.begin(), g_seenPatches.end(), patch) != g_seenPatches.end()) {
+                    continue;
+                }
+                g_seenPatches.push_back(patch);
                 g_patchSlices.push_back(PatchSlice{patch->instances.first, cnt, totalInsts});
                 totalInsts += cnt;
             }
@@ -1174,7 +1188,7 @@ void __attribute__((thiscall)) hookOverGrowthRender(OverGrowthRaw* self, void* v
             void* fullGeom = nullptr;
             if (fade > 0.0f) {
                 fullGeom = g_ogAcquireGeom(&pair->full, inst);
-                if (hasShadowRecords) {
+                if (fullGeom && hasShadowRecords) {
                     g_attachShadowRecv(lightMgr, fullGeom);
                     ++g_statShadowCalls;
                 } else {
@@ -1188,9 +1202,11 @@ void __attribute__((thiscall)) hookOverGrowthRender(OverGrowthRaw* self, void* v
                 float alpha = clampFloat((1.0f - fade) + (1.0f - fade), 0.0f, 1.0f);
                 if (doubleAlphaA2C) alpha += alpha;
                 void* lodGeom = g_ogAcquireGeom(&pair->lod, inst);
-                g_ogSetDistFade(lodGeom, alpha);
-                *reinterpret_cast<float*>(static_cast<uint8_t*>(lodGeom) + 0x25C) = inst->shadow;
-                g_queuedGeoms.push_back(lodGeom);
+                if (lodGeom) {
+                    g_ogSetDistFade(lodGeom, alpha);
+                    *reinterpret_cast<float*>(static_cast<uint8_t*>(lodGeom) + 0x25C) = inst->shadow;
+                    g_queuedGeoms.push_back(lodGeom);
+                }
             }
 
             if (fade > 0.0f && fullGeom) {

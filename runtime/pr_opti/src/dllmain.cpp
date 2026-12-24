@@ -1,6 +1,7 @@
 #include <windows.h>
 
 #include <atomic>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -30,21 +31,26 @@ namespace {
 HMODULE g_self = nullptr;
 propti::Config g_cfg{};
 propti::ThreadPool g_pool;
-bool g_initialized = false;
+INIT_ONCE g_initOnce = INIT_ONCE_STATIC_INIT;
+std::atomic<bool> g_shutdownDone{false};
+SRWLOCK g_logLock = SRWLOCK_INIT;
 std::string g_logPath;
 std::atomic<bool> g_statsLogged{false};
 
 void logLine(const char* fmt, ...) {
     if (!g_cfg.logEnabled || g_logPath.empty()) return;
+    AcquireSRWLockExclusive(&g_logLock);
     std::FILE* fp = std::fopen(g_logPath.c_str(), "ab");
-    if (!fp) return;
-    std::fprintf(fp, "[pr_opti] ");
-    va_list ap;
-    va_start(ap, fmt);
-    std::vfprintf(fp, fmt, ap);
-    va_end(ap);
-    std::fprintf(fp, "\n");
-    std::fclose(fp);
+    if (fp) {
+        std::fprintf(fp, "[pr_opti] ");
+        va_list ap;
+        va_start(ap, fmt);
+        std::vfprintf(fp, fmt, ap);
+        va_end(ap);
+        std::fprintf(fp, "\n");
+        std::fclose(fp);
+    }
+    ReleaseSRWLockExclusive(&g_logLock);
 }
 
 void logAllStatsOnce() {
@@ -74,10 +80,7 @@ std::string getModuleDir(HMODULE mod) {
     return std::string(path);
 }
 
-void initOnce() {
-    if (g_initialized) return;
-    g_initialized = true;
-
+BOOL CALLBACK initOnceCallback(PINIT_ONCE, PVOID, PVOID*) {
     std::string dir = getModuleDir(g_self);
     std::string iniPath = dir + "\\pr_opti.ini";
     g_cfg = propti::loadConfig(iniPath.c_str());
@@ -123,7 +126,7 @@ void initOnce() {
 
     if (!g_cfg.enabled) {
         logLine("disabled by config; standing down");
-        return;
+        return TRUE;
     }
 
     // Load-time optimizations (install early, before SwiffHost::init / level load)
@@ -133,7 +136,7 @@ void initOnce() {
     propti::installHudOptHooks(exeMod, g_cfg, &logLine);
     propti::installTexPrefetchHooks(rendMod, g_cfg, &logLine);
 
-    if (g_cfg.mtCullPrep || g_cfg.mtEnqueue || g_cfg.mtOverlap || g_cfg.mtOverGrowth) {
+    if (rendMod && (g_cfg.mtCullPrep || g_cfg.mtEnqueue || g_cfg.mtOverGrowth)) {
         int workers = g_cfg.workerThreads;
         if (workers <= 0) {
             SYSTEM_INFO si{};
@@ -174,6 +177,18 @@ void initOnce() {
             propti::installOverlapHooks(exeMod, rendMod, g_cfg, &logLine);
         }
     }
+    return TRUE;
+}
+
+void initOnce() {
+    InitOnceExecuteOnce(&g_initOnce, initOnceCallback, nullptr, nullptr);
+}
+
+void shutdownOnce() {
+    if (g_shutdownDone.exchange(true, std::memory_order_acq_rel)) return;
+    propti::shutdownOverlapHooks();
+    g_pool.stop();
+    logAllStatsOnce();
 }
 
 } // namespace
@@ -186,9 +201,7 @@ __declspec(dllexport) int WINAPI PrOpti_Init() {
 }
 
 __declspec(dllexport) void WINAPI PrOpti_Shutdown() {
-    propti::shutdownOverlapHooks();
-    g_pool.stop();
-    logAllStatsOnce();
+    shutdownOnce();
 }
 
 __declspec(dllexport) int WINAPI PrOpti_Version() {
@@ -203,10 +216,10 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
         DisableThreadLibraryCalls(hinstDLL);
     } else if (fdwReason == DLL_PROCESS_DETACH) {
         if (lpvReserved == nullptr) {
-            propti::shutdownOverlapHooks();
-            g_pool.stop();
+            shutdownOnce();
+        } else {
+            logAllStatsOnce();
         }
-        logAllStatsOnce();
     }
     return TRUE;
 }

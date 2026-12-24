@@ -377,6 +377,7 @@ void* __cdecl mem_bf_malloc(unsigned int size, int /*unused*/) {
     }
 
     // Large allocation (or VirtualAlloc fallback) -> dedicated LFH Win32 heap
+    if (!g_heap) return nullptr;
     DWORD lastErr = GetLastError();
     void* raw = HeapAlloc(g_heap, 0, static_cast<SIZE_T>(size) + kHeaderSize);
     SetLastError(lastErr);
@@ -394,7 +395,16 @@ void __cdecl mem_bf_free(void* p) {
     uint32_t tag = hdr->classTag;
 
     if (tag < kNumClasses) {
-        ThreadCache* tc = getThreadCache();
+        ThreadCache* tc = nullptr;
+        if (g_tlsIdx != TLS_OUT_OF_INDEXES) {
+            if (g_tlsIdx < 64u) {
+                tc = static_cast<ThreadCache*>(fastTlsGetValue(g_tlsIdx));
+            } else {
+                DWORD lastErr = GetLastError();
+                tc = static_cast<ThreadCache*>(TlsGetValue(g_tlsIdx));
+                SetLastError(lastErr);
+            }
+        }
         if (tc) {
             auto* node = reinterpret_cast<FreeNode*>(raw);
             node->next = tc->heads[tag];
@@ -416,6 +426,7 @@ void __cdecl mem_bf_free(void* p) {
         return;
     }
 
+    if (tag != kHeapTag || !g_heap) return;
     DWORD lastErr = GetLastError();
     HeapFree(g_heap, 0, raw);
     SetLastError(lastErr);
@@ -479,11 +490,11 @@ void __cdecl mem_resourceTraceAllocate(int& id, const char* name, int size) {
     if (slot >= 0) {
         ResourceSlot& s = g_resSlots[slot];
         ++s.numAllocs;
+        if (s.numAllocs > s.peakNumAllocs) s.peakNumAllocs = s.numAllocs;
         if (size > 0) {
             s.bytes += size;
             if (size < s.minBlock || s.peakBytes == 0) s.minBlock = size;
             if (size > s.maxBlock) s.maxBlock = size;
-            if (s.numAllocs > s.peakNumAllocs) s.peakNumAllocs = s.numAllocs;
             if (s.bytes > s.peakBytes) s.peakBytes = s.bytes;
         }
     }

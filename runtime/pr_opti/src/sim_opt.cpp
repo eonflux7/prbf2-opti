@@ -109,7 +109,6 @@ using FnObjMgrObjArg        = void (__attribute__((thiscall)) *)(void*, void*);
 using FnObjMgrVoid          = void (__attribute__((thiscall)) *)(void*);
 using FnObjMgrCheckMsgs     = void (__attribute__((thiscall)) *)(void*, float);
 using FnGetTickCount        = uint32_t (__cdecl *)();
-using FnFindOwningPco       = void* (__fastcall *)(void*);
 using FnEbPropsUsed         = uint8_t (__attribute__((thiscall)) *)(void*);
 using FnVecResize           = void (__attribute__((thiscall)) *)(void*, uint32_t, uint32_t);
 
@@ -120,7 +119,6 @@ FnObjMgrObjArg        g_origUnregister = nullptr;
 FnObjMgrVoid          g_origDeleteAllReg = nullptr;
 FnObjMgrCheckMsgs     g_fnCheckMessages = nullptr;
 FnGetTickCount        g_fnGetTickCount = nullptr;
-FnFindOwningPco       g_fnFindOwningPco = nullptr;
 FnEbPropsUsed         g_fnEbPropsUsed = nullptr;
 FnVecResize           g_fnPtrVecResize = nullptr;
 
@@ -149,8 +147,6 @@ static_assert(sizeof(HotUpdateEntry) == 16, "HotUpdateEntry must be 16 bytes");
 
 struct EbMeta {
     void* ebExpectedParent; // for EffectBundle reparent guard
-    void* ebPcoControl;     // non-null if cached EffectBundle owned by a PCO
-    void* ebRootPhysNode;   // root +0x44 physics node if ebPcoControl != nullptr
     float ebWaterMin;       // tmpl +0x388 (valid when ebWaterMode == 2)
     float ebWaterMax;       // tmpl +0x38C
     float ebLastX;          // cached dry-land position
@@ -183,7 +179,6 @@ uint64_t g_statUpdEbActKeep = 0;
 uint64_t g_statUpdEbActTtl = 0;
 uint64_t g_statUpdEbActInst = 0;
 uint64_t g_statUpdEbActPlay = 0;
-uint64_t g_statUpdEbActPcoSleep = 0;
 uint64_t g_statUpdOtherCall = 0;
 uint64_t g_statUpdDistSkip = 0;
 uint64_t g_statUpdFlag1Skip = 0;
@@ -240,16 +235,6 @@ HotUpdateEntry buildFlatEntry(uint32_t id, void* obj, uint32_t reuseMetaIdx = 0x
                     if (reinterpret_cast<FnGetU32>(vtblOf(pTmpl)[0x10 / 4])(pTmpl) == *g_cidSoldierPtr) {
                         meta.ebParentIsSoldier = 1u;
                     }
-                }
-            }
-            using FnGetU32 = uint32_t (__attribute__((thiscall)) *)(void*);
-            const uint32_t cacheId = reinterpret_cast<FnGetU32>(oVt[0x28 / 4])(obj);
-            if (cacheId != 0 && g_fnFindOwningPco) {
-                void* root = getRootParentInline(obj);
-                void* pco = g_fnFindOwningPco(root);
-                if (pco) {
-                    meta.ebPcoControl = pco;
-                    meta.ebRootPhysNode = *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(root) + 0x44);
                 }
             }
         }
@@ -389,18 +374,6 @@ inline bool isEffectBundleDormant(void* obj, EbMeta& e, uint32_t objFlags) {
                 }
             }
         }
-        e.ebPcoControl = nullptr;
-        e.ebRootPhysNode = nullptr;
-        using FnGetU32 = uint32_t (__attribute__((thiscall)) *)(void*);
-        const uint32_t cacheId = reinterpret_cast<FnGetU32>(vtblOf(obj)[0x28 / 4])(obj);
-        if (cacheId != 0 && g_fnFindOwningPco) {
-            void* root = getRootParentInline(obj);
-            void* pco = g_fnFindOwningPco(root);
-            if (pco) {
-                e.ebPcoControl = pco;
-                e.ebRootPhysNode = *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(root) + 0x44);
-            }
-        }
         return false; // run one retail tick on reparent transition, then resume fast-skipping
     }
     if (eb[0x15C] != 0) return false; // m_startOnNextUpdate
@@ -411,15 +384,6 @@ inline bool isEffectBundleDormant(void* obj, EbMeta& e, uint32_t objFlags) {
     if (*reinterpret_cast<void* const*>(eb + 0x174) != *reinterpret_cast<void* const*>(eb + 0x178)) { ++g_statUpdEbActInst; return false; }
     // m_startSound (+0x168): stopEffects() stops sound & clears m_effectsPlaying; only active when m_effectsPlaying != 0
     if (*reinterpret_cast<void* const*>(eb + 0x168) != nullptr && eb[0x15E] != 0) { ++g_statUpdEbActPlay; return false; }
-    // Cached bundle owned by a PCO: only needs handleUpdate if !isOccupied() && rootNode->getIsSleeping() (to disable updates)
-    if (e.ebPcoControl && e.ebRootPhysNode) {
-        using FnBool = uint8_t (__attribute__((thiscall)) *)(void*);
-        if (reinterpret_cast<FnBool>(vtblOf(e.ebPcoControl)[0x18 / 4])(e.ebPcoControl) == 0 &&
-            reinterpret_cast<FnBool>(vtblOf(e.ebRootPhysNode)[0x118 / 4])(e.ebRootPhysNode) != 0) {
-            ++g_statUpdEbActPcoSleep;
-            return false;
-        }
-    }
     // Water-trigger enabled bundles (ebCanBeDormant == 2): dormant if !m_effectsPlaying AND outside water depth range
     if (e.ebCanBeDormant == 2u) {
         if (eb[0x15E] != 0) { ++g_statUpdEbActWater; return false; } // currently playing water effects
@@ -833,6 +797,16 @@ void __attribute__((thiscall)) hookPhysRem(void* mgr, void* node) {
 }
 
 void __attribute__((thiscall)) hookPhysUpdate(void* mgr, float dt, int unused, void* singleNode) {
+    // Server path: always delegate verbatim to retail
+    void* gameLogic = g_gameLogicPtr ? *g_gameLogicPtr : nullptr;
+    if (gameLogic) {
+        using FnIsServer = uint8_t (__attribute__((thiscall)) *)(void*);
+        if (reinterpret_cast<FnIsServer>(vtblOf(gameLogic)[0x13C / 4])(gameLogic) != 0) {
+            g_origPhysUpdate(mgr, dt, unused, singleNode);
+            return;
+        }
+    }
+
     if (singleNode != nullptr) {
         g_origPhysUpdate(mgr, dt, unused, singleNode);
         return;
@@ -865,8 +839,16 @@ void __attribute__((thiscall)) hookPhysUpdate(void* mgr, float dt, int unused, v
             __builtin_prefetch(g_flatPhysNodes[i + 4], 0, 1);
         }
         void* node = g_flatPhysNodes[i];
+        if (!node) {
+            ++skipped;
+            continue;
+        }
         void** nVt = vtblOf(node);
         void* obj = reinterpret_cast<FnGetObj>(nVt[0x28 / 4])(node);
+        if (!obj) {
+            ++skipped;
+            continue;
+        }
         void* root = getRootParentInline(obj);
         if ((*reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(root) + 0x04) & 1u) != 0) {
             ++skipped;
@@ -1112,7 +1094,6 @@ bool installSimOptHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, SimO
 
     g_fnGetTickCount      = reinterpret_cast<FnGetTickCount>(g_exeBase + kFn_WorldPref_GetTickCount);
     g_fnCheckMessages     = reinterpret_cast<FnObjMgrCheckMsgs>(g_exeBase + kFn_ObjMgr_CheckMessages);
-    g_fnFindOwningPco     = reinterpret_cast<FnFindOwningPco>(g_exeBase + kFn_FindOwningPCO);
     g_fnEbPropsUsed       = reinterpret_cast<FnEbPropsUsed>(g_exeBase + kFn_EffectBundleTmpl_PropsUsed);
     g_fnPtrVecResize      = reinterpret_cast<FnVecResize>(g_exeBase + kFn_PtrVec_Resize);
     g_fnExeOpNew          = reinterpret_cast<FnExeOpNew>(g_exeBase + kFn_Exe_OpNew);
@@ -1202,7 +1183,7 @@ void logSimOptStats(SimOptLogFn logFn) {
     const double physMsPerTick = g_statPhysTicks ? (g_ticksPhysTotal * toMs / g_statPhysTicks) : 0.0;
     const double fiMsPerTick = g_statFiUpdates ? (g_ticksFiTotal * toMs / g_statFiUpdates) : 0.0;
 
-    logFn("sim_opt updateObjects: ticks=%llu avg=%.3fms/t rebuilds=%llu incAdd=%llu incRem=%llu | ebDormantSkip=%.1f/t ebActiveCall=%.1f/t (water=%.1f keep=%.1f ttl=%.1f inst=%.1f play=%.1f pcoSlp=%.1f) otherCall=%.1f/t distSkip=%.1f/t flag1Skip=%.1f/t",
+    logFn("sim_opt updateObjects: ticks=%llu avg=%.3fms/t rebuilds=%llu incAdd=%llu incRem=%llu | ebDormantSkip=%.1f/t ebActiveCall=%.1f/t (water=%.1f keep=%.1f ttl=%.1f inst=%.1f play=%.1f) otherCall=%.1f/t distSkip=%.1f/t flag1Skip=%.1f/t",
           static_cast<unsigned long long>(g_statUpdTicks), updMsPerTick,
           static_cast<unsigned long long>(g_statUpdRebuilds),
           static_cast<unsigned long long>(g_statUpdIncAdd),
@@ -1214,7 +1195,6 @@ void logSimOptStats(SimOptLogFn logFn) {
           g_statUpdTicks ? (static_cast<double>(g_statUpdEbActTtl) / g_statUpdTicks) : 0.0,
           g_statUpdTicks ? (static_cast<double>(g_statUpdEbActInst) / g_statUpdTicks) : 0.0,
           g_statUpdTicks ? (static_cast<double>(g_statUpdEbActPlay) / g_statUpdTicks) : 0.0,
-          g_statUpdTicks ? (static_cast<double>(g_statUpdEbActPcoSleep) / g_statUpdTicks) : 0.0,
           g_statUpdTicks ? (static_cast<double>(g_statUpdOtherCall) / g_statUpdTicks) : 0.0,
           g_statUpdTicks ? (static_cast<double>(g_statUpdDistSkip) / g_statUpdTicks) : 0.0,
           g_statUpdTicks ? (static_cast<double>(g_statUpdFlag1Skip) / g_statUpdTicks) : 0.0);
