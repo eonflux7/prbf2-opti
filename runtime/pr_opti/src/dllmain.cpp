@@ -73,7 +73,7 @@ void initOnce() {
     HMODULE memMod = GetModuleHandleA("Memory.dll");
 
 #ifndef PR_OPTI_VERSION_STR
-#define PR_OPTI_VERSION_STR "1.0.0a"
+#define PR_OPTI_VERSION_STR "1.1.0"
 #endif
 
     logLine("loaded: version=%s enabled=%d cull=%d sim=%d light_fast=%d rashader=%d mt_cull=%d mt_enq=%d mt_ovl=%d mt_og=%d l1_gsi=%d l2a=%d l2b=%d l2c=%d l5=%d l6=%d l7=%d l8=%d threads=%d",

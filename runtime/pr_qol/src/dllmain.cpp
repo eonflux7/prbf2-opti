@@ -68,7 +68,7 @@ void initOnce() {
     HMODULE rhooksMod = GetModuleHandleA("rhooks.dll");
 
 #ifndef PR_QOL_VERSION_STR
-#define PR_QOL_VERSION_STR "0.2.0"
+#define PR_QOL_VERSION_STR "0.3.0"
 #endif
 
     logLine("loaded: version=%s enabled=%d raw_input=%d kbd_fix=%d deadzone_fix=%d axis_quant=%d dropped_taps=%d joy_fix=%d net_interp=%d(lan=%d,interp=%d,extrap=%d) sock_tune=%d qos=%d rem_soldier=%d rem_turret=%d pacer=%d(%d/%d/%d) render_ahead=%d interp_prec=%d gtime=%d af=%dx(lod=%.2f) atoc=%d shadow_res=%d shadow_stab=%d doppler=%d hotplug=%d render_listener=%d max_voices=%d hrtf=%d(id=%d) limiter=%d flash=%d duck=%.2f load_vol=%.2f earplugs=0x%02X(%.2f) uw_fov=%d zoom_sens=%d(coeff=%.2f) ads_sens=%.2f",

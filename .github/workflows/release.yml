@@ -36,6 +36,26 @@ jobs:
             runtime/build/version.txt
             runtime/build/qol_version.txt
 
+  build-openal-dll:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install 32-bit MinGW (POSIX threads) + CMake + Ninja
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++-mingw-w64-i686-posix binutils-mingw-w64-i686 cmake ninja-build bzip2 patch
+          sudo update-alternatives --set i686-w64-mingw32-gcc /usr/bin/i686-w64-mingw32-gcc-posix
+          sudo update-alternatives --set i686-w64-mingw32-g++ /usr/bin/i686-w64-mingw32-g++-posix
+      - name: Build 32-bit OpenAL Soft BF2OpenAL.dll
+        run: bash runtime/openal/build_openal.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: openal-dll
+          path: |
+            runtime/build/BF2OpenAL.dll
+            runtime/build/OpenAL-Soft-COPYING.txt
+            runtime/build/OpenAL-Soft-NOTICE.txt
+
   build-manager-linux:
     runs-on: ubuntu-latest
     steps:
@@ -68,13 +88,17 @@ jobs:
           path: manager/dist/pr-opti-manager-windows-x64.exe
 
   publish-release:
-    needs: [build-runtime-dlls, build-manager-linux, build-manager-windows]
+    needs: [build-runtime-dlls, build-openal-dll, build-manager-linux, build-manager-windows]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           name: runtime-dlls
+          path: runtime/build
+      - uses: actions/download-artifact@v4
+        with:
+          name: openal-dll
           path: runtime/build
       - uses: actions/download-artifact@v4
         with:
