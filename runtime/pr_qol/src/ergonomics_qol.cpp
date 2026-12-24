@@ -239,19 +239,21 @@ void checkLoadCompleteFlash() {
     g_inGameAudio.store(inGameNow, std::memory_order_release);
 
     if (!g_cfg.flashOnLoad) return;
-    bool prev = g_wasInGame.exchange(inGameNow, std::memory_order_acq_rel);
-    if (!prev && inGameNow) {
-        signalAudioWorker();
-        HWND hwnd = getGameHwnd();
-        if (hwnd && !isAppFocused() && GetForegroundWindow() != hwnd) {
-            FLASHWINFO fi{};
-            fi.cbSize = sizeof(fi);
-            fi.hwnd = hwnd;
-            fi.dwFlags = FLASHW_ALL | FLASHW_TIMERNOFG;
-            fi.uCount = 0;
-            fi.dwTimeout = 0;
-            FlashWindowEx(&fi);
-            g_flashCount.fetch_add(1, std::memory_order_relaxed);
+    if (g_wasInGame.load(std::memory_order_relaxed) != inGameNow) {
+        bool prev = g_wasInGame.exchange(inGameNow, std::memory_order_acq_rel);
+        if (!prev && inGameNow) {
+            signalAudioWorker();
+            HWND hwnd = getGameHwnd();
+            if (hwnd && !isAppFocused() && GetForegroundWindow() != hwnd) {
+                FLASHWINFO fi{};
+                fi.cbSize = sizeof(fi);
+                fi.hwnd = hwnd;
+                fi.dwFlags = FLASHW_ALL | FLASHW_TIMERNOFG;
+                fi.uCount = 0;
+                fi.dwTimeout = 0;
+                FlashWindowEx(&fi);
+                g_flashCount.fetch_add(1, std::memory_order_relaxed);
+            }
         }
     }
 }

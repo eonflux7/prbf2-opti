@@ -541,6 +541,13 @@ inline void computeAnimFrame(const BoneAnimationRaw* anim, float time, DecodedAn
         return;
     }
     const int frameCount = static_cast<int>(anim->frameCount);
+    if (frameCount <= 0) {
+        out.frameA = 0;
+        out.frameB = 0;
+        out.frac = 0.0f;
+        out.posScale = 1.0f;
+        return;
+    }
     const float norm = time * anim->invLength;
     int span = frameCount;
     int fa = -1;
@@ -551,12 +558,12 @@ inline void computeAnimFrame(const BoneAnimationRaw* anim, float time, DecodedAn
         span = frameCount - 1;
         if (norm >= 1.0f) {
             frac = 1.0f;
-            fa = frameCount - 2;
+            fa = (frameCount > 1) ? (frameCount - 2) : 0;
             fb = frameCount - 1;
         } else if (norm <= 0.0f) {
             frac = 0.0f;
             fa = 0;
-            fb = 1;
+            fb = (frameCount > 1) ? 1 : 0;
         }
     }
     if (fa == -1) {
@@ -577,27 +584,43 @@ inline void computeAnimFrame(const BoneAnimationRaw* anim, float time, DecodedAn
     out.posScale = (denom != 0u) ? (1.0f / static_cast<float>(denom)) : 1.0f;
 }
 
-inline int16_t decodeChannelSingle(const uint16_t* stream, int frame) {
+inline int16_t decodeChannelSingle(const uint16_t* stream, int frame, int maxSamples = 0) {
+    if (!stream || frame < 0) return 0;
     int f = frame;
     int blockStart = 0;
     const uint8_t* header = reinterpret_cast<const uint8_t*>(stream);
     int run = header[0] & 0x7F;
     uint8_t flags = header[0];
     while (f > run - 1) {
+        if (run == 0 || header[1] == 0) return 0;
         f -= run;
         blockStart += header[1];
+        if (maxSamples > 0 && blockStart >= maxSamples) return 0;
         header = reinterpret_cast<const uint8_t*>(stream + blockStart);
         flags = header[0];
         run = flags & 0x7F;
     }
-    return (flags & 0x80) ? static_cast<int16_t>(stream[blockStart + 1])
-                          : static_cast<int16_t>(stream[blockStart + 1 + f]);
+    if (run == 0) return 0;
+    const int sampleIdx = blockStart + 1 + ((flags & 0x80) ? 0 : f);
+    if (maxSamples > 0 && sampleIdx >= maxSamples) return 0;
+    return static_cast<int16_t>(stream[sampleIdx]);
 }
 
 // Single-pass dual-frame RLE decode; returns true if raw samples A and B are identical.
 inline bool decodeChannelPair(const BoneDataRaw& bd, int ch, int frameA, int frameB,
-                              float scale, float& outA, float& outB) {
-    const uint16_t* stream = ch ? (bd.samples + bd.channelEnd[ch - 1]) : bd.samples;
+                              int frameCount, float scale, float& outA, float& outB) {
+    if (frameCount <= 0 || !bd.samples || frameA < 0 || frameB < 0 ||
+        frameA >= frameCount || frameB >= frameCount) {
+        outA = outB = 0.0f;
+        return true;
+    }
+    const int startOff = ch ? static_cast<int>(bd.channelEnd[ch - 1]) : 0;
+    const int maxSamples = (ch < 6) ? (static_cast<int>(bd.channelEnd[ch]) - startOff) : 0;
+    if (ch < 6 && maxSamples <= 1) {
+        outA = outB = 0.0f;
+        return true;
+    }
+    const uint16_t* stream = bd.samples + startOff;
     if (frameB == frameA + 1) {
         int f = frameA;
         int blockStart = 0;
@@ -605,36 +628,68 @@ inline bool decodeChannelPair(const BoneDataRaw& bd, int ch, int frameA, int fra
         int run = header[0] & 0x7F;
         uint8_t flags = header[0];
         while (f > run - 1) {
+            if (run == 0 || header[1] == 0) {
+                outA = outB = 0.0f;
+                return true;
+            }
             f -= run;
             blockStart += header[1];
+            if (maxSamples > 0 && blockStart >= maxSamples) {
+                outA = outB = 0.0f;
+                return true;
+            }
             header = reinterpret_cast<const uint8_t*>(stream + blockStart);
             flags = header[0];
             run = flags & 0x7F;
         }
+        if (run == 0) {
+            outA = outB = 0.0f;
+            return true;
+        }
         int16_t sA, sB;
         if (flags & 0x80) {
+            if (maxSamples > 0 && blockStart + 1 >= maxSamples) {
+                outA = outB = 0.0f;
+                return true;
+            }
             sA = static_cast<int16_t>(stream[blockStart + 1]);
             if (f + 1 < run) {
                 outA = outB = scale * static_cast<float>(sA);
                 return true;
             }
             const int nextStart = blockStart + header[1];
-            sB = static_cast<int16_t>(stream[nextStart + 1]);
+            if (header[1] == 0 || (maxSamples > 0 && nextStart + 1 >= maxSamples)) {
+                sB = sA;
+            } else {
+                sB = static_cast<int16_t>(stream[nextStart + 1]);
+            }
         } else {
+            if (maxSamples > 0 && blockStart + 1 + f >= maxSamples) {
+                outA = outB = 0.0f;
+                return true;
+            }
             sA = static_cast<int16_t>(stream[blockStart + 1 + f]);
             if (f + 1 < run) {
-                sB = static_cast<int16_t>(stream[blockStart + 2 + f]);
+                if (maxSamples > 0 && blockStart + 2 + f >= maxSamples) {
+                    sB = sA;
+                } else {
+                    sB = static_cast<int16_t>(stream[blockStart + 2 + f]);
+                }
             } else {
                 const int nextStart = blockStart + header[1];
-                sB = static_cast<int16_t>(stream[nextStart + 1]);
+                if (header[1] == 0 || (maxSamples > 0 && nextStart + 1 >= maxSamples)) {
+                    sB = sA;
+                } else {
+                    sB = static_cast<int16_t>(stream[nextStart + 1]);
+                }
             }
         }
         outA = scale * static_cast<float>(sA);
         outB = scale * static_cast<float>(sB);
         return sA == sB;
     }
-    const int16_t sA = decodeChannelSingle(stream, frameA);
-    const int16_t sB = (frameB == frameA) ? sA : decodeChannelSingle(stream, frameB);
+    const int16_t sA = decodeChannelSingle(stream, frameA, maxSamples);
+    const int16_t sB = (frameB == frameA) ? sA : decodeChannelSingle(stream, frameB, maxSamples);
     outA = scale * static_cast<float>(sA);
     outB = scale * static_cast<float>(sB);
     return sA == sB;
@@ -741,7 +796,8 @@ inline void sampleBoneAnimFast(const DecodedAnimFrame& df, int boneIndex,
     const BoneAnimationRaw* anim = df.anim;
     if (!anim || !anim->loaded) return;
 
-    if (boneIndex < 0 || boneIndex > static_cast<int>(anim->maxBoneId) ||
+    const int frameCount = static_cast<int>(anim->frameCount);
+    if (frameCount <= 0 || boneIndex < 0 || boneIndex > static_cast<int>(anim->maxBoneId) ||
         anim->boneIdToIndex[boneIndex] == 0xFFFFu) {
         outRot = {0.0f, 0.0f, 0.0f, 1.0f};
         outPos = {0.0f, 0.0f, 0.0f};
@@ -752,10 +808,10 @@ inline void sampleBoneAnimFast(const DecodedAnimFrame& df, int boneIndex,
     constexpr float kRotScale = 1.0f / 32767.0f;
 
     Quat qa, qb;
-    const bool rxSame = decodeChannelPair(bd, 0, df.frameA, df.frameB, kRotScale, qa.x, qb.x);
-    const bool rySame = decodeChannelPair(bd, 1, df.frameA, df.frameB, kRotScale, qa.y, qb.y);
-    const bool rzSame = decodeChannelPair(bd, 2, df.frameA, df.frameB, kRotScale, qa.z, qb.z);
-    const bool rwSame = decodeChannelPair(bd, 3, df.frameA, df.frameB, kRotScale, qa.w, qb.w);
+    const bool rxSame = decodeChannelPair(bd, 0, df.frameA, df.frameB, frameCount, kRotScale, qa.x, qb.x);
+    const bool rySame = decodeChannelPair(bd, 1, df.frameA, df.frameB, frameCount, kRotScale, qa.y, qb.y);
+    const bool rzSame = decodeChannelPair(bd, 2, df.frameA, df.frameB, frameCount, kRotScale, qa.z, qb.z);
+    const bool rwSame = decodeChannelPair(bd, 3, df.frameA, df.frameB, frameCount, kRotScale, qa.w, qb.w);
 
     if (rxSame && rySame && rzSame && rwSame) {
         outRot = qa;
@@ -765,9 +821,9 @@ inline void sampleBoneAnimFast(const DecodedAnimFrame& df, int boneIndex,
     }
 
     Vec3 ta, tb;
-    const bool txSame = decodeChannelPair(bd, 4, df.frameA, df.frameB, df.posScale, ta.x, tb.x);
-    const bool tySame = decodeChannelPair(bd, 5, df.frameA, df.frameB, df.posScale, ta.y, tb.y);
-    const bool tzSame = decodeChannelPair(bd, 6, df.frameA, df.frameB, df.posScale, ta.z, tb.z);
+    const bool txSame = decodeChannelPair(bd, 4, df.frameA, df.frameB, frameCount, df.posScale, ta.x, tb.x);
+    const bool tySame = decodeChannelPair(bd, 5, df.frameA, df.frameB, frameCount, df.posScale, ta.y, tb.y);
+    const bool tzSame = decodeChannelPair(bd, 6, df.frameA, df.frameB, frameCount, df.posScale, ta.z, tb.z);
 
     if ((txSame && tySame && tzSame) ||
         (std::fabs(ta.x - tb.x) <= FLT_EPSILON &&

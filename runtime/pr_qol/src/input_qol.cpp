@@ -70,6 +70,8 @@ double g_sampleTimeMs = 0.0;
 double g_qpcFreqMs = 1.0;
 uint32_t g_deferredBtnUpMask = 0;
 uint8_t g_deferredKeyUp[256] = {};
+uint32_t g_deferredKeyUpCount = 0;
+const void* g_lastValidKbdHead = nullptr;
 std::atomic<bool> g_pendingMouseFocusReset{false};
 
 // Delta-sigma fractional residual state for PlayerAction::set mouse-look axes (PIMouseLookX/Y)
@@ -177,6 +179,8 @@ void onFocusChanged(bool focused, HWND) {
         g_pendingMouseFocusReset.store(true, std::memory_order_release);
         g_deferredBtnUpMask = 0;
         std::memset(g_deferredKeyUp, 0, sizeof(g_deferredKeyUp));
+        g_deferredKeyUpCount = 0;
+        g_lastValidKbdHead = nullptr;
         g_axisQuantRem[0] = 0.0;
         g_axisQuantRem[1] = 0.0;
         g_axisIdleTicks[0] = 0;
@@ -688,6 +692,22 @@ void __fastcall hookKeyboardUpdate(void* thisPtr, void* /*edx*/, float dt) {
             return;
         }
 
+        auto* head = *reinterpret_cast<KbdListNode**>(self + 0x10);
+        bool headValid = false;
+        if (head) {
+            if (head == g_lastValidKbdHead) {
+                headValid = true;
+            } else if (isReadable(head, sizeof(KbdListNode))) {
+                g_lastValidKbdHead = head;
+                headValid = true;
+            }
+        }
+        const bool listEmpty = (!headValid || !head->next || head->next == head);
+        if (listEmpty && g_deferredKeyUpCount == 0) {
+            g_origKbdUpdate(thisPtr, dt);
+            return;
+        }
+
         uint8_t* const keys = self + 0x18;
         uint8_t* const prevKeys = self + 0x118;
 
@@ -700,8 +720,7 @@ void __fastcall hookKeyboardUpdate(void* thisPtr, void* /*edx*/, float dt) {
             heldBefore[k] = (keys[k] != 0 && g_deferredKeyUp[k] == 0) ? 1 : 0;
         }
 
-        auto* head = *reinterpret_cast<KbdListNode**>(self + 0x10);
-        if (head && isReadable(head, sizeof(KbdListNode))) {
+        if (!listEmpty) {
             DWORD firstTs = 0;
             DWORD boundary = 0;
             int guard = 0;
@@ -735,6 +754,7 @@ void __fastcall hookKeyboardUpdate(void* thisPtr, void* /*edx*/, float dt) {
                 if (!sawDown[k]) {
                     keys[k] = 0;
                     g_deferredKeyUp[k] = 0;
+                    if (g_deferredKeyUpCount > 0) --g_deferredKeyUpCount;
                 } else {
                     // Rapid back-to-back tap: allow keyPressed to fire again on this tick.
                     prevKeys[k] = 0;
@@ -744,11 +764,13 @@ void __fastcall hookKeyboardUpdate(void* thisPtr, void* /*edx*/, float dt) {
                         g_preservedKeyTaps.fetch_add(1, std::memory_order_relaxed);
                     } else {
                         g_deferredKeyUp[k] = 0;
+                        if (g_deferredKeyUpCount > 0) --g_deferredKeyUpCount;
                     }
                 }
             } else if (!heldBefore[k] && sawDown[k] && sawUpAfterDown[k] && keys[k] == 0) {
                 keys[k] = 1;
                 g_deferredKeyUp[k] = 1;
+                ++g_deferredKeyUpCount;
                 g_preservedKeyTaps.fetch_add(1, std::memory_order_relaxed);
             }
         }

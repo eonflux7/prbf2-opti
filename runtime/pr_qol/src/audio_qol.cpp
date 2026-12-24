@@ -332,13 +332,22 @@ void setCachedListenerDispatch(FnAlcGetCurrentContext fnGetCtx, FnAlListenerfv f
     ReleaseSRWLockExclusive(&g_listenerLock);
 }
 
+struct PendingListenerCommit {
+    bool valid = false;
+    bool isReset = false;
+    FnAlcGetCurrentContext fnGetCtx = nullptr;
+    FnAlListenerfv fnListenerfv = nullptr;
+    float orient[6] = {};
+};
+
 // Must be called with g_listenerLock held exclusively!
 // Computes relative rotation between render camera (g_renPose) and last 30Hz sim listener (g_simPose)
 // in BF2Audio.dll's listener-local OpenAL coordinate space (AL_POSITION stays (0,0,0) so 2D sources
-// at the origin remain at exact head center).
-void applyDeltaListenerOrientationLocked(int64_t nowQpc) {
+// at the origin remain at exact head center), snapshotting OpenAL dispatch pointers so OpenAL calls
+// run outside g_listenerLock.
+void applyDeltaListenerOrientationLocked(int64_t nowQpc, PendingListenerCommit& out) {
+    out.valid = false;
     if (!g_audioRenderListener || !g_cachedListenerfv || !g_cachedGetCtx) return;
-    if (!g_cachedGetCtx()) return;
 
     static constexpr float kIdentityOrient[6] = {0.0f, 0.0f, -1.0f, 0.0f, 1.0f, 0.0f};
     float orient[6] = {0.0f, 0.0f, -1.0f, 0.0f, 1.0f, 0.0f};
@@ -410,10 +419,13 @@ void applyDeltaListenerOrientationLocked(int64_t nowQpc) {
 
     if (wantIdentity) {
         if (g_orientIsIdentity) return;
-        g_cachedListenerfv(kAlOrientation, kIdentityOrient);
         std::memcpy(g_lastAppliedOrient, kIdentityOrient, sizeof(kIdentityOrient));
         g_orientIsIdentity = true;
-        g_renderListenerResets.fetch_add(1, std::memory_order_relaxed);
+        out.valid = true;
+        out.isReset = true;
+        out.fnGetCtx = g_cachedGetCtx;
+        out.fnListenerfv = g_cachedListenerfv;
+        std::memcpy(out.orient, kIdentityOrient, sizeof(kIdentityOrient));
         return;
     }
 
@@ -425,10 +437,31 @@ void applyDeltaListenerOrientationLocked(int64_t nowQpc) {
     }
     if (maxDiff < 1.0e-5f) return;
 
-    g_cachedListenerfv(kAlOrientation, orient);
     std::memcpy(g_lastAppliedOrient, orient, sizeof(orient));
     g_orientIsIdentity = false;
-    g_renderListenerUpdates.fetch_add(1, std::memory_order_relaxed);
+    out.valid = true;
+    out.isReset = false;
+    out.fnGetCtx = g_cachedGetCtx;
+    out.fnListenerfv = g_cachedListenerfv;
+    std::memcpy(out.orient, orient, sizeof(orient));
+}
+
+void commitDeltaListenerOrientation(const PendingListenerCommit& c) {
+    if (!c.valid || !c.fnGetCtx || !c.fnListenerfv) return;
+    if (!c.fnGetCtx()) {
+        // Context was not current; force the next update to retry committing.
+        AcquireSRWLockExclusive(&g_listenerLock);
+        g_lastAppliedOrient[0] = 99.0f;
+        g_orientIsIdentity = false;
+        ReleaseSRWLockExclusive(&g_listenerLock);
+        return;
+    }
+    c.fnListenerfv(kAlOrientation, c.orient);
+    if (c.isReset) {
+        g_renderListenerResets.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        g_renderListenerUpdates.fetch_add(1, std::memory_order_relaxed);
+    }
 }
 
 int buildOpenAlSoftAttribs(const OpenAlDeviceHandle& h, int* attribs, int maxAttribs) {
@@ -785,12 +818,14 @@ void __fastcall hookBfSoundUpdate4(void* thisPtr, void* /*edx*/, int steps,
     // AL_ORIENTATION so newly uploaded listener-relative sources never double-rotate for a frame.
     if (g_audioRenderListener) {
         const int64_t now = qpcNow();
+        PendingListenerCommit commit{};
         AcquireSRWLockExclusive(&g_listenerLock);
         g_simPose = *useListener;
         g_simPoseValid = true;
         g_simPoseQpc = now;
-        applyDeltaListenerOrientationLocked(now);
+        applyDeltaListenerOrientationLocked(now, commit);
         ReleaseSRWLockExclusive(&g_listenerLock);
+        commitDeltaListenerOrientation(commit);
     }
 }
 
@@ -824,12 +859,14 @@ void __fastcall hookRendererSetCamMat(void* thisPtr, void* /*edx*/, const Mat4f*
     if (!g_audioRenderListener || !camMat || !isFiniteMat4(*camMat)) return;
 
     const int64_t now = qpcNow();
+    PendingListenerCommit commit{};
     AcquireSRWLockExclusive(&g_listenerLock);
     g_renPose = *camMat;
     g_renPoseValid = true;
     g_renPoseQpc = now;
-    applyDeltaListenerOrientationLocked(now);
+    applyDeltaListenerOrientationLocked(now, commit);
     ReleaseSRWLockExclusive(&g_listenerLock);
+    commitDeltaListenerOrientation(commit);
 }
 
 bool applyRenderListenerHook(uintptr_t rendBase, LogFn logFn) {

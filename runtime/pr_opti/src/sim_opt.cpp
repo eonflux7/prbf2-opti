@@ -437,17 +437,28 @@ void __attribute__((thiscall)) hookAddObjectToUpdate(void* objMgr, void* obj) {
     insertSortedFlatEntry(id, obj);
 }
 
+inline void erasePendingMidAdd(uint32_t id) {
+    if (g_pendingMidAdds.empty()) return;
+    g_pendingMidAdds.erase(
+        std::remove_if(g_pendingMidAdds.begin(), g_pendingMidAdds.end(),
+                       [id](const std::pair<uint32_t, void*>& pa) { return pa.first == id; }),
+        g_pendingMidAdds.end());
+}
+
 void __attribute__((thiscall)) hookRemoveObjectFromUpdate(void* objMgr, void* obj) {
     const bool inLoop = (static_cast<const uint8_t*>(objMgr)[0x30] != 0);
     g_origRemFromUpdate(objMgr, obj);
-    if (inLoop || !obj || objMgr != g_trackedObjMgr || g_flatDirty) return;
+    if (!obj || objMgr != g_trackedObjMgr || g_flatDirty) return;
     const uint32_t id = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(obj) + 0x10);
+    erasePendingMidAdd(id);
+    if (inLoop) return;
     tombstoneById(id);
 }
 
 void __attribute__((thiscall)) hookUnregisterObject(void* objMgr, void* obj) {
     if (obj && objMgr == g_trackedObjMgr && !g_flatDirty) {
         const uint32_t id = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(obj) + 0x10);
+        erasePendingMidAdd(id);
         tombstoneById(id);
     }
     g_origUnregister(objMgr, obj);
@@ -702,13 +713,11 @@ void __attribute__((thiscall)) hookPhysUpdate(void* mgr, float dt, int unused, v
 
     uint64_t updated = 0;
     uint64_t skipped = 0;
-    const size_t n = g_flatPhysNodes.size();
-    void* const* nodes = g_flatPhysNodes.data();
-    for (size_t i = 0; i < n; ++i) {
-        if (i + 4 < n) {
-            __builtin_prefetch(nodes[i + 4], 0, 1);
+    for (size_t i = 0; i < g_flatPhysNodes.size(); ++i) {
+        if (i + 4 < g_flatPhysNodes.size()) {
+            __builtin_prefetch(g_flatPhysNodes[i + 4], 0, 1);
         }
-        void* node = nodes[i];
+        void* node = g_flatPhysNodes[i];
         void** nVt = vtblOf(node);
         void* obj = reinterpret_cast<FnGetObj>(nVt[0x28 / 4])(node);
         void* root = getRootParentInline(obj);

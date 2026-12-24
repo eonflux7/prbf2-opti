@@ -34,6 +34,14 @@ uint32_t g_wantMin[kMaxSamplerStages]   = {};
 uint32_t g_wantMip[kMaxSamplerStages]   = {};
 uint32_t g_wantAddrU[kMaxSamplerStages] = {};
 uint32_t g_wantAddrV[kMaxSamplerStages] = {};
+uint32_t g_hwMaxAniso[kMaxSamplerStages] = {
+    0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu,
+    0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu
+};
+uint32_t g_hwMinFilter[kMaxSamplerStages] = {
+    0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu,
+    0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu
+};
 
 // Render-thread shadow state for MSAA Alpha-to-Coverage on alpha-tested world cutouts
 bool g_rsZWrite = true;
@@ -55,12 +63,12 @@ RenderStateIssueFn g_origRenderStateIssue = nullptr;
 IsNvidiaFn g_origIsNvidia = nullptr;
 IsMsaaActiveFn g_isMsaaActiveFn = nullptr;
 
-std::atomic<uint64_t> g_anisoClampsLifted{0};
-std::atomic<uint64_t> g_trilinearUpgrades{0};
-std::atomic<uint64_t> g_anisoWrites{0};
-std::atomic<uint64_t> g_lodBiasWrites{0};
-std::atomic<uint64_t> g_deviceResets{0};
-std::atomic<uint64_t> g_atocVendorFixes{0};
+uint64_t g_anisoClampsLifted = 0;
+uint64_t g_trilinearUpgrades = 0;
+uint64_t g_anisoWrites = 0;
+uint64_t g_lodBiasWrites = 0;
+uint64_t g_deviceResets = 0;
+uint64_t g_atocVendorFixes = 0;
 std::atomic<uint64_t> g_atocCutoutEnables{0};
 
 // Shadow map scaling & world-space texel-grid stabilization state
@@ -80,10 +88,12 @@ std::atomic<uint64_t> g_shadowSnapFallbacks{0};
 
 void resetShadowState() {
     for (uint32_t i = 0; i < kMaxSamplerStages; ++i) {
-        g_wantMin[i]   = D3DTEXF_POINT;
-        g_wantMip[i]   = D3DTEXF_NONE;
-        g_wantAddrU[i] = D3DTADDRESS_WRAP;
-        g_wantAddrV[i] = D3DTADDRESS_WRAP;
+        g_wantMin[i]     = D3DTEXF_POINT;
+        g_wantMip[i]     = D3DTEXF_NONE;
+        g_wantAddrU[i]   = D3DTADDRESS_WRAP;
+        g_wantAddrV[i]   = D3DTADDRESS_WRAP;
+        g_hwMaxAniso[i]  = 0xFFFFFFFFu;
+        g_hwMinFilter[i] = 0xFFFFFFFFu;
     }
     g_rsZWrite = true;
     g_rsAlphaTest = false;
@@ -119,13 +129,26 @@ void syncLodBiasForStage(IDirect3DDevice9* dev, uint32_t stage) {
     const uint32_t desired = isWorldAfStage(stage) ? g_lodBiasDword : 0u;
     dev->SetSamplerState(stage, D3DSAMP_MIPMAPLODBIAS, desired);
     if (desired != 0u) {
-        g_lodBiasWrites.fetch_add(1, std::memory_order_relaxed);
+        ++g_lodBiasWrites;
     }
+}
+
+inline void setMaxAnisoCached(IDirect3DDevice9* dev, uint32_t stage, uint32_t val) {
+    if (stage < kMaxSamplerStages && g_hwMaxAniso[stage] == val) return;
+    dev->SetSamplerState(stage, D3DSAMP_MAXANISOTROPY, val);
+    if (stage < kMaxSamplerStages) g_hwMaxAniso[stage] = val;
+    ++g_anisoWrites;
+}
+
+inline void setMinFilterCached(IDirect3DDevice9* dev, uint32_t stage, uint32_t val) {
+    if (stage < kMaxSamplerStages && g_hwMinFilter[stage] == val) return;
+    dev->SetSamplerState(stage, D3DSAMP_MINFILTER, val);
+    if (stage < kMaxSamplerStages) g_hwMinFilter[stage] = val;
 }
 
 void __fastcall hookStateMgrOnResetDevice(void* self, void* /*edx*/) {
     resetShadowState();
-    g_deviceResets.fetch_add(1, std::memory_order_relaxed);
+    ++g_deviceResets;
     if (g_origOnResetDevice) {
         g_origOnResetDevice(self);
     }
@@ -141,7 +164,7 @@ bool __fastcall hookIsAtocAdaptiveTessY(void* gpuInfo, void* /*edx*/) {
         const uint32_t atocRs = *reinterpret_cast<const uint32_t*>(
             g_rendBase + proffsets::renddx9::kGlobal_AtocRenderState);
         if (atocRs == D3DRS_ADAPTIVETESS_Y) {
-            g_atocVendorFixes.fetch_add(1, std::memory_order_relaxed);
+            ++g_atocVendorFixes;
             return true;
         }
     }
@@ -260,30 +283,28 @@ void __fastcall hookSamplerIssue(void* samplerBlock, void* /*edx*/, uint32_t typ
     const uint32_t effAniso = g_effectiveAniso;
     if (effAniso < 2 || stage >= kMaxSamplerStages) {
         dev->SetSamplerState(stage, static_cast<D3DSAMPLERSTATETYPE>(type), value);
+        if (stage < kMaxSamplerStages) {
+            if (type == D3DSAMP_MAXANISOTROPY) g_hwMaxAniso[stage] = value;
+            else if (type == D3DSAMP_MINFILTER) g_hwMinFilter[stage] = value;
+        }
         return;
     }
 
-    // IMPORTANT: Never skip SetSamplerState via a local hardware-state cache!
-    // PRBF2.exe calls IDirect3DDevice9::Reset() on the SAME device pointer during
-    // startup (switching boot X8R8G8B8 -> user Video.con A8R8G8B8) and on Alt-Tab /
-    // resolution changes. Reset() wipes D3D9 device sampler states back to defaults
-    // (MAXANISOTROPY=1) without changing `dev`. StateManager already deduplicates
-    // redundant changes before calling SamplerBlock::issue and flushes defaults via
-    // onResetDevice() (0x10026C20), so forwarding directly is both cheap and 100%
-    // immune to Device::Reset().
+    // Hardware-state shadow cache for MAXANISOTROPY/MINFILTER is invalidated in
+    // resetShadowState() on both StateManager::onResetDevice() (which covers
+    // IDirect3DDevice9::Reset() on the same device pointer) and dev != g_probedDevice.
     if (type == D3DSAMP_MAXANISOTROPY) {
         if (value < effAniso) {
-            g_anisoClampsLifted.fetch_add(1, std::memory_order_relaxed);
+            ++g_anisoClampsLifted;
         }
-        dev->SetSamplerState(stage, D3DSAMP_MAXANISOTROPY, effAniso);
-        g_anisoWrites.fetch_add(1, std::memory_order_relaxed);
+        setMaxAnisoCached(dev, stage, effAniso);
         return;
     }
 
     if (type == D3DSAMP_MIPMAPLODBIAS) {
         if (g_hasLodBias && isWorldAfStage(stage)) {
             dev->SetSamplerState(stage, D3DSAMP_MIPMAPLODBIAS, g_lodBiasDword);
-            g_lodBiasWrites.fetch_add(1, std::memory_order_relaxed);
+            ++g_lodBiasWrites;
             return;
         }
         dev->SetSamplerState(stage, D3DSAMP_MIPMAPLODBIAS, value);
@@ -295,13 +316,12 @@ void __fastcall hookSamplerIssue(void* samplerBlock, void* /*edx*/, uint32_t typ
         uint32_t outMin = value;
         if (shouldPromoteLinearToAniso(stage)) {
             outMin = D3DTEXF_ANISOTROPIC;
-            g_trilinearUpgrades.fetch_add(1, std::memory_order_relaxed);
+            ++g_trilinearUpgrades;
         }
         if (outMin == D3DTEXF_ANISOTROPIC) {
-            dev->SetSamplerState(stage, D3DSAMP_MAXANISOTROPY, effAniso);
-            g_anisoWrites.fetch_add(1, std::memory_order_relaxed);
+            setMaxAnisoCached(dev, stage, effAniso);
         }
-        dev->SetSamplerState(stage, D3DSAMP_MINFILTER, outMin);
+        setMinFilterCached(dev, stage, outMin);
         syncLodBiasForStage(dev, stage);
         return;
     }
@@ -314,11 +334,10 @@ void __fastcall hookSamplerIssue(void* samplerBlock, void* /*edx*/, uint32_t typ
                                             ? D3DTEXF_ANISOTROPIC
                                             : D3DTEXF_LINEAR;
             if (desiredMin == D3DTEXF_ANISOTROPIC) {
-                dev->SetSamplerState(stage, D3DSAMP_MAXANISOTROPY, effAniso);
-                g_anisoWrites.fetch_add(1, std::memory_order_relaxed);
-                g_trilinearUpgrades.fetch_add(1, std::memory_order_relaxed);
+                setMaxAnisoCached(dev, stage, effAniso);
+                ++g_trilinearUpgrades;
             }
-            dev->SetSamplerState(stage, D3DSAMP_MINFILTER, desiredMin);
+            setMinFilterCached(dev, stage, desiredMin);
         }
         syncLodBiasForStage(dev, stage);
         return;
@@ -336,10 +355,9 @@ void __fastcall hookSamplerIssue(void* samplerBlock, void* /*edx*/, uint32_t typ
                                             ? D3DTEXF_ANISOTROPIC
                                             : D3DTEXF_LINEAR;
             if (desiredMin == D3DTEXF_ANISOTROPIC) {
-                dev->SetSamplerState(stage, D3DSAMP_MAXANISOTROPY, effAniso);
-                g_anisoWrites.fetch_add(1, std::memory_order_relaxed);
+                setMaxAnisoCached(dev, stage, effAniso);
             }
-            dev->SetSamplerState(stage, D3DSAMP_MINFILTER, desiredMin);
+            setMinFilterCached(dev, stage, desiredMin);
         }
         syncLodBiasForStage(dev, stage);
         return;
@@ -739,12 +757,12 @@ void logGraphicsQolStats(LogFn logFn) {
     if (g_requestedAniso >= 2 || g_msaaAtocRequested) {
         logFn("graphics_stats: aniso_effective=%ux aniso_writes=%llu aniso_clamps_lifted=%llu trilinear_upgrades=%llu lod_bias_writes=%llu device_resets=%llu atoc_vendor_fixes=%llu atoc_cutout_enables=%llu",
               g_effectiveAniso,
-              static_cast<unsigned long long>(g_anisoWrites.load(std::memory_order_relaxed)),
-              static_cast<unsigned long long>(g_anisoClampsLifted.load(std::memory_order_relaxed)),
-              static_cast<unsigned long long>(g_trilinearUpgrades.load(std::memory_order_relaxed)),
-              static_cast<unsigned long long>(g_lodBiasWrites.load(std::memory_order_relaxed)),
-              static_cast<unsigned long long>(g_deviceResets.load(std::memory_order_relaxed)),
-              static_cast<unsigned long long>(g_atocVendorFixes.load(std::memory_order_relaxed)),
+              static_cast<unsigned long long>(g_anisoWrites),
+              static_cast<unsigned long long>(g_anisoClampsLifted),
+              static_cast<unsigned long long>(g_trilinearUpgrades),
+              static_cast<unsigned long long>(g_lodBiasWrites),
+              static_cast<unsigned long long>(g_deviceResets),
+              static_cast<unsigned long long>(g_atocVendorFixes),
               static_cast<unsigned long long>(g_atocCutoutEnables.load(std::memory_order_relaxed)));
     }
     if (g_requestedShadowSize > 0 || g_shadowStabilizeActive) {

@@ -316,9 +316,13 @@ struct PatchSlice {
 
 constexpr uint32_t kMaxOgWorkers = 17u;
 
+struct alignas(64) AlignedVisVec {
+    std::vector<VisibleInst> v;
+};
+
 std::vector<TypeCullMeta> g_typeMeta;
 std::vector<PatchSlice> g_patchSlices;
-std::vector<VisibleInst> g_workerVis[kMaxOgWorkers];
+AlignedVisVec g_workerVis[kMaxOgWorkers];
 std::vector<void*> g_queuedGeoms;
 
 struct alignas(16) OgCullCtx {
@@ -340,7 +344,7 @@ struct alignas(16) OgCullCtx {
 void ogCullWorkerSlice(uint32_t begin, uint32_t end, uint32_t workerIdx, void* rawCtx) {
     auto* ctx = static_cast<const OgCullCtx*>(rawCtx);
     const uint32_t wIdx = (workerIdx < kMaxOgWorkers) ? workerIdx : 0u;
-    auto& out = g_workerVis[wIdx];
+    auto& out = g_workerVis[wIdx].v;
 
     const PatchSlice* slices = ctx->slices;
     const uint32_t sliceCount = ctx->sliceCount;
@@ -483,20 +487,23 @@ void __attribute__((thiscall)) hookOverGrowthRender(OverGrowthRaw* self, void* v
     g_patchSlices.clear();
     uint32_t totalInsts = 0;
 
-    for (int row = 0; row < gridSize; ++row) {
-        for (int col = 0; col < gridSize; ++col) {
-            const OverGrowthCellRaw* cell = self->cells[col + row * gridSize];
-            const int x = halfX + cell->cellX;
-            const int z = halfZ + cell->cellZ;
-            if (x < 0 || z < 0 || x >= patchesX || z >= patchesZ) continue;
+    if (self->cells) {
+        for (int row = 0; row < gridSize; ++row) {
+            for (int col = 0; col < gridSize; ++col) {
+                const OverGrowthCellRaw* cell = self->cells[col + row * gridSize];
+                if (!cell) continue;
+                const int x = halfX + cell->cellX;
+                const int z = halfZ + cell->cellZ;
+                if (x < 0 || z < 0 || x >= patchesX || z >= patchesZ) continue;
 
-            OverGrowthPatchRaw* patch = self->patches + (x + z * patchesX);
-            if (!boxIntersectsSphere(patch->bounds, camPos, reach)) continue;
+                OverGrowthPatchRaw* patch = self->patches + (x + z * patchesX);
+                if (!boxIntersectsSphere(patch->bounds, camPos, reach)) continue;
 
-            const uint32_t cnt = static_cast<uint32_t>(patch->instances.size());
-            if (cnt == 0) continue;
-            g_patchSlices.push_back(PatchSlice{patch->instances.first, cnt, totalInsts});
-            totalInsts += cnt;
+                const uint32_t cnt = static_cast<uint32_t>(patch->instances.size());
+                if (cnt == 0) continue;
+                g_patchSlices.push_back(PatchSlice{patch->instances.first, cnt, totalInsts});
+                totalInsts += cnt;
+            }
         }
     }
 
@@ -549,7 +556,7 @@ void __attribute__((thiscall)) hookOverGrowthRender(OverGrowthRaw* self, void* v
 
     const uint32_t numSlots = std::min<uint32_t>(kMaxOgWorkers, (g_pool ? g_pool->workerCount() : 0) + 1u);
     for (uint32_t w = 0; w < numSlots; ++w) {
-        g_workerVis[w].clear();
+        g_workerVis[w].v.clear();
     }
 
     OgCullCtx cullCtx{};
@@ -602,7 +609,7 @@ void __attribute__((thiscall)) hookOverGrowthRender(OverGrowthRaw* self, void* v
     uint64_t visCount = 0;
 
     for (uint32_t w = 0; w < numSlots; ++w) {
-        const auto& vec = g_workerVis[w];
+        const auto& vec = g_workerVis[w].v;
         visCount += vec.size();
         for (const VisibleInst& vi : vec) {
             OverGrowthInstanceRaw* inst = vi.inst;
@@ -610,7 +617,7 @@ void __attribute__((thiscall)) hookOverGrowthRender(OverGrowthRaw* self, void* v
             const float fade = vi.fade;
 
             void* fullGeom = nullptr;
-            if (fade > 0.0f || hasShadowRecords) {
+            if (fade > 0.0f) {
                 fullGeom = g_ogAcquireGeom(&pair->full, inst);
                 if (hasShadowRecords) {
                     g_attachShadowRecv(lightMgr, fullGeom);
@@ -712,7 +719,7 @@ bool installOverGrowthHooks(HMODULE rendMod, const Config& cfg, ThreadPool* pool
     g_patchSlices.reserve(128);
     g_queuedGeoms.reserve(4096);
     for (uint32_t w = 0; w < kMaxOgWorkers; ++w) {
-        g_workerVis[w].reserve(1024);
+        g_workerVis[w].v.reserve(1024);
     }
 
     void* orig = nullptr;

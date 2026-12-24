@@ -794,13 +794,17 @@ void processStaticMeshOnWorker(uint8_t* sm, const FrameSnapshot& snap, WorkerScr
     }
 
     // 7. Quality mask & material loop
+    const uint32_t maxMaskIdx = (snap.qualityMasksCount > 0u) ? (snap.qualityMasksCount - 1u) : 0u;
     uint32_t maskIndex = snap.raPath;
     if (snap.useLodAsQuality) {
-        maskIndex = (snap.qualityMasksCount < curLod) ? snap.qualityMasksCount : curLod;
+        maskIndex = (curLod > maxMaskIdx) ? maxMaskIdx : curLod;
     } else if (snap.shaderLodEnabled && cfieldAt<uint32_t>(sm, 0x320) > maskIndex) {
         maskIndex = cfieldAt<uint32_t>(sm, 0x320);
     }
-    const uint32_t qualityMask = snap.qualityMasksFirst[maskIndex];
+    if (maskIndex > maxMaskIdx) maskIndex = maxMaskIdx;
+    const uint32_t qualityMask = (snap.qualityMasksFirst && snap.qualityMasksCount > 0u)
+        ? snap.qualityMasksFirst[maskIndex]
+        : 0u;
 
     const auto* matVec = cfieldAt<const VC71Vector<uint8_t>*>(sm, 0x310);
     if (!matVec || !matVec->first || matVec->last <= matVec->first) {
@@ -849,6 +853,7 @@ void processStaticMeshOnWorker(uint8_t* sm, const FrameSnapshot& snap, WorkerScr
         sun->color[0] = snap.staticSunColor.x;
         sun->color[1] = snap.staticSunColor.y;
         sun->color[2] = snap.staticSunColor.z;
+        sun->scaled24 = 0.0f;
         sun->direction[0] = sunDir[0];
         sun->direction[1] = sunDir[1];
         sun->direction[2] = sunDir[2];
@@ -910,8 +915,10 @@ void processStaticMeshOnWorker(uint8_t* sm, const FrameSnapshot& snap, WorkerScr
         }
 
         fieldAt<void*>(entry, 0x138) = shader;
-        void* queue = transparent ? snap.transparencyQueue : cfieldAt<void*>(shader, 0x04);
-        scratch.items.push_back(PendingQueueItem{queue, entry, desiredLm});
+        void* queue = transparent ? snap.transparencyQueue : (shader ? cfieldAt<void*>(shader, 0x04) : nullptr);
+        if (queue) {
+            scratch.items.push_back(PendingQueueItem{queue, entry, desiredLm});
+        }
     }
 
     fieldAt<uint32_t>(sm, 0x20) = snap.frameOrdinal;
@@ -1044,12 +1051,16 @@ void processSkinnedMeshFullOnWorker(const SkinnedWorkItem& job, const FrameSnaps
     const float specB = hemiFactor * snap.skmSunSpecColor.z;
 
     const bool translucent = (transparency < 1.0f);
+    const uint32_t maxQIdx = (snap.skmQualityMasksCount > 0u) ? (snap.skmQualityMasksCount - 1u) : 0u;
     uint32_t qIdx = snap.raPath;
     if (snap.useLodAsQuality) {
         const uint32_t curLod = cfieldAt<uint32_t>(skm, 0x40);
-        qIdx = (snap.skmQualityMasksCount < curLod) ? snap.skmQualityMasksCount : curLod;
+        qIdx = (curLod > maxQIdx) ? maxQIdx : curLod;
     }
-    const uint32_t qualityMask = snap.skmQualityMasksFirst[qIdx];
+    if (qIdx > maxQIdx) qIdx = maxQIdx;
+    const uint32_t qualityMask = (snap.skmQualityMasksFirst && snap.skmQualityMasksCount > 0u)
+        ? snap.skmQualityMasksFirst[qIdx]
+        : 0u;
 
     // 10. Emit one RenderQueueEntry per material (do NOT write shared material->shaderSlot +0x184!)
     for (uint32_t i = 0; i < matCount; ++i) {
@@ -1172,8 +1183,8 @@ bool captureFrameSnapshot(FrameSnapshot& snap,
 
     snap.raPath = cfieldAt<uint32_t>(renderer, 0x6CC);
     snap.useLodAsQuality = cfieldAt<uint8_t>(renderer, 0x6D0) != 0;
-    snap.qualityMasksFirst = g_staticMeshQualityMasks->first;
-    snap.qualityMasksCount = static_cast<uint32_t>(g_staticMeshQualityMasks->size());
+    snap.qualityMasksFirst = g_staticMeshQualityMasks ? g_staticMeshQualityMasks->first : nullptr;
+    snap.qualityMasksCount = g_staticMeshQualityMasks ? static_cast<uint32_t>(g_staticMeshQualityMasks->size()) : 0u;
 
     snap.smrEnabled = cfieldAt<uint8_t>(smr, 0x04) != 0;
     snap.smrCullMaterials = cfieldAt<uint8_t>(smr, 0x60) != 0;
@@ -1426,6 +1437,24 @@ bool tryFastBundledMeshDraw(uint8_t* bm, const FrameSnapshot& snap, RenderEntryP
         if (!st || st[0x34] != 0 || st[0x3B] != 0 || st[0x3C] != 0) {
             return false;
         }
+        if (st[0x37]) {
+            EngineTextureRaw* desired = snap.bmEnvTex;
+            EngineTextureRaw* old = cfieldAt<EngineTextureRaw*>(mat, 0x130);
+            if (old != desired && old) {
+                int32_t needed = 1;
+                for (size_t j = 0; j < i; ++j) {
+                    const uint8_t* prevMat = mats[j];
+                    if (prevMat == mat) continue;
+                    const uint8_t* prevSt = cfieldAt<const uint8_t*>(prevMat, 0x0C);
+                    if (prevSt && prevSt[0x37] && cfieldAt<EngineTextureRaw*>(prevMat, 0x130) == old) {
+                        ++needed;
+                    }
+                }
+                if (old->refCount <= needed) {
+                    return false;
+                }
+            }
+        }
         if (kind == 1u) hasKind1 = true;
     }
 
@@ -1478,7 +1507,7 @@ bool tryFastBundledMeshDraw(uint8_t* bm, const FrameSnapshot& snap, RenderEntryP
     const float by = tb.maxPt.y - tb.minPt.y;
     const float bz = tb.maxPt.z - tb.minPt.z;
     const float wy = std::fabs(rootMat->m[1]) * bx + std::fabs(rootMat->m[5]) * by + std::fabs(rootMat->m[9]) * bz;
-    const float heightScale = 2.0f / wy;
+    const float heightScale = (wy != 0.0f) ? (2.0f / wy) : 0.0f;
 
     // Populate BundledMesh RaObjectParameters (+0x34) once across all materials
     fieldAt<float>(bm, 0x22C) = cfieldAt<float>(bm, 0x26C); // heightOverTerrain
@@ -1527,6 +1556,11 @@ bool tryFastBundledMeshDraw(uint8_t* bm, const FrameSnapshot& snap, RenderEntryP
         mask &= qualityMask;
         if ((mask & 0x5Fu) == 0u) mask |= 0x001u;
 
+        void* shader = lookupBmShaderCached(tmpl, mask);
+        const bool transparent = (kind == 1u) || meshTransparent;
+        void* queue = transparent ? snap.transparencyQueue : (shader ? cfieldAt<void*>(shader, 0x04) : nullptr);
+        if (!shader || !queue) continue;
+
         uint8_t* entry = g_poolAcquire(pool);
         auto* sun = cfieldAt<RaLightRecordRaw*>(entry, 0x128);
         sun->color[0] = sunR;
@@ -1562,7 +1596,6 @@ bool tryFastBundledMeshDraw(uint8_t* bm, const FrameSnapshot& snap, RenderEntryP
             fieldAt<uint8_t>(mat, 0x24) = 0u;
         }
 
-        void* shader = lookupBmShaderCached(tmpl, mask);
         fieldAt<void*>(mat, 0x15C) = shader;
         fieldAt<float>(mat, 0x94) = static_cast<float>(
             reinterpret_cast<FnGetSpecPow>(tmplVt[0xFC / 4])(tmpl, geomIdx, lodIdx, static_cast<uint32_t>(i)));
@@ -1571,7 +1604,6 @@ bool tryFastBundledMeshDraw(uint8_t* bm, const FrameSnapshot& snap, RenderEntryP
             EngineTextureRaw* desired = snap.bmEnvTex;
             EngineTextureRaw* old = cfieldAt<EngineTextureRaw*>(mat, 0x130);
             if (old != desired) {
-                if (old && old->refCount <= 1) return false;
                 if (old) --old->refCount;
                 fieldAt<EngineTextureRaw*>(mat, 0x130) = desired;
                 if (desired) {
@@ -1602,9 +1634,7 @@ bool tryFastBundledMeshDraw(uint8_t* bm, const FrameSnapshot& snap, RenderEntryP
             }
         }
 
-        const bool transparent = (kind == 1u) || meshTransparent;
-        void* queue = transparent ? snap.transparencyQueue : cfieldAt<void*>(shader, 0x04);
-        if (queue) g_renderQueueAdd(queue, entry);
+        g_renderQueueAdd(queue, entry);
     }
 
     fieldAt<uint32_t>(bm, 0x20) = snap.frameOrdinal;
@@ -1918,7 +1948,7 @@ void __attribute__((thiscall)) hookObjectDrawerEnqueue(ObjectDrawerRaw* self, fl
                     const float y = parts[0]->m[13];
                     const float z = parts[0]->m[14];
                     if (shouldRunHeightProbe(bm, snap.frameOrdinal, snap.skmPostTime, x, y, z, isNew, probesThisFrame)) {
-                        fieldAt<uint32_t>(bm, 0x2E4) = snap.frameOrdinal - 2u;
+                        fieldAt<uint32_t>(bm, 0x2E4) = (snap.frameOrdinal >= 2u) ? (snap.frameOrdinal - 2u) : 0u;
                     } else {
                         fieldAt<uint32_t>(bm, 0x2E4) = snap.frameOrdinal;
                     }

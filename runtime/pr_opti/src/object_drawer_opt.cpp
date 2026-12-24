@@ -323,8 +323,12 @@ void** g_exeRendererPtr = nullptr;
 uint32_t* g_rendWhollyVisCount = nullptr;
 uint32_t* g_rendCulledObjCount = nullptr;
 
+struct alignas(64) AlignedPtrVec {
+    std::vector<void*> v;
+};
+
 constexpr uint32_t kMaxGridWorkers = 8u;
-std::vector<void*> g_gridVecOut[kMaxGridWorkers];
+AlignedPtrVec g_gridVecOut[kMaxGridWorkers];
 
 struct FlatBinNode {
     Vec3 position;       // +0x00
@@ -751,7 +755,6 @@ void __attribute__((thiscall)) hookBuildOccluders(ObjectDrawerRaw* self, VC71Vec
             const size_t edgeCount = rec->edges->size();
             StaticMeshOccluderEdgeRaw* edges = rec->edges->first;
             const StaticMeshOccluderFaceRaw* faces = rec->faces.first;
-            const size_t refCount = faces[0].edgeRefs ? faces[0].edgeRefs->size() : 0;
 
             const uint32_t startPlane = static_cast<uint32_t>(g_flatPlanes.size());
 
@@ -773,6 +776,7 @@ void __attribute__((thiscall)) hookBuildOccluders(ObjectDrawerRaw* self, VC71Vec
                     }
                 }
                 if (face.edgeRefs && face.edgeRefs->first) {
+                    const size_t refCount = face.edgeRefs->size();
                     const uint16_t* refs = face.edgeRefs->first;
                     for (size_t ri = 0; ri < refCount; ++ri) {
                         const uint16_t ref = refs[ri];
@@ -1650,6 +1654,11 @@ uint32_t buildFlatBinRec(BinTreeNodeRaw* raw, FlatBinCache& cache) {
         const uint32_t rightIdx = buildFlatBinRec(raw->right, cache);
         cache.nodes[idx].rightIdx = rightIdx;
         cache.nodes[idx].leafEnd = static_cast<uint32_t>(cache.leaves.size());
+    } else if (raw->left || raw->right) {
+        // Single-child internal node: flatten directly so traversals keep the
+        // invariant that rightIdx != 0xFFFFFFFFu has valid left (idx+1) and right children.
+        cache.nodes.pop_back();
+        return buildFlatBinRec(raw->left ? raw->left : raw->right, cache);
     } else {
         void* obj = raw->object;
         FlatBinLeaf leaf{};
@@ -1739,7 +1748,7 @@ void traverseFlatBinSubtree(uint32_t startIdx, const FusedGridCullCtx* ctx, std:
 void fusedGridWorkerSlice(uint32_t begin, uint32_t end, uint32_t workerIdx, void* rawCtx) {
     auto* ctx = static_cast<FusedGridCullCtx*>(rawCtx);
     const uint32_t wIdx = (workerIdx < kMaxGridWorkers) ? workerIdx : 0u;
-    std::vector<void*>& wOut = g_gridVecOut[wIdx];
+    std::vector<void*>& wOut = g_gridVecOut[wIdx].v;
 
     for (uint32_t t = begin; t < end; ++t) {
         if (t == 0 && ctx->cullerB) {
@@ -1770,16 +1779,16 @@ void fusedGridWorkerSlice(uint32_t begin, uint32_t end, uint32_t workerIdx, void
     }
 }
 
-void traverseFlatBinRootOnly(const FlatBinCache& cache, const FrustumSSE& frustumSse,
-                             void* predicator, bool predIsFlag, uint32_t predMask,
-                             bool frustumTestEachObject, std::vector<void*>& out,
-                             uint32_t& partialCount) {
-    if (cache.nodes.empty()) return;
+void traverseFlatBinRootOnlyFrom(uint32_t startIdx, const FlatBinCache& cache,
+                                 const FrustumSSE& frustumSse,
+                                 void* predicator, bool predIsFlag, uint32_t predMask,
+                                 bool frustumTestEachObject, std::vector<void*>& out,
+                                 uint32_t& partialCount) {
     const FlatBinNode* nodes = cache.nodes.data();
     const FlatBinLeaf* leaves = cache.leaves.data();
     uint32_t stack[128];
     int sp = 0;
-    stack[sp++] = 0u;
+    stack[sp++] = startIdx;
 
     using FnPred = bool (__attribute__((thiscall)) *)(void*, void*);
 
@@ -1820,12 +1829,26 @@ void traverseFlatBinRootOnly(const FlatBinCache& cache, const FrustumSSE& frustu
                 emitLeaf(leaves[li], true);
             }
         } else if (n.rightIdx != 0xFFFFFFFFu) {
-            stack[sp++] = n.rightIdx;
-            stack[sp++] = idx + 1u;
+            if (sp + 2 <= 128) {
+                stack[sp++] = n.rightIdx;
+                stack[sp++] = idx + 1u;
+            } else {
+                traverseFlatBinRootOnlyFrom(idx + 1u, cache, frustumSse, predicator, predIsFlag, predMask, frustumTestEachObject, out, partialCount);
+                traverseFlatBinRootOnlyFrom(n.rightIdx, cache, frustumSse, predicator, predIsFlag, predMask, frustumTestEachObject, out, partialCount);
+            }
         } else {
             emitLeaf(leaves[n.leafBegin], false);
         }
     }
+}
+
+void traverseFlatBinRootOnly(const FlatBinCache& cache, const FrustumSSE& frustumSse,
+                             void* predicator, bool predIsFlag, uint32_t predMask,
+                             bool frustumTestEachObject, std::vector<void*>& out,
+                             uint32_t& partialCount) {
+    if (cache.nodes.empty()) return;
+    traverseFlatBinRootOnlyFrom(0u, cache, frustumSse, predicator, predIsFlag, predMask,
+                                frustumTestEachObject, out, partialCount);
 }
 
 // BinTreeCuller vtable hooks (mutation invalidation + fast FlatBinTree getObjects(Frustum))
@@ -1852,6 +1875,61 @@ void __attribute__((thiscall)) hookBinTreeClear(void* self) {
 void* __attribute__((thiscall)) hookBinTreeDtor(void* self, uint32_t flags) {
     invalidateFlatCache(self, true);
     return g_origBinTreeDtor(self, flags);
+}
+
+void traverseBinTreeGetFrustumFrom(uint32_t startIdx, const FlatBinNode* nodes,
+                                   const FlatBinLeaf* leaves, const FrustumSSE& frustumSse,
+                                   void* predicator, bool predIsFlag, uint32_t predMask) {
+    using FnPred = bool (__attribute__((thiscall)) *)(void*, void*);
+    uint32_t stack[128];
+    int sp = 0;
+    stack[sp++] = startIdx;
+
+    while (sp > 0) {
+        const uint32_t idx = stack[--sp];
+        const FlatBinNode& n = nodes[idx];
+        bool inside = false;
+        if (!frustumTestNodeSSE(frustumSse, n.position, n.radius, inside)) {
+            continue;
+        }
+        if (inside) {
+            if (!predicator) {
+                for (uint32_t li = n.leafBegin; li < n.leafEnd; ++li) {
+                    if (leaves[li].obj) g_btFrustVisScratch.push_back(leaves[li].obj);
+                }
+            } else if (predIsFlag) {
+                for (uint32_t li = n.leafBegin; li < n.leafEnd; ++li) {
+                    void* obj = leaves[li].obj;
+                    if (obj && (objectFlags(obj) & predMask) == predMask) g_btFrustVisScratch.push_back(obj);
+                }
+            } else {
+                for (uint32_t li = n.leafBegin; li < n.leafEnd; ++li) {
+                    void* obj = leaves[li].obj;
+                    if (obj && reinterpret_cast<FnPred>(vtblOf(predicator)[0])(predicator, obj)) {
+                        g_btFrustVisScratch.push_back(obj);
+                    }
+                }
+            }
+        } else if (n.rightIdx != 0xFFFFFFFFu) {
+            if (sp + 2 <= 128) {
+                stack[sp++] = n.rightIdx;
+                stack[sp++] = idx + 1u;
+            } else {
+                traverseBinTreeGetFrustumFrom(idx + 1u, nodes, leaves, frustumSse, predicator, predIsFlag, predMask);
+                traverseBinTreeGetFrustumFrom(n.rightIdx, nodes, leaves, frustumSse, predicator, predIsFlag, predMask);
+            }
+        } else {
+            void* obj = leaves[n.leafBegin].obj;
+            if (obj) {
+                bool ok = true;
+                if (predicator) {
+                    ok = predIsFlag ? ((objectFlags(obj) & predMask) == predMask)
+                                    : reinterpret_cast<FnPred>(vtblOf(predicator)[0])(predicator, obj);
+                }
+                if (ok) g_btFrustAllScratch.push_back(obj);
+            }
+        }
+    }
 }
 
 void __attribute__((thiscall)) hookBinTreeGetObjectsFrustum(void* self, const void* frustum,
@@ -1883,57 +1961,12 @@ void __attribute__((thiscall)) hookBinTreeGetObjectsFrustum(void* self, const vo
             predMask = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(predicator) + 0x04);
         }
     }
-    using FnPred = bool (__attribute__((thiscall)) *)(void*, void*);
 
     g_btFrustVisScratch.clear();
     g_btFrustAllScratch.clear();
 
-    const FlatBinNode* nodes = cache->nodes.data();
-    const FlatBinLeaf* leaves = cache->leaves.data();
-    uint32_t stack[128];
-    int sp = 0;
-    stack[sp++] = 0u;
-
-    while (sp > 0) {
-        const uint32_t idx = stack[--sp];
-        const FlatBinNode& n = nodes[idx];
-        bool inside = false;
-        if (!frustumTestNodeSSE(frustumSse, n.position, n.radius, inside)) {
-            continue;
-        }
-        if (inside) {
-            if (!predicator) {
-                for (uint32_t li = n.leafBegin; li < n.leafEnd; ++li) {
-                    if (leaves[li].obj) g_btFrustVisScratch.push_back(leaves[li].obj);
-                }
-            } else if (predIsFlag) {
-                for (uint32_t li = n.leafBegin; li < n.leafEnd; ++li) {
-                    void* obj = leaves[li].obj;
-                    if (obj && (objectFlags(obj) & predMask) == predMask) g_btFrustVisScratch.push_back(obj);
-                }
-            } else {
-                for (uint32_t li = n.leafBegin; li < n.leafEnd; ++li) {
-                    void* obj = leaves[li].obj;
-                    if (obj && reinterpret_cast<FnPred>(vtblOf(predicator)[0])(predicator, obj)) {
-                        g_btFrustVisScratch.push_back(obj);
-                    }
-                }
-            }
-        } else if (n.rightIdx != 0xFFFFFFFFu) {
-            stack[sp++] = n.rightIdx;
-            stack[sp++] = idx + 1u;
-        } else {
-            void* obj = leaves[n.leafBegin].obj;
-            if (obj) {
-                bool ok = true;
-                if (predicator) {
-                    ok = predIsFlag ? ((objectFlags(obj) & predMask) == predMask)
-                                    : reinterpret_cast<FnPred>(vtblOf(predicator)[0])(predicator, obj);
-                }
-                if (ok) g_btFrustAllScratch.push_back(obj);
-            }
-        }
-    }
+    traverseBinTreeGetFrustumFrom(0u, cache->nodes.data(), cache->leaves.data(), frustumSse,
+                                  predicator, predIsFlag, predMask);
 
     auto appendToVcVec = [](VC71Vector<void*>* dst, const std::vector<void*>& src) {
         if (!dst || src.empty()) return;
@@ -2006,7 +2039,7 @@ void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const voi
         if (skipBinTree) ++g_statGridRootMobileCalls;
         else ++g_statGridRootFullCalls;
 
-        std::vector<void*>& tmpOut = g_gridVecOut[0];
+        std::vector<void*>& tmpOut = g_gridVecOut[0].v;
         tmpOut.clear();
         uint32_t partialCount = 0;
 
@@ -2144,7 +2177,7 @@ void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const voi
 
     const uint32_t numSlots = std::min<uint32_t>(kMaxGridWorkers, g_pool->workerCount() + 1u);
     for (uint32_t w = 0; w < numSlots; ++w) {
-        g_gridVecOut[w].clear();
+        g_gridVecOut[w].v.clear();
     }
 
     FusedGridCullCtx ctx{};
@@ -2177,7 +2210,7 @@ void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const voi
     // 3. Deterministic concatenation into `out` (zero alloc once capacity warms up).
     uint32_t totalOut = 0;
     for (uint32_t w = 0; w < numSlots; ++w) {
-        totalOut += static_cast<uint32_t>(g_gridVecOut[w].size());
+        totalOut += static_cast<uint32_t>(g_gridVecOut[w].v.size());
     }
 
     const size_t outCap = out->first ? static_cast<size_t>(out->end - out->first) : 0u;
@@ -2189,9 +2222,9 @@ void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const voi
 
     void** dst = out->first;
     for (uint32_t w = 0; w < numSlots; ++w) {
-        const size_t cnt = g_gridVecOut[w].size();
+        const size_t cnt = g_gridVecOut[w].v.size();
         if (cnt > 0) {
-            std::memcpy(dst, g_gridVecOut[w].data(), cnt * sizeof(void*));
+            std::memcpy(dst, g_gridVecOut[w].v.data(), cnt * sizeof(void*));
             dst += cnt;
         }
     }
@@ -2306,7 +2339,7 @@ bool installObjectDrawerHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg
     g_btFrustVisScratch.reserve(1024);
     g_btFrustAllScratch.reserve(512);
     for (uint32_t w = 0; w < kMaxGridWorkers; ++w) {
-        g_gridVecOut[w].reserve(2048);
+        g_gridVecOut[w].v.reserve(2048);
     }
     g_flatPlanes.reserve(512);
     g_flatRanges.reserve(64);

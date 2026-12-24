@@ -3,3 +3,4 @@ EXPORTS
     PrQol_Init
     PrQol_Shutdown
     PrQol_Version
+    PrQol_GetRaFastLoopBridge

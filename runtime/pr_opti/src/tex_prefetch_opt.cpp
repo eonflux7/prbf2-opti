@@ -127,7 +127,7 @@ bool readVc71String(const Vc71String* s, std::string& out) {
 }
 
 void releaseInflightBytes(size_t n) {
-    if (n == 0 || !g_syncInit) return;
+    if (n == 0 || !g_syncInit || !g_prefetchActive.load(std::memory_order_acquire)) return;
     EnterCriticalSection(&g_cs);
     if (g_inflightBytes >= n) g_inflightBytes -= n;
     else g_inflightBytes = 0;
@@ -147,20 +147,20 @@ public:
           m_trackedBytes(m_data.size()) {}
 
     static void __fastcall vAddRef(PrefetchMemStream* s, void*) {
-        ++s->m_refCount;
+        s->m_refCount.fetch_add(1, std::memory_order_relaxed);
     }
     static int __fastcall vGetRef(PrefetchMemStream* s, void*) {
-        return s->m_refCount;
+        return static_cast<int>(s->m_refCount.load(std::memory_order_acquire));
     }
     static int __fastcall vRelease(PrefetchMemStream* s, void*) {
-        int r = --s->m_refCount;
+        LONG r = s->m_refCount.fetch_sub(1, std::memory_order_acq_rel) - 1;
         if (r <= 0) {
             size_t bytes = s->m_trackedBytes;
             delete s;
             releaseInflightBytes(bytes);
             return 0;
         }
-        return r;
+        return static_cast<int>(r);
     }
     static void* __fastcall vQueryInterface(PrefetchMemStream* s, void*, uint32_t /*iid*/) {
         return s;
@@ -218,7 +218,7 @@ private:
     static void* kVtable[15];
 
     void** m_vptr;
-    int m_refCount;
+    std::atomic<LONG> m_refCount;
     std::vector<uint8_t> m_data;
     size_t m_pos;
     size_t m_trackedBytes;

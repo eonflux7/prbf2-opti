@@ -1,7 +1,7 @@
 // Drop-in thread-safe replacement for retail BF2/PR Memory.dll (Phase 0).
 //
 // Exports the exact 32-symbol MSVC-mangled ABI via Memory.def.
-// Small allocations (<= 256 bytes total including 8-byte header) are served from
+// Small allocations (<= 1024 byte payload + 8-byte header) are served from
 // per-thread lock-free TLS magazines backed by per-size-class central slab pools.
 // Larger allocations go directly to a dedicated Win32 LFH heap.
 //
@@ -24,21 +24,53 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 
 namespace {
 
 constexpr uint32_t kHeaderSize = 8;
 constexpr uint32_t kHeapTag = 0xFFFFFFFFu;
-constexpr uint32_t kNumClasses = 9;
+constexpr uint32_t kNumClasses = 10;
+// Block sizes = exact power-of-two/stepped payloads (16, 32, 48, 64, 96, 128, 192, 256, 512, 1024) + 8B header.
 constexpr uint32_t kClassBlockSizes[kNumClasses] = {
-    16, 32, 48, 64, 80, 96, 128, 192, 256
+    24, 40, 56, 72, 104, 136, 200, 264, 520, 1032
+};
+constexpr uint32_t kClassMagazineCap[kNumClasses] = {
+    128, 128, 128, 128, 64, 64, 64, 64, 32, 32
+};
+constexpr uint32_t kClassBatchCount[kNumClasses] = {
+    64, 64, 64, 64, 32, 32, 32, 32, 16, 16
 };
 constexpr uint32_t kMaxSmallTotal = kClassBlockSizes[kNumClasses - 1];
 constexpr uint32_t kMaxSmallPayload = kMaxSmallTotal - kHeaderSize;
+static_assert(kMaxSmallPayload == 1024, "Slab classes must cover up to 1024B payload");
 
 constexpr uint32_t kSlabBytes = 64 * 1024; // 64 KiB VirtualAlloc slabs
-constexpr uint32_t kMagazineCap = 64;
-constexpr uint32_t kBatchCount = 32;
+constexpr uint32_t kLutSize = (kMaxSmallPayload + 15u) / 16u + 1u; // 65
+
+constexpr uint8_t computeClassForPayload(uint32_t payload) {
+    if (payload <= 16u)  return 0;
+    if (payload <= 32u)  return 1;
+    if (payload <= 48u)  return 2;
+    if (payload <= 64u)  return 3;
+    if (payload <= 96u)  return 4;
+    if (payload <= 128u) return 5;
+    if (payload <= 192u) return 6;
+    if (payload <= 256u) return 7;
+    if (payload <= 512u) return 8;
+    return 9;
+}
+
+struct SizeClassLut {
+    uint8_t entries[kLutSize]{};
+    constexpr SizeClassLut() {
+        for (uint32_t i = 0; i < kLutSize; ++i) {
+            const uint32_t p = (i == 0) ? 1u : (i * 16u);
+            entries[i] = computeClassForPayload(p);
+        }
+    }
+};
+constexpr SizeClassLut kSizeClassLut{};
 
 struct BlockHeader {
     uint32_t classTag; // 0..kNumClasses-1 for slab, kHeapTag for HeapAlloc
@@ -50,15 +82,16 @@ struct FreeNode {
     FreeNode* next;
 };
 
-struct CentralPool {
+struct alignas(64) CentralPool {
     SRWLOCK lock = SRWLOCK_INIT;
     FreeNode* head = nullptr;
     uint32_t count = 0;
 };
 
-struct ThreadCache {
+struct alignas(64) ThreadCache {
     FreeNode* heads[kNumClasses] = {};
     uint32_t counts[kNumClasses] = {};
+    void* rawAlloc = nullptr;
 };
 
 HANDLE g_heap = nullptr;
@@ -85,21 +118,31 @@ int g_resCount = 0;
 char g_statusBuf[128] = "Memory.dll Ver:1.01 (pr_opti thread-safe slab)\n";
 const char* kNotActive = "no active in final build";
 
-inline uint32_t sizeToClass(uint32_t totalBytes) {
-    // Fast lookup for totalBytes <= 256 (minimum 9 bytes -> class 0 = 16)
-    if (totalBytes <= 16) return 0;
-    if (totalBytes <= 32) return 1;
-    if (totalBytes <= 48) return 2;
-    if (totalBytes <= 64) return 3;
-    if (totalBytes <= 80) return 4;
-    if (totalBytes <= 96) return 5;
-    if (totalBytes <= 128) return 6;
-    if (totalBytes <= 192) return 7;
-    return 8;
+inline uint32_t payloadToClass(uint32_t payload) {
+    return kSizeClassLut.entries[(payload + 15u) >> 4];
+}
+
+inline void* fastTlsGetValue(DWORD idx) {
+#if defined(_M_IX86) || defined(__i386__)
+    if (idx < 64u) {
+        void* val;
+        // Windows x86-32 ABI: fs:[0x18] = NtCurrentTeb(), TEB::TlsSlots[0..63] at +0xE10.
+        __asm__ volatile(
+            "movl %%fs:0x18, %0\n\t"
+            "movl 0xE10(%0, %1, 4), %0"
+            : "=&r"(val)
+            : "r"(idx)
+            : "memory"
+        );
+        return val;
+    }
+#endif
+    return TlsGetValue(idx);
 }
 
 void ensureInit() {
     if (g_initialized.load(std::memory_order_acquire)) return;
+    DWORD lastErr = GetLastError();
     // Note: DllMain(DLL_PROCESS_ATTACH) runs single-threaded before any importer runs,
     // so this is a safe fallback only if called extraordinarily early.
     if (!g_heap) {
@@ -116,66 +159,124 @@ void ensureInit() {
         g_tlsIdx = TlsAlloc();
     }
     g_initialized.store(true, std::memory_order_release);
+    SetLastError(lastErr);
 }
 
-ThreadCache* getThreadCache() {
-    if (g_tlsIdx == TLS_OUT_OF_INDEXES) return nullptr;
-    auto* tc = static_cast<ThreadCache*>(TlsGetValue(g_tlsIdx));
-    if (tc) return tc;
+ThreadCache* allocThreadCache() {
     if (!g_heap) return nullptr;
-    tc = static_cast<ThreadCache*>(HeapAlloc(g_heap, HEAP_ZERO_MEMORY, sizeof(ThreadCache)));
-    if (tc) {
-        TlsSetValue(g_tlsIdx, tc);
-    }
+    constexpr SIZE_T allocSize = sizeof(ThreadCache) + 63u;
+    void* raw = HeapAlloc(g_heap, HEAP_ZERO_MEMORY, allocSize);
+    if (!raw) return nullptr;
+    const uintptr_t addr = (reinterpret_cast<uintptr_t>(raw) + 63u) & ~static_cast<uintptr_t>(63u);
+    auto* tc = reinterpret_cast<ThreadCache*>(addr);
+    tc->rawAlloc = raw;
     return tc;
 }
 
-void carveSlabLocked(uint32_t cls) {
-    uint32_t blockSize = kClassBlockSizes[cls];
-    void* mem = VirtualAlloc(nullptr, kSlabBytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    if (!mem) return;
-    uint32_t numBlocks = kSlabBytes / blockSize;
-    char* base = static_cast<char*>(mem);
-    CentralPool& pool = g_central[cls];
-    // Push in reverse so first pops are ascending in memory (cache-friendly)
-    for (int i = static_cast<int>(numBlocks) - 1; i >= 0; --i) {
-        auto* node = reinterpret_cast<FreeNode*>(base + static_cast<uint32_t>(i) * blockSize);
-        node->next = pool.head;
-        pool.head = node;
+ThreadCache* getThreadCacheSlow() {
+    DWORD lastErr = GetLastError();
+    auto* tc = static_cast<ThreadCache*>(TlsGetValue(g_tlsIdx));
+    if (!tc && g_heap) {
+        tc = allocThreadCache();
+        if (tc) {
+            TlsSetValue(g_tlsIdx, tc);
+        }
     }
-    pool.count += numBlocks;
+    SetLastError(lastErr);
+    return tc;
+}
+
+inline ThreadCache* getThreadCache() {
+    if (g_tlsIdx == TLS_OUT_OF_INDEXES) return nullptr;
+    if (g_tlsIdx < 64u) {
+        if (auto* tc = static_cast<ThreadCache*>(fastTlsGetValue(g_tlsIdx))) {
+            return tc;
+        }
+    }
+    return getThreadCacheSlow();
+}
+
+FreeNode* carveSlabUnlocked(uint32_t cls, uint32_t& outCount, FreeNode*& outTail) {
+    const uint32_t blockSize = kClassBlockSizes[cls];
+    DWORD lastErr = GetLastError();
+    void* mem = VirtualAlloc(nullptr, kSlabBytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    SetLastError(lastErr);
+    if (!mem) {
+        outCount = 0;
+        outTail = nullptr;
+        return nullptr;
+    }
+    const uint32_t numBlocks = kSlabBytes / blockSize;
+    char* base = static_cast<char*>(mem);
+    // Link ascending so consecutive pops walk forward in memory (cache-friendly).
+    for (uint32_t i = 0; i + 1 < numBlocks; ++i) {
+        auto* node = reinterpret_cast<FreeNode*>(base + i * blockSize);
+        node->next = reinterpret_cast<FreeNode*>(base + (i + 1) * blockSize);
+    }
+    auto* tail = reinterpret_cast<FreeNode*>(base + (numBlocks - 1) * blockSize);
+    tail->next = nullptr;
+    outCount = numBlocks;
+    outTail = tail;
+    return reinterpret_cast<FreeNode*>(base);
 }
 
 void* allocFromCentral(uint32_t cls, ThreadCache* tc) {
     CentralPool& pool = g_central[cls];
+    const uint32_t batchCount = kClassBatchCount[cls];
+
     AcquireSRWLockExclusive(&pool.lock);
-    if (!pool.head) {
-        carveSlabLocked(cls);
-    }
-    if (!pool.head) {
+    if (pool.head) {
+        FreeNode* ret = pool.head;
+        pool.head = ret->next;
+        pool.count--;
+
+        if (tc) {
+            uint32_t take = batchCount - 1;
+            while (take > 0 && pool.head) {
+                FreeNode* n = pool.head;
+                pool.head = n->next;
+                pool.count--;
+                n->next = tc->heads[cls];
+                tc->heads[cls] = n;
+                tc->counts[cls]++;
+                --take;
+            }
+        }
         ReleaseSRWLockExclusive(&pool.lock);
-        return nullptr;
+        return ret;
     }
+    ReleaseSRWLockExclusive(&pool.lock);
 
-    // Pop one block to return immediately
-    FreeNode* ret = pool.head;
-    pool.head = ret->next;
-    pool.count--;
+    // Carve outside the central lock to avoid holding the SRWLOCK across VirtualAlloc.
+    uint32_t numBlocks = 0;
+    FreeNode* slabTail = nullptr;
+    FreeNode* slabHead = carveSlabUnlocked(cls, numBlocks, slabTail);
+    if (!slabHead) return nullptr;
 
-    // Refill up to kBatchCount - 1 into caller's thread cache
+    FreeNode* ret = slabHead;
+    FreeNode* cur = ret->next;
+    uint32_t rem = numBlocks - 1;
+
     if (tc) {
-        uint32_t take = kBatchCount - 1;
-        while (take > 0 && pool.head) {
-            FreeNode* n = pool.head;
-            pool.head = n->next;
-            pool.count--;
+        uint32_t take = batchCount - 1;
+        while (take > 0 && cur) {
+            FreeNode* n = cur;
+            cur = n->next;
+            --rem;
             n->next = tc->heads[cls];
             tc->heads[cls] = n;
             tc->counts[cls]++;
             --take;
         }
     }
-    ReleaseSRWLockExclusive(&pool.lock);
+
+    if (cur) {
+        AcquireSRWLockExclusive(&pool.lock);
+        slabTail->next = pool.head;
+        pool.head = cur;
+        pool.count += rem;
+        ReleaseSRWLockExclusive(&pool.lock);
+    }
     return ret;
 }
 
@@ -210,7 +311,9 @@ void detachThreadCache() {
         }
     }
     if (g_heap) {
-        HeapFree(g_heap, 0, tc);
+        DWORD lastErr = GetLastError();
+        HeapFree(g_heap, 0, tc->rawAlloc ? tc->rawAlloc : tc);
+        SetLastError(lastErr);
     }
 }
 
@@ -250,10 +353,11 @@ extern "C" {
 
 void* __cdecl mem_bf_malloc(unsigned int size, int /*unused*/) {
     if (!g_initialized.load(std::memory_order_acquire)) ensureInit();
+    if (size > std::numeric_limits<size_t>::max() - kHeaderSize) return nullptr;
     if (size == 0) size = 1;
 
     if (size <= kMaxSmallPayload) {
-        uint32_t cls = sizeToClass(size + kHeaderSize);
+        uint32_t cls = payloadToClass(size);
         ThreadCache* tc = getThreadCache();
         void* raw = nullptr;
         if (tc && tc->heads[cls]) {
@@ -273,7 +377,9 @@ void* __cdecl mem_bf_malloc(unsigned int size, int /*unused*/) {
     }
 
     // Large allocation (or VirtualAlloc fallback) -> dedicated LFH Win32 heap
+    DWORD lastErr = GetLastError();
     void* raw = HeapAlloc(g_heap, 0, static_cast<SIZE_T>(size) + kHeaderSize);
+    SetLastError(lastErr);
     if (!raw) return nullptr;
     auto* hdr = static_cast<BlockHeader*>(raw);
     hdr->classTag = kHeapTag;
@@ -294,8 +400,8 @@ void __cdecl mem_bf_free(void* p) {
             node->next = tc->heads[tag];
             tc->heads[tag] = node;
             tc->counts[tag]++;
-            if (tc->counts[tag] > kMagazineCap) {
-                flushToCentral(tag, tc, kBatchCount);
+            if (tc->counts[tag] > kClassMagazineCap[tag]) {
+                flushToCentral(tag, tc, kClassBatchCount[tag]);
             }
             return;
         }
@@ -310,7 +416,9 @@ void __cdecl mem_bf_free(void* p) {
         return;
     }
 
+    DWORD lastErr = GetLastError();
     HeapFree(g_heap, 0, raw);
+    SetLastError(lastErr);
 }
 
 int __cdecl mem_getSizeOfAllocation(void* p) {

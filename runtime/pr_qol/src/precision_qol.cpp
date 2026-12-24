@@ -38,12 +38,15 @@ constexpr int kViewSlots = 4;
 ViewPrecisionSlot g_viewSlots[kViewSlots];
 std::atomic<uint32_t> g_nextSlot{0};
 
-std::atomic<uint64_t> g_wvpCamRelHits{0};
-std::atomic<uint64_t> g_wvpStackCopyHits{0};
-std::atomic<uint64_t> g_wvCamRelHits{0};
-std::atomic<uint64_t> g_bmCamRelBatches{0};
-std::atomic<uint64_t> g_bmCamRelDraws{0};
-std::atomic<uint64_t> g_1pWeaponUnquantHits{0};
+uint64_t g_wvpCamRelHits = 0;
+uint64_t g_wvpStackCopyHits = 0;
+uint64_t g_wvCamRelHits = 0;
+uint64_t g_bmCamRelBatches = 0;
+uint64_t g_bmCamRelDraws = 0;
+uint64_t g_1pWeaponUnquantHits = 0;
+
+using FnMat4Mult = Mat4f*(__thiscall*)(Mat4f* out, const Mat4f* a, const Mat4f* b);
+FnMat4Mult g_origMat4Mult = nullptr;
 
 // Unquantized 1P weapon object-space bone cache captured from Soldier::updateAnimationSystems
 // right before float32 world-space multiplication (0x0061F8DE) quantizes them to 0.49mm at +/-4km.
@@ -78,8 +81,9 @@ void*  g_vtMatrixPointerArray = nullptr;
 void*  g_vtLightRecordPtr     = nullptr;
 
 // Active BundledMesh camera-relative batch state (begin .. end on render thread)
-bool   g_bmCamRelActive = false;
-void*  g_bmActiveShader = nullptr;
+bool   g_bmHooksInstalled = false;
+bool   g_bmCamRelActive   = false;
+void*  g_bmActiveShader   = nullptr;
 double g_bmCamPos[3]    = {0.0, 0.0, 0.0};
 Mat4f  g_bmCamRelViewProjF{};
 
@@ -251,18 +255,30 @@ Mat4f* __fastcall hookMat4Mult(Mat4f* out, void* /*edx*/, const Mat4f* a, const 
         const bool isIV = (!isVP && slot.invViewPtr == b);
         if (!isVP && !isIV) continue;
 
-        double camPos[3] = {slot.camPos[0], slot.camPos[1], slot.camPos[2]};
-        Mat4d invRotD = slot.invViewRot;
-        Mat4d invViewD = slot.invView;
-        Mat4d projD = slot.proj;
+        const bool isAffine = (a->m[3] == 0.0f && a->m[7] == 0.0f &&
+                               a->m[11] == 0.0f && a->m[15] == 1.0f);
+
+        double camPos[3] = {0.0, 0.0, 0.0};
+        Mat4d invRotD{};
+        Mat4d invViewD{};
+        Mat4d projD{};
+        if (isAffine) {
+            camPos[0] = slot.camPos[0];
+            camPos[1] = slot.camPos[1];
+            camPos[2] = slot.camPos[2];
+            invRotD = slot.invViewRot;
+        } else {
+            invViewD = slot.invView;
+        }
+        if (isVP) {
+            projD = slot.proj;
+        }
 
         uint32_t s2 = slot.seq.load(std::memory_order_acquire);
         if (s1 != s2) continue;
 
         Mat4d aD{};
         mat4fToD(*a, aD);
-        const bool isAffine = (a->m[3] == 0.0f && a->m[7] == 0.0f &&
-                               a->m[11] == 0.0f && a->m[15] == 1.0f);
 
         Mat4d wvD{};
         if (isAffine) {
@@ -280,10 +296,10 @@ Mat4f* __fastcall hookMat4Mult(Mat4f* out, void* /*edx*/, const Mat4f* a, const 
             Mat4d wvpD{};
             mulMat4d(wvD, projD, wvpD);
             mat4dToF(wvpD, *out);
-            g_wvpCamRelHits.fetch_add(1, std::memory_order_relaxed);
+            ++g_wvpCamRelHits;
         } else {
             mat4dToF(wvD, *out);
-            g_wvCamRelHits.fetch_add(1, std::memory_order_relaxed);
+            ++g_wvCamRelHits;
         }
         return out;
     }
@@ -316,12 +332,15 @@ Mat4f* __fastcall hookMat4Mult(Mat4f* out, void* /*edx*/, const Mat4f* a, const 
             mulMat4d(aD, invRotD, wvD);
             mulMat4d(wvD, projD, wvpD);
             mat4dToF(wvpD, *out);
-            g_wvpStackCopyHits.fetch_add(1, std::memory_order_relaxed);
+            ++g_wvpStackCopyHits;
             return out;
         }
     }
 
-    // General aliasing-safe double-precision 4x4 matrix multiply
+    // General non-hit fallback: call retail float32 Mat4::mult via trampoline
+    if (g_origMat4Mult) {
+        return g_origMat4Mult(out, a, b);
+    }
     Mat4d aD{}, bD{}, resD{};
     mat4fToD(*a, aD);
     mat4fToD(*b, bD);
@@ -550,7 +569,7 @@ struct ScopedBmInstanceShift {
                                 }
                             }
                             usedUnquant1p = true;
-                            g_1pWeaponUnquantHits.fetch_add(1, std::memory_order_relaxed);
+                            ++g_1pWeaponUnquantHits;
                         }
                     }
                 }
@@ -635,7 +654,7 @@ uint32_t __attribute__((thiscall)) hookRaShaderBegin(void* shader, void* entry) 
         g_bmCamPos[1] = camPos[1];
         g_bmCamPos[2] = camPos[2];
         g_bmCamRelViewProjF = camRelVp;
-        g_bmCamRelBatches.fetch_add(1, std::memory_order_relaxed);
+        ++g_bmCamRelBatches;
 
         ScopedBmGlobalShift guard(entry, g_bmCamPos, g_bmCamRelViewProjF);
         uint32_t passes = g_origRaBegin(shader, entry);
@@ -675,7 +694,7 @@ void __attribute__((thiscall)) hookRaShaderApplyInstance(void* shader, void* ent
 
 void __attribute__((thiscall)) hookRaShaderDraw(void* shader, void* entry) {
     if (g_bmCamRelActive && shader == g_bmActiveShader) {
-        g_bmCamRelDraws.fetch_add(1, std::memory_order_relaxed);
+        ++g_bmCamRelDraws;
         ScopedBmInstanceShift guard(entry, g_bmCamPos, g_bmCamRelViewProjF);
         g_origRaDraw(shader, entry);
         return;
@@ -721,6 +740,7 @@ bool installBundledMeshCamRelHooks(uintptr_t rendBase) {
     g_origRaApplyInstance = reinterpret_cast<FnRaApplyInstance>(origInst);
     g_origRaApplyTemplate = reinterpret_cast<FnRaApplyTemplate>(origTmpl);
     g_origRaDraw          = reinterpret_cast<FnRaDraw>(origDraw);
+    g_bmHooksInstalled    = ok;
     return ok;
 }
 
@@ -825,7 +845,12 @@ void installPrecisionQol(uintptr_t exeBase, uintptr_t rendBase, const QolConfig&
 
     bool ok1 = patchJump(fnInvView, reinterpret_cast<const void*>(&hookGetInverseViewMatrixPtr), 5);
     bool ok2 = patchJump(fnViewProj, reinterpret_cast<const void*>(&hookGetViewProjectionMatrixPtr), 5);
-    bool ok3 = patchJump(fnMat4Mult, reinterpret_cast<const void*>(&hookMat4Mult), 6);
+    void* mat4Tramp = installDetour(fnMat4Mult, reinterpret_cast<const void*>(&hookMat4Mult),
+                                    kExpMat4Mult, sizeof(kExpMat4Mult));
+    bool ok3 = (mat4Tramp != nullptr);
+    if (ok3) {
+        g_origMat4Mult = reinterpret_cast<FnMat4Mult>(mat4Tramp);
+    }
     bool ok4 = installBundledMeshCamRelHooks(rendBase);
     bool ok5 = install1pWeaponBoneCaptureHook(exeBase);
 
@@ -838,12 +863,21 @@ void installPrecisionQol(uintptr_t exeBase, uintptr_t rendBase, const QolConfig&
 void logPrecisionQolStats(LogFn logFn) {
     if (!logFn) return;
     logFn("precision_stats: cam_rel_wvp=%llu cam_rel_wvp_copy=%llu cam_rel_wv=%llu bm_batches=%llu bm_draws=%llu weapon1p_unquant=%llu",
-          static_cast<unsigned long long>(g_wvpCamRelHits.load(std::memory_order_relaxed)),
-          static_cast<unsigned long long>(g_wvpStackCopyHits.load(std::memory_order_relaxed)),
-          static_cast<unsigned long long>(g_wvCamRelHits.load(std::memory_order_relaxed)),
-          static_cast<unsigned long long>(g_bmCamRelBatches.load(std::memory_order_relaxed)),
-          static_cast<unsigned long long>(g_bmCamRelDraws.load(std::memory_order_relaxed)),
-          static_cast<unsigned long long>(g_1pWeaponUnquantHits.load(std::memory_order_relaxed)));
+          static_cast<unsigned long long>(g_wvpCamRelHits),
+          static_cast<unsigned long long>(g_wvpStackCopyHits),
+          static_cast<unsigned long long>(g_wvCamRelHits),
+          static_cast<unsigned long long>(g_bmCamRelBatches),
+          static_cast<unsigned long long>(g_bmCamRelDraws),
+          static_cast<unsigned long long>(g_1pWeaponUnquantHits));
+}
+
+extern "C" __declspec(dllexport) void WINAPI PrQol_GetRaFastLoopBridge(
+    void** outApplyInst, void** outDraw,
+    const bool** outBmActive, const void* const** outBmShader) {
+    if (outApplyInst) *outApplyInst = g_bmHooksInstalled ? reinterpret_cast<void*>(&hookRaShaderApplyInstance) : nullptr;
+    if (outDraw)      *outDraw      = g_bmHooksInstalled ? reinterpret_cast<void*>(&hookRaShaderDraw) : nullptr;
+    if (outBmActive)  *outBmActive  = &g_bmCamRelActive;
+    if (outBmShader)  *outBmShader  = &g_bmActiveShader;
 }
 
 } // namespace prqol

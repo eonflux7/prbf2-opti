@@ -1798,13 +1798,40 @@ void __attribute__((thiscall)) hookRenderQueueDrawWalkNear(void* rawSelf) {
         shVtbl = *reinterpret_cast<void***>(shader);
         reinterpret_cast<FnApplyTemplate>(shVtbl[0x14 / 4])(shader, firstEntry);
 
+        // Lazily resolve pr_qol.dll fast-loop bridge once on the first drawWalkNear call.
+        using FnPrQolGetRaFastLoopBridge =
+            void (WINAPI *)(void** outApplyInst, void** outDraw,
+                            const bool** outBmActive, const void* const** outBmShader);
+        static bool s_qolBridgeResolved = false;
+        static void* s_qolApplyInst = nullptr;
+        static void* s_qolDraw = nullptr;
+        static const bool* s_qolBmActive = nullptr;
+        static const void* const* s_qolBmShader = nullptr;
+        if (!s_qolBridgeResolved) {
+            s_qolBridgeResolved = true;
+            if (HMODULE qolMod = GetModuleHandleA("pr_qol.dll")) {
+                auto getBridge = reinterpret_cast<FnPrQolGetRaFastLoopBridge>(
+                    reinterpret_cast<void*>(GetProcAddress(qolMod, "PrQol_GetRaFastLoopBridge")));
+                if (getBridge) {
+                    getBridge(&s_qolApplyInst, &s_qolDraw, &s_qolBmActive, &s_qolBmShader);
+                }
+            }
+        }
+
         const PassPlan* plan = g_activePlan;
+        const bool directSlots =
+            (shVtbl[0x10 / 4] == reinterpret_cast<void*>(&hookRaShaderApplyInstance) &&
+             shVtbl[0x18 / 4] == reinterpret_cast<void*>(&hookRaShaderDraw));
+        const bool bridgedSlots =
+            (s_qolApplyInst && s_qolDraw && s_qolBmActive && s_qolBmShader &&
+             shVtbl[0x10 / 4] == s_qolApplyInst &&
+             shVtbl[0x18 / 4] == s_qolDraw &&
+             !(*s_qolBmActive && *s_qolBmShader == shader));
         const bool canFastLoop =
             (plan && plan->canBypass && plan->shader == shader &&
              plan->instanceFallbackOps.empty() &&
              g_stateManagerPtr && *g_stateManagerPtr && g_stateMgrPreDraw &&
-             shVtbl[0x10 / 4] == reinterpret_cast<void*>(&hookRaShaderApplyInstance) &&
-             shVtbl[0x18 / 4] == reinterpret_cast<void*>(&hookRaShaderDraw));
+             (directSlots || bridgedSlots));
 
         if (canFastLoop) {
             // Fetch material DIP parameters ONCE for the entire bucket

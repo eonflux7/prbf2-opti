@@ -76,9 +76,9 @@ std::atomic<uint32_t> g_tunedSockets{0};
 std::atomic<uint32_t> g_qosFlows{0};
 std::atomic<uint64_t> g_remoteSoldierInterps{0};
 std::atomic<uint64_t> g_remoteSoldierSeamWraps{0};
-std::atomic<uint64_t> g_remoteTurretInterps{0};
-std::atomic<uint64_t> g_remoteTurretExtraps{0};
-std::atomic<uint64_t> g_remoteTurretSeamWraps{0};
+uint64_t g_remoteTurretInterps = 0;
+uint64_t g_remoteTurretExtraps = 0;
+uint64_t g_remoteTurretSeamWraps = 0;
 
 void resolveWinsockFns() {
     if (g_fnSetSockOpt) return;
@@ -351,8 +351,8 @@ void __fastcall hookRotBundlePredict(void* netObjThis, void* /*edx*/, float now)
                         rotDst[a] = wrapAngle180(r0[a] + diff * frac);
                     }
                     g_fnRotBundleSetState(bundle);
-                    g_remoteTurretInterps.fetch_add(1, std::memory_order_relaxed);
-                    if (wrapped) g_remoteTurretSeamWraps.fetch_add(1, std::memory_order_relaxed);
+                    ++g_remoteTurretInterps;
+                    if (wrapped) ++g_remoteTurretSeamWraps;
                     return;
                 }
             }
@@ -381,8 +381,8 @@ void __fastcall hookRotBundlePredict(void* netObjThis, void* /*edx*/, float now)
                         rotDst[a] = wrapAngle180(rCur[a] + diff * frac);
                     }
                     g_fnRotBundleSetState(bundle);
-                    g_remoteTurretExtraps.fetch_add(1, std::memory_order_relaxed);
-                    if (wrapped) g_remoteTurretSeamWraps.fetch_add(1, std::memory_order_relaxed);
+                    ++g_remoteTurretExtraps;
+                    if (wrapped) ++g_remoteTurretSeamWraps;
                     return;
                 }
             } else if (count == 1) {
@@ -392,7 +392,7 @@ void __fastcall hookRotBundlePredict(void* netObjThis, void* /*edx*/, float now)
                     rotDst[a] = wrapAngle180(rCur[a] + sCur[a] * dtSec);
                 }
                 g_fnRotBundleSetState(bundle);
-                g_remoteTurretExtraps.fetch_add(1, std::memory_order_relaxed);
+                ++g_remoteTurretExtraps;
                 return;
             }
         }
@@ -576,9 +576,9 @@ void logNetQolStats(LogFn logFn) {
           g_qosFlows.load(std::memory_order_relaxed),
           static_cast<unsigned long long>(g_remoteSoldierInterps.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(g_remoteSoldierSeamWraps.load(std::memory_order_relaxed)),
-          static_cast<unsigned long long>(g_remoteTurretInterps.load(std::memory_order_relaxed)),
-          static_cast<unsigned long long>(g_remoteTurretExtraps.load(std::memory_order_relaxed)),
-          static_cast<unsigned long long>(g_remoteTurretSeamWraps.load(std::memory_order_relaxed)));
+          static_cast<unsigned long long>(g_remoteTurretInterps),
+          static_cast<unsigned long long>(g_remoteTurretExtraps),
+          static_cast<unsigned long long>(g_remoteTurretSeamWraps));
 }
 
 } // namespace prqol

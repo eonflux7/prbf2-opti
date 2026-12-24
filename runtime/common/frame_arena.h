@@ -24,10 +24,12 @@ public:
         }
         for (;;) {
             auto& buf = chunks_[curChunk_];
-            size_t aligned = (curOffset_ + (align - 1)) & ~(align - 1);
-            if (aligned + bytes <= buf.size()) {
-                curOffset_ = aligned + bytes;
-                return buf.data() + aligned;
+            uintptr_t base = reinterpret_cast<uintptr_t>(buf.data()) + curOffset_;
+            uintptr_t aligned = (base + align - 1u) & ~(align - 1u);
+            size_t nextOff = static_cast<size_t>(aligned - reinterpret_cast<uintptr_t>(buf.data()));
+            if (nextOff <= buf.size() && bytes <= buf.size() - nextOff) {
+                curOffset_ = nextOff + bytes;
+                return buf.data() + nextOff;
             }
             curChunk_++;
             curOffset_ = 0;

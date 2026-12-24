@@ -22,7 +22,7 @@ echo "==> Building PR Opti v${RUNTIME_VERSION} + PR QoL v${QOL_VERSION} runtime 
 COMPILE_CMD='
 set -euo pipefail
 mkdir -p /out/obj
-CXXFLAGS="-O2 -msse2 -mfpmath=sse -std=c++17 -Wall -Wextra -Wno-unused-parameter -D_WIN32_WINNT=0x0601 -DWIN32_LEAN_AND_MEAN -DNOMINMAX -DPR_OPTI_VERSION_STR=\"__RUNTIME_VERSION__\" -I/rt/common -I/rt/pr_opti/include -I/rt/pr_opti/src -I/rt/pr_opti/third_party/zlib"
+CXXFLAGS="-O2 -msse2 -mfpmath=sse -fno-math-errno -flto -std=c++17 -Wall -Wextra -Wno-unused-parameter -D_WIN32_WINNT=0x0601 -DWIN32_LEAN_AND_MEAN -DNOMINMAX -DPR_OPTI_VERSION_STR=\"__RUNTIME_VERSION__\" -I/rt/common -I/rt/pr_opti/include -I/rt/pr_opti/src -I/rt/pr_opti/third_party/zlib"
 SRCS=(
   /rt/common/config.cpp
   /rt/common/thread_pool.cpp
@@ -85,7 +85,7 @@ done
 for pid in "${PIDS[@]}"; do
   wait "$pid"
 done
-i686-w64-mingw32-g++ -shared -m32 \
+i686-w64-mingw32-g++ -shared -m32 -flto \
   -static -static-libgcc -static-libstdc++ \
   -Wl,--enable-stdcall-fixup -Wl,--kill-at \
   "${OBJS[@]}" /rt/pr_opti/pr_opti.def \
@@ -98,11 +98,11 @@ ls -lh /out/pr_opti.dll
 # Build Phase 0 drop-in thread-safe Memory.dll
 MEM_OBJ="/out/obj/memory_dll.o"
 if [ ! -f "$MEM_OBJ" ] || [ /rt/memory_dll/memory_dll.cpp -nt "$MEM_OBJ" ]; then
-  i686-w64-mingw32-g++ -O2 -std=c++17 -Wall -Wextra -Wno-unused-parameter \
+  i686-w64-mingw32-g++ -O2 -fno-math-errno -flto -std=c++17 -Wall -Wextra -Wno-unused-parameter \
     -D_WIN32_WINNT=0x0601 -DWIN32_LEAN_AND_MEAN -DNOMINMAX \
     -c /rt/memory_dll/memory_dll.cpp -o "$MEM_OBJ"
 fi
-i686-w64-mingw32-g++ -shared -m32 \
+i686-w64-mingw32-g++ -shared -m32 -flto \
   -static -static-libgcc -static-libstdc++ \
   "$MEM_OBJ" /rt/memory_dll/Memory.def \
   -o /out/Memory.dll \
@@ -129,7 +129,7 @@ i686-w64-mingw32-objdump -p /out/d3d9.dll | grep -E "DLL Name:|Direct3DCreate9"
 ls -lh /out/d3d9.dll
 
 # Build sibling pr_qol.dll (client-side QoL & verified retail PR bugfixes)
-QOL_CXXFLAGS="-O2 -msse2 -mfpmath=sse -std=c++17 -Wall -Wextra -Wno-unused-parameter -D_WIN32_WINNT=0x0601 -DWIN32_LEAN_AND_MEAN -DNOMINMAX -DPR_QOL_VERSION_STR=\"__QOL_VERSION__\" -I/rt/pr_opti/include -I/rt/pr_qol/src"
+QOL_CXXFLAGS="-O2 -msse2 -mfpmath=sse -fno-math-errno -flto -std=c++17 -Wall -Wextra -Wno-unused-parameter -D_WIN32_WINNT=0x0601 -DWIN32_LEAN_AND_MEAN -DNOMINMAX -DPR_QOL_VERSION_STR=\"__QOL_VERSION__\" -I/rt/pr_opti/include -I/rt/pr_qol/src"
 QOL_SRCS=(
   /rt/pr_qol/src/dllmain.cpp
   /rt/pr_qol/src/qol_config.cpp
@@ -170,7 +170,7 @@ done
 for pid in "${QOL_PIDS[@]}"; do
   wait "$pid"
 done
-i686-w64-mingw32-g++ -shared -m32 \
+i686-w64-mingw32-g++ -shared -m32 -flto \
   -static -static-libgcc -static-libstdc++ \
   -Wl,--enable-stdcall-fixup -Wl,--kill-at \
   "${QOL_OBJS[@]}" /rt/pr_qol/pr_qol.def \

@@ -5,7 +5,6 @@
 #include <emmintrin.h>
 
 #include <algorithm>
-#include <atomic>
 #include <cmath>
 #include <cstdint>
 
@@ -45,11 +44,11 @@ FnFrameInterpolate g_origFrameInterpolate = nullptr;
 FnSetRenderAhead g_fnSetRenderAhead = nullptr;
 FnQueryWaitDone g_origQueryWaitDone = nullptr;
 
-std::atomic<uint64_t> g_pacedFrames{0};
-std::atomic<uint64_t> g_timerWaits{0};
-std::atomic<uint64_t> g_fenceWaits{0};
-std::atomic<uint64_t> g_fenceYields{0};
-std::atomic<uint64_t> g_interpPrecisionFrames{0};
+uint64_t g_pacedFrames = 0;
+uint64_t g_timerWaits = 0;
+uint64_t g_fenceWaits = 0;
+uint64_t g_fenceYields = 0;
+uint64_t g_interpPrecisionFrames = 0;
 
 int64_t qpcNow() {
     LARGE_INTEGER li{};
@@ -96,13 +95,13 @@ void paceToTargetSec(double targetSec) {
             due.QuadPart = -static_cast<LONGLONG>(waitSec * 10000000.0); // 100ns units, relative
             if (due.QuadPart < 0 && SetWaitableTimer(g_waitTimer, &due, 0, nullptr, nullptr, FALSE)) {
                 WaitForSingleObject(g_waitTimer, 100);
-                g_timerWaits.fetch_add(1, std::memory_order_relaxed);
+                ++g_timerWaits;
             }
         } else {
             DWORD ms = static_cast<DWORD>(waitSec * 1000.0);
             if (ms >= 1) {
                 Sleep(ms);
-                g_timerWaits.fetch_add(1, std::memory_order_relaxed);
+                ++g_timerWaits;
             }
         }
         now = qpcNow();
@@ -116,7 +115,7 @@ void paceToTargetSec(double targetSec) {
 
     // Advance target anchor cleanly, clamping drift if overslept > half frame
     g_lastFrameQpc = (now - deadline > targetTicks / 2) ? now : deadline;
-    g_pacedFrames.fetch_add(1, std::memory_order_relaxed);
+    ++g_pacedFrames;
 }
 
 // Replaces call at 0x0040CB5E (Demo::getFrameTime)
@@ -180,11 +179,11 @@ void __fastcall hookQueryWaitDone(void* query, void* /*edx*/) {
                 _mm_pause();
             } else {
                 SwitchToThread();
-                g_fenceYields.fetch_add(1, std::memory_order_relaxed);
+                ++g_fenceYields;
             }
             ++spins;
         }
-        g_fenceWaits.fetch_add(1, std::memory_order_relaxed);
+        ++g_fenceWaits;
     }
     q[0x19] = 0;
 }
@@ -198,17 +197,27 @@ void __fastcall hookFrameInterpolate(void* thisPtr, void* /*edx*/, float exactF,
         void* eng = *reinterpret_cast<void**>(g_exeBase + proffsets::exe::kGlobal_BF2Engine);
         if (sys && eng) {
             void* tickCalc = *reinterpret_cast<void**>(static_cast<uint8_t*>(eng) + 0x9C);
-            if (tickCalc && isReadable(static_cast<uint8_t*>(tickCalc) + 0x10, sizeof(double))) {
-                auto** sysVt = *reinterpret_cast<void***>(sys);
-                using FnGetExactTime = double(__thiscall*)(void*);
-                const double exactTime = reinterpret_cast<FnGetExactTime>(sysVt[0x14 / 4])(sys);
-                const double prevTickTime = *reinterpret_cast<const double*>(
-                    static_cast<const uint8_t*>(tickCalc) + 0x10);
-                const double diff = exactTime - prevTickTime;
-                if (std::isfinite(diff) && std::fabs(diff) < 10.0) {
-                    g_interpPrecisionFrames.fetch_add(1, std::memory_order_relaxed);
-                    g_origFrameInterpolate(thisPtr, static_cast<float>(diff), 0.0f);
-                    return;
+            if (tickCalc) {
+                static const void* s_lastValidTickCalc = nullptr;
+                bool readable = (tickCalc == s_lastValidTickCalc);
+                if (!readable) {
+                    readable = isReadable(static_cast<uint8_t*>(tickCalc) + 0x10, sizeof(double));
+                    if (readable) {
+                        s_lastValidTickCalc = tickCalc;
+                    }
+                }
+                if (readable) {
+                    auto** sysVt = *reinterpret_cast<void***>(sys);
+                    using FnGetExactTime = double(__thiscall*)(void*);
+                    const double exactTime = reinterpret_cast<FnGetExactTime>(sysVt[0x14 / 4])(sys);
+                    const double prevTickTime = *reinterpret_cast<const double*>(
+                        static_cast<const uint8_t*>(tickCalc) + 0x10);
+                    const double diff = exactTime - prevTickTime;
+                    if (std::isfinite(diff) && std::fabs(diff) < 10.0) {
+                        ++g_interpPrecisionFrames;
+                        g_origFrameInterpolate(thisPtr, static_cast<float>(diff), 0.0f);
+                        return;
+                    }
                 }
             }
         }
@@ -341,11 +350,11 @@ void shutdownFramePacer() {
 void logFramePacerStats(LogFn logFn) {
     if (!logFn) return;
     logFn("frame_pacer_stats: paced_frames=%llu timer_waits=%llu fence_waits=%llu fence_yields=%llu interp_precision_frames=%llu",
-          static_cast<unsigned long long>(g_pacedFrames.load(std::memory_order_relaxed)),
-          static_cast<unsigned long long>(g_timerWaits.load(std::memory_order_relaxed)),
-          static_cast<unsigned long long>(g_fenceWaits.load(std::memory_order_relaxed)),
-          static_cast<unsigned long long>(g_fenceYields.load(std::memory_order_relaxed)),
-          static_cast<unsigned long long>(g_interpPrecisionFrames.load(std::memory_order_relaxed)));
+          static_cast<unsigned long long>(g_pacedFrames),
+          static_cast<unsigned long long>(g_timerWaits),
+          static_cast<unsigned long long>(g_fenceWaits),
+          static_cast<unsigned long long>(g_fenceYields),
+          static_cast<unsigned long long>(g_interpPrecisionFrames));
 }
 
 } // namespace prqol

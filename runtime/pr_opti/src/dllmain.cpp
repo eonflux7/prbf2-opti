@@ -1,5 +1,6 @@
 #include <windows.h>
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -30,6 +31,7 @@ propti::Config g_cfg{};
 propti::ThreadPool g_pool;
 bool g_initialized = false;
 std::string g_logPath;
+std::atomic<bool> g_statsLogged{false};
 
 void logLine(const char* fmt, ...) {
     if (!g_cfg.logEnabled || g_logPath.empty()) return;
@@ -42,6 +44,23 @@ void logLine(const char* fmt, ...) {
     va_end(ap);
     std::fprintf(fp, "\n");
     std::fclose(fp);
+}
+
+void logAllStatsOnce() {
+    if (g_statsLogged.exchange(true, std::memory_order_acq_rel)) return;
+    propti::logLoadOptStats(&logLine);
+    propti::logFileIndexStats(&logLine);
+    propti::logConsoleOptStats(&logLine);
+    propti::logHudOptStats(&logLine);
+    propti::logTexPrefetchStats(&logLine);
+    propti::logObjectDrawerStats(&logLine);
+    propti::logFrameOptStats(&logLine);
+    propti::logSimOptStats(&logLine);
+    propti::logEnqueueStats(&logLine);
+    propti::logOverGrowthStats(&logLine);
+    propti::logOverlapStats(&logLine);
+    propti::logLightManagerStats(&logLine);
+    propti::logRaShaderStats(&logLine);
 }
 
 std::string getModuleDir(HMODULE mod) {
@@ -160,21 +179,9 @@ __declspec(dllexport) int WINAPI PrOpti_Init() {
 }
 
 __declspec(dllexport) void WINAPI PrOpti_Shutdown() {
-    propti::logLoadOptStats(&logLine);
-    propti::logFileIndexStats(&logLine);
-    propti::logConsoleOptStats(&logLine);
-    propti::logHudOptStats(&logLine);
-    propti::logTexPrefetchStats(&logLine);
-    propti::logObjectDrawerStats(&logLine);
-    propti::logFrameOptStats(&logLine);
-    propti::logSimOptStats(&logLine);
-    propti::logEnqueueStats(&logLine);
-    propti::logOverGrowthStats(&logLine);
-    propti::logOverlapStats(&logLine);
-    propti::logLightManagerStats(&logLine);
-    propti::logRaShaderStats(&logLine);
     propti::shutdownOverlapHooks();
     g_pool.stop();
+    logAllStatsOnce();
 }
 
 __declspec(dllexport) int WINAPI PrOpti_Version() {
@@ -188,23 +195,11 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
         g_self = hinstDLL;
         DisableThreadLibraryCalls(hinstDLL);
     } else if (fdwReason == DLL_PROCESS_DETACH) {
-        propti::logLoadOptStats(&logLine);
-        propti::logFileIndexStats(&logLine);
-        propti::logConsoleOptStats(&logLine);
-        propti::logHudOptStats(&logLine);
-        propti::logTexPrefetchStats(&logLine);
-        propti::logObjectDrawerStats(&logLine);
-    propti::logFrameOptStats(&logLine);
-    propti::logSimOptStats(&logLine);
-        propti::logEnqueueStats(&logLine);
-        propti::logOverGrowthStats(&logLine);
-        propti::logOverlapStats(&logLine);
-        propti::logLightManagerStats(&logLine);
-        propti::logRaShaderStats(&logLine);
         if (lpvReserved == nullptr) {
             propti::shutdownOverlapHooks();
             g_pool.stop();
         }
+        logAllStatsOnce();
     }
     return TRUE;
 }

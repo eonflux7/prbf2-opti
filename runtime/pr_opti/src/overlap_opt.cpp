@@ -35,6 +35,26 @@ public:
         const int64_t f = (freq.QuadPart > 0) ? freq.QuadPart : 1000000;
         // Brief ~35us main-thread join spin avoids kernel sleep when an async job is nearly done.
         spinTicks_ = std::max<int64_t>(1, f / 28000);
+        // Calibrate TSC ticks once over ~1ms; fall back to QPC if TSC delta is zero or invalid.
+        const int64_t qpcTarget = std::max<int64_t>(1, f / 1000);
+        const int64_t q0 = qpcNowLocal();
+        const uint64_t t0 = rdtscNowLocal();
+        int64_t q1 = q0;
+        do {
+            _mm_pause();
+            q1 = qpcNowLocal();
+        } while ((q1 - q0) < qpcTarget);
+        const uint64_t t1 = rdtscNowLocal();
+        const int64_t dq = q1 - q0;
+        const uint64_t dt = (t1 > t0) ? (t1 - t0) : 0;
+        if (dq > 0 && dt > 0) {
+            const double ticksPerSec =
+                static_cast<double>(dt) * (static_cast<double>(f) / static_cast<double>(dq));
+            tscSpinTicks_ = std::max<uint64_t>(1, static_cast<uint64_t>(ticksPerSec / 28000.0));
+            useTsc_ = true;
+        } else {
+            useTsc_ = false;
+        }
         stopFlag_.store(false, std::memory_order_relaxed);
         busy_.store(false, std::memory_order_relaxed);
         workerSleeping_.store(false, std::memory_order_relaxed);
@@ -50,8 +70,8 @@ public:
         join();
         AcquireSRWLockExclusive(&lock_);
         stopFlag_.store(true, std::memory_order_seq_cst);
-        WakeConditionVariable(&cvWork_);
         ReleaseSRWLockExclusive(&lock_);
+        WakeConditionVariable(&cvWork_);
 
         WaitForSingleObject(thread_, 5000);
         CloseHandle(thread_);
@@ -60,7 +80,6 @@ public:
     }
 
     bool active() const { return thread_ != nullptr; }
-    DWORD threadId() const { return tid_; }
 
     // Submit a job; caller guarantees previous job was already joined.
     void submit(JobFn fn, void* ctx) {
@@ -73,26 +92,29 @@ public:
         busy_.store(true, std::memory_order_seq_cst);
         if (workerSleeping_.load(std::memory_order_seq_cst)) {
             AcquireSRWLockExclusive(&lock_);
-            WakeConditionVariable(&cvWork_);
             ReleaseSRWLockExclusive(&lock_);
+            WakeConditionVariable(&cvWork_);
         }
     }
 
-    // Block until in-flight job completes. Safe if called recursively from lane thread itself (no-op).
-    bool join() {
-        if (!thread_ || GetCurrentThreadId() == tid_) return false;
-        if (!busy_.load(std::memory_order_acquire)) return false;
+    // Block until in-flight job completes. Safe if called recursively from lane thread itself.
+    // Returns: 1 if waited/joined, 0 if job was not busy, -1 if inactive or called from lane thread.
+    int join() {
+        if (!thread_ || GetCurrentThreadId() == tid_) return -1;
+        if (!busy_.load(std::memory_order_acquire)) return 0;
 
-        const int64_t deadline = qpcNowLocal() + spinTicks_;
+        const uint64_t start = useTsc_ ? rdtscNowLocal() : static_cast<uint64_t>(qpcNowLocal());
+        const uint64_t limit = useTsc_ ? tscSpinTicks_ : static_cast<uint64_t>(spinTicks_);
         while (busy_.load(std::memory_order_acquire)) {
             for (int p = 0; p < 64; ++p) {
                 _mm_pause();
                 if ((p & 15) == 15 && !busy_.load(std::memory_order_acquire)) break;
             }
             if (!busy_.load(std::memory_order_acquire)) break;
-            if (qpcNowLocal() >= deadline) break;
+            const uint64_t now = useTsc_ ? rdtscNowLocal() : static_cast<uint64_t>(qpcNowLocal());
+            if ((now - start) >= limit) break;
         }
-        if (!busy_.load(std::memory_order_acquire)) return true;
+        if (!busy_.load(std::memory_order_acquire)) return 1;
 
         AcquireSRWLockExclusive(&lock_);
         mainWaiting_.store(true, std::memory_order_seq_cst);
@@ -101,16 +123,18 @@ public:
         }
         mainWaiting_.store(false, std::memory_order_release);
         ReleaseSRWLockExclusive(&lock_);
-        return true;
+        return 1;
     }
-
-    void markBusyFast() {}
 
 private:
     static inline int64_t qpcNowLocal() {
         LARGE_INTEGER li{};
         QueryPerformanceCounter(&li);
         return li.QuadPart;
+    }
+
+    static inline uint64_t rdtscNowLocal() {
+        return __builtin_ia32_rdtsc();
     }
 
     static DWORD WINAPI threadEntry(LPVOID raw) {
@@ -143,24 +167,33 @@ private:
             busy_.store(false, std::memory_order_seq_cst);
             if (mainWaiting_.load(std::memory_order_seq_cst)) {
                 AcquireSRWLockExclusive(&lock_);
-                WakeConditionVariable(&cvDone_);
                 ReleaseSRWLockExclusive(&lock_);
+                WakeConditionVariable(&cvDone_);
             }
         }
     }
 
+    // Cold lifecycle & calibration state
     HANDLE thread_ = nullptr;
     DWORD tid_ = 0;
     int64_t spinTicks_ = 1;
-    SRWLOCK lock_ = SRWLOCK_INIT;
+    uint64_t tscSpinTicks_ = 1;
+    bool useTsc_ = false;
+
+    // Hot job payload isolated from busy_ and sleep/wake state
+    alignas(64) JobFn fn_ = nullptr;
+    void* ctx_ = nullptr;
+
+    // Hot completion/run flag
+    alignas(64) std::atomic<bool> busy_{false};
+
+    // Sleep/wake & shutdown state
+    alignas(64) SRWLOCK lock_ = SRWLOCK_INIT;
     CONDITION_VARIABLE cvWork_ = CONDITION_VARIABLE_INIT;
     CONDITION_VARIABLE cvDone_ = CONDITION_VARIABLE_INIT;
     std::atomic<bool> stopFlag_{false};
-    std::atomic<bool> busy_{false};
     std::atomic<bool> workerSleeping_{false};
     std::atomic<bool> mainWaiting_{false};
-    JobFn fn_ = nullptr;
-    void* ctx_ = nullptr;
 };
 
 // ---------------------------------------------------------------------------
@@ -228,13 +261,13 @@ int64_t g_qpcFreq = 1;
 uint64_t g_statPsmAsync = 0;
 uint64_t g_statPsmJoinWaits = 0;
 int64_t  g_ticksPsmJoinWait = 0;
-int64_t  g_ticksPsmWorker = 0;
+std::atomic<int64_t> g_ticksPsmWorker{0};
 
 uint64_t g_statSoundAsync = 0;
 uint64_t g_statSoundSync = 0;
 uint64_t g_statSoundJoinWaits = 0;
 int64_t  g_ticksSoundJoinWait = 0;
-int64_t  g_ticksSoundWorker = 0;
+std::atomic<int64_t> g_ticksSoundWorker{0};
 
 inline int64_t qpcNow() {
     LARGE_INTEGER li;
@@ -246,7 +279,7 @@ void runPsmJob(void* raw) {
     auto* job = static_cast<PsmJobCtx*>(raw);
     const int64_t t0 = qpcNow();
     g_origPsmUpdate(job->self, job->dt);
-    g_ticksPsmWorker += (qpcNow() - t0);
+    g_ticksPsmWorker.fetch_add(qpcNow() - t0, std::memory_order_relaxed);
 }
 
 void runSoundJob(void* raw) {
@@ -257,14 +290,15 @@ void runSoundJob(void* raw) {
     } else {
         g_origSoundUpdateLive(job->self, job->steps);
     }
-    g_ticksSoundWorker += (qpcNow() - t0);
+    g_ticksSoundWorker.fetch_add(qpcNow() - t0, std::memory_order_relaxed);
 }
 
 inline void joinPsmIfNeeded() {
     if (!g_psmInFlight) return;
-    if (GetCurrentThreadId() == g_psmLane.threadId()) return;
     const int64_t t0 = qpcNow();
-    if (g_psmLane.join()) {
+    const int res = g_psmLane.join();
+    if (res < 0) return;
+    if (res > 0) {
         ++g_statPsmJoinWaits;
         g_ticksPsmJoinWait += (qpcNow() - t0);
     }
@@ -273,9 +307,10 @@ inline void joinPsmIfNeeded() {
 
 inline void joinSoundIfNeeded() {
     if (!g_soundInFlight) return;
-    if (GetCurrentThreadId() == g_soundLane.threadId()) return;
     const int64_t t0 = qpcNow();
-    if (g_soundLane.join()) {
+    const int res = g_soundLane.join();
+    if (res < 0) return;
+    if (res > 0) {
         ++g_statSoundJoinWaits;
         g_ticksSoundJoinWait += (qpcNow() - t0);
     }
@@ -289,7 +324,6 @@ void launchPendingSoundAsync() {
     g_pendingSound.valid = false;
     g_stage2LaunchedThisFrame = true;
     g_soundInFlight = true;
-    g_soundLane.markBusyFast();
     g_soundLane.submit(&runSoundJob, &g_activeSound);
     ++g_statSoundAsync;
 }
@@ -313,12 +347,14 @@ void flushPendingSoundSync() {
 // ---------------------------------------------------------------------------
 
 void __attribute__((thiscall)) hookTerrainWorldBegin(void* self) {
-    // Let Terrain::worldBegin run concurrently with async ParticleMgr::update, then join
-    // strictly before OverGrowth::render touches WindManager.
+    if (g_enabled) {
+        launchPendingSoundAsync();
+    }
+    // Let Terrain::worldBegin run concurrently with async ParticleMgr::update and BfSound::update,
+    // then join PSM strictly before OverGrowth::render touches WindManager.
     g_origTerrainWorldBegin(self);
     if (!g_enabled) return;
     joinPsmIfNeeded();
-    launchPendingSoundAsync();
 }
 
 void ensureTerrainHooked() {
@@ -356,7 +392,6 @@ void __attribute__((thiscall)) hookPsmUpdate(void* self, float dt) {
         g_psmJob.self = self;
         g_psmJob.dt = dt;
         g_psmInFlight = true;
-        g_psmLane.markBusyFast();
         g_psmLane.submit(&runPsmJob, &g_psmJob);
         ++g_statPsmAsync;
     } else {
@@ -576,6 +611,9 @@ void setRenderEndBarrierActive(bool active) {
 
 void onRenderFrameEndOverlapHook() {
     if (!g_enabled) return;
+    if (g_pendingSound.valid) {
+        flushPendingSoundSync();
+    }
     joinSoundIfNeeded();
 }
 
@@ -587,10 +625,14 @@ void shutdownOverlapHooks() {
 void logOverlapStats(LogFn logFn) {
     if (!logFn || !g_enabled) return;
     const double toMs = 1000.0 / static_cast<double>(g_qpcFreq);
-    const double psmAvgWorker = g_statPsmAsync ? (g_ticksPsmWorker * toMs / g_statPsmAsync) : 0.0;
-    const double psmAvgWait   = g_statPsmAsync ? (g_ticksPsmJoinWait * toMs / g_statPsmAsync) : 0.0;
-    const double sndAvgWorker = g_statSoundAsync ? (g_ticksSoundWorker * toMs / g_statSoundAsync) : 0.0;
-    const double sndAvgWait   = g_statSoundAsync ? (g_ticksSoundJoinWait * toMs / g_statSoundAsync) : 0.0;
+    const double psmAvgWorker = g_statPsmAsync
+        ? (g_ticksPsmWorker.load(std::memory_order_relaxed) * toMs / g_statPsmAsync) : 0.0;
+    const double psmAvgWait   = g_statPsmAsync
+        ? (g_ticksPsmJoinWait * toMs / g_statPsmAsync) : 0.0;
+    const double sndAvgWorker = g_statSoundAsync
+        ? (g_ticksSoundWorker.load(std::memory_order_relaxed) * toMs / g_statSoundAsync) : 0.0;
+    const double sndAvgWait   = g_statSoundAsync
+        ? (g_ticksSoundJoinWait * toMs / g_statSoundAsync) : 0.0;
     logFn("overlap stats: psmAsync=%llu (worker=%.3fms wait=%.3fms waits=%llu) soundAsync=%llu sync=%llu (worker=%.3fms wait=%.3fms waits=%llu)",
           static_cast<unsigned long long>(g_statPsmAsync), psmAvgWorker, psmAvgWait,
           static_cast<unsigned long long>(g_statPsmJoinWaits),
