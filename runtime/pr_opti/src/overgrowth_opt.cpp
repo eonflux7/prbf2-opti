@@ -60,7 +60,10 @@ static_assert(sizeof(LocalBoundingBoxRaw) == 0x3C, "LocalBoundingBox is 0x3C byt
 
 struct FrustumRaw {
     Plane3 planes[6];        // +0x000..+0x05F
+    uint8_t pad60[0xFC];     // +0x060..+0x15B
+    int32_t pVertexIndex[6]; // +0x15C..+0x173
 };
+static_assert(offsetof(FrustumRaw, pVertexIndex) == 0x15C, "frustum pVertexIndex");
 
 struct OverGrowthInstanceRaw {
     int32_t geometryIndex;   // +0x00
@@ -104,26 +107,39 @@ struct OverGrowthGeometryPairRaw {
 static_assert(sizeof(OverGrowthGeometryPairRaw) == 0xA0, "OverGrowthGeometryPair is 0xA0 bytes");
 
 struct OverGrowthCellRaw {
-    void* vptr;              // +0x00
-    uint8_t visible;         // +0x04
-    uint8_t built;           // +0x05
-    uint8_t pad06[2];        // +0x06..+0x07
-    Vec3 pos;                // +0x08
-    float size;              // +0x14
-    float fade;              // +0x18
-    float distToCam;         // +0x1C
-    uint8_t pad20[0x3C];     // +0x20..+0x5B
-    int32_t cellX;           // +0x5C
-    int32_t cellZ;           // +0x60
+    void* vptr;                                    // +0x00
+    uint8_t visible;                               // +0x04
+    uint8_t built;                                 // +0x05
+    uint8_t empty;                                 // +0x06
+    uint8_t pad07;                                 // +0x07
+    Vec3 pos;                                      // +0x08
+    float size;                                    // +0x14
+    float fade;                                    // +0x18
+    float distToCam;                               // +0x1C
+    LocalBoundingBoxRaw bounds;                    // +0x20..+0x5B
+    int32_t cellX;                                 // +0x5C
+    int32_t cellZ;                                 // +0x60
+    uint8_t hasCloseOverride;                      // +0x64
+    uint8_t pad65[0x227];                          // +0x65..+0x28B
+    VC71Vector<OverGrowthInstanceRaw*> lowLodInsts;// +0x28C..+0x29B
+    uint8_t pad29C[4];                             // +0x29C..+0x29F
+    OverGrowthPatchRaw* lastPatch;                 // +0x2A0
+    uint8_t pad2A4[8];                             // +0x2A4..+0x2AB
 };
 static_assert(offsetof(OverGrowthCellRaw, visible) == 0x04, "cell visible");
 static_assert(offsetof(OverGrowthCellRaw, built) == 0x05, "cell built");
+static_assert(offsetof(OverGrowthCellRaw, empty) == 0x06, "cell empty");
 static_assert(offsetof(OverGrowthCellRaw, pos) == 0x08, "cell pos");
 static_assert(offsetof(OverGrowthCellRaw, size) == 0x14, "cell size");
 static_assert(offsetof(OverGrowthCellRaw, fade) == 0x18, "cell fade");
 static_assert(offsetof(OverGrowthCellRaw, distToCam) == 0x1C, "cell distToCam");
+static_assert(offsetof(OverGrowthCellRaw, bounds) == 0x20, "cell bounds");
 static_assert(offsetof(OverGrowthCellRaw, cellX) == 0x5C, "cell cellX");
 static_assert(offsetof(OverGrowthCellRaw, cellZ) == 0x60, "cell cellZ");
+static_assert(offsetof(OverGrowthCellRaw, hasCloseOverride) == 0x64, "cell hasCloseOverride");
+static_assert(offsetof(OverGrowthCellRaw, lowLodInsts) == 0x28C, "cell lowLodInsts");
+static_assert(offsetof(OverGrowthCellRaw, lastPatch) == 0x2A0, "cell lastPatch");
+static_assert(sizeof(OverGrowthCellRaw) == 0x2AC, "OverGrowthCell is 0x2AC bytes");
 
 struct OverGrowthRaw {
     void* vptr;                                    // +0x00
@@ -138,13 +154,17 @@ struct OverGrowthRaw {
     float viewDistanceFade;                        // +0x20
     float viewDistance;                            // +0x24
     float viewDistanceScale;                       // +0x28
-    uint8_t pad2C[0x0C];                           // +0x2C..+0x37
+    float heightFadeDivisor;                       // +0x2C
+    float minHeightFade;                           // +0x30
+    float nearFadeDistance;                        // +0x34
     uint8_t forceRebuild;                          // +0x38
     uint8_t pad39[0x13];                           // +0x39..+0x4B
     VC71Vector<OverGrowthGeometryPairRaw> geometries; // +0x4C (+0x50=_First)
     uint8_t pad5C[0x40];                           // +0x5C..+0x9B
     uint32_t pathLen;                              // +0x9C (m_path._Mysize)
-    uint8_t padA0[0x24];                           // +0xA0..+0xC3
+    uint8_t padA0[0x0C];                           // +0xA0..+0xAB
+    void* terrain;                                 // +0xAC
+    uint8_t padB0[0x14];                           // +0xB0..+0xC3
     float closeDistance;                           // +0xC4
     float closeDistPercentage;                     // +0xC8
     float closeDistFade;                           // +0xCC
@@ -156,7 +176,8 @@ struct OverGrowthRaw {
     int32_t patchCountZ;                           // +0xDC
     OverGrowthPatchRaw* patches;                   // +0xE0
     OverGrowthCellRaw** cells;                     // +0xE4
-    uint8_t padE8[0x10];                           // +0xE8..+0xF7
+    uint8_t padE8[0x0C];                           // +0xE8..+0xF3
+    float distScaleMul;                            // +0xF4
     float lodTimer;                                // +0xF8
 };
 static_assert(offsetof(OverGrowthRaw, cameraPosition) == 0x04, "cameraPosition");
@@ -164,14 +185,19 @@ static_assert(offsetof(OverGrowthRaw, gridSize) == 0x10, "gridSize");
 static_assert(offsetof(OverGrowthRaw, initialized) == 0x1E, "initialized");
 static_assert(offsetof(OverGrowthRaw, viewDistanceFade) == 0x20, "viewDistanceFade");
 static_assert(offsetof(OverGrowthRaw, viewDistance) == 0x24, "viewDistance");
+static_assert(offsetof(OverGrowthRaw, heightFadeDivisor) == 0x2C, "heightFadeDivisor");
+static_assert(offsetof(OverGrowthRaw, minHeightFade) == 0x30, "minHeightFade");
+static_assert(offsetof(OverGrowthRaw, nearFadeDistance) == 0x34, "nearFadeDistance");
 static_assert(offsetof(OverGrowthRaw, forceRebuild) == 0x38, "forceRebuild");
 static_assert(offsetof(OverGrowthRaw, geometries) == 0x4C, "geometries");
 static_assert(offsetof(OverGrowthRaw, pathLen) == 0x9C, "pathLen");
+static_assert(offsetof(OverGrowthRaw, terrain) == 0xAC, "terrain");
 static_assert(offsetof(OverGrowthRaw, closeDistance) == 0xC4, "closeDistance");
 static_assert(offsetof(OverGrowthRaw, drawNear) == 0xD4, "drawNear");
 static_assert(offsetof(OverGrowthRaw, updateBeforeRender) == 0xD5, "updateBeforeRender");
 static_assert(offsetof(OverGrowthRaw, patches) == 0xE0, "patches");
 static_assert(offsetof(OverGrowthRaw, cells) == 0xE4, "cells");
+static_assert(offsetof(OverGrowthRaw, distScaleMul) == 0xF4, "distScaleMul");
 static_assert(offsetof(OverGrowthRaw, lodTimer) == 0xF8, "lodTimer");
 
 // ---------------------------------------------------------------------------
@@ -202,7 +228,14 @@ FnIsMultisample    g_isMultisample = nullptr;
 
 void** g_rendererBasePtr = nullptr;
 void** g_lightManagerPtr = nullptr;
+void** g_objectDrawerPtr = nullptr;
 uint8_t* g_drawObjInstsPtr = nullptr;
+uint8_t* g_ogFrustumCullPtr = nullptr;
+uint8_t* g_ogDistanceCullPtr = nullptr;
+
+// Local RVAs in RendDX9.dll (verified via disassembly)
+constexpr uintptr_t kGlobal_OgFrustumCull  = 0x23A040;
+constexpr uintptr_t kGlobal_OgDistanceCull = 0x23A041;
 
 // Telemetry
 int64_t g_qpcFreq = 1;
@@ -214,8 +247,13 @@ uint64_t g_statGeomsQueued = 0;
 uint64_t g_statShadowSkips = 0;
 uint64_t g_statShadowCalls = 0;
 uint64_t g_statParallelBatches = 0;
+uint64_t g_statLowLodRebuilds = 0;
 int64_t g_ticksTotal = 0;
 int64_t g_ticksUpdateCells = 0;
+int64_t g_ticksOgBase = 0;
+int64_t g_ticksOgLod = 0;
+int64_t g_ticksOgCull = 0;
+int64_t g_ticksOgRnd = 0;
 int64_t g_ticksCull = 0;
 int64_t g_ticksAcquire = 0;
 int64_t g_ticksEnqueue = 0;
@@ -441,7 +479,7 @@ void updateCellsNoScrollFast(OverGrowthRaw* self, void* view) {
     const int32_t wrapBase = gridSize * 100;
     const float halfCellSz = cellSize * 0.5f;
     const float invViewDist = 1.0f / viewDist;
-    const bool hasFade = (viewDistFade > 0.0f);
+    const bool hasFade = (viewDistFade != 0.0f);
     const float fadeStart = 1.0f - viewDistFade;
     const float invFade = hasFade ? (1.0f / viewDistFade) : 0.0f;
     OverGrowthCellRaw** cells = self->cells;
@@ -483,8 +521,8 @@ void updateCellsNoScrollFast(OverGrowthRaw* self, void* view) {
             const float distToPatch = std::sqrt(minD2);
 
             const float normDist = distToPatch * invViewDist;
-            const bool inRange = (normDist <= 1.0f);
-            if (hasFade && normDist >= fadeStart) {
+            const bool inRange = (normDist < 1.0f);
+            if (hasFade && normDist > fadeStart) {
                 cell->fade = clampFloat((1.0f - normDist) * invFade, 0.0f, 1.0f);
             } else {
                 cell->fade = 1.0f;
@@ -534,8 +572,283 @@ struct alignas(64) AlignedVisVec {
 
 std::vector<TypeCullMeta> g_typeMeta;
 std::vector<PatchSlice> g_patchSlices;
+std::vector<OverGrowthCellRaw*> g_visCells;
 AlignedVisVec g_workerVis[kMaxOgWorkers];
 std::vector<void*> g_queuedGeoms;
+
+// Exact world-space 6-plane p-vertex test matching retail 0x101C8040 (called via 0x101C5B50).
+inline bool boxIntersectsFrustumAll6(const LocalBoundingBoxRaw& b, const FrustumRaw& f) {
+    for (int i = 0; i < 6; ++i) {
+        const int32_t idx = f.pVertexIndex[i];
+        float px = 0.0f, py = 0.0f, pz = 0.0f;
+        if (static_cast<uint32_t>(idx) <= 7u) {
+            px = (idx & 1) ? b.maxPt.x : b.minPt.x;
+            py = (idx & 2) ? b.maxPt.y : b.minPt.y;
+            pz = (idx & 4) ? b.maxPt.z : b.minPt.z;
+        }
+        const Plane3& pl = f.planes[i];
+        if (px * pl.normal.x + py * pl.normal.y + pz * pl.normal.z + pl.d > 0.0f) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Populates per-geometry-type cull metadata. When scaleAndDistReady is true,
+// skips redundant objectTemplate->vptr[+0x70]() and distance math already hoisted
+// during updateOverGrowthFast.
+void populateTypeCullMeta(const OverGrowthRaw* self, bool scaleAndDistReady, bool includeGeomBounds) {
+    using FnGetPtr   = const void* (__attribute__((thiscall)) *)(void*);
+    using FnGetFloat = float (__attribute__((thiscall)) *)(void*);
+
+    const uint32_t typeCount = static_cast<uint32_t>(self->geometries.size());
+    if (!scaleAndDistReady || g_typeMeta.size() != typeCount) {
+        g_typeMeta.resize(typeCount);
+        const float baseDist = self->closeDistance * self->viewDistanceScale;
+        const OverGrowthGeometryPairRaw* types = self->geometries.first;
+        for (uint32_t t = 0; t < typeCount; ++t) {
+            const OverGrowthGeometryPairRaw& pair = types[t];
+            TypeCullMeta& tm = g_typeMeta[t];
+            tm.cullRadiusScale = pair.full.objectTemplate
+                ? reinterpret_cast<FnGetFloat>(vtblOf(pair.full.objectTemplate)[0x70 / 4])(pair.full.objectTemplate)
+                : 1.0f;
+            tm.extraDist = baseDist * pair.full.distanceScale;
+            tm.sqrtDistScale = std::sqrt(pair.full.distanceScale);
+            if (!includeGeomBounds) {
+                tm.valid = false;
+            }
+        }
+    }
+
+    if (includeGeomBounds) {
+        const OverGrowthGeometryPairRaw* types = self->geometries.first;
+        for (uint32_t t = 0; t < typeCount; ++t) {
+            TypeCullMeta& tm = g_typeMeta[t];
+            void* refGeom = types[t].full.geometry;
+            if (refGeom) {
+                // Finalizes lod0 bounds on main thread and returns exact lod0 bounding radius/box.
+                tm.radius = reinterpret_cast<FnGetFloat>(vtblOf(refGeom)[0x44 / 4])(refGeom);
+                const auto* lb = static_cast<const LocalBoundingBoxRaw*>(
+                    reinterpret_cast<FnGetPtr>(vtblOf(refGeom)[0x40 / 4])(refGeom));
+                if (lb) {
+                    tm.bounds = *lb;
+                    tm.valid = true;
+                } else {
+                    tm.valid = false;
+                }
+            } else {
+                tm.valid = false;
+            }
+        }
+    }
+}
+
+// Exact read-only diff against cell->lowLodInsts to avoid retail updateCellLowLod's
+// per-instance virtual call + x87 fdivp when membership and flags are unchanged.
+bool cellLowLodMatchesExact(const OverGrowthCellRaw* cell,
+                            const OverGrowthPatchRaw* patch,
+                            const Vec3& camPos,
+                            const std::vector<TypeCullMeta>& typeMeta) {
+    const OverGrowthInstanceRaw* instBeg = patch->instances.first;
+    const OverGrowthInstanceRaw* instEnd = patch->instances.last;
+    const size_t patchInstCount = instBeg ? static_cast<size_t>(instEnd - instBeg) : 0;
+
+    OverGrowthInstanceRaw* const* lowBeg = cell->lowLodInsts.first;
+    const size_t lowSize = cell->lowLodInsts.size();
+    const uint32_t typeCount = static_cast<uint32_t>(typeMeta.size());
+
+    size_t idx = 0;
+    for (size_t i = 0; i < patchInstCount; ++i) {
+        const OverGrowthInstanceRaw* inst = &instBeg[i];
+        const uint32_t gIdx = static_cast<uint32_t>(inst->geometryIndex);
+        if (gIdx >= typeCount) return false;
+        const TypeCullMeta& tm = typeMeta[gIdx];
+        const float drawRad = tm.cullRadiusScale * inst->cullRadius + tm.extraDist;
+        const float drawRadSq = drawRad * drawRad;
+        const float dx = camPos.x - inst->transform.m[12];
+        const float dy = camPos.y - inst->transform.m[13];
+        const float dz = camPos.z - inst->transform.m[14];
+        const float distSq = dx * dx + dy * dy + dz * dz;
+        // Matches retail: distSq / (drawRad * drawRad) <= 1.0f
+        // (drawRad == 0 or underflow to 0 -> Inf/NaN -> false; negative drawRad squares positive).
+        const bool inClose = (drawRadSq > 0.0f) && (distSq <= drawRadSq);
+
+        if (idx < lowSize) {
+            if (inClose) {
+                if (lowBeg[idx] == inst) return false;
+            } else {
+                if (lowBeg[idx] != inst) return false;
+                ++idx;
+            }
+        } else {
+            if (!inClose) return false;
+        }
+    }
+
+    if (idx != lowSize) return false;
+    const uint8_t expHasClose = (patchInstCount != lowSize) ? 1u : 0u;
+    const uint8_t expEmpty = (lowSize == 0 || patchInstCount == 0) ? 1u : 0u;
+    if (cell->hasCloseOverride != expHasClose) return false;
+    if (cell->empty != expEmpty) return false;
+    return true;
+}
+
+// Fast replacement for retail OverGrowth::update (0x1015F5E0) + OverGrowth::updateCells (0x100C9C30)
+// when self->updateBeforeRender != 0. Eliminates per-frame vector heap allocations, redundant
+// objectTemplate->vptr[+0x70]() + fdivp calls, and unnecessary isBoundsOccluded calls when
+// there are no active occluders.
+void updateOverGrowthFast(OverGrowthRaw* self, void* view, bool& outTypeMetaHoisted) {
+    outTypeMetaHoisted = false;
+
+    if (!self->enabled) return;
+    if (!self->initialized || self->forceRebuild || self->gridSize <= 0 ||
+        self->cellSize <= 0.0f || self->viewDistance <= 0.0f ||
+        !self->cells || !self->patches || !self->terrain || !view) {
+        g_ogUpdate(self, view);
+        g_ogCellCache.valid = false;
+        return;
+    }
+
+    using FnGetPtr            = const void* (__attribute__((thiscall)) *)(void*);
+    using FnGetFloat          = float (__attribute__((thiscall)) *)(void*);
+    using FnGetHeight         = float (__attribute__((thiscall)) *)(void*, float, float);
+    using FnIsBoundsOccluded  = uint8_t (__attribute__((thiscall)) *)(void*, const LocalBoundingBoxRaw*);
+    using FnUpdateCellLowLod  = void (__attribute__((thiscall)) *)(OverGrowthRaw*, OverGrowthCellRaw*, VC71Vector<OverGrowthInstanceRaw>*, uint8_t);
+    using FnOgCellRender      = void (__attribute__((thiscall)) *)(OverGrowthCellRaw*, void*, const Vec3*, float);
+
+    // Step A: BaseUpdateCells (no-scroll fast path; falls back to retail on scroll/unbuilt cell)
+    const int64_t tA0 = qpcNow();
+    updateCellsNoScrollFast(self, view);
+    const int64_t tBase = qpcNow();
+    g_ticksOgBase += (tBase - tA0);
+
+    if (!self->enabled || !self->patches || !self->cells || !self->terrain || self->gridSize <= 0) {
+        return;
+    }
+
+    // Step B: closeDistance + hoisted per-geometry-type cullRadiusScale/extraDist
+    const float viewDistScaleMul = reinterpret_cast<FnGetFloat>(vtblOf(view)[0x28 / 4])(view);
+    self->closeDistance = ((viewDistScaleMul * self->distScaleMul) * self->closeDistPercentage) * self->viewDistance;
+    populateTypeCullMeta(self, /*scaleAndDistReady=*/false, /*includeGeomBounds=*/false);
+    outTypeMetaHoisted = true;
+
+    // Step C: lowLodDiff — only call retail updateCellLowLod when lastPatch or membership/flags differ
+    const int32_t gridSize = self->gridSize;
+    const int32_t patchesX = self->patchCountX;
+    const int32_t patchesZ = self->patchCountZ;
+    const int32_t halfX = patchesX / 2;
+    const int32_t halfZ = patchesZ / 2;
+    const float reach = (self->closeDistFade + 1.0f) * self->closeDistance;
+    const Vec3 camPos = self->cameraPosition;
+    OverGrowthCellRaw** cells = self->cells;
+    uint64_t lowLodReb = 0;
+
+    for (int32_t row = 0; row < gridSize; ++row) {
+        const int32_t rowBase = row * gridSize;
+        for (int32_t col = 0; col < gridSize; ++col) {
+            OverGrowthCellRaw* cell = cells[col + rowBase];
+            if (!cell) continue;
+            const int32_t x = halfX + cell->cellX;
+            const int32_t z = halfZ + cell->cellZ;
+            if (x < 0 || z < 0 || x >= patchesX || z >= patchesZ) continue;
+
+            OverGrowthPatchRaw* patch = self->patches + (x + z * patchesX);
+            if (!boxIntersectsSphere(patch->bounds, camPos, reach) && !cell->hasCloseOverride) continue;
+
+            const uint8_t patchChanged = (cell->lastPatch != patch) ? 1u : 0u;
+            if (patchChanged || !cellLowLodMatchesExact(cell, patch, camPos, g_typeMeta)) {
+                reinterpret_cast<FnUpdateCellLowLod>(vtblOf(self)[0x3C / 4])(
+                    self, cell, &patch->instances, patchChanged);
+                cell->lastPatch = patch;
+                ++lowLodReb;
+            }
+        }
+    }
+    g_statLowLodRebuilds += lowLodReb;
+    const int64_t tLod = qpcNow();
+    g_ticksOgLod += (tLod - tBase);
+
+    // Step D: cellCull — persistent vector, hoisted flags/frustum/farPlane, skip occlusion when no occluders
+    const float* invView = static_cast<const float*>(
+        reinterpret_cast<FnGetPtr>(vtblOf(view)[0x64 / 4])(view));
+    const Vec3 cullCam = invView ? Vec3{invView[12], invView[13], invView[14]} : camPos;
+    const float terrainH = reinterpret_cast<FnGetHeight>(vtblOf(self->terrain)[0x6C / 4])(
+        self->terrain, cullCam.x, cullCam.z);
+    const float fadeMin = clampFloat(std::fabs(cullCam.y - terrainH) / self->heightFadeDivisor,
+                                     self->minHeightFade, 1.0f);
+
+    const bool checkDist = g_ogDistanceCullPtr && (*g_ogDistanceCullPtr != 0);
+    const bool checkFrustCfg = g_ogFrustumCullPtr && (*g_ogFrustumCullPtr != 0);
+    const float farPlane = checkDist ? reinterpret_cast<FnGetFloat>(vtblOf(view)[0x3C / 4])(view) : 0.0f;
+    const float farPlaneSq = farPlane * farPlane;
+    const FrustumRaw* frustum = checkFrustCfg
+        ? static_cast<const FrustumRaw*>(reinterpret_cast<FnGetPtr>(vtblOf(view)[0x74 / 4])(view))
+        : nullptr;
+    const bool checkFrust = (frustum != nullptr);
+    void* objDrawer = (objectDrawerHasOccluders() && g_objectDrawerPtr) ? *g_objectDrawerPtr : nullptr;
+    const float invNearFade = 1.0f / self->nearFadeDistance;
+
+    g_visCells.clear();
+    for (int32_t row = 0; row < gridSize; ++row) {
+        const int32_t rowBase = row * gridSize;
+        for (int32_t col = 0; col < gridSize; ++col) {
+            OverGrowthCellRaw* cell = cells[col + rowBase];
+            if (!cell || !cell->visible || cell->empty) continue;
+
+            if (checkDist) {
+                const float px = cell->pos.x;
+                const float py = cell->pos.y;
+                const float pz = cell->pos.z;
+                const float sz = cell->size;
+                const float dy = py - cullCam.y;
+                const float dy2 = dy * dy;
+                const float dx0 = px - cullCam.x;
+                const float dx1 = (px + sz) - cullCam.x;
+                const float dz0 = pz - cullCam.z;
+                const float dz1 = (pz + sz) - cullCam.z;
+                const float d0 = dx0 * dx0 + dy2 + dz0 * dz0;
+                const float d1 = dx1 * dx1 + dy2 + dz0 * dz0;
+                const float d2 = dx1 * dx1 + dy2 + dz1 * dz1;
+                const float d3 = dx0 * dx0 + dy2 + dz1 * dz1;
+                float minD2 = (d0 < d1) ? d0 : d1;
+                if (d2 < minD2) minD2 = d2;
+                if (d3 < minD2) minD2 = d3;
+                if (farPlane >= 0.0f ? (minD2 > farPlaneSq) : (std::sqrt(minD2) > farPlane)) {
+                    continue;
+                }
+            }
+
+            if (checkFrust && !boxIntersectsFrustumAll6(cell->bounds, *frustum)) {
+                continue;
+            }
+
+            if (objDrawer) {
+                if (reinterpret_cast<FnIsBoundsOccluded>(vtblOf(objDrawer)[0x3C / 4])(
+                        objDrawer, &cell->bounds) != 0) {
+                    continue;
+                }
+            }
+
+            cell->fade *= clampFloat(cell->distToCam * invNearFade, fadeMin, 1.0f);
+            g_visCells.push_back(cell);
+        }
+    }
+    const int64_t tCull = qpcNow();
+    g_ticksOgCull += (tCull - tLod);
+
+    // Step E: sort visible cells front-to-back and render
+    if (g_visCells.size() > 1) {
+        std::sort(g_visCells.begin(), g_visCells.end(),
+                  [](const OverGrowthCellRaw* a, const OverGrowthCellRaw* b) {
+                      return a->distToCam < b->distToCam;
+                  });
+    }
+    for (OverGrowthCellRaw* cell : g_visCells) {
+        reinterpret_cast<FnOgCellRender>(vtblOf(cell)[0x10 / 4])(cell, view, &cell->pos, cell->fade);
+    }
+    const int64_t tRnd = qpcNow();
+    g_ticksOgRnd += (tRnd - tCull);
+}
 
 struct alignas(16) OgCullCtx {
     OgFrustumSSE frustumSse;
@@ -664,11 +977,14 @@ void __attribute__((thiscall)) hookOverGrowthRender(OverGrowthRaw* self, void* v
 
     ++g_statCalls;
 
-    // 1. Run cell streaming / distant batched streams (exact retail behavior; fast no-scroll path when updateBeforeRender == 0)
+    // 1. Run cell streaming / distant batched streams
+    bool typeMetaHoisted = false;
     if (self->updateBeforeRender) {
-        g_ogUpdate(self, view);
+        updateOverGrowthFast(self, view, typeMetaHoisted);
     } else {
+        const int64_t tBase0 = qpcNow();
         updateCellsNoScrollFast(self, view);
+        g_ticksOgBase += (qpcNow() - tBase0);
     }
     const int64_t tUpd = qpcNow();
     g_ticksUpdateCells += (tUpd - t0);
@@ -681,7 +997,6 @@ void __attribute__((thiscall)) hookOverGrowthRender(OverGrowthRaw* self, void* v
     g_ogResetPools(self);
 
     using FnGetPtr   = const void* (__attribute__((thiscall)) *)(void*);
-    using FnGetFloat = float (__attribute__((thiscall)) *)(void*);
 
     const FrustumRaw* frustum = static_cast<const FrustumRaw*>(
         reinterpret_cast<FnGetPtr>(vtblOf(view)[0x74 / 4])(view));
@@ -730,37 +1045,11 @@ void __attribute__((thiscall)) hookOverGrowthRender(OverGrowthRaw* self, void* v
         return;
     }
 
-    // 3. Precompute per-geometry-type cull metadata ONCE per frame (~5-30 types)
+    // 3. Precompute per-geometry-type cull metadata ONCE per frame (~5-30 types);
+    //    reuses cullRadiusScale/extraDist hoisted during updateOverGrowthFast when available.
     const uint32_t typeCount = static_cast<uint32_t>(self->geometries.size());
-    g_typeMeta.resize(typeCount);
-    const float baseDist = self->viewDistanceScale * self->closeDistance;
+    populateTypeCullMeta(self, /*scaleAndDistReady=*/typeMetaHoisted, /*includeGeomBounds=*/true);
     OverGrowthGeometryPairRaw* types = self->geometries.first;
-
-    for (uint32_t t = 0; t < typeCount; ++t) {
-        OverGrowthGeometryPairRaw& pair = types[t];
-        TypeCullMeta& tm = g_typeMeta[t];
-        tm.cullRadiusScale = pair.full.objectTemplate
-            ? reinterpret_cast<FnGetFloat>(vtblOf(pair.full.objectTemplate)[0x70 / 4])(pair.full.objectTemplate)
-            : 1.0f;
-        tm.extraDist = baseDist * pair.full.distanceScale;
-        tm.sqrtDistScale = std::sqrt(pair.full.distanceScale);
-
-        void* refGeom = pair.full.geometry;
-        if (refGeom) {
-            // Finalizes lod0 bounds on main thread and returns exact lod0 bounding radius/box.
-            tm.radius = reinterpret_cast<FnGetFloat>(vtblOf(refGeom)[0x44 / 4])(refGeom);
-            const auto* lb = static_cast<const LocalBoundingBoxRaw*>(
-                reinterpret_cast<FnGetPtr>(vtblOf(refGeom)[0x40 / 4])(refGeom));
-            if (lb) {
-                tm.bounds = *lb;
-                tm.valid = true;
-            } else {
-                tm.valid = false;
-            }
-        } else {
-            tm.valid = false;
-        }
-    }
 
     // 4. Parallel distance + SSE frustum + occluder culling + fade math BEFORE acquireGeometry()!
     const bool instantCloseSwitch = (self->closeDistFade == 0.0f);
@@ -926,12 +1215,16 @@ bool installOverGrowthHooks(HMODULE rendMod, const Config& cfg, ThreadPool* pool
     g_attachShadowRecv  = reinterpret_cast<FnAttachShadowRecv>(g_rendBase + kFn_LightMgr_AttachShadowReceiver);
     g_isMultisample     = reinterpret_cast<FnIsMultisample>(g_rendBase + kFn_RendBase_IsMultisampleActive);
 
-    g_rendererBasePtr = reinterpret_cast<void**>(g_rendBase + kGlobal_RendererBase);
-    g_lightManagerPtr = reinterpret_cast<void**>(g_rendBase + kGlobal_LightManager);
-    g_drawObjInstsPtr = g_rendBase + kGlobal_OverGrowthDrawObjectInsts;
+    g_rendererBasePtr   = reinterpret_cast<void**>(g_rendBase + kGlobal_RendererBase);
+    g_lightManagerPtr   = reinterpret_cast<void**>(g_rendBase + kGlobal_LightManager);
+    g_objectDrawerPtr   = reinterpret_cast<void**>(g_rendBase + kGlobal_ObjectDrawer);
+    g_drawObjInstsPtr   = g_rendBase + kGlobal_OverGrowthDrawObjectInsts;
+    g_ogFrustumCullPtr  = g_rendBase + kGlobal_OgFrustumCull;
+    g_ogDistanceCullPtr = g_rendBase + kGlobal_OgDistanceCull;
 
     g_typeMeta.reserve(64);
     g_patchSlices.reserve(128);
+    g_visCells.reserve(256);
     g_queuedGeoms.reserve(4096);
     for (uint32_t w = 0; w < kMaxOgWorkers; ++w) {
         g_workerVis[w].v.reserve(1024);
@@ -953,11 +1246,16 @@ void logOverGrowthStats(LogFn logFn) {
     if (!logFn || g_statCalls == 0) return;
     const double toMs = 1000.0 / static_cast<double>(g_qpcFreq);
     const double invCalls = 1.0 / static_cast<double>(g_statCalls);
-    logFn("OverGrowth QPC/f: calls=%llu total=%.3fms (cells=%.3f cull=%.3f acq=%.3f enq=%.3f) | "
+    logFn("OverGrowth QPC/f: calls=%llu total=%.3fms (cells=%.3f (base=%.3f lod=%.3f cull=%.3f rnd=%.3f reb=%llu) cull=%.3f acq=%.3f enq=%.3f) | "
           "patches=%.1f tested=%.1f vis=%.1f geoms=%.1f shadow(skip=%llu call=%llu) parBatches=%llu",
           static_cast<unsigned long long>(g_statCalls),
           g_ticksTotal * toMs * invCalls,
           g_ticksUpdateCells * toMs * invCalls,
+          g_ticksOgBase * toMs * invCalls,
+          g_ticksOgLod * toMs * invCalls,
+          g_ticksOgCull * toMs * invCalls,
+          g_ticksOgRnd * toMs * invCalls,
+          static_cast<unsigned long long>(g_statLowLodRebuilds),
           g_ticksCull * toMs * invCalls,
           g_ticksAcquire * toMs * invCalls,
           g_ticksEnqueue * toMs * invCalls,

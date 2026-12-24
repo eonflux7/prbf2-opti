@@ -1780,18 +1780,29 @@ struct RagThrottleSlot {
     uint32_t seenFrame = 0;
     float accumDt = 0.0f;
 };
-constexpr uint32_t kRagThrottleSets = 64u;
-constexpr uint32_t kRagThrottleWays = 2u;
+constexpr uint32_t kRagThrottleSets = 256u;
+constexpr uint32_t kRagThrottleWays = 4u;
 RagThrottleSlot g_ragThrottleCache[kRagThrottleSets * kRagThrottleWays];
 
 inline RagThrottleSlot& lookupRagThrottleSlot(uint8_t* rag, uint32_t frame) {
-    const uint32_t setIdx = (static_cast<uint32_t>(reinterpret_cast<uintptr_t>(rag) * 2654435761u) >> 26) & (kRagThrottleSets - 1u);
+    const uint32_t setIdx = ((static_cast<uint32_t>(reinterpret_cast<uintptr_t>(rag) >> 4) * 2654435761u) >> 24) & (kRagThrottleSets - 1u);
     RagThrottleSlot* base = &g_ragThrottleCache[setIdx * kRagThrottleWays];
-    if (base[0].rag == rag) return base[0];
-    if (base[1].rag == rag) return base[1];
-    if (base[0].rag == nullptr) return base[0];
-    if (base[1].rag == nullptr) return base[1];
-    return ((frame - base[0].seenFrame) >= (frame - base[1].seenFrame)) ? base[0] : base[1];
+    uint32_t victim = 0u;
+    uint32_t oldestAge = 0u;
+    for (uint32_t w = 0u; w < kRagThrottleWays; ++w) {
+        if (base[w].rag == rag) return base[w];
+        if (base[w].rag == nullptr) {
+            victim = w;
+            oldestAge = 0xFFFFFFFFu;
+        } else if (oldestAge != 0xFFFFFFFFu) {
+            const uint32_t age = frame - base[w].seenFrame;
+            if (age >= oldestAge) {
+                oldestAge = age;
+                victim = w;
+            }
+        }
+    }
+    return base[victim];
 }
 
 using FnRagDollUpdate    = const Vec3& (__attribute__((thiscall)) *)(void*, float);

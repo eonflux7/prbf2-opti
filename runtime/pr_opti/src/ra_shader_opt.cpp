@@ -116,6 +116,10 @@ struct CtabConstant {
     uint16_t structMembers;
     std::string memberDebug; // e.g. "dir(1x3),color(1x4)"
     bool exclusive;      // true iff no other CTAB constant overlaps [regIndex, regIndex + regCount)
+    uint16_t memberKlass;
+    uint16_t memberRows;
+    uint16_t memberCols;
+    uint32_t memberElements;
 };
 
 std::string lowerAscii(const char* s) {
@@ -172,9 +176,11 @@ void parseShaderCtab(const DWORD* bytecode,
                             if (len == 0 || len == maxLen) continue;
 
                             uint16_t klass = 0, rows = 0, cols = 0, elements = 0, structMembers = 0;
+                            uint16_t memberKlass = 0, memberRows = 0, memberCols = 0;
+                            uint32_t memberElements = 0;
                             uint32_t memberInfoOff = 0;
                             std::string memberDebug;
-                            if (typeOff + 16 <= ctabLen) {
+                            if (typeOff <= ctabLen && ctabLen - typeOff >= 16) {
                                 std::memcpy(&klass, ctab + typeOff, 2);
                                 std::memcpy(&rows, ctab + typeOff + 4, 2);
                                 std::memcpy(&cols, ctab + typeOff + 6, 2);
@@ -182,22 +188,33 @@ void parseShaderCtab(const DWORD* bytecode,
                                 std::memcpy(&structMembers, ctab + typeOff + 10, 2);
                                 std::memcpy(&memberInfoOff, ctab + typeOff + 12, 4);
                                 if (klass == 5 && structMembers > 0 && structMembers <= 16 &&
-                                    memberInfoOff + static_cast<size_t>(structMembers) * 8 <= ctabLen) {
+                                    memberInfoOff <= ctabLen &&
+                                    ctabLen - memberInfoOff >= static_cast<size_t>(structMembers) * 8) {
                                     for (uint16_t mi = 0; mi < structMembers; ++mi) {
                                         uint32_t mNameOff = 0, mTypeOff = 0;
                                         std::memcpy(&mNameOff, ctab + memberInfoOff + mi * 8, 4);
                                         std::memcpy(&mTypeOff, ctab + memberInfoOff + mi * 8 + 4, 4);
+                                        uint16_t mk = 0, mr = 0, mc = 0, me = 0;
+                                        if (mTypeOff <= ctabLen && ctabLen - mTypeOff >= 8) {
+                                            std::memcpy(&mk, ctab + mTypeOff + 0, 2);
+                                            std::memcpy(&mr, ctab + mTypeOff + 4, 2);
+                                            std::memcpy(&mc, ctab + mTypeOff + 6, 2);
+                                            if (ctabLen - mTypeOff >= 10) {
+                                                std::memcpy(&me, ctab + mTypeOff + 8, 2);
+                                            }
+                                        }
+                                        if (mi == 0) {
+                                            memberKlass = mk;
+                                            memberRows = mr;
+                                            memberCols = mc;
+                                            memberElements = me;
+                                        }
                                         if (mNameOff < ctabLen) {
                                             const char* mn = reinterpret_cast<const char*>(ctab + mNameOff);
                                             const size_t mMax = ctabLen - mNameOff;
                                             size_t mLen = 0;
                                             while (mLen < mMax && mn[mLen] != '\0') ++mLen;
                                             if (mLen == 0 || mLen == mMax) continue;
-                                            uint16_t mr = 0, mc = 0;
-                                            if (mTypeOff + 8 <= ctabLen) {
-                                                std::memcpy(&mr, ctab + mTypeOff + 4, 2);
-                                                std::memcpy(&mc, ctab + mTypeOff + 6, 2);
-                                            }
                                             if (!memberDebug.empty()) memberDebug += ",";
                                             char mbuf[64];
                                             std::snprintf(mbuf, sizeof(mbuf), "%.*s(%ux%u)",
@@ -209,7 +226,8 @@ void parseShaderCtab(const DWORD* bytecode,
                             }
                             std::string key = lowerAscii(namePtr);
                             outMap[key] = CtabConstant{regSet, regIdx, regCnt, klass, rows, cols,
-                                                       elements, structMembers, std::move(memberDebug), true};
+                                                       elements, structMembers, std::move(memberDebug), true,
+                                                       memberKlass, memberRows, memberCols, memberElements};
                         }
                         // Mark register exclusivity across FLOAT4 registers (regSet == 2)
                         uint16_t regUse[256] = {};
@@ -256,6 +274,7 @@ enum class HolderKind : uint8_t {
     Mat4,
     FusedMat4Pair,
     MatrixPointerArray,
+    Bytes,
     Texture,
     EngineTexture,
     LightRecordPtr,
@@ -363,6 +382,7 @@ void* g_vtBool = nullptr;
 void* g_vtFloatSplat = nullptr;
 void* g_vtMatrixPointerArray = nullptr;
 void* g_vtMat4 = nullptr;
+void* g_vtBytes = nullptr;
 void* g_vtLightRecordPtr = nullptr;
 
 std::unordered_map<uint64_t, PassPlan> g_planCache;
@@ -388,8 +408,9 @@ uint16_t g_dedupValidMask = 0;
 float g_lastDirectLights[15] = {};
 uint8_t g_lastDirectLightsRegs = 0;
 
-// Static scratch buffer for FusedMat4Pair (main-thread only)
-alignas(16) float g_fusedMatBuf[32] = {};
+// Static scratch buffers for FusedMat4Pair and UserData (main-thread only)
+alignas(16) float g_fusedMatBuf[36] = {};
+alignas(16) float g_userDataBuf[28 * 4] = {};
 
 // Direct StateManager::SetRenderState cache (slots: 0=AlphaTest, 1=AlphaRef, 2=AlphaBlend, 3=ZWrite)
 DWORD g_lastRsVal[4] = {};
@@ -483,6 +504,7 @@ inline HolderKind classifyHolderVtbl(void* vt) {
     if (vt == g_vtVec4) return HolderKind::Vec4;
     if (vt == g_vtMat4) return HolderKind::Mat4;
     if (vt == g_vtMatrixPointerArray) return HolderKind::MatrixPointerArray;
+    if (vt == g_vtBytes) return HolderKind::Bytes;
     if (vt == g_vtTexture) return HolderKind::Texture;
     if (vt == g_vtEngineTexture) return HolderKind::EngineTexture;
     if (vt == g_vtLightRecordPtr) return HolderKind::LightRecordPtr;
@@ -717,6 +739,57 @@ bool compileParamSet(RaShaderRaw* self,
                     }
                     if (okB && foundB) {
                         resolved = true;
+                    }
+                } else if (!resolvedPreDrawRs && isBmShader && isInstanceSet &&
+                           kind == HolderKind::Bytes && lname == "userdata") {
+                    auto checkUserData = [](const CtabConstant& c) -> bool {
+                        return c.regSet == 2 && c.exclusive && c.klass == 5 &&
+                               c.structMembers == 1 && c.regCount == 28 &&
+                               c.memberRows == 4 && c.memberCols == 4;
+                    };
+                    bool okU = true;
+                    bool foundU = false;
+                    uint16_t udMemberKlass = 0;
+                    uint32_t udMemberElems = 0;
+                    auto itVs = vsConsts.find("userdata");
+                    if (itVs != vsConsts.end()) {
+                        if (!checkUserData(itVs->second)) {
+                            okU = false;
+                        } else {
+                            op.vsReg = static_cast<int16_t>(itVs->second.regIndex);
+                            op.vsCount = itVs->second.regCount;
+                            op.vsTranspose = (itVs->second.memberKlass == 3u) ? 1u : 0u;
+                            udMemberKlass = itVs->second.memberKlass;
+                            udMemberElems = itVs->second.memberElements;
+                            foundU = true;
+                        }
+                    }
+                    auto itPs = psConsts.find("userdata");
+                    if (okU && itPs != psConsts.end()) {
+                        if (!checkUserData(itPs->second)) {
+                            okU = false;
+                        } else {
+                            op.psReg = static_cast<int16_t>(itPs->second.regIndex);
+                            op.psCount = itPs->second.regCount;
+                            op.psTranspose = (itPs->second.memberKlass == 3u) ? 1u : 0u;
+                            if (!foundU) {
+                                udMemberKlass = itPs->second.memberKlass;
+                                udMemberElems = itPs->second.memberElements;
+                            }
+                            foundU = true;
+                        }
+                    }
+                    if (okU && foundU) {
+                        resolved = true;
+                        if (g_raLogFn) {
+                            g_raLogFn("UserData compiled: memberKlass=%u memberElems=%u vsTranspose=%u reg=c%d[%u] psReg=%d",
+                                      static_cast<unsigned>(udMemberKlass),
+                                      static_cast<unsigned>(udMemberElems),
+                                      static_cast<unsigned>(op.vsTranspose),
+                                      static_cast<int>(op.vsReg),
+                                      static_cast<unsigned>(op.vsCount),
+                                      static_cast<int>(op.psReg));
+                        }
                     }
                 } else if (!resolvedPreDrawRs) {
                     const bool isAllowlistedFloat =
@@ -1053,6 +1126,13 @@ inline void transpose4x3(const float src[16], float dst[12]) {
     _mm_storeu_ps(dst + 8, r2);
 }
 
+inline void copyMat4Regs(float* dst, const float* src, uint32_t cnt) {
+    _mm_store_ps(dst + 0, _mm_loadu_ps(src + 0));
+    if (cnt >= 2u) _mm_store_ps(dst + 4, _mm_loadu_ps(src + 4));
+    if (cnt >= 3u) _mm_store_ps(dst + 8, _mm_loadu_ps(src + 8));
+    if (cnt >= 4u) _mm_store_ps(dst + 12, _mm_loadu_ps(src + 12));
+}
+
 // Main-thread-only static bone pack buffer (out of executeDirectOps stack frame).
 alignas(16) float g_bonePackBuf[26 * 16];
 
@@ -1241,14 +1321,18 @@ void executeDirectOps(IDirect3DDevice9* dev,
                 if (op.vsCount == 3) transpose4x3(m1, g_fusedMatBuf);
                 else transpose4x4(m1, g_fusedMatBuf);
             } else {
-                std::memcpy(g_fusedMatBuf, m1, static_cast<size_t>(op.vsCount) * 16u);
+                copyMat4Regs(g_fusedMatBuf, m1, op.vsCount);
             }
             float* dst2 = g_fusedMatBuf + static_cast<size_t>(op.vsCount) * 4u;
+            const bool psReuseFullHi =
+                (op.psReg2 >= 0 && op.psTranspose2 == op.vsTranspose2 &&
+                 op.psCount2 == 4u && op.vsCount2 == 3u);
+            const uint32_t hiWriteCnt = psReuseFullHi ? 4u : static_cast<uint32_t>(op.vsCount2);
             if (op.vsTranspose2) {
-                if (op.vsCount2 == 3) transpose4x3(m2, dst2);
+                if (hiWriteCnt == 3u) transpose4x3(m2, dst2);
                 else transpose4x4(m2, dst2);
             } else {
-                std::memcpy(dst2, m2, static_cast<size_t>(op.vsCount2) * 16u);
+                copyMat4Regs(dst2, m2, hiWriteCnt);
             }
             dev->SetVertexShaderConstantF(static_cast<UINT>(op.vsReg), g_fusedMatBuf,
                                           static_cast<UINT>(op.vsCount) + op.vsCount2);
@@ -1271,7 +1355,7 @@ void executeDirectOps(IDirect3DDevice9* dev,
             if (op.psReg2 >= 0) {
                 const float* psSrc2 = dst2;
                 alignas(16) float psTmp2[16];
-                if (op.psTranspose2 != op.vsTranspose2 || op.psCount2 > op.vsCount2) {
+                if (!psReuseFullHi && (op.psTranspose2 != op.vsTranspose2 || op.psCount2 > op.vsCount2)) {
                     if (op.psTranspose2) {
                         if (op.psCount2 == 3) transpose4x3(m2, psTmp2);
                         else transpose4x4(m2, psTmp2);
@@ -1316,6 +1400,62 @@ void executeDirectOps(IDirect3DDevice9* dev,
         }
         case HolderKind::MatrixPointerArray: {
             executeBoneArrayOp(dev, op, payload);
+            break;
+        }
+        case HolderKind::Bytes: {
+            const uint8_t* first = *reinterpret_cast<const uint8_t* const*>(holder + 0x08);
+            const uint8_t* last  = *reinterpret_cast<const uint8_t* const*>(holder + 0x0C);
+            if (!first || last <= first) break;
+            const uint32_t byteSize = static_cast<uint32_t>(last - first);
+            const bool needTranspose = (op.vsReg >= 0 && op.vsTranspose) || (op.psReg >= 0 && op.psTranspose);
+            if ((byteSize & 15u) != 0u || (needTranspose && (byteSize & 63u) != 0u)) {
+                executeFallbackOp(effect, op, holder, payload);
+                if (effect) {
+                    effect->CommitChanges();
+                    g_effectDirty = false;
+                    resetDirectCachesAfterPreDraw();
+                }
+                break;
+            }
+            const uint32_t totalRegs = byteSize >> 4u;
+            if (totalRegs == 0u) break;
+            const float* rawSrc = reinterpret_cast<const float*>(first);
+            bool hasTransposed = false;
+            uint32_t transposedRegs = 0;
+            if (op.vsReg >= 0) {
+                const uint32_t regs = std::min<uint32_t>(totalRegs, op.vsCount);
+                if (regs > 0u) {
+                    const float* src = rawSrc;
+                    if (op.vsTranspose) {
+                        const uint32_t mats = regs >> 2u;
+                        for (uint32_t m = 0; m < mats; ++m) {
+                            transpose4x4(rawSrc + m * 16u, g_userDataBuf + m * 16u);
+                        }
+                        hasTransposed = true;
+                        transposedRegs = regs;
+                        src = g_userDataBuf;
+                    }
+                    dev->SetVertexShaderConstantF(static_cast<UINT>(op.vsReg), src, regs);
+                    ++localConstWrites;
+                }
+            }
+            if (op.psReg >= 0) {
+                const uint32_t regs = std::min<uint32_t>(totalRegs, op.psCount);
+                if (regs > 0u) {
+                    const float* src = rawSrc;
+                    if (op.psTranspose) {
+                        if (!hasTransposed || regs > transposedRegs) {
+                            const uint32_t mats = regs >> 2u;
+                            for (uint32_t m = 0; m < mats; ++m) {
+                                transpose4x4(rawSrc + m * 16u, g_userDataBuf + m * 16u);
+                            }
+                        }
+                        src = g_userDataBuf;
+                    }
+                    dev->SetPixelShaderConstantF(static_cast<UINT>(op.psReg), src, regs);
+                    ++localConstWrites;
+                }
+            }
             break;
         }
         case HolderKind::RenderStateBool:
@@ -2422,6 +2562,7 @@ bool installRaShaderHooks(HMODULE rendMod, const Config& cfg, LogFn logFn) {
     g_vtFloatSplat         = base + kVtable_RaParam_FloatSplat;
     g_vtMatrixPointerArray = base + kVtable_RaParam_MatrixPointerArray;
     g_vtMat4               = base + kVtable_RaParam_Mat4;
+    g_vtBytes              = base + kVtable_RaParam_Bytes;
     g_vtLightRecordPtr     = base + kVtable_RaParam_LightRecordPtr;
 
     int ok = 0;
