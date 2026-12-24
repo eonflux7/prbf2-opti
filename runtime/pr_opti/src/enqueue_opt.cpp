@@ -224,6 +224,9 @@ struct FrameSnapshot {
     Mat4 camMat;
     Mat4 dupCamMat;
     Mat4 viewProj;
+    double dupCamPosD[3] = {0.0, 0.0, 0.0};
+    double camRelViewProjD[16] = {};
+    bool hasCamRelViewProjD = false;
     FrustumRaw frustum;
     float invZoom = 1.0f;
     uint32_t frameOrdinal = 0;
@@ -570,6 +573,58 @@ inline void mat4FullMult(float out[16], const float a[16], const float b[16]) {
     }
 }
 
+inline void mat4CamRelWvpD(float out[16], const float world[16], const FrameSnapshot& snap) {
+    if (!snap.hasCamRelViewProjD ||
+        world[3] != 0.0f || world[7] != 0.0f || world[11] != 0.0f || world[15] != 1.0f) {
+        mat4FullMult(out, world, snap.viewProj.m);
+        return;
+    }
+    const double* vp = snap.camRelViewProjD;
+    for (int r = 0; r < 3; ++r) {
+        const double a0 = static_cast<double>(world[r * 4 + 0]);
+        const double a1 = static_cast<double>(world[r * 4 + 1]);
+        const double a2 = static_cast<double>(world[r * 4 + 2]);
+        out[r * 4 + 0] = static_cast<float>(a0 * vp[0] + a1 * vp[4] + a2 * vp[8]);
+        out[r * 4 + 1] = static_cast<float>(a0 * vp[1] + a1 * vp[5] + a2 * vp[9]);
+        out[r * 4 + 2] = static_cast<float>(a0 * vp[2] + a1 * vp[6] + a2 * vp[10]);
+        out[r * 4 + 3] = static_cast<float>(a0 * vp[3] + a1 * vp[7] + a2 * vp[11]);
+    }
+    const double tx = static_cast<double>(world[12]) - snap.dupCamPosD[0];
+    const double ty = static_cast<double>(world[13]) - snap.dupCamPosD[1];
+    const double tz = static_cast<double>(world[14]) - snap.dupCamPosD[2];
+    out[12] = static_cast<float>(tx * vp[0] + ty * vp[4] + tz * vp[8]  + vp[12]);
+    out[13] = static_cast<float>(tx * vp[1] + ty * vp[5] + tz * vp[9]  + vp[13]);
+    out[14] = static_cast<float>(tx * vp[2] + ty * vp[6] + tz * vp[10] + vp[14]);
+    out[15] = static_cast<float>(tx * vp[3] + ty * vp[7] + tz * vp[11] + vp[15]);
+}
+
+inline void computeCamRelViewProjD(const Mat4& camMat, const Mat4& projMat,
+                                   double outCamPos[3], double outCamRelVp[16]) {
+    outCamPos[0] = static_cast<double>(camMat.m[12]);
+    outCamPos[1] = static_cast<double>(camMat.m[13]);
+    outCamPos[2] = static_cast<double>(camMat.m[14]);
+
+    double invRot[16] = {
+        static_cast<double>(camMat.m[0]), static_cast<double>(camMat.m[4]), static_cast<double>(camMat.m[8]),  0.0,
+        static_cast<double>(camMat.m[1]), static_cast<double>(camMat.m[5]), static_cast<double>(camMat.m[9]),  0.0,
+        static_cast<double>(camMat.m[2]), static_cast<double>(camMat.m[6]), static_cast<double>(camMat.m[10]), 0.0,
+        0.0,                              0.0,                              0.0,                               1.0
+    };
+    for (int r = 0; r < 4; ++r) {
+        const double a0 = invRot[r * 4 + 0];
+        const double a1 = invRot[r * 4 + 1];
+        const double a2 = invRot[r * 4 + 2];
+        const double a3 = invRot[r * 4 + 3];
+        for (int c = 0; c < 4; ++c) {
+            outCamRelVp[r * 4 + c] =
+                a0 * static_cast<double>(projMat.m[0 + c]) +
+                a1 * static_cast<double>(projMat.m[4 + c]) +
+                a2 * static_cast<double>(projMat.m[8 + c]) +
+                a3 * static_cast<double>(projMat.m[12 + c]);
+        }
+    }
+}
+
 inline uint32_t fastStaticMatCount(size_t byteSpan) {
     if (byteSpan == kStaticMeshMaterialSize) return 1u;
     if (byteSpan == kStaticMeshMaterialSize * 2u) return 2u;
@@ -690,16 +745,18 @@ void processStaticMeshOnWorker(uint8_t* sm, const FrameSnapshot& snap, WorkerScr
         fieldAt<uint8_t>(sm, 0x358) = 0;
     }
 
-    // 4. Update RaObjectParameters (pure per-instance writes)
+    // 4. Update RaObjectParameters (pure per-instance writes, camera-relative double WVP for 4km/8km precision)
     float* wvp = reinterpret_cast<float*>(sm + 0xCC);
-    mat4FullMult(wvp, transform->m, snap.viewProj.m);
+    mat4CamRelWvpD(wvp, transform->m, snap);
     std::memcpy(sm + 0x44, transform->m, 64);
 
     const float* invM = reinterpret_cast<const float*>(sm + 0x290);
-    const float* c = &snap.dupCamMat.m[12];
-    fieldAt<float>(sm, 0x1F0) = ((invM[8] * c[2] + invM[4] * c[1]) + c[0] * invM[0]) + invM[12];
-    fieldAt<float>(sm, 0x1F4) = ((invM[1] * c[0] + invM[9] * c[2]) + invM[5] * c[1]) + invM[13];
-    fieldAt<float>(sm, 0x1F8) = ((invM[2] * c[0] + invM[10] * c[2]) + invM[6] * c[1]) + invM[14];
+    const double cx = snap.dupCamPosD[0];
+    const double cy = snap.dupCamPosD[1];
+    const double cz = snap.dupCamPosD[2];
+    fieldAt<float>(sm, 0x1F0) = static_cast<float>((static_cast<double>(invM[8]) * cz + static_cast<double>(invM[4]) * cy + cx * static_cast<double>(invM[0])) + static_cast<double>(invM[12]));
+    fieldAt<float>(sm, 0x1F4) = static_cast<float>((static_cast<double>(invM[1]) * cx + static_cast<double>(invM[9]) * cz + static_cast<double>(invM[5]) * cy) + static_cast<double>(invM[13]));
+    fieldAt<float>(sm, 0x1F8) = static_cast<float>((static_cast<double>(invM[2]) * cx + static_cast<double>(invM[10]) * cz + static_cast<double>(invM[6]) * cy) + static_cast<double>(invM[14]));
     fieldAt<float>(sm, 0x1FC) = 1.0f;
 
     fieldAt<float>(sm, 0x24C) = (invM[8]  + invM[0]) * 0.0f + invM[4];
@@ -937,15 +994,17 @@ void processSkinnedMeshFullOnWorker(const SkinnedWorkItem& job, const FrameSnaps
     auto& lightRecVec = fieldAt<VC71Vector<uint8_t>>(skm, 0x584);
     lightRecVec.last = lightRecVec.first;
 
-    // 8. Populate RaObjectParameters at skm + 0x360
-    mat4FullMult(reinterpret_cast<float*>(skm + 0x3F4), transform->m, snap.viewProj.m);
+    // 8. Populate RaObjectParameters at skm + 0x360 (camera-relative double WVP for 4km/8km precision)
+    mat4CamRelWvpD(reinterpret_cast<float*>(skm + 0x3F4), transform->m, snap);
     std::memcpy(skm + 0x36C, transform->m, 64);
 
     const float* invM = reinterpret_cast<const float*>(skm + 0x60);
-    const float* c = &snap.dupCamMat.m[12];
-    fieldAt<float>(skm, 0x518) = (invM[8] * c[2] + invM[4] * c[1] + invM[0] * c[0]) + invM[12];
-    fieldAt<float>(skm, 0x51C) = (invM[9] * c[2] + invM[5] * c[1] + invM[1] * c[0]) + invM[13];
-    fieldAt<float>(skm, 0x520) = (invM[10] * c[2] + invM[6] * c[1] + invM[2] * c[0]) + invM[14];
+    const double cx = snap.dupCamPosD[0];
+    const double cy = snap.dupCamPosD[1];
+    const double cz = snap.dupCamPosD[2];
+    fieldAt<float>(skm, 0x518) = static_cast<float>((static_cast<double>(invM[8]) * cz + static_cast<double>(invM[4]) * cy + static_cast<double>(invM[0]) * cx) + static_cast<double>(invM[12]));
+    fieldAt<float>(skm, 0x51C) = static_cast<float>((static_cast<double>(invM[9]) * cz + static_cast<double>(invM[5]) * cy + static_cast<double>(invM[1]) * cx) + static_cast<double>(invM[13]));
+    fieldAt<float>(skm, 0x520) = static_cast<float>((static_cast<double>(invM[10]) * cz + static_cast<double>(invM[6]) * cy + static_cast<double>(invM[2]) * cx) + static_cast<double>(invM[14]));
     fieldAt<float>(skm, 0x524) = 1.0f;
 
     fieldAt<float>(skm, 0x574) = (invM[8]  + invM[0]) * 0.0f + invM[4];
@@ -1089,6 +1148,16 @@ bool captureFrameSnapshot(FrameSnapshot& snap,
     snap.camMat    = *static_cast<const Mat4*>(reinterpret_cast<FnGetPtr>(vtblOf(mainView)[0x64 / 4])(mainView));
     snap.dupCamMat = *static_cast<const Mat4*>(reinterpret_cast<FnGetPtr>(vtblOf(viewDup)[0x64 / 4])(viewDup));
     snap.viewProj  = *static_cast<const Mat4*>(reinterpret_cast<FnGetPtr>(vtblOf(viewDup)[0x84 / 4])(viewDup));
+    const Mat4* dupProj = static_cast<const Mat4*>(reinterpret_cast<FnGetPtr>(vtblOf(viewDup)[0x6C / 4])(viewDup));
+    if (dupProj) {
+        computeCamRelViewProjD(snap.dupCamMat, *dupProj, snap.dupCamPosD, snap.camRelViewProjD);
+        snap.hasCamRelViewProjD = true;
+    } else {
+        snap.dupCamPosD[0] = static_cast<double>(snap.dupCamMat.m[12]);
+        snap.dupCamPosD[1] = static_cast<double>(snap.dupCamMat.m[13]);
+        snap.dupCamPosD[2] = static_cast<double>(snap.dupCamMat.m[14]);
+        snap.hasCamRelViewProjD = false;
+    }
     snap.frustum   = *static_cast<const FrustumRaw*>(reinterpret_cast<FnGetPtr>(vtblOf(viewDup)[0x74 / 4])(viewDup));
     snap.invZoom   = reinterpret_cast<FnGetFloat>(vtblOf(mainView)[0x2C / 4])(mainView);
     snap.frameOrdinal = reinterpret_cast<FnGetUint>(vtblOf(rendererBase)[0x54 / 4])(rendererBase);

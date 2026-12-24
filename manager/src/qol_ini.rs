@@ -33,20 +33,27 @@ pub struct PrQolConfig {
     pub render_ahead_limit: i32, // 0 = vanilla (2), 1 = strict 0-queue sync (lowest latency)
     pub fix_interp_time_precision: bool,
 
-    // Phase 4: Verified retail PR bugfixes
+    // Phase 4: Verified retail PR bugfixes & graphics/audio fidelity
     pub fix_minimap_laa: bool,
     pub fix_audio_ram: bool,
     pub fix_video_fallback: bool,
     pub fix_water_snap: bool,
+    pub fix_global_time_precision: bool,
     pub fix_water_ring_guard: bool,
     pub fix_ground_fx_mat: bool,
     pub fix_logo_url: bool,
     pub fix_first_spawn_kit: bool,
     pub fix_large_map_jitter: bool,
+    pub anisotropy: i32, // 0 = vanilla (2x/4x), 2..=16 = forced world AF
+    pub fix_audio_doppler: bool,
+    pub audio_hotplug: bool,
 
     // Phase 5: Alt-Tab & opt-in ergonomics
     pub flash_on_load: bool,
     pub unfocused_volume: f32, // 0.0..=1.0
+    pub loading_volume: f32,   // 0.0..=1.0
+    pub earplugs_key: i32,     // 0 = disabled; else Win32 VK code
+    pub earplugs_volume: f32,  // 0.0..=1.0
     pub ultrawide_fov: bool,
     pub zoom_sens_scale: bool,
     pub zoom_sens_coeff: f32, // 0.0..=3.0 (0.0 = focal-length, 1.0 = linear FOV, 1.33 = BF4 USA)
@@ -98,13 +105,20 @@ impl PrQolConfig {
             fix_audio_ram: true,
             fix_video_fallback: true,
             fix_water_snap: true,
+            fix_global_time_precision: true,
             fix_water_ring_guard: true,
             fix_ground_fx_mat: true,
             fix_logo_url: true,
             fix_first_spawn_kit: true,
             fix_large_map_jitter: true,
+            anisotropy: 16,
+            fix_audio_doppler: true,
+            audio_hotplug: true,
             flash_on_load: true,
             unfocused_volume: 1.0,
+            loading_volume: 1.0,
+            earplugs_key: 0,
+            earplugs_volume: 0.25,
             ultrawide_fov: false,
             zoom_sens_scale: false,
             zoom_sens_coeff: 0.0,
@@ -122,6 +136,9 @@ impl PrQolConfig {
         c.render_ahead_limit = 0;
         c.flash_on_load = false;
         c.unfocused_volume = 1.0;
+        c.loading_volume = 1.0;
+        c.earplugs_key = 0;
+        c.anisotropy = 0;
         c.ultrawide_fov = false;
         c.zoom_sens_scale = false;
         c.zoom_sens_coeff = 0.0;
@@ -218,15 +235,36 @@ impl PrQolConfig {
                 "fix_audio_ram" => cfg.fix_audio_ram = parse_bool(v),
                 "fix_video_fallback" => cfg.fix_video_fallback = parse_bool(v),
                 "fix_water_snap" => cfg.fix_water_snap = parse_bool(v),
+                "fix_global_time_precision" => cfg.fix_global_time_precision = parse_bool(v),
                 "fix_water_ring_guard" => cfg.fix_water_ring_guard = parse_bool(v),
                 "fix_ground_fx_mat" => cfg.fix_ground_fx_mat = parse_bool(v),
                 "fix_logo_url" => cfg.fix_logo_url = parse_bool(v),
                 "fix_first_spawn_kit" => cfg.fix_first_spawn_kit = parse_bool(v),
                 "fix_large_map_jitter" => cfg.fix_large_map_jitter = parse_bool(v),
+                "anisotropy" => {
+                    if let Ok(n) = v.parse::<i32>() {
+                        cfg.anisotropy = n.clamp(0, 16);
+                    }
+                }
+                "fix_audio_doppler" => cfg.fix_audio_doppler = parse_bool(v),
+                "audio_hotplug" => cfg.audio_hotplug = parse_bool(v),
                 "flash_on_load" => cfg.flash_on_load = parse_bool(v),
                 "unfocused_volume" => {
                     if let Ok(f) = v.parse::<f32>() {
                         cfg.unfocused_volume = f.clamp(0.0, 1.0);
+                    }
+                }
+                "loading_volume" => {
+                    if let Ok(f) = v.parse::<f32>() {
+                        cfg.loading_volume = f.clamp(0.0, 1.0);
+                    }
+                }
+                "earplugs_key" => {
+                    cfg.earplugs_key = parse_virtual_key(v, cfg.earplugs_key);
+                }
+                "earplugs_volume" => {
+                    if let Ok(f) = v.parse::<f32>() {
+                        cfg.earplugs_volume = f.clamp(0.0, 1.0);
                     }
                 }
                 "ultrawide_fov" => cfg.ultrawide_fov = parse_bool(v),
@@ -308,22 +346,41 @@ impl PrQolConfig {
             b(self.fix_interp_time_precision)
         ));
 
-        out.push_str("; Phase 4: Verified retail PR bugfixes\n");
+        out.push_str("; Phase 4: Verified retail PR bugfixes & graphics/audio fidelity\n");
         out.push_str(&format!("fix_minimap_laa = {}\n", b(self.fix_minimap_laa)));
         out.push_str(&format!("fix_audio_ram = {}\n", b(self.fix_audio_ram)));
         out.push_str(&format!("fix_video_fallback = {}\n", b(self.fix_video_fallback)));
         out.push_str(&format!("fix_water_snap = {}\n", b(self.fix_water_snap)));
+        out.push_str(&format!(
+            "fix_global_time_precision = {}\n",
+            b(self.fix_global_time_precision)
+        ));
         out.push_str(&format!("fix_water_ring_guard = {}\n", b(self.fix_water_ring_guard)));
         out.push_str(&format!("fix_ground_fx_mat = {}\n", b(self.fix_ground_fx_mat)));
         out.push_str(&format!("fix_logo_url = {}\n", b(self.fix_logo_url)));
         out.push_str(&format!("fix_first_spawn_kit = {}\n", b(self.fix_first_spawn_kit)));
-        out.push_str(&format!("fix_large_map_jitter = {}\n\n", b(self.fix_large_map_jitter)));
+        out.push_str(&format!("fix_large_map_jitter = {}\n", b(self.fix_large_map_jitter)));
+        out.push_str(&format!("anisotropy = {}\n", self.anisotropy.clamp(0, 16)));
+        out.push_str(&format!("fix_audio_doppler = {}\n", b(self.fix_audio_doppler)));
+        out.push_str(&format!("audio_hotplug = {}\n\n", b(self.audio_hotplug)));
 
         out.push_str("; Phase 5: Alt-Tab & opt-in ergonomics\n");
         out.push_str(&format!("flash_on_load = {}\n", b(self.flash_on_load)));
         out.push_str(&format!(
             "unfocused_volume = {:.2}\n",
             self.unfocused_volume.clamp(0.0, 1.0)
+        ));
+        out.push_str(&format!(
+            "loading_volume = {:.2}\n",
+            self.loading_volume.clamp(0.0, 1.0)
+        ));
+        out.push_str(&format!(
+            "earplugs_key = {}\n",
+            self.earplugs_key.clamp(0, 254)
+        ));
+        out.push_str(&format!(
+            "earplugs_volume = {:.2}\n",
+            self.earplugs_volume.clamp(0.0, 1.0)
         ));
         out.push_str(&format!("ultrawide_fov = {}\n", b(self.ultrawide_fov)));
         out.push_str(&format!("zoom_sens_scale = {}\n", b(self.zoom_sens_scale)));
@@ -363,6 +420,46 @@ fn parse_bool(v: &str) -> bool {
     )
 }
 
+fn parse_virtual_key(v: &str, fallback: i32) -> i32 {
+    let l = v.trim().to_ascii_lowercase();
+    match l.as_str() {
+        "" | "0" | "none" | "off" | "disabled" => return 0,
+        "pause" | "break" => return 0x13,
+        "scrolllock" | "scroll" => return 0x91,
+        "insert" | "ins" => return 0x2D,
+        "delete" | "del" => return 0x2E,
+        "home" => return 0x24,
+        "end" => return 0x23,
+        "pageup" | "pgup" => return 0x21,
+        "pagedown" | "pgdn" => return 0x22,
+        "numpadminus" | "num-" | "subtract" => return 0x6D,
+        "numpadplus" | "num+" | "add" => return 0x6B,
+        "numpadmul" | "num*" | "multiply" => return 0x6A,
+        "numpaddiv" | "num/" | "divide" => return 0x6F,
+        _ => {}
+    }
+    if let Some(rest) = l.strip_prefix('f') {
+        if let Ok(n) = rest.parse::<i32>() {
+            if (1..=24).contains(&n) {
+                return 0x70 + (n - 1);
+            }
+        }
+    }
+    if let Some(hex) = l.strip_prefix("0x") {
+        if let Ok(n) = i32::from_str_radix(hex, 16) {
+            if (0..=254).contains(&n) {
+                return n;
+            }
+        }
+    }
+    if let Ok(n) = l.parse::<i32>() {
+        if (0..=254).contains(&n) {
+            return n;
+        }
+    }
+    fallback
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -380,7 +477,14 @@ mod tests {
         cfg.fix_remote_turret_interp = false;
         cfg.fix_interp_time_precision = false;
         cfg.fix_joystick_freeze = false;
+        cfg.fix_global_time_precision = false;
+        cfg.anisotropy = 8;
+        cfg.fix_audio_doppler = false;
+        cfg.audio_hotplug = false;
         cfg.unfocused_volume = 0.25;
+        cfg.loading_volume = 0.40;
+        cfg.earplugs_key = 0x77;
+        cfg.earplugs_volume = 0.20;
         cfg.ultrawide_fov = true;
         cfg.zoom_sens_scale = true;
         cfg.zoom_sens_coeff = 1.33;

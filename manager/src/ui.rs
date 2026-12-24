@@ -1338,7 +1338,7 @@ impl ManagerApp {
 
         ui.add_space(8.0);
         card_frame(Color32::from_rgb(33, 38, 46)).show(ui, |ui| {
-            ui.label(RichText::new("Verified Retail PR Bugfixes").size(14.0).strong());
+            ui.label(RichText::new("Verified Retail PR Bugfixes & Audio/Graphics Fidelity").size(14.0).strong());
             changed |= ui
                 .checkbox(&mut self.qol_cfg.fix_minimap_laa, "Minimap LAA (>2 GB) icon fix (fix_minimap_laa)")
                 .changed();
@@ -1347,6 +1347,9 @@ impl ManagerApp {
                 .changed();
             changed |= ui
                 .checkbox(&mut self.qol_cfg.fix_water_snap, "3D water 25-30s animation snap fix (fix_water_snap)")
+                .changed();
+            changed |= ui
+                .checkbox(&mut self.qol_cfg.fix_global_time_precision, "Double-precision shader GlobalTime & per-map reset (fix_global_time_precision)")
                 .changed();
             changed |= ui
                 .checkbox(&mut self.qol_cfg.fix_water_ring_guard, "256-cell water ring buffer overflow guard (fix_water_ring_guard)")
@@ -1363,6 +1366,33 @@ impl ManagerApp {
             changed |= ui
                 .checkbox(&mut self.qol_cfg.fix_large_map_jitter, "8km map border visual wobble fix — double-precision camera-relative WVP (fix_large_map_jitter)")
                 .changed();
+            ui.horizontal(|ui| {
+                ui.label("World anisotropic filtering (lifts retail 2x terrain/static & 4x road/vehicle caps):");
+                let cur_label = match self.qol_cfg.anisotropy {
+                    0 => "Vanilla (2x/4x)".to_string(),
+                    n => format!("{}x AF", n),
+                };
+                egui::ComboBox::from_id_salt("qol_aniso_combo")
+                    .selected_text(cur_label)
+                    .show_ui(ui, |ui| {
+                        for (val, label) in [
+                            (0, "Vanilla (2x/4x)"),
+                            (4, "4x AF"),
+                            (8, "8x AF"),
+                            (16, "16x AF (Recommended)"),
+                        ] {
+                            changed |= ui
+                                .selectable_value(&mut self.qol_cfg.anisotropy, val, label)
+                                .changed();
+                        }
+                    });
+            });
+            changed |= ui
+                .checkbox(&mut self.qol_cfg.fix_audio_doppler, "Audio Doppler teleport & supersonic velocity spike clamp (fix_audio_doppler)")
+                .changed();
+            changed |= ui
+                .checkbox(&mut self.qol_cfg.audio_hotplug, "Audio output hot-plug monitor & OpenAL Soft device reopen (audio_hotplug)")
+                .changed();
         });
 
         ui.add_space(8.0);
@@ -1372,11 +1402,57 @@ impl ManagerApp {
                 .checkbox(&mut self.qol_cfg.flash_on_load, "Flash taskbar icon when map load completes while unfocused (flash_on_load)")
                 .changed();
             ui.horizontal(|ui| {
-                ui.label("Unfocused game volume (1.0 = off, leaves PRMumble untouched):");
+                ui.label("Unfocused game volume (1.0 = off, smooth fade, leaves PRMumble untouched):");
                 changed |= ui
                     .add(egui::Slider::new(&mut self.qol_cfg.unfocused_volume, 0.0..=1.0).fixed_decimals(2))
                     .changed();
             });
+            ui.horizontal(|ui| {
+                ui.label("Menu / loading-screen volume (1.0 = off, leaves PRMumble untouched):");
+                changed |= ui
+                    .add(egui::Slider::new(&mut self.qol_cfg.loading_volume, 0.0..=1.0).fixed_decimals(2))
+                    .changed();
+            });
+            ui.horizontal(|ui| {
+                ui.label("Earplugs toggle hotkey (game-only WASAPI attenuation, PRMumble untouched):");
+                let ep_label = match self.qol_cfg.earplugs_key {
+                    0 => "Disabled".to_string(),
+                    0x77 => "F8".to_string(),
+                    0x78 => "F9".to_string(),
+                    0x79 => "F10".to_string(),
+                    0x7A => "F11".to_string(),
+                    0x13 => "Pause".to_string(),
+                    0x91 => "ScrollLock".to_string(),
+                    0x6D => "Numpad -".to_string(),
+                    vk => format!("VK 0x{:02X}", vk),
+                };
+                egui::ComboBox::from_id_salt("qol_earplugs_key_combo")
+                    .selected_text(ep_label)
+                    .show_ui(ui, |ui| {
+                        for (vk, label) in [
+                            (0, "Disabled"),
+                            (0x77, "F8"),
+                            (0x78, "F9"),
+                            (0x79, "F10"),
+                            (0x7A, "F11"),
+                            (0x13, "Pause"),
+                            (0x91, "ScrollLock"),
+                            (0x6D, "Numpad -"),
+                        ] {
+                            changed |= ui
+                                .selectable_value(&mut self.qol_cfg.earplugs_key, vk, label)
+                                .changed();
+                        }
+                    });
+            });
+            if self.qol_cfg.earplugs_key != 0 {
+                ui.horizontal(|ui| {
+                    ui.label("  Earplugs volume level (0.25 = 25% game volume):");
+                    changed |= ui
+                        .add(egui::Slider::new(&mut self.qol_cfg.earplugs_volume, 0.0..=1.0).fixed_decimals(2))
+                        .changed();
+                });
+            }
             changed |= ui
                 .checkbox(&mut self.qol_cfg.ultrawide_fov, "Ultrawide Hor+ FOV beyond 16:9 (ultrawide_fov)")
                 .changed();

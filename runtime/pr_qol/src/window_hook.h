@@ -9,10 +9,12 @@ namespace prqol {
 
 using RawInputCallback = void (*)(HRAWINPUT hRawInput);
 using FocusCallback = void (*)(bool focused, HWND hwnd);
+using KeyCallback = void (*)(uint32_t vkCode, bool isSysKey, HWND hwnd);
 
 bool installWindowHook(uintptr_t exeBase, LogFn logFn);
 void registerRawInputCallback(RawInputCallback cb);
 void registerFocusCallback(FocusCallback cb);
+void registerKeyCallback(KeyCallback cb);
 
 HWND getGameHwnd();
 bool isAppFocused();

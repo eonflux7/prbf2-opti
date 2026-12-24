@@ -50,19 +50,21 @@ Every target RVA, patch boundary, and coexistence constraint below was verified 
 - **Polite GPU Fence Wait & Opt-In 0-Queue Sync (`render_ahead_limit = 0`):** Always replaces `RendDX9.dll`'s 100% CPU `queryWaitDone` spin loop with `_mm_pause()` / `SwitchToThread()`. Default `0` keeps engine pipelining (`2`, zero FPS loss); setting `1` enables strict 0-queue GPU sync for minimum input-to-photon latency.
 - **Long-Session Interpolation Precision (`fix_interp_time_precision = 1`):** Computes `exactTime - prevTickTime` in 64-bit `double` before narrowing to `float32` in `BF2FrameInterpolator::interpolate`, eliminating progressive micro-stutter after 2–5+ hour sessions.
 
-### Phase 4 — Verified Retail PR Bugfixes & Large-Map Precision (`bugfixes_qol.cpp`, `precision_qol.cpp`)
+### Phase 4 — Verified Retail PR Bugfixes, Graphics Clarity & Audio Fidelity (`bugfixes_qol.cpp`, `precision_qol.cpp`, `graphics_qol.cpp`, `audio_qol.cpp`)
 - `fix_minimap_laa = 1`: Completes PR's LAA (`>2 GB`) pointer-sign fix on `Bf2MiniMenuMapNode::paintMapIcon`.
 - `fix_audio_ram = 1`: Uses 64-bit `GlobalMemoryStatusEx` instead of overflowing 32-bit `GlobalMemoryStatus` on 4 GB+ systems.
 - `fix_video_fallback = 1`: Selects the closest supported display mode instead of crashing (`int 3`) on monitor/refresh-rate changes.
-- `fix_water_snap = 1`: Advances 3D water animation continuously in `double` precision to eliminate the 25–30 s phase snap.
+- `fix_water_snap = 1` & `fix_global_time_precision = 1`: Hooks `raConstantsAddGlobalTime` (`RendDX9.dll + 0x039120`) to accumulate `GlobalTime` in 64-bit `double` for continuous 3D water animation and cleanly reset shader-visible `float32 GlobalTime` on level entry so multi-hour sessions never judder foliage wind, clouds, flags, or scrolling UV shaders.
 - `fix_water_ring_guard = 1`: Guards `Terrain::drawWaterCell` against `>= 256`-cell heap overwrite at wide views.
 - `fix_ground_fx_mat = 1`: Passes actual raycast hit material instead of hardcoded `0` to `GroundEffectBundle`.
 - `fix_logo_url = 1` & `fix_first_spawn_kit = 1`: Rejects path traversal/control characters in `ServerLogoManager::parseUrl` and transmits shown kit on first spawn.
-- **Large-Map 4km–8km Precision Fix (`fix_large_map_jitter = 1`, `precision_qol.cpp`):** Double-precision camera-relative `WorldViewProj` computation, camera-relative `RaShader` BundledMesh matrices for 1P weapons, and unquantized 1P weapon object-space bone capture — eliminating vertex/weapon jitter and positional snapping near 4km–8km map borders.
+- **Large-Map 4km–8km Precision Fix (`fix_large_map_jitter = 1`, `precision_qol.cpp` + `pr_opti/enqueue_opt.cpp`):** Double-precision camera-relative `WorldViewProj` computation (including inside `pr_opti.dll`'s parallel StaticMesh and SkinnedMesh enqueue workers), camera-relative `RaShader` BundledMesh matrices for 1P weapons, and unquantized 1P weapon object-space bone capture — eliminating vertex/weapon jitter and positional snapping near 4km–8km map borders.
+- **World 16× Anisotropic Filtering (`anisotropy = 16`, `graphics_qol.cpp`):** Hooks `StateManager::samplerIssue` (`RendDX9.dll + 0x027B70`) to lift retail `EffectManager`/`ShaderManager`'s hardcoded 2× (terrain & static meshes) and 4× (roads & bundled meshes) anisotropy caps up to hardware-supported 16× AF and upgrade trilinear world samplers (`MINFILTER=LINEAR && MIPFILTER=LINEAR`) to `ANISOTROPIC` without shader recompilation or affecting 2D HUD, shadow-map, or post-process samplers.
+- **Audio Doppler Spike Guard & Hot-Plug Monitor (`fix_audio_doppler = 1`, `audio_hotplug = 1`, `audio_qol.cpp`):** Hooks `BfSound::update` (`PRBF2.exe + 0x3DEAE0`) to zero/clamp impossible listener velocity spikes and NaNs during spawn/deathcam/UAV/seat teleports (preventing OpenAL Doppler pitch screeches without touching `BF2Audio.dll`), and registers an `IMMNotificationClient` to re-apply WASAPI ducking/earplugs on playback-device switches and automatically invoke `alcReopenDeviceSOFT` whenever an OpenAL Soft DLL is loaded.
 
 ### Phase 5 — Alt-Tab & Opt-In Ergonomics (`ergonomics_qol.cpp`, `input_qol.cpp`)
 - `flash_on_load = 1`: Flashes the Windows taskbar (`FlashWindowEx`) when map loading finishes while tabbed out.
-- `unfocused_volume = 1.0`: Process-level WASAPI `ISimpleAudioVolume` ducking on focus loss (e.g. `0.2`), leaving PRMumble untouched.
+- `unfocused_volume = 1.0`, `loading_volume = 1.0`, `earplugs_key = 0`, `earplugs_volume = 0.25`: Off-thread process-level WASAPI `ISimpleAudioVolume` controller with smooth ~150 ms fade ramps for Alt-Tab focus ducking, opt-in menu/loading-screen ducking, and an opt-in **Earplugs** toggle hotkey (attenuates loud vehicle/rotor noise while leaving PRMumble untouched at 100%).
 - `ultrawide_fov = 0` *(opt-in)*: Hor+ FOV beyond 16:9 (`21:9` / `32:9`), paired automatically with `fix_water_ring_guard`.
 - `zoom_sens_scale = 0`, `zoom_sens_coeff = 0.00`, `ads_sens_scale = 1.00` *(opt-in)*: Uniform Soldier Aiming / focal-length optic & ADS sensitivity scaling hooked strictly at the 2 mouse-look call sites (zero crouch-speed or vehicle-turret impact) and clamped `<= retail` ceiling so deployed LMGs/heavy weapons can never turn faster than retail.
 
@@ -70,4 +72,4 @@ Every target RVA, patch boundary, and coexistence constraint below was verified 
 
 ## 3. Complete `pr_qol.ini` Reference
 
-See [`runtime/pr_qol/pr_qol.ini`](../../runtime/pr_qol/pr_qol.ini) for the shipped template with all 32 configurable keys and default values.
+See [`runtime/pr_qol/pr_qol.ini`](../../runtime/pr_qol/pr_qol.ini) for the shipped template with all 39 configurable keys and default values.

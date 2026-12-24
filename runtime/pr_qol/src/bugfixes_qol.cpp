@@ -41,6 +41,12 @@ FnHudSetDone g_origHudSetDone = nullptr;
 std::atomic<uint32_t> g_logoBlocked{0};
 std::atomic<uint32_t> g_firstSpawnKitFixed{0};
 std::atomic<uint32_t> g_audioRamCalls{0};
+std::atomic<uint32_t> g_globalTimeResets{0};
+
+bool   g_globalTimeHooked = false;
+bool   g_globalTimePrevInGame = false;
+double g_globalTimeTotalD = 0.0;
+double g_globalTimeShaderD = 0.0;
 
 // ---------------------------------------------------------------------------
 // 1. Minimap LAA (>2GB) Icon Fix: PRBF2.exe 0x007CF032 (0f 8e -> 0f 84)
@@ -88,19 +94,72 @@ bool applyAudioRamFix(uintptr_t exeBase, LogFn logFn) {
 }
 
 // ---------------------------------------------------------------------------
+// 2b. Long-Session GlobalTime Precision & Per-Map Reset: RendDX9.dll 0x10039120
+// ---------------------------------------------------------------------------
+void __fastcall hookRaConstAddGlobalTime(void* raConst, void* /*edx*/, float dt) {
+    if (!raConst) return;
+    const double d = std::isfinite(dt) ? static_cast<double>(dt) : 0.0;
+    g_globalTimeTotalD += d;
+
+    // Reset shader-visible float32 GlobalTime cleanly on level entry so multi-hour
+    // sessions keep sub-millisecond UV/wind/cloud/flag shader animation precision
+    // with zero mid-round phase discontinuity.
+    if (g_exeBase) {
+        void* gameClient = *reinterpret_cast<void* volatile*>(g_exeBase + proffsets::exe::kGlobal_GameClient);
+        const bool inGameNow = (gameClient != nullptr);
+        if (inGameNow && !g_globalTimePrevInGame) {
+            g_globalTimeShaderD = 0.0;
+            g_globalTimeResets.fetch_add(1, std::memory_order_relaxed);
+        }
+        g_globalTimePrevInGame = inGameNow;
+    }
+
+    g_globalTimeShaderD += d;
+    *reinterpret_cast<float*>(static_cast<uint8_t*>(raConst) + 0x94) =
+        static_cast<float>(g_globalTimeShaderD);
+}
+
+bool applyGlobalTimePrecisionFix(uintptr_t rendBase, LogFn logFn) {
+    // 10039120: 55 8b ec d9 45 08 d8 81 94 00 00 00
+    static const uint8_t kExpected[12] = {
+        0x55, 0x8B, 0xEC, 0xD9, 0x45, 0x08, 0xD8, 0x81, 0x94, 0x00, 0x00, 0x00
+    };
+    void* target = reinterpret_cast<void*>(rendBase + proffsets::renddx9::kFn_RaConst_AddGlobalTime);
+    if (!verifyBytes(target, kExpected, sizeof(kExpected))) {
+        if (logFn) logFn("fix_global_time_precision: prologue mismatch at %p", target);
+        return false;
+    }
+    // Seed double accumulators from current float32 GlobalTime if already non-zero
+    uint8_t* raConst = *reinterpret_cast<uint8_t**>(rendBase + proffsets::renddx9::kGlobal_RaShaderConstants);
+    if (raConst) {
+        const float cur = *reinterpret_cast<float*>(raConst + 0x94);
+        if (std::isfinite(cur) && cur >= 0.0f) {
+            g_globalTimeTotalD = static_cast<double>(cur);
+            g_globalTimeShaderD = static_cast<double>(cur);
+        }
+    }
+    if (!patchJump(target, reinterpret_cast<const void*>(&hookRaConstAddGlobalTime), 6)) return false;
+    g_globalTimeHooked = true;
+    if (logFn) logFn("fix_global_time_precision: installed double GlobalTime hook at %p", target);
+    return true;
+}
+
+// ---------------------------------------------------------------------------
 // 3. 3D Water 25-30s Animation Snap Fix: RendDX9.dll 0x100DC1AC..0x100DC1F9
 // ---------------------------------------------------------------------------
 void __fastcall updateWaterCycleHelper(void* terrainPtr) {
     if (!g_rendBase || !terrainPtr) return;
     uint8_t* raConst = *reinterpret_cast<uint8_t**>(g_rendBase + proffsets::renddx9::kGlobal_RaShaderConstants);
     if (!raConst) return;
-    float globalTime = *reinterpret_cast<float*>(raConst + 0x94);
+    const double globalTime = g_globalTimeHooked
+                                  ? g_globalTimeTotalD
+                                  : static_cast<double>(*reinterpret_cast<float*>(raConst + 0x94));
     auto** vt = *reinterpret_cast<void***>(terrainPtr);
     using FnGetWaterAnimSpeed = float(__thiscall*)(void*);
     float animSpeed = reinterpret_cast<FnGetWaterAnimSpeed>(vt[0x90 / 4])(terrainPtr);
     double cycle = 0.0;
     if (animSpeed > 1e-6f || animSpeed < -1e-6f) {
-        cycle = std::fmod(static_cast<double>(globalTime) / static_cast<double>(animSpeed), 1000.0);
+        cycle = std::fmod(globalTime / static_cast<double>(animSpeed), 1000.0);
         if (cycle < 0.0) cycle += 1000.0;
     }
     *reinterpret_cast<float*>(raConst + 0x19C) = static_cast<float>(cycle);
@@ -340,6 +399,9 @@ void installBugfixQol(uintptr_t exeBase, uintptr_t rendBase, const QolConfig& cf
                 logFn("fix_video_fallback: already patched in retail PR RendDX9.dll; skipping");
             }
         }
+        if (cfg.fixGlobalTimePrecision || cfg.fixWaterSnap) {
+            if (cfg.fixGlobalTimePrecision) applyGlobalTimePrecisionFix(rendBase, logFn);
+        }
         if (cfg.fixWaterSnap) applyWaterSnapFix(rendBase, logFn);
         // Always enable water ring guard if either fix_water_ring_guard or ultrawide_fov is active
         if (cfg.fixWaterRingGuard || cfg.ultrawideFov) {
@@ -350,8 +412,9 @@ void installBugfixQol(uintptr_t exeBase, uintptr_t rendBase, const QolConfig& cf
 
 void logBugfixQolStats(LogFn logFn) {
     if (!logFn) return;
-    logFn("bugfix_stats: audio_ram_calls=%u logo_urls_blocked=%u first_spawn_kit_fixes=%u",
+    logFn("bugfix_stats: audio_ram_calls=%u global_time_resets=%u logo_urls_blocked=%u first_spawn_kit_fixes=%u",
           g_audioRamCalls.load(std::memory_order_relaxed),
+          g_globalTimeResets.load(std::memory_order_relaxed),
           g_logoBlocked.load(std::memory_order_relaxed),
           g_firstSpawnKitFixed.load(std::memory_order_relaxed));
 }

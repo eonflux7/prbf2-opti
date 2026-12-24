@@ -47,6 +47,36 @@ float parseFloat(const std::string& v, float fallback) {
     return val;
 }
 
+int parseVirtualKey(const std::string& v, int fallback) {
+    std::string l = toLower(trim(v));
+    if (l.empty() || l == "0" || l == "none" || l == "off" || l == "disabled") return 0;
+    if (l == "pause" || l == "break") return 0x13;
+    if (l == "scrolllock" || l == "scroll") return 0x91;
+    if (l == "insert" || l == "ins") return 0x2D;
+    if (l == "delete" || l == "del") return 0x2E;
+    if (l == "home") return 0x24;
+    if (l == "end") return 0x23;
+    if (l == "pageup" || l == "pgup") return 0x21;
+    if (l == "pagedown" || l == "pgdn") return 0x22;
+    if (l == "numpadminus" || l == "num-" || l == "subtract") return 0x6D;
+    if (l == "numpadplus" || l == "num+" || l == "add") return 0x6B;
+    if (l == "numpadmul" || l == "num*" || l == "multiply") return 0x6A;
+    if (l == "numpaddiv" || l == "num/" || l == "divide") return 0x6F;
+    if (l.size() >= 2 && l[0] == 'f') {
+        char* end = nullptr;
+        long fn = std::strtol(l.c_str() + 1, &end, 10);
+        if (end != l.c_str() + 1 && *end == '\0' && fn >= 1 && fn <= 24) {
+            return static_cast<int>(0x70 + (fn - 1));
+        }
+    }
+    char* end = nullptr;
+    long num = std::strtol(l.c_str(), &end, 0);
+    if (end != l.c_str() && *end == '\0' && num >= 0 && num <= 254) {
+        return static_cast<int>(num);
+    }
+    return fallback;
+}
+
 void applyKeyValue(QolConfig& cfg, const std::string& rawKey, const std::string& rawVal) {
     std::string k = toLower(trim(rawKey));
     std::string v = trim(rawVal);
@@ -78,14 +108,29 @@ void applyKeyValue(QolConfig& cfg, const std::string& rawKey, const std::string&
     else if (k == "fix_audio_ram") cfg.fixAudioRam = parseBool(v);
     else if (k == "fix_video_fallback") cfg.fixVideoFallback = parseBool(v);
     else if (k == "fix_water_snap") cfg.fixWaterSnap = parseBool(v);
+    else if (k == "fix_global_time_precision") cfg.fixGlobalTimePrecision = parseBool(v);
     else if (k == "fix_water_ring_guard") cfg.fixWaterRingGuard = parseBool(v);
     else if (k == "fix_ground_fx_mat") cfg.fixGroundFxMat = parseBool(v);
     else if (k == "fix_logo_url") cfg.fixLogoUrl = parseBool(v);
     else if (k == "fix_first_spawn_kit") cfg.fixFirstSpawnKit = parseBool(v);
     else if (k == "fix_large_map_jitter") cfg.fixLargeMapJitter = parseBool(v);
+    else if (k == "anisotropy") {
+        cfg.anisotropy = std::clamp(parseInt(v, cfg.anisotropy), 0, 16);
+    }
+    else if (k == "fix_audio_doppler") cfg.fixAudioDoppler = parseBool(v);
+    else if (k == "audio_hotplug") cfg.audioHotplug = parseBool(v);
     else if (k == "flash_on_load") cfg.flashOnLoad = parseBool(v);
     else if (k == "unfocused_volume") {
         cfg.unfocusedVolume = std::clamp(parseFloat(v, cfg.unfocusedVolume), 0.0f, 1.0f);
+    }
+    else if (k == "loading_volume") {
+        cfg.loadingVolume = std::clamp(parseFloat(v, cfg.loadingVolume), 0.0f, 1.0f);
+    }
+    else if (k == "earplugs_key") {
+        cfg.earplugsKey = parseVirtualKey(v, cfg.earplugsKey);
+    }
+    else if (k == "earplugs_volume") {
+        cfg.earplugsVolume = std::clamp(parseFloat(v, cfg.earplugsVolume), 0.0f, 1.0f);
     }
     else if (k == "ultrawide_fov") cfg.ultrawideFov = parseBool(v);
     else if (k == "zoom_sens_scale") cfg.zoomSensScale = parseBool(v);

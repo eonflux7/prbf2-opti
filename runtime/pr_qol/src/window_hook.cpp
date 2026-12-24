@@ -27,6 +27,9 @@ RawInputCallback g_rawInputCb = nullptr;
 constexpr int kMaxFocusCbs = 4;
 FocusCallback g_focusCbs[kMaxFocusCbs] = {};
 int g_focusCbCount = 0;
+constexpr int kMaxKeyCbs = 4;
+KeyCallback g_keyCbs[kMaxKeyCbs] = {};
+int g_keyCbCount = 0;
 
 bool isRawMouseOwnedByHwnd(HWND hwnd) {
     if (!hwnd) return false;
@@ -114,6 +117,16 @@ LRESULT CALLBACK hookWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         return 0;
     }
 
+    if ((msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) &&
+        g_appFocused.load(std::memory_order_relaxed) &&
+        ((lParam & (1L << 30)) == 0)) {
+        const uint32_t vk = static_cast<uint32_t>(wParam & 0xFFu);
+        const bool isSys = (msg == WM_SYSKEYDOWN);
+        for (int i = 0; i < g_keyCbCount; ++i) {
+            if (g_keyCbs[i]) g_keyCbs[i](vk, isSys, hwnd);
+        }
+    }
+
     if (msg == WM_MOUSEMOVE || msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN) {
         g_legacyMouseActivity.fetch_add(1, std::memory_order_relaxed);
     }
@@ -173,6 +186,12 @@ void registerRawInputCallback(RawInputCallback cb) {
 void registerFocusCallback(FocusCallback cb) {
     if (cb && g_focusCbCount < kMaxFocusCbs) {
         g_focusCbs[g_focusCbCount++] = cb;
+    }
+}
+
+void registerKeyCallback(KeyCallback cb) {
+    if (cb && g_keyCbCount < kMaxKeyCbs) {
+        g_keyCbs[g_keyCbCount++] = cb;
     }
 }
 

@@ -556,6 +556,8 @@ constexpr uintptr_t kPatch_DeferredShaderDef2      = 0x042D3F; // C6 45 0B 00 ->
 
 // PR QoL RVAs (verified in retail RendDX9.dll)
 constexpr uintptr_t kPatch_VideoOpt_DynOptCrash    = 0x00FAA4; // 0x1000FAA4 (Unknown DynamicOption value fatal path)
+constexpr uintptr_t kFn_StateMgr_SamplerIssue      = 0x027B70; // 0x10027B70 (SamplerBlock::issue -> SetSamplerState)
+constexpr uintptr_t kFn_RaConst_AddGlobalTime      = 0x039120; // 0x10039120 (raConstantsAddGlobalTime, GlobalTime +0x94)
 constexpr uintptr_t kFn_Terrain_UpdateWaterConst   = 0x0DC1AC; // 0x100DC1AC (frac(GlobalTime / waterAnimSpeed))
 constexpr uintptr_t kPatch_Terrain_DrawWaterCell   = 0x0DCCA1; // 0x100DCCA1 (256-cell water ring guard)
 constexpr uintptr_t kFn_RenderView_SetAdjustedFov  = 0x1C2B80; // 0x101C2B80 (Hor+ FOV clamp)
