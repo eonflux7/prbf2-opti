@@ -1020,6 +1020,9 @@ void __attribute__((thiscall)) hookVisualDistanceUpdate(ObjectDrawerRaw* self, V
         void** cur = set->first;
         void** end = set->last;
         for (; cur != end; ++cur) {
+            if (cur + 4 < end && cur[4]) {
+                _mm_prefetch(static_cast<const char*>(cur[4]), _MM_HINT_T0);
+            }
             void* obj = *cur;
             if ((objectFlags(obj) & 0x00001000u) == 0) continue;
 
@@ -1028,7 +1031,6 @@ void __attribute__((thiscall)) hookVisualDistanceUpdate(ObjectDrawerRaw* self, V
             const float dy = camY - objMat.m[13];
             const float dz = camZ - objMat.m[14];
             const float distSq = dx * dx + dy * dy + dz * dz;
-            const float dist = std::sqrt(distSq);
 
             const bool isSoldier = (g_vtableSoldier && *reinterpret_cast<void**>(obj) == g_vtableSoldier);
             if (isSoldier) {
@@ -1045,9 +1047,7 @@ void __attribute__((thiscall)) hookVisualDistanceUpdate(ObjectDrawerRaw* self, V
                     slot.lastFrame = frame;
                     slot.accumDt = 0.0f;
                     ++g_statVisSoldiersRun;
-                    const int64_t ts0 = qpcNow();
-                    objectHandleVisualUpdate(obj, time, dist);
-                    g_ticksVisSoldFar += (qpcNow() - ts0);
+                    objectHandleVisualUpdate(obj, time, std::sqrt(distSq));
                 } else {
                     const uint32_t age = frame - slot.lastFrame;
                     const uint32_t phase = static_cast<uint32_t>((reinterpret_cast<uintptr_t>(obj) >> 6) % stride);
@@ -1056,9 +1056,7 @@ void __attribute__((thiscall)) hookVisualDistanceUpdate(ObjectDrawerRaw* self, V
                         slot.lastFrame = frame;
                         slot.accumDt = 0.0f;
                         ++g_statVisSoldiersRun;
-                        const int64_t ts0 = qpcNow();
-                        objectHandleVisualUpdate(obj, effDt, dist);
-                        g_ticksVisSoldFar += (qpcNow() - ts0);
+                        objectHandleVisualUpdate(obj, effDt, std::sqrt(distSq));
                     } else {
                         slot.accumDt += time;
                         ++g_statVisSoldiersSkipped;
@@ -1090,9 +1088,7 @@ void __attribute__((thiscall)) hookVisualDistanceUpdate(ObjectDrawerRaw* self, V
                             ++g_statVisRagSkipped;
                             continue;
                         }
-                        const int64_t ts0 = qpcNow();
-                        objectHandleVisualUpdate(obj, time, dist);
-                        const int64_t dt = qpcNow() - ts0;
+                        objectHandleVisualUpdate(obj, time, std::sqrt(distSq));
                         rslot.soldier = obj;
                         rslot.ragDoll = const_cast<uint8_t*>(ragDoll);
                         rslot.geom = geom;
@@ -1103,31 +1099,24 @@ void __attribute__((thiscall)) hookVisualDistanceUpdate(ObjectDrawerRaw* self, V
                         rslot.appliedAsleep = (awake == 0) ? 1u : 0u;
                         ++g_statVisOthersMain;
                         ++g_statVisSoldiersOther;
-                        g_ticksVisSoldOther += dt;
                         ++g_statVisSoldOthRag;
                         continue;
                     }
                 }
                 ++g_statVisOthersMain;
-                const int64_t ts0 = qpcNow();
-                objectHandleVisualUpdate(obj, time, dist);
-                const int64_t dt = qpcNow() - ts0;
+                objectHandleVisualUpdate(obj, time, std::sqrt(distSq));
                 if (isSoldier) {
                     const int rej = soldierThrottleRejectReason(obj);
                     if (rej == 0) {
                         ++g_statVisSoldiersClose;
-                        g_ticksVisSoldClose += dt;
                     } else {
                         ++g_statVisSoldiersOther;
-                        g_ticksVisSoldOther += dt;
                         if (rej == 1) ++g_statVisSoldOthMode;
                         else if (rej == 2) ++g_statVisSoldOthRag;
                         else ++g_statVisSoldOthVeh;
                     }
                 } else {
                     ++g_statVisNonSoldiers;
-                    g_ticksVisNonSold += dt;
-                    recordVisVtblStat(*reinterpret_cast<void**>(obj), dt);
                 }
             }
         }

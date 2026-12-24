@@ -1669,6 +1669,17 @@ void __attribute__((thiscall)) hookObjectDrawerEnqueue(ObjectDrawerRaw* self, fl
         void* const* cur = set.first;
         void* const* end = set.last;
         for (; cur != end; ++cur) {
+            if (cur + 8 < end && cur[8]) {
+                _mm_prefetch(static_cast<const char*>(cur[8]), _MM_HINT_T0);
+            }
+            if (cur + 4 < end && cur[4]) {
+                void* pgeom = cfieldAt<void*>(cur[4], 0x38);
+                if (pgeom) {
+                    _mm_prefetch(static_cast<const char*>(pgeom), _MM_HINT_T0);
+                    _mm_prefetch(static_cast<const char*>(pgeom) + 0x280, _MM_HINT_T0);
+                    _mm_prefetch(static_cast<const char*>(pgeom) + 0x308, _MM_HINT_T0);
+                }
+            }
             void* obj = *cur;
             if (!obj) continue;
             const uint32_t flags = cfieldAt<uint32_t>(obj, 0x04);

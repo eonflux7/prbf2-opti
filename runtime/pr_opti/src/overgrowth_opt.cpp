@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <emmintrin.h>
 #include <vector>
 
 #include "enqueue_opt.h"
@@ -231,34 +232,39 @@ inline bool boxIntersectsSphere(const LocalBoundingBoxRaw& b, const Vec3& p, flo
     return dist <= radius * radius;
 }
 
-inline bool frustumContainsSphere(const FrustumRaw& f, const Vec3& p, float radius, bool& fullyInside) {
-    const Plane3& p4 = f.planes[4];
-    const float d4 = p4.normal.z * p.z + p4.normal.y * p.y + p4.normal.x * p.x + p4.d;
-    if (d4 > radius) return false;
-    const Plane3& p5 = f.planes[5];
-    const float d5 = p5.normal.z * p.z + p5.normal.y * p.y + p5.normal.x * p.x + p5.d;
-    if (d5 > radius) return false;
-    const Plane3& p0 = f.planes[0];
-    const float d0 = p0.normal.z * p.z + p0.normal.y * p.y + p.x * p0.normal.x + p0.d;
-    if (d0 > radius) return false;
-    const Plane3& p1 = f.planes[1];
-    const float d1 = p1.normal.z * p.z + p1.normal.y * p.y + p.x * p1.normal.x + p1.d;
-    if (d1 > radius) return false;
-    const Plane3& p2 = f.planes[2];
-    const float d2 = p2.normal.z * p.z + p2.normal.y * p.y + p.x * p2.normal.x + p2.d;
-    if (d2 > radius) return false;
-    const Plane3& p3 = f.planes[3];
-    const float d3 = p.z * p3.normal.z + p.y * p3.normal.y + p.x * p3.normal.x + p3.d;
-    if (d3 > radius) return false;
+struct alignas(16) OgFrustumSSE {
+    __m128 nx0, ny0, nz0, d0; // planes 4, 5, 0, 1
+    __m128 nx1, ny1, nz1, d1; // planes 2, 3, 2, 3
+};
 
-    const float sums[6] = {d0 + radius, d1 + radius, d4 + radius, d5 + radius, d2 + radius, d3 + radius};
-    uint32_t all = 0xFFFFFFFFu;
-    for (int i = 0; i < 6; ++i) {
-        uint32_t bits;
-        std::memcpy(&bits, &sums[i], sizeof(bits));
-        all &= bits;
-    }
-    fullyInside = (all & 0x80000000u) == 0x80000000u;
+inline OgFrustumSSE buildOgFrustumSSE(const FrustumRaw& f) {
+    const Plane3* p = f.planes;
+    OgFrustumSSE s;
+    s.nx0 = _mm_set_ps(p[1].normal.x, p[0].normal.x, p[5].normal.x, p[4].normal.x);
+    s.ny0 = _mm_set_ps(p[1].normal.y, p[0].normal.y, p[5].normal.y, p[4].normal.y);
+    s.nz0 = _mm_set_ps(p[1].normal.z, p[0].normal.z, p[5].normal.z, p[4].normal.z);
+    s.d0  = _mm_set_ps(p[1].d,        p[0].d,        p[5].d,        p[4].d);
+    s.nx1 = _mm_set_ps(p[3].normal.x, p[2].normal.x, p[3].normal.x, p[2].normal.x);
+    s.ny1 = _mm_set_ps(p[3].normal.y, p[2].normal.y, p[3].normal.y, p[2].normal.y);
+    s.nz1 = _mm_set_ps(p[3].normal.z, p[2].normal.z, p[3].normal.z, p[2].normal.z);
+    s.d1  = _mm_set_ps(p[3].d,        p[2].d,        p[3].d,        p[2].d);
+    return s;
+}
+
+inline bool frustumContainsSphereSSE(const OgFrustumSSE& f, const Vec3& p, float radius, bool& fullyInside) {
+    const __m128 px = _mm_set1_ps(p.x);
+    const __m128 py = _mm_set1_ps(p.y);
+    const __m128 pz = _mm_set1_ps(p.z);
+    const __m128 r  = _mm_set1_ps(radius);
+    const __m128 d0 = _mm_add_ps(_mm_add_ps(_mm_mul_ps(f.nx0, px), _mm_mul_ps(f.ny0, py)),
+                                 _mm_add_ps(_mm_mul_ps(f.nz0, pz), f.d0));
+    if (_mm_movemask_ps(_mm_cmpgt_ps(d0, r)) != 0) return false;
+    const __m128 d1 = _mm_add_ps(_mm_add_ps(_mm_mul_ps(f.nx1, px), _mm_mul_ps(f.ny1, py)),
+                                 _mm_add_ps(_mm_mul_ps(f.nz1, pz), f.d1));
+    if (_mm_movemask_ps(_mm_cmpgt_ps(d1, r)) != 0) return false;
+    const __m128 s0 = _mm_add_ps(d0, r);
+    const __m128 s1 = _mm_add_ps(d1, r);
+    fullyInside = (_mm_movemask_ps(_mm_and_ps(s0, s1)) == 0xF);
     return true;
 }
 
@@ -299,7 +305,7 @@ struct TypeCullMeta {
 
 struct VisibleInst {
     OverGrowthInstanceRaw* inst;
-    float ratio;
+    float fade;
 };
 
 struct PatchSlice {
@@ -315,7 +321,8 @@ std::vector<PatchSlice> g_patchSlices;
 std::vector<VisibleInst> g_workerVis[kMaxOgWorkers];
 std::vector<void*> g_queuedGeoms;
 
-struct OgCullCtx {
+struct alignas(16) OgCullCtx {
+    OgFrustumSSE frustumSse;
     const PatchSlice* slices;
     uint32_t sliceCount;
     const TypeCullMeta* typeMeta;
@@ -324,6 +331,10 @@ struct OgCullCtx {
     FrustumRaw frustum;
     bool drawObjInsts;
     bool hasOccluders;
+    bool instantCloseSwitch;
+    bool useLodTimer;
+    float invCloseDistFade;
+    float lodRateDt;
 };
 
 void ogCullWorkerSlice(uint32_t begin, uint32_t end, uint32_t workerIdx, void* rawCtx) {
@@ -337,8 +348,13 @@ void ogCullWorkerSlice(uint32_t begin, uint32_t end, uint32_t workerIdx, void* r
     const uint32_t typeCount = ctx->typeCount;
     const Vec3 camPos = ctx->camPos;
     const FrustumRaw& frustum = ctx->frustum;
+    const OgFrustumSSE& frustumSse = ctx->frustumSse;
     const bool drawObjInsts = ctx->drawObjInsts;
     const bool hasOccluders = ctx->hasOccluders;
+    const bool instantCloseSwitch = ctx->instantCloseSwitch;
+    const bool useLodTimer = ctx->useLodTimer;
+    const float invCloseDistFade = ctx->invCloseDistFade;
+    const float lodRateDt = ctx->lodRateDt;
 
     // Binary search first slice containing 'begin'
     uint32_t s = 0;
@@ -369,17 +385,18 @@ void ogCullWorkerSlice(uint32_t begin, uint32_t end, uint32_t workerIdx, void* r
             const TypeCullMeta& tm = metas[gIdx];
 
             const float drawRadius = tm.cullRadiusScale * inst->cullRadius + tm.extraDist;
+            const float drawRadSq = drawRadius * drawRadius;
             const float dx = camPos.x - inst->transform.m[12];
             const float dy = camPos.y - inst->transform.m[13];
             const float dz = camPos.z - inst->transform.m[14];
             const float distSq = dz * dz + dx * dx + dy * dy;
-            const float ratio = distSq / (drawRadius * drawRadius);
-            if (!(ratio < 1.0f)) continue;
+            // Reject distance BEFORE expensive fdiv / frustum tests (~80% rejected immediately)
+            if (!(distSq < drawRadSq)) continue;
 
             if (tm.valid) {
                 const Vec3 pos{inst->transform.m[12], inst->transform.m[13], inst->transform.m[14]};
                 bool fullyInside = false;
-                if (!frustumContainsSphere(frustum, pos, tm.radius, fullyInside)) continue;
+                if (!frustumContainsSphereSSE(frustumSse, pos, tm.radius, fullyInside)) continue;
                 if (!fullyInside) {
                     if (!boxIntersectsFrustumMask5(tm.bounds, frustum, inst->transform)) continue;
                 }
@@ -390,7 +407,27 @@ void ogCullWorkerSlice(uint32_t begin, uint32_t end, uint32_t workerIdx, void* r
                 }
             }
 
-            out.push_back(VisibleInst{inst, ratio});
+            // Compute fade + lodFadeState in parallel (each instance is unique across patches)
+            const float ratio = distSq / drawRadSq;
+            float fade = instantCloseSwitch
+                ? ((tm.sqrtDistScale > 0.0f && ratio < 1.0f) ? 1.0f : 0.0f)
+                : clampFloat(((1.0f - std::sqrt(ratio)) * invCloseDistFade) * tm.sqrtDistScale,
+                             0.0f, 1.0f);
+            if (useLodTimer) {
+                if (fade < 1.0f) {
+                    float& state = inst->lodFadeState;
+                    if (fade > 0.5f) {
+                        state = maxFloat(0.0f, minFloat(state - lodRateDt, 2.0f - (fade + fade)));
+                    } else {
+                        state = minFloat(1.0f, maxFloat(lodRateDt + state, 1.0f - (fade + fade)));
+                    }
+                } else {
+                    inst->lodFadeState = 0.0f;
+                }
+                fade = 1.0f - inst->lodFadeState;
+            }
+
+            out.push_back(VisibleInst{inst, fade});
         }
 
         idx = sl.prefixStart + localEnd;
@@ -503,13 +540,20 @@ void __attribute__((thiscall)) hookOverGrowthRender(OverGrowthRaw* self, void* v
         }
     }
 
-    // 4. Parallel distance + frustum + occluder culling BEFORE acquireGeometry()!
+    // 4. Parallel distance + SSE frustum + occluder culling + fade math BEFORE acquireGeometry()!
+    const bool instantCloseSwitch = (self->closeDistFade == 0.0f);
+    const float invCloseDistFade = instantCloseSwitch ? 0.0f : (1.0f / self->closeDistFade);
+    const float lodTimer = self->lodTimer;
+    const bool useLodTimer = (lodTimer > 0.0f);
+    const float lodRateDt = useLodTimer ? ((1.0f / lodTimer) * time) : 0.0f;
+
     const uint32_t numSlots = std::min<uint32_t>(kMaxOgWorkers, (g_pool ? g_pool->workerCount() : 0) + 1u);
     for (uint32_t w = 0; w < numSlots; ++w) {
         g_workerVis[w].clear();
     }
 
     OgCullCtx cullCtx{};
+    cullCtx.frustumSse = buildOgFrustumSSE(*frustum);
     cullCtx.slices = g_patchSlices.data();
     cullCtx.sliceCount = static_cast<uint32_t>(g_patchSlices.size());
     cullCtx.typeMeta = g_typeMeta.data();
@@ -518,6 +562,10 @@ void __attribute__((thiscall)) hookOverGrowthRender(OverGrowthRaw* self, void* v
     cullCtx.frustum = *frustum;
     cullCtx.drawObjInsts = g_drawObjInstsPtr ? (*g_drawObjInstsPtr != 0) : true;
     cullCtx.hasOccluders = objectDrawerHasOccluders();
+    cullCtx.instantCloseSwitch = instantCloseSwitch;
+    cullCtx.useLodTimer = useLodTimer;
+    cullCtx.invCloseDistFade = invCloseDistFade;
+    cullCtx.lodRateDt = lodRateDt;
 
     if (g_mtOverGrowth && g_pool && g_pool->active() && totalInsts >= 256) {
         const uint32_t grain = std::max<uint32_t>(64u, totalInsts / (numSlots * 4u));
@@ -549,16 +597,7 @@ void __attribute__((thiscall)) hookOverGrowthRender(OverGrowthRaw* self, void* v
         }
     }
 
-    // Retail RendDX9 (0x100CAFFF) performs IEEE float division `(1 - sqrt(ratio)) / closeDistFade`.
-    // Maps such as Beirut and Iron Ridge set `Overgrowth.closeDistFade 0` for an instant switch:
-    // dividing a positive numerator by +0.0f yields +INF, which clamps to fade=1.0f (full 3D mesh).
-    const bool instantCloseSwitch = (self->closeDistFade == 0.0f);
-    const float invCloseDistFade = instantCloseSwitch ? 0.0f : (1.0f / self->closeDistFade);
-    const float lodTimer = self->lodTimer;
-    const bool useLodTimer = (lodTimer > 0.0f);
-    const float lodRateDt = useLodTimer ? ((1.0f / lodTimer) * time) : 0.0f;
-
-    // 6. Main-thread pool acquisition, cross-fade state update, shadow attachment, and StaticMesh batching
+    // 6. Main-thread pool acquisition, shadow attachment, and StaticMesh batching
     g_queuedGeoms.clear();
     uint64_t visCount = 0;
 
@@ -568,25 +607,7 @@ void __attribute__((thiscall)) hookOverGrowthRender(OverGrowthRaw* self, void* v
         for (const VisibleInst& vi : vec) {
             OverGrowthInstanceRaw* inst = vi.inst;
             OverGrowthGeometryPairRaw* pair = types + inst->geometryIndex;
-            const TypeCullMeta& tm = g_typeMeta[inst->geometryIndex];
-
-            float fade = instantCloseSwitch
-                ? ((tm.sqrtDistScale > 0.0f && vi.ratio < 1.0f) ? 1.0f : 0.0f)
-                : clampFloat(((1.0f - std::sqrt(vi.ratio)) * invCloseDistFade) * tm.sqrtDistScale,
-                             0.0f, 1.0f);
-            if (useLodTimer) {
-                if (fade < 1.0f) {
-                    float& state = inst->lodFadeState;
-                    if (fade > 0.5f) {
-                        state = maxFloat(0.0f, minFloat(state - lodRateDt, 2.0f - (fade + fade)));
-                    } else {
-                        state = minFloat(1.0f, maxFloat(lodRateDt + state, 1.0f - (fade + fade)));
-                    }
-                } else {
-                    inst->lodFadeState = 0.0f;
-                }
-                fade = 1.0f - inst->lodFadeState;
-            }
+            const float fade = vi.fade;
 
             void* fullGeom = nullptr;
             if (fade > 0.0f || hasShadowRecords) {

@@ -125,8 +125,11 @@ FnEbPropsUsed         g_fnEbPropsUsed = nullptr;
 FnVecResize           g_fnPtrVecResize = nullptr;
 
 void* g_effectBundleVtbl = nullptr;
+void* g_fnObjGetAbsPos = nullptr;
+void** g_exeTerrainPtr = nullptr;
 void** g_gameLogicPtr = nullptr;
 float** g_cullUpdateFactorPtr = nullptr;
+uint32_t* g_cidSoldierPtr = nullptr;
 uint32_t* g_cidEnginePtr = nullptr;
 uint32_t* g_cidFireArmPtr = nullptr;
 uint32_t* g_cidEffectBundlePtr = nullptr;
@@ -139,14 +142,22 @@ struct FlatUpdateEntry {
     void* ebExpectedParent; // for EffectBundle reparent guard
     void* ebPcoControl;     // non-null if cached EffectBundle owned by a PCO
     void* ebRootPhysNode;   // root +0x44 physics node if ebPcoControl != nullptr
+    float ebWaterMin;       // tmpl +0x388 (valid when ebWaterMode == 2)
+    float ebWaterMax;       // tmpl +0x38C
+    float ebLastX;          // cached dry-land position
+    float ebLastY;
+    float ebLastZ;
     uint8_t isEffectBundle;
-    uint8_t ebCanBeDormant;
+    uint8_t ebCanBeDormant; // 0=never, 1=water disabled (waterMin<0), 2=water enabled + !tmpl[0x3F0]
+    uint8_t ebParentIsSoldier;
+    uint8_t ebWaterDryCached;
     uint8_t isExemptFar;
-    uint8_t pad;
+    uint8_t pad[3];
 };
 
 void* g_trackedObjMgr = nullptr;
 std::vector<FlatUpdateEntry> g_flatUpdate;
+std::vector<std::pair<uint32_t, void*>> g_pendingMidAdds;
 bool g_flatDirty = true;
 uint32_t g_flatLiveCount = 0;
 uint32_t g_flatTombstones = 0;
@@ -192,11 +203,29 @@ FlatUpdateEntry buildFlatEntry(uint32_t id, void* obj) {
 
     if (oVt == g_effectBundleVtbl && tmpl) {
         e.isEffectBundle = 1;
-        // Water-depth trigger disabled when tmpl->m_field2D8 (+0x388) < 0.0f
-        const float waterMin = *reinterpret_cast<const float*>(static_cast<const uint8_t*>(tmpl) + 0x388);
-        if (waterMin < 0.0f) {
-            e.ebCanBeDormant = 1;
-            e.ebExpectedParent = *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(obj) + 0x28);
+        // Water-depth trigger: tmpl->m_field2D8 (+0x388) < 0.0f disables water check;
+        // when >= 0.0f and tmpl[0x3F0] == 0, dormant dry-land bundles can be skipped safely
+        // by verifying waterDepth = g_terrain->getWaterLevel(pos) - pos.y outside [waterMin, waterMax]
+        // (verified PRBF2.exe 0x006434DE..0x00643625).
+        const auto* tmplBytes = static_cast<const uint8_t*>(tmpl);
+        const float waterMin = *reinterpret_cast<const float*>(tmplBytes + 0x388);
+        const float waterMax = *reinterpret_cast<const float*>(tmplBytes + 0x38C);
+        const uint8_t hasTail3F0 = tmplBytes[0x3F0];
+        if (waterMin < 0.0f || hasTail3F0 == 0) {
+            e.ebCanBeDormant = (waterMin < 0.0f) ? 1u : 2u;
+            e.ebWaterMin = waterMin;
+            e.ebWaterMax = waterMax;
+            void* parent = *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(obj) + 0x28);
+            e.ebExpectedParent = parent;
+            if (e.ebCanBeDormant == 2u && parent && g_cidSoldierPtr) {
+                void* pTmpl = *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(parent) + 0x14);
+                if (pTmpl) {
+                    using FnGetU32 = uint32_t (__attribute__((thiscall)) *)(void*);
+                    if (reinterpret_cast<FnGetU32>(vtblOf(pTmpl)[0x10 / 4])(pTmpl) == *g_cidSoldierPtr) {
+                        e.ebParentIsSoldier = 1u;
+                    }
+                }
+            }
             using FnGetU32 = uint32_t (__attribute__((thiscall)) *)(void*);
             const uint32_t cacheId = reinterpret_cast<FnGetU32>(oVt[0x28 / 4])(obj);
             if (cacheId != 0 && g_fnFindOwningPco) {
@@ -245,6 +274,7 @@ void rebuildFlatUpdate(void* objMgr) {
     }
     g_flatLiveCount = static_cast<uint32_t>(g_flatUpdate.size());
     g_flatTombstones = 0;
+    g_pendingMidAdds.clear();
     g_flatDirty = false;
     ++g_statUpdRebuilds;
 }
@@ -274,11 +304,38 @@ inline void tombstoneById(uint32_t id) {
     }
 }
 
-inline bool isEffectBundleDormant(const FlatUpdateEntry& e) {
+inline bool isEffectBundleDormant(FlatUpdateEntry& e, uint32_t objFlags) {
     if (!e.ebCanBeDormant) { ++g_statUpdEbActWater; return false; }
     const auto* eb = static_cast<const uint8_t*>(e.obj);
-    // Reparent guard: if parent changed, run full retail handleUpdate
-    if (*reinterpret_cast<void* const*>(eb + 0x28) != e.ebExpectedParent) return false;
+    // Refresh cached parent / PCO metadata if EffectBundle was reparented (pooled objects reuse slots)
+    void* curParent = *reinterpret_cast<void* const*>(eb + 0x28);
+    if (curParent != e.ebExpectedParent) {
+        e.ebExpectedParent = curParent;
+        e.ebWaterDryCached = 0u;
+        e.ebParentIsSoldier = 0u;
+        if (e.ebCanBeDormant == 2u && curParent && g_cidSoldierPtr) {
+            void* pTmpl = *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(curParent) + 0x14);
+            if (pTmpl) {
+                using FnGetU32 = uint32_t (__attribute__((thiscall)) *)(void*);
+                if (reinterpret_cast<FnGetU32>(vtblOf(pTmpl)[0x10 / 4])(pTmpl) == *g_cidSoldierPtr) {
+                    e.ebParentIsSoldier = 1u;
+                }
+            }
+        }
+        e.ebPcoControl = nullptr;
+        e.ebRootPhysNode = nullptr;
+        using FnGetU32 = uint32_t (__attribute__((thiscall)) *)(void*);
+        const uint32_t cacheId = reinterpret_cast<FnGetU32>(vtblOf(e.obj)[0x28 / 4])(e.obj);
+        if (cacheId != 0 && g_fnFindOwningPco) {
+            void* root = getRootParentInline(e.obj);
+            void* pco = g_fnFindOwningPco(root);
+            if (pco) {
+                e.ebPcoControl = pco;
+                e.ebRootPhysNode = *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(root) + 0x44);
+            }
+        }
+        return false; // run one retail tick on reparent transition, then resume fast-skipping
+    }
     if (eb[0x15C] != 0) return false; // m_startOnNextUpdate
     if (eb[0x15D] == 0) { ++g_statUpdEbActKeep; return false; } // !m_keepUpdating
     if (*reinterpret_cast<const int32_t*>(eb + 0x160) != 0) { ++g_statUpdEbActPlay; return false; } // m_numEmittersPlaying
@@ -296,7 +353,65 @@ inline bool isEffectBundleDormant(const FlatUpdateEntry& e) {
             return false;
         }
     }
+    // Water-trigger enabled bundles (ebCanBeDormant == 2): dormant if !m_effectsPlaying AND outside water depth range
+    if (e.ebCanBeDormant == 2u) {
+        if (eb[0x15E] != 0) { ++g_statUpdEbActWater; return false; } // currently playing water effects
+        if (e.ebParentIsSoldier && e.ebExpectedParent != nullptr &&
+            *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(e.ebExpectedParent) + 0x28) != nullptr) {
+            // Retail 0x643515..0x64351C: soldier inside vehicle skips water trigger -> no-op when !m_effectsPlaying
+            return true;
+        }
+        const float* pos = nullptr;
+        if ((objFlags & 0x00080000u) == 0 && g_fnObjGetAbsPos && vtblOf(e.obj)[0x68 / 4] == g_fnObjGetAbsPos) {
+            pos = reinterpret_cast<const float*>(eb + 0xB8);
+        } else {
+            using FnGetPos = const float* (__attribute__((thiscall)) *)(void*);
+            pos = reinterpret_cast<FnGetPos>(vtblOf(e.obj)[0x68 / 4])(e.obj);
+        }
+        const float px = pos[0], py = pos[1], pz = pos[2];
+        if (e.ebWaterDryCached && px == e.ebLastX && py == e.ebLastY && pz == e.ebLastZ) {
+            return true;
+        }
+        void* terrain = g_exeTerrainPtr ? *g_exeTerrainPtr : nullptr;
+        if (!terrain) { ++g_statUpdEbActWater; return false; }
+        using FnGetWaterLevel = float (__attribute__((thiscall)) *)(void*, const float*);
+        const float waterLevel = reinterpret_cast<FnGetWaterLevel>(vtblOf(terrain)[0x94 / 4])(terrain, pos);
+        const float depth = waterLevel - py;
+        if (depth > 0.0f && depth >= e.ebWaterMin && depth <= e.ebWaterMax) {
+            e.ebWaterDryCached = 0u;
+            ++g_statUpdEbActWater;
+            return false;
+        }
+        e.ebLastX = px;
+        e.ebLastY = py;
+        e.ebLastZ = pz;
+        e.ebWaterDryCached = 1u;
+        return true;
+    }
     return true;
+}
+
+inline void insertSortedFlatEntry(uint32_t id, void* obj) {
+    if (g_flatUpdate.empty() || id > g_flatUpdate.back().id) {
+        g_flatUpdate.push_back(buildFlatEntry(id, obj));
+        ++g_flatLiveCount;
+        ++g_statUpdIncAdd;
+        return;
+    }
+    auto it = std::lower_bound(g_flatUpdate.begin(), g_flatUpdate.end(), id,
+                               [](const FlatUpdateEntry& e, uint32_t key) { return e.id < key; });
+    if (it != g_flatUpdate.end() && it->id == id) {
+        if (it->obj == nullptr) {
+            ++g_flatLiveCount;
+            if (g_flatTombstones > 0) --g_flatTombstones;
+        }
+        *it = buildFlatEntry(id, obj);
+        ++g_statUpdIncAdd;
+    } else {
+        g_flatUpdate.insert(it, buildFlatEntry(id, obj));
+        ++g_flatLiveCount;
+        ++g_statUpdIncAdd;
+    }
 }
 
 void __attribute__((thiscall)) hookAddObjectToUpdate(void* objMgr, void* obj) {
@@ -314,25 +429,12 @@ void __attribute__((thiscall)) hookAddObjectToUpdate(void* objMgr, void* obj) {
     }
 
     if (inLoop) {
-        // Rare mid-update insert with smaller ID: rebuild cleanly on next tick
-        g_flatDirty = true;
+        // Defer mid-update smaller-ID insert until end of tick (avoids full 2,300-node RB-tree rebuild!)
+        g_pendingMidAdds.emplace_back(id, obj);
         return;
     }
 
-    auto it = std::lower_bound(g_flatUpdate.begin(), g_flatUpdate.end(), id,
-                               [](const FlatUpdateEntry& e, uint32_t key) { return e.id < key; });
-    if (it != g_flatUpdate.end() && it->id == id) {
-        if (it->obj == nullptr) {
-            ++g_flatLiveCount;
-            if (g_flatTombstones > 0) --g_flatTombstones;
-        }
-        *it = buildFlatEntry(id, obj);
-        ++g_statUpdIncAdd;
-    } else {
-        g_flatUpdate.insert(it, buildFlatEntry(id, obj));
-        ++g_flatLiveCount;
-        ++g_statUpdIncAdd;
-    }
+    insertSortedFlatEntry(id, obj);
 }
 
 void __attribute__((thiscall)) hookRemoveObjectFromUpdate(void* objMgr, void* obj) {
@@ -353,6 +455,7 @@ void __attribute__((thiscall)) hookUnregisterObject(void* objMgr, void* obj) {
 
 void __attribute__((thiscall)) hookDeleteAllRegisteredObjects(void* objMgr) {
     g_flatUpdate.clear();
+    g_pendingMidAdds.clear();
     g_flatLiveCount = 0;
     g_flatTombstones = 0;
     g_flatDirty = true;
@@ -436,7 +539,7 @@ void __attribute__((thiscall)) hookUpdateObjects(void* objMgr, float dt, uint32_
         // Fast zero-vcall dormant EffectBundle skip (EffectBundle::getUpdateFrequencyType() is always 0)
         if (e.isEffectBundle) {
             if (type != 0u) continue;
-            if (isEffectBundleDormant(e)) {
+            if (isEffectBundleDormant(g_flatUpdate[i], objFlags)) {
                 ++localEbSkip;
                 continue;
             }
@@ -472,8 +575,16 @@ void __attribute__((thiscall)) hookUpdateObjects(void* objMgr, float dt, uint32_
         clientUpdateTick = tick + 15u;
     }
 
-    // Drain m_removeFromUpdateList (+0x34 VC7.1 vector: +0x38 first, +0x3C last)
+    // Drain mid-loop smaller-ID adds before m_removeFromUpdateList (preserves add+remove in same tick!)
     om[0x30] = 0; // m_isUpdatingObjects = false
+    if (!g_pendingMidAdds.empty()) {
+        if (!g_flatDirty) {
+            for (const auto& pa : g_pendingMidAdds) {
+                insertSortedFlatEntry(pa.first, pa.second);
+            }
+        }
+        g_pendingMidAdds.clear();
+    }
     void** remFirst = *reinterpret_cast<void***>(om + 0x38);
     void** remLast  = *reinterpret_cast<void***>(om + 0x3C);
     for (void** p = remFirst; p != remLast; ++p) {
@@ -865,8 +976,11 @@ bool installSimOptHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, SimO
     g_fnExeOpNew          = reinterpret_cast<FnExeOpNew>(g_exeBase + kFn_Exe_OpNew);
 
     g_effectBundleVtbl    = g_exeBase + kVtable_EffectBundle;
+    g_fnObjGetAbsPos      = g_exeBase + kFn_Obj_GetAbsPos;
+    g_exeTerrainPtr       = reinterpret_cast<void**>(g_exeBase + kGlobal_ExeTerrain);
     g_gameLogicPtr        = reinterpret_cast<void**>(g_exeBase + kGlobal_GameLogic);
     g_cullUpdateFactorPtr = reinterpret_cast<float**>(g_exeBase + kGlobal_CullUpdateFactor);
+    g_cidSoldierPtr       = reinterpret_cast<uint32_t*>(g_exeBase + kGlobal_CID_SoldierTemplate);
     g_cidEnginePtr        = reinterpret_cast<uint32_t*>(g_exeBase + kGlobal_CID_EngineTmpl);
     g_cidFireArmPtr       = reinterpret_cast<uint32_t*>(g_exeBase + kGlobal_CID_GenericFireArmTmpl);
     g_cidEffectBundlePtr  = reinterpret_cast<uint32_t*>(g_exeBase + kGlobal_CID_EffectBundleTmpl);

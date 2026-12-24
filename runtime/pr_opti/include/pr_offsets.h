@@ -78,6 +78,7 @@ constexpr uintptr_t kGlobal_GameLogic           = 0x59EF80; // 0x0099EF80
 constexpr uintptr_t kGlobal_EventManager        = 0x5FF964; // 0x009FF964
 constexpr uintptr_t kGlobal_FrameEventManager   = 0x5FF968; // 0x009FF968
 constexpr uintptr_t kGlobal_PhysicsNodeManager  = 0x605F94; // 0x00A05F94
+constexpr uintptr_t kGlobal_ExeTerrain          = 0x607E28; // 0x00A07E28
 constexpr uintptr_t kGlobal_ObjectManager       = 0x608F58; // 0x00A08F58
 constexpr uintptr_t kGlobal_WindManager         = 0x608F60; // 0x00A08F60
 constexpr uintptr_t kGlobal_PlayerManager       = 0x608F64; // 0x00A08F64
