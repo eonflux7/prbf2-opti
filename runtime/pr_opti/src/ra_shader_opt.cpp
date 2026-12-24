@@ -469,7 +469,6 @@ uint64_t g_statBypassInstance = 0;
 uint64_t g_statFallbackTemplate = 0;
 uint64_t g_statFallbackInstance = 0;
 uint64_t g_statConstWrites = 0;
-uint64_t g_statConstStaged = 0;
 uint64_t g_statConstSkipped = 0;
 uint64_t g_statTexWrites = 0;
 uint64_t g_statTexSkipped = 0;
@@ -931,16 +930,6 @@ const PassPlan* getOrCompilePlan(RaShaderRaw* self, RenderQueueEntryRaw* entry) 
                                           isStmShader, isOgShader, isBmShader, isSmShader, isWaterShader, true,
                                           plan.directConstOps, plan.instanceFallbackOps, directCnt, fallbackCnt);
         if (okI && directCnt > 0) {
-            // Sort direct const ops by ascending vsReg so strictly adjacent VS writes coalesce with zero gap.
-            auto sortOps = [](std::vector<DirectOp>& v) {
-                std::stable_sort(v.begin(), v.end(), [](const DirectOp& a, const DirectOp& b) {
-                    const int ka = (a.vsReg >= 0) ? a.vsReg : 10000;
-                    const int kb = (b.vsReg >= 0) ? b.vsReg : 10000;
-                    return ka < kb;
-                });
-            };
-            sortOps(plan.directTemplateOps);
-            sortOps(plan.directConstOps);
             plan.canBypass = true;
         } else {
             plan.directTemplateOps.clear();
@@ -1024,36 +1013,159 @@ inline void transpose4x3(const float src[16], float dst[12]) {
     _mm_storeu_ps(dst + 8, r2);
 }
 
-// Stack-only zero-gap VS constant coalescer (never sends gap registers, zero shadow table / bitmask overhead)
-struct VsSpanCoalescer {
-    static constexpr int kMaxRegs = 24;
-    alignas(16) float buf[kMaxRegs][4];
-    int startReg = -1;
-    int len = 0;
+// Main-thread-only static bone pack buffer (out of executeDirectOps stack frame).
+alignas(16) float g_bonePackBuf[26 * 16];
 
-    inline void flush(IDirect3DDevice9* dev) {
-        if (len > 0) {
-            dev->SetVertexShaderConstantF(static_cast<UINT>(startReg), &buf[0][0], static_cast<UINT>(len));
+[[gnu::noinline]] void executeBoneArrayOp(IDirect3DDevice9* dev,
+                                          const DirectOp& op,
+                                          const uint8_t* payload) {
+    const float* const* ptrs = *reinterpret_cast<const float* const* const*>(payload);
+    const uint32_t rawCount = *reinterpret_cast<const uint32_t*>(payload + 4);
+    if (!ptrs || rawCount == 0) return;
+    const uint32_t nMat = (rawCount <= 26u) ? rawCount : 26u;
+
+    auto packBones = [](float* dst, const float* const* srcPtrs, uint32_t mats,
+                        uint8_t transpose, uint8_t rpm, uint32_t maxRegs) -> uint32_t {
+        uint32_t totalRegs = mats * static_cast<uint32_t>(rpm);
+        if (totalRegs > maxRegs) totalRegs = maxRegs;
+        const uint32_t neededMats = (totalRegs + rpm - 1u) / rpm;
+        float* out = dst;
+        if (transpose) {
+            for (uint32_t k = 0; k < neededMats; ++k) {
+                const float* m = srcPtrs[k];
+                if (!m) {
+                    std::memset(out, 0, static_cast<size_t>(rpm) * 16u);
+                } else {
+                    out[0] = m[0]; out[1] = m[4]; out[2]  = m[8];  out[3]  = m[12];
+                    if (rpm >= 2) { out[4] = m[1]; out[5] = m[5]; out[6]  = m[9];  out[7]  = m[13]; }
+                    if (rpm >= 3) { out[8] = m[2]; out[9] = m[6]; out[10] = m[10]; out[11] = m[14]; }
+                    if (rpm >= 4) { out[12] = m[3]; out[13] = m[7]; out[14] = m[11]; out[15] = m[15]; }
+                }
+                out += static_cast<size_t>(rpm) * 4u;
+            }
+        } else {
+            const size_t bytesPerMat = static_cast<size_t>(rpm) * 16u;
+            for (uint32_t k = 0; k < neededMats; ++k) {
+                const float* m = srcPtrs[k];
+                if (!m) std::memset(out, 0, bytesPerMat);
+                else    std::memcpy(out, m, bytesPerMat);
+                out += static_cast<size_t>(rpm) * 4u;
+            }
+        }
+        return totalRegs;
+    };
+
+    bool packedVs = false;
+    if (op.vsReg >= 0 && op.vsCount > 0 && op.vsRegsPerMat > 0) {
+        const uint32_t regs = packBones(g_bonePackBuf, ptrs, nMat, op.vsTranspose, op.vsRegsPerMat, op.vsCount);
+        if (regs > 0) {
+            dev->SetVertexShaderConstantF(static_cast<UINT>(op.vsReg), g_bonePackBuf, regs);
             ++g_statConstWrites;
-            startReg = -1;
-            len = 0;
+        }
+        packedVs = true;
+    }
+    if (op.psReg >= 0 && op.psCount > 0 && op.psRegsPerMat > 0) {
+        uint32_t regs = 0;
+        if (packedVs && op.psTranspose == op.vsTranspose && op.psRegsPerMat == op.vsRegsPerMat &&
+            op.psCount <= op.vsCount) {
+            regs = std::min<uint32_t>(nMat * static_cast<uint32_t>(op.psRegsPerMat), op.psCount);
+        } else {
+            regs = packBones(g_bonePackBuf, ptrs, nMat, op.psTranspose, op.psRegsPerMat, op.psCount);
+        }
+        if (regs > 0) {
+            dev->SetPixelShaderConstantF(static_cast<UINT>(op.psReg), g_bonePackBuf, regs);
+            ++g_statConstWrites;
         }
     }
+}
 
-    inline float* reserve(IDirect3DDevice9* dev, int reg, int count) {
-        if (len > 0 && reg == startReg + len && len + count <= kMaxRegs) {
-            float* dst = &buf[len][0];
-            len += count;
-            ++g_statConstStaged;
-            return dst;
+[[gnu::noinline]] void executeFallbackOp(ID3DXEffect* effect,
+                                         const DirectOp& op,
+                                         uint8_t* holder,
+                                         const uint8_t* payload) {
+    using ApplyFn = int (__attribute__((thiscall)) *)(void*, void*, D3DXHANDLE);
+    switch (op.kind) {
+    case HolderKind::DedupLights68: {
+        const void* lightPtr = *reinterpret_cast<const void* const*>(payload);
+        if (lightPtr && g_lastLightsValid && g_lastLightsHandle == op.fallbackHandle &&
+            std::memcmp(g_lastLights, lightPtr, 68) == 0) {
+            ++g_statDedupSkipped;
+            return;
         }
-        flush(dev);
-        startReg = reg;
-        len = count;
-        ++g_statConstStaged;
-        return &buf[0][0];
+        void** vt = *reinterpret_cast<void***>(holder);
+        reinterpret_cast<ApplyFn>(vt[0])(holder, effect, op.fallbackHandle);
+        if (lightPtr) {
+            std::memcpy(g_lastLights, lightPtr, 68);
+            g_lastLightsHandle = op.fallbackHandle;
+            g_lastLightsValid = true;
+        } else {
+            g_lastLightsValid = false;
+        }
+        break;
     }
-};
+    case HolderKind::DedupBool: {
+        const uint8_t bval = *payload;
+        if (g_lastBoolValid && g_lastBoolHandle == op.fallbackHandle && g_lastBoolVal == bval) {
+            ++g_statDedupSkipped;
+            return;
+        }
+        void** vt = *reinterpret_cast<void***>(holder);
+        reinterpret_cast<ApplyFn>(vt[0])(holder, effect, op.fallbackHandle);
+        g_lastBoolVal = bval;
+        g_lastBoolHandle = op.fallbackHandle;
+        g_lastBoolValid = true;
+        break;
+    }
+    case HolderKind::DedupInt: {
+        const int32_t ival = *reinterpret_cast<const int32_t*>(payload);
+        if (g_lastIntValid && g_lastIntHandle == op.fallbackHandle && g_lastIntVal == ival) {
+            ++g_statDedupSkipped;
+            return;
+        }
+        void** vt = *reinterpret_cast<void***>(holder);
+        reinterpret_cast<ApplyFn>(vt[0])(holder, effect, op.fallbackHandle);
+        g_lastIntVal = ival;
+        g_lastIntHandle = op.fallbackHandle;
+        g_lastIntValid = true;
+        break;
+    }
+    case HolderKind::DedupFloatSplat: {
+        const float fval = *reinterpret_cast<const float*>(payload);
+        if (g_lastFsplatValid && g_lastFsplatHandle == op.fallbackHandle && g_lastFsplatVal == fval) {
+            ++g_statDedupSkipped;
+            return;
+        }
+        void** vt = *reinterpret_cast<void***>(holder);
+        reinterpret_cast<ApplyFn>(vt[0])(holder, effect, op.fallbackHandle);
+        g_lastFsplatVal = fval;
+        g_lastFsplatHandle = op.fallbackHandle;
+        g_lastFsplatValid = true;
+        break;
+    }
+    case HolderKind::DedupFloat: {
+        const float fval = *reinterpret_cast<const float*>(payload);
+        if (g_lastFloatValid && g_lastFloatHandle == op.fallbackHandle && g_lastFloatVal == fval) {
+            ++g_statDedupSkipped;
+            return;
+        }
+        void** vt = *reinterpret_cast<void***>(holder);
+        reinterpret_cast<ApplyFn>(vt[0])(holder, effect, op.fallbackHandle);
+        g_lastFloatVal = fval;
+        g_lastFloatHandle = op.fallbackHandle;
+        g_lastFloatValid = true;
+        break;
+    }
+    case HolderKind::EffectFallback:
+    default: {
+        void** vt = *reinterpret_cast<void***>(holder);
+        reinterpret_cast<ApplyFn>(vt[0])(holder, effect, op.fallbackHandle);
+        break;
+    }
+    }
+    g_effectDirty = true;
+    ++g_statEffectFallbackOps;
+    if (op.debugName) ++g_fallbackNameCounts[op.debugName];
+}
 
 void executeDirectOps(IDirect3DDevice9* dev,
                       ID3DXEffect* effect,
@@ -1071,8 +1183,6 @@ void executeDirectOps(IDirect3DDevice9* dev,
         entry->lightArray
     };
 
-    VsSpanCoalescer vsSpan;
-
     for (size_t i = 0; i < n; ++i) {
         const DirectOp& op = arr[i];
         uint8_t* holder = blocks[op.blockIdx] + op.byteOffset;
@@ -1081,105 +1191,35 @@ void executeDirectOps(IDirect3DDevice9* dev,
         switch (op.kind) {
         case HolderKind::Mat4: {
             const float* m = reinterpret_cast<const float*>(payload);
-            const float* psSrc = nullptr;
-            alignas(16) float psTmp[16];
+            float transposed[16];
+            bool hasTransposed = false;
             if (op.vsReg >= 0) {
-                float* dst = vsSpan.reserve(dev, op.vsReg, op.vsCount);
+                const float* src = m;
                 if (op.vsTranspose) {
-                    if (op.vsCount == 4) {
-                        transpose4x4(m, dst);
-                        if (op.psReg >= 0 && op.psTranspose) psSrc = dst;
-                    } else if (op.vsCount == 3) {
-                        transpose4x3(m, dst);
-                        if (op.psReg >= 0 && op.psTranspose && op.psCount <= 3) psSrc = dst;
+                    if (op.vsCount == 3 && !(op.psReg >= 0 && op.psTranspose && op.psCount > 3)) {
+                        transpose4x3(m, transposed);
                     } else {
-                        transpose4x4(m, psTmp);
-                        std::memcpy(dst, psTmp, static_cast<size_t>(op.vsCount) * 16u);
-                        if (op.psReg >= 0 && op.psTranspose) psSrc = psTmp;
+                        transpose4x4(m, transposed);
                     }
-                } else {
-                    std::memcpy(dst, m, static_cast<size_t>(op.vsCount) * 16u);
+                    hasTransposed = true;
+                    src = transposed;
                 }
+                dev->SetVertexShaderConstantF(static_cast<UINT>(op.vsReg), src, op.vsCount);
+                ++g_statConstWrites;
             }
             if (op.psReg >= 0) {
                 const float* src = m;
                 if (op.psTranspose) {
-                    if (psSrc) {
-                        src = psSrc;
-                    } else {
-                        transpose4x4(m, psTmp);
-                        src = psTmp;
-                    }
+                    if (!hasTransposed) transpose4x4(m, transposed);
+                    src = transposed;
                 }
                 dev->SetPixelShaderConstantF(static_cast<UINT>(op.psReg), src, op.psCount);
                 ++g_statConstWrites;
-                ++g_statConstStaged;
             }
             break;
         }
         case HolderKind::MatrixPointerArray: {
-            const float* const* ptrs = *reinterpret_cast<const float* const* const*>(payload);
-            const uint32_t rawCount = *reinterpret_cast<const uint32_t*>(payload + 4);
-            if (!ptrs || rawCount == 0) break;
-            const uint32_t nMat = (rawCount <= 26u) ? rawCount : 26u;
-
-            auto packBones = [](float* dst, const float* const* srcPtrs, uint32_t mats,
-                                uint8_t transpose, uint8_t rpm, uint32_t maxRegs) -> uint32_t {
-                uint32_t totalRegs = mats * static_cast<uint32_t>(rpm);
-                if (totalRegs > maxRegs) totalRegs = maxRegs;
-                const uint32_t neededMats = (totalRegs + rpm - 1u) / rpm;
-                float* out = dst;
-                if (transpose) {
-                    for (uint32_t k = 0; k < neededMats; ++k) {
-                        const float* m = srcPtrs[k];
-                        if (!m) {
-                            std::memset(out, 0, static_cast<size_t>(rpm) * 16u);
-                        } else {
-                            out[0] = m[0]; out[1] = m[4]; out[2]  = m[8];  out[3]  = m[12];
-                            if (rpm >= 2) { out[4] = m[1]; out[5] = m[5]; out[6]  = m[9];  out[7]  = m[13]; }
-                            if (rpm >= 3) { out[8] = m[2]; out[9] = m[6]; out[10] = m[10]; out[11] = m[14]; }
-                            if (rpm >= 4) { out[12] = m[3]; out[13] = m[7]; out[14] = m[11]; out[15] = m[15]; }
-                        }
-                        out += static_cast<size_t>(rpm) * 4u;
-                    }
-                } else {
-                    const size_t bytesPerMat = static_cast<size_t>(rpm) * 16u;
-                    for (uint32_t k = 0; k < neededMats; ++k) {
-                        const float* m = srcPtrs[k];
-                        if (!m) std::memset(out, 0, bytesPerMat);
-                        else    std::memcpy(out, m, bytesPerMat);
-                        out += static_cast<size_t>(rpm) * 4u;
-                    }
-                }
-                return totalRegs;
-            };
-
-            alignas(16) float buf[26 * 16];
-            bool packedVs = false;
-            if (op.vsReg >= 0 && op.vsCount > 0 && op.vsRegsPerMat > 0) {
-                vsSpan.flush(dev);
-                const uint32_t regs = packBones(buf, ptrs, nMat, op.vsTranspose, op.vsRegsPerMat, op.vsCount);
-                if (regs > 0) {
-                    dev->SetVertexShaderConstantF(static_cast<UINT>(op.vsReg), buf, regs);
-                    ++g_statConstWrites;
-                    ++g_statConstStaged;
-                }
-                packedVs = true;
-            }
-            if (op.psReg >= 0 && op.psCount > 0 && op.psRegsPerMat > 0) {
-                uint32_t regs = 0;
-                if (packedVs && op.psTranspose == op.vsTranspose && op.psRegsPerMat == op.vsRegsPerMat &&
-                    op.psCount <= op.vsCount) {
-                    regs = std::min<uint32_t>(nMat * static_cast<uint32_t>(op.psRegsPerMat), op.psCount);
-                } else {
-                    regs = packBones(buf, ptrs, nMat, op.psTranspose, op.psRegsPerMat, op.psCount);
-                }
-                if (regs > 0) {
-                    dev->SetPixelShaderConstantF(static_cast<UINT>(op.psReg), buf, regs);
-                    ++g_statConstWrites;
-                    ++g_statConstStaged;
-                }
-            }
+            executeBoneArrayOp(dev, op, payload);
             break;
         }
         case HolderKind::RenderStateBool:
@@ -1243,27 +1283,25 @@ void executeDirectOps(IDirect3DDevice9* dev,
                 g_lastStaticGlossValid = true;
             }
             if (op.vsReg >= 0) {
-                float* dst = vsSpan.reserve(dev, op.vsReg, 1);
-                _mm_store_ps(dst, _mm_loadu_ps(v));
+                dev->SetVertexShaderConstantF(static_cast<UINT>(op.vsReg), v, 1);
+                ++g_statConstWrites;
             }
             if (op.psReg >= 0) {
                 dev->SetPixelShaderConstantF(static_cast<UINT>(op.psReg), v, 1);
                 ++g_statConstWrites;
-                ++g_statConstStaged;
             }
             break;
         }
         case HolderKind::Vec3: {
             const float* v = reinterpret_cast<const float*>(payload);
-            alignas(16) float tmp[4] = {v[0], v[1], v[2], 0.0f};
+            float tmp[4] = {v[0], v[1], v[2], 0.0f};
             if (op.vsReg >= 0) {
-                float* dst = vsSpan.reserve(dev, op.vsReg, 1);
-                _mm_store_ps(dst, _mm_load_ps(tmp));
+                dev->SetVertexShaderConstantF(static_cast<UINT>(op.vsReg), tmp, 1);
+                ++g_statConstWrites;
             }
             if (op.psReg >= 0) {
                 dev->SetPixelShaderConstantF(static_cast<UINT>(op.psReg), tmp, 1);
                 ++g_statConstWrites;
-                ++g_statConstStaged;
             }
             break;
         }
@@ -1277,15 +1315,14 @@ void executeDirectOps(IDirect3DDevice9* dev,
                 std::memcpy(g_lastNormUnpack, v, 8);
                 g_lastNormUnpackValid = true;
             }
-            alignas(16) float tmp[4] = {v[0], v[1], 0.0f, 0.0f};
+            float tmp[4] = {v[0], v[1], 0.0f, 0.0f};
             if (op.vsReg >= 0) {
-                float* dst = vsSpan.reserve(dev, op.vsReg, 1);
-                _mm_store_ps(dst, _mm_load_ps(tmp));
+                dev->SetVertexShaderConstantF(static_cast<UINT>(op.vsReg), tmp, 1);
+                ++g_statConstWrites;
             }
             if (op.psReg >= 0) {
                 dev->SetPixelShaderConstantF(static_cast<UINT>(op.psReg), tmp, 1);
                 ++g_statConstWrites;
-                ++g_statConstStaged;
             }
             break;
         }
@@ -1335,43 +1372,40 @@ void executeDirectOps(IDirect3DDevice9* dev,
                 g_lastStaticGloss[0] = g_lastStaticGloss[1] = g_lastStaticGloss[2] = g_lastStaticGloss[3] = f;
                 g_lastStaticGlossValid = true;
             }
-            alignas(16) float tmp[4] = {f, f, f, f};
+            float tmp[4] = {f, f, f, f};
             if (op.vsReg >= 0) {
-                float* dst = vsSpan.reserve(dev, op.vsReg, 1);
-                _mm_store_ps(dst, _mm_set1_ps(f));
+                dev->SetVertexShaderConstantF(static_cast<UINT>(op.vsReg), tmp, 1);
+                ++g_statConstWrites;
             }
             if (op.psReg >= 0) {
                 dev->SetPixelShaderConstantF(static_cast<UINT>(op.psReg), tmp, 1);
                 ++g_statConstWrites;
-                ++g_statConstStaged;
             }
             break;
         }
         case HolderKind::Int: {
             const float f = static_cast<float>(*reinterpret_cast<const int32_t*>(payload));
-            alignas(16) float tmp[4] = {f, f, f, f};
+            float tmp[4] = {f, f, f, f};
             if (op.vsReg >= 0) {
-                float* dst = vsSpan.reserve(dev, op.vsReg, 1);
-                _mm_store_ps(dst, _mm_set1_ps(f));
+                dev->SetVertexShaderConstantF(static_cast<UINT>(op.vsReg), tmp, 1);
+                ++g_statConstWrites;
             }
             if (op.psReg >= 0) {
                 dev->SetPixelShaderConstantF(static_cast<UINT>(op.psReg), tmp, 1);
                 ++g_statConstWrites;
-                ++g_statConstStaged;
             }
             break;
         }
         case HolderKind::Bool: {
             const float f = (*payload != 0) ? 1.0f : 0.0f;
-            alignas(16) float tmp[4] = {f, f, f, f};
+            float tmp[4] = {f, f, f, f};
             if (op.vsReg >= 0) {
-                float* dst = vsSpan.reserve(dev, op.vsReg, 1);
-                _mm_store_ps(dst, _mm_set1_ps(f));
+                dev->SetVertexShaderConstantF(static_cast<UINT>(op.vsReg), tmp, 1);
+                ++g_statConstWrites;
             }
             if (op.psReg >= 0) {
                 dev->SetPixelShaderConstantF(static_cast<UINT>(op.psReg), tmp, 1);
                 ++g_statConstWrites;
-                ++g_statConstStaged;
             }
             break;
         }
@@ -1415,127 +1449,35 @@ void executeDirectOps(IDirect3DDevice9* dev,
             }
             std::memcpy(g_lastDirectLights, f, 60);
             g_lastDirectLightsValid = true;
-            alignas(16) float regs[5][4];
+            float regs[5][4];
             regs[0][0] = f[0];  regs[0][1] = f[1];  regs[0][2] = f[2];  regs[0][3] = 0.0f; // pos
             regs[1][0] = f[3];  regs[1][1] = f[4];  regs[1][2] = f[5];  regs[1][3] = 0.0f; // dir
             regs[2][0] = f[6];  regs[2][1] = f[7];  regs[2][2] = f[8];  regs[2][3] = f[9]; // color
             regs[3][0] = f[10]; regs[3][1] = f[11]; regs[3][2] = f[12]; regs[3][3] = f[13];// specularColor
             regs[4][0] = f[14]; regs[4][1] = 0.0f;  regs[4][2] = 0.0f;  regs[4][3] = 0.0f; // attenuation
             if (op.vsReg >= 0) {
-                float* dst = vsSpan.reserve(dev, op.vsReg, op.vsCount);
-                std::memcpy(dst, &regs[0][0], static_cast<size_t>(op.vsCount) * 16u);
+                dev->SetVertexShaderConstantF(static_cast<UINT>(op.vsReg), &regs[0][0], op.vsCount);
+                ++g_statConstWrites;
             }
             if (op.psReg >= 0) {
                 dev->SetPixelShaderConstantF(static_cast<UINT>(op.psReg), &regs[0][0], op.psCount);
                 ++g_statConstWrites;
-                ++g_statConstStaged;
             }
             break;
         }
-        case HolderKind::DedupLights68: {
-            const void* lightPtr = *reinterpret_cast<const void* const*>(payload);
-            if (lightPtr && g_lastLightsValid && g_lastLightsHandle == op.fallbackHandle &&
-                std::memcmp(g_lastLights, lightPtr, 68) == 0) {
-                ++g_statDedupSkipped;
-                break;
-            }
-            using ApplyFn = int (__attribute__((thiscall)) *)(void*, void*, D3DXHANDLE);
-            void** vt = *reinterpret_cast<void***>(holder);
-            reinterpret_cast<ApplyFn>(vt[0])(holder, effect, op.fallbackHandle);
-            if (lightPtr) {
-                std::memcpy(g_lastLights, lightPtr, 68);
-                g_lastLightsHandle = op.fallbackHandle;
-                g_lastLightsValid = true;
-            } else {
-                g_lastLightsValid = false;
-            }
-            g_effectDirty = true;
-            ++g_statEffectFallbackOps;
-            if (op.debugName) ++g_fallbackNameCounts[op.debugName];
-            break;
-        }
-        case HolderKind::DedupBool: {
-            const uint8_t bval = *payload;
-            if (g_lastBoolValid && g_lastBoolHandle == op.fallbackHandle && g_lastBoolVal == bval) {
-                ++g_statDedupSkipped;
-                break;
-            }
-            using ApplyFn = int (__attribute__((thiscall)) *)(void*, void*, D3DXHANDLE);
-            void** vt = *reinterpret_cast<void***>(holder);
-            reinterpret_cast<ApplyFn>(vt[0])(holder, effect, op.fallbackHandle);
-            g_lastBoolVal = bval;
-            g_lastBoolHandle = op.fallbackHandle;
-            g_lastBoolValid = true;
-            g_effectDirty = true;
-            ++g_statEffectFallbackOps;
-            if (op.debugName) ++g_fallbackNameCounts[op.debugName];
-            break;
-        }
-        case HolderKind::DedupInt: {
-            const int32_t ival = *reinterpret_cast<const int32_t*>(payload);
-            if (g_lastIntValid && g_lastIntHandle == op.fallbackHandle && g_lastIntVal == ival) {
-                ++g_statDedupSkipped;
-                break;
-            }
-            using ApplyFn = int (__attribute__((thiscall)) *)(void*, void*, D3DXHANDLE);
-            void** vt = *reinterpret_cast<void***>(holder);
-            reinterpret_cast<ApplyFn>(vt[0])(holder, effect, op.fallbackHandle);
-            g_lastIntVal = ival;
-            g_lastIntHandle = op.fallbackHandle;
-            g_lastIntValid = true;
-            g_effectDirty = true;
-            ++g_statEffectFallbackOps;
-            if (op.debugName) ++g_fallbackNameCounts[op.debugName];
-            break;
-        }
-        case HolderKind::DedupFloatSplat: {
-            const float fval = *reinterpret_cast<const float*>(payload);
-            if (g_lastFsplatValid && g_lastFsplatHandle == op.fallbackHandle && g_lastFsplatVal == fval) {
-                ++g_statDedupSkipped;
-                break;
-            }
-            using ApplyFn = int (__attribute__((thiscall)) *)(void*, void*, D3DXHANDLE);
-            void** vt = *reinterpret_cast<void***>(holder);
-            reinterpret_cast<ApplyFn>(vt[0])(holder, effect, op.fallbackHandle);
-            g_lastFsplatVal = fval;
-            g_lastFsplatHandle = op.fallbackHandle;
-            g_lastFsplatValid = true;
-            g_effectDirty = true;
-            ++g_statEffectFallbackOps;
-            if (op.debugName) ++g_fallbackNameCounts[op.debugName];
-            break;
-        }
-        case HolderKind::DedupFloat: {
-            const float fval = *reinterpret_cast<const float*>(payload);
-            if (g_lastFloatValid && g_lastFloatHandle == op.fallbackHandle && g_lastFloatVal == fval) {
-                ++g_statDedupSkipped;
-                break;
-            }
-            using ApplyFn = int (__attribute__((thiscall)) *)(void*, void*, D3DXHANDLE);
-            void** vt = *reinterpret_cast<void***>(holder);
-            reinterpret_cast<ApplyFn>(vt[0])(holder, effect, op.fallbackHandle);
-            g_lastFloatVal = fval;
-            g_lastFloatHandle = op.fallbackHandle;
-            g_lastFloatValid = true;
-            g_effectDirty = true;
-            ++g_statEffectFallbackOps;
-            if (op.debugName) ++g_fallbackNameCounts[op.debugName];
-            break;
-        }
+        case HolderKind::DedupLights68:
+        case HolderKind::DedupBool:
+        case HolderKind::DedupInt:
+        case HolderKind::DedupFloatSplat:
+        case HolderKind::DedupFloat:
         case HolderKind::EffectFallback: {
-            using ApplyFn = int (__attribute__((thiscall)) *)(void*, void*, D3DXHANDLE);
-            void** vt = *reinterpret_cast<void***>(holder);
-            reinterpret_cast<ApplyFn>(vt[0])(holder, effect, op.fallbackHandle);
-            g_effectDirty = true;
-            ++g_statEffectFallbackOps;
-            if (op.debugName) ++g_fallbackNameCounts[op.debugName];
+            executeFallbackOp(effect, op, holder, payload);
             break;
         }
         default:
             break;
         }
     }
-    vsSpan.flush(dev);
 }
 
 // ---------------------------------------------------------------------------
@@ -1859,6 +1801,7 @@ void __attribute__((thiscall)) hookRenderQueueDrawWalkNear(void* rawSelf) {
         const PassPlan* plan = g_activePlan;
         const bool canFastLoop =
             (plan && plan->canBypass && plan->shader == shader &&
+             plan->instanceFallbackOps.empty() &&
              g_stateManagerPtr && *g_stateManagerPtr && g_stateMgrPreDraw &&
              shVtbl[0x10 / 4] == reinterpret_cast<void*>(&hookRaShaderApplyInstance) &&
              shVtbl[0x18 / 4] == reinterpret_cast<void*>(&hookRaShaderDraw));
@@ -1876,24 +1819,12 @@ void __attribute__((thiscall)) hookRenderQueueDrawWalkNear(void* rawSelf) {
 
             IDirect3DDevice9* const dev = shader->device;
             ID3DXEffect* const eff = shader->effect;
-            const bool hasInstFallback = !plan->instanceFallbackOps.empty();
-
             uint32_t idx = bucket.head;
             uint64_t bucketCount = 0;
 
             // Entry 0: flush StateManager::preDrawApply (skipping CommitChanges if !g_effectDirty) + template ops
             {
                 RenderQueueEntryRaw* e = firstEntry;
-                const uint32_t nextIdx = nextArr[idx];
-                if (nextIdx != 0xFFFFFFFFu) {
-                    RenderQueueEntryRaw* ne = items[nextIdx];
-                    _mm_prefetch(reinterpret_cast<const char*>(ne), _MM_HINT_T0);
-                    _mm_prefetch(reinterpret_cast<const char*>(ne->objectParameters), _MM_HINT_T0);
-                }
-
-                if (hasInstFallback) {
-                    executeDirectOps(dev, eff, e, plan->instanceFallbackOps);
-                }
                 if (__builtin_expect(e->clipPlanes.first != e->clipPlanes.last, 0)) {
                     const size_t planeCount = e->clipPlanes.size() / 16;
                     const uint8_t* ptr = e->clipPlanes.first;
@@ -1937,95 +1868,33 @@ void __attribute__((thiscall)) hookRenderQueueDrawWalkNear(void* rawSelf) {
                                           static_cast<UINT>(minIndex), static_cast<UINT>(numVertices),
                                           static_cast<UINT>(startIndex), static_cast<UINT>(primitiveCount));
                 ++bucketCount;
-                idx = nextIdx;
+                idx = nextArr[idx];
             }
 
-            // Entries 1..N: ultra-tight loop — zero virtual ApplyInstance/Draw calls, zero StateManager checks
-            if (!hasInstFallback) {
-                while (idx != 0xFFFFFFFFu) {
-                    RenderQueueEntryRaw* e = items[idx];
-                    const uint32_t nextIdx = nextArr[idx];
-                    if (nextIdx != 0xFFFFFFFFu) {
-                        RenderQueueEntryRaw* ne = items[nextIdx];
-                        _mm_prefetch(reinterpret_cast<const char*>(ne), _MM_HINT_T0);
-                        _mm_prefetch(reinterpret_cast<const char*>(ne->objectParameters), _MM_HINT_T0);
+            // Entries 1..N: compact loop with zero virtual ApplyInstance/Draw calls and zero StateManager checks
+            while (idx != 0xFFFFFFFFu) {
+                RenderQueueEntryRaw* e = items[idx];
+                if (__builtin_expect(e->clipPlanes.first != e->clipPlanes.last, 0)) {
+                    const size_t planeCount = e->clipPlanes.size() / 16;
+                    const uint8_t* ptr = e->clipPlanes.first;
+                    for (size_t ci = 0; ci < planeCount; ++ci) {
+                        dev->SetClipPlane(static_cast<DWORD>(ci),
+                                          reinterpret_cast<const float*>(ptr + ci * 16));
                     }
-                    if (__builtin_expect(e->clipPlanes.first != e->clipPlanes.last, 0)) {
-                        const size_t planeCount = e->clipPlanes.size() / 16;
-                        const uint8_t* ptr = e->clipPlanes.first;
-                        for (size_t ci = 0; ci < planeCount; ++ci) {
-                            dev->SetClipPlane(static_cast<DWORD>(ci),
-                                              reinterpret_cast<const float*>(ptr + ci * 16));
-                        }
-                    }
-                    executeDirectOps(dev, eff, e, plan->directConstOps);
+                }
+                executeDirectOps(dev, eff, e, plan->directConstOps);
 
-                    const int startIndex = startIndexBase + static_cast<int>(e->tail10C);
-                    dev->DrawIndexedPrimitive(primType, baseVertex,
-                                              static_cast<UINT>(minIndex), static_cast<UINT>(numVertices),
-                                              static_cast<UINT>(startIndex), static_cast<UINT>(primitiveCount));
-                    ++bucketCount;
-                    idx = nextIdx;
-                }
-                g_statBypassInstance += bucketCount;
-                if (bucketCount > 1) {
-                    g_statPreDrawSkipped += (bucketCount - 1);
-                    g_statCommitSkipped  += (bucketCount - 1);
-                }
-            } else {
-                while (idx != 0xFFFFFFFFu) {
-                    RenderQueueEntryRaw* e = items[idx];
-                    const uint32_t nextIdx = nextArr[idx];
-                    executeDirectOps(dev, eff, e, plan->instanceFallbackOps);
-                    if (__builtin_expect(e->clipPlanes.first != e->clipPlanes.last, 0)) {
-                        const size_t planeCount = e->clipPlanes.size() / 16;
-                        const uint8_t* ptr = e->clipPlanes.first;
-                        for (size_t ci = 0; ci < planeCount; ++ci) {
-                            dev->SetClipPlane(static_cast<DWORD>(ci),
-                                              reinterpret_cast<const float*>(ptr + ci * 16));
-                        }
-                    }
-                    if (g_effectDirty || g_materialStateDirty) {
-                        if (!g_effectDirty && g_effectManagerPtr && *g_effectManagerPtr) {
-                            auto* effMgr = static_cast<uint8_t*>(*g_effectManagerPtr);
-                            void*& activeEff = *reinterpret_cast<void**>(effMgr + 0xA0);
-                            if (activeEff == eff) {
-                                activeEff = nullptr;
-                                g_stateMgrPreDraw(*g_stateManagerPtr);
-                                activeEff = eff;
-                                ++g_statCommitSkipped;
-                            } else {
-                                g_stateMgrPreDraw(*g_stateManagerPtr);
-                                resetDirectCachesAfterPreDraw();
-                                ++g_statCommitRun;
-                            }
-                        } else {
-                            g_stateMgrPreDraw(*g_stateManagerPtr);
-                            g_effectDirty = false;
-                            resetDirectCachesAfterPreDraw();
-                            ++g_statCommitRun;
-                        }
-                        g_materialStateDirty = false;
-                        if (g_templateDirectDirty) {
-                            if (!plan->directTemplateOps.empty()) {
-                                executeDirectOps(dev, eff, e, plan->directTemplateOps);
-                            }
-                            g_templateDirectDirty = false;
-                        }
-                    } else {
-                        ++g_statPreDrawSkipped;
-                        ++g_statCommitSkipped;
-                    }
-                    executeDirectOps(dev, eff, e, plan->directConstOps);
-
-                    const int startIndex = startIndexBase + static_cast<int>(e->tail10C);
-                    dev->DrawIndexedPrimitive(primType, baseVertex,
-                                              static_cast<UINT>(minIndex), static_cast<UINT>(numVertices),
-                                              static_cast<UINT>(startIndex), static_cast<UINT>(primitiveCount));
-                    ++bucketCount;
-                    idx = nextIdx;
-                }
-                g_statBypassInstance += bucketCount;
+                const int startIndex = startIndexBase + static_cast<int>(e->tail10C);
+                dev->DrawIndexedPrimitive(primType, baseVertex,
+                                          static_cast<UINT>(minIndex), static_cast<UINT>(numVertices),
+                                          static_cast<UINT>(startIndex), static_cast<UINT>(primitiveCount));
+                ++bucketCount;
+                idx = nextArr[idx];
+            }
+            g_statBypassInstance += bucketCount;
+            if (bucketCount > 1) {
+                g_statPreDrawSkipped += (bucketCount - 1);
+                g_statCommitSkipped  += (bucketCount - 1);
             }
         } else {
             g_inWalkNearBucket = true;
@@ -2367,7 +2236,7 @@ void logRaShaderStats(LogFn logFn) {
     const double tickToMs = (freq.QuadPart > 0) ? (1000.0 / static_cast<double>(freq.QuadPart)) : 0.0;
 
     logFn("RaShader stats: plans=%llu (bypass=%llu stm=%llu fallback=%llu) "
-          "tmplBypass=%llu instBypass=%llu constCalls=%llu constStaged=%llu constSkip=%llu texWrites=%llu texSkip=%llu "
+          "tmplBypass=%llu instBypass=%llu constWrites=%llu constSkip=%llu texWrites=%llu texSkip=%llu "
           "effectFallbackOps=%llu dedupSkip=%llu deadSkip=%llu preDrawSkip=%llu commitSkip=%llu commitRun=%llu",
           static_cast<unsigned long long>(g_statPlansCompiled),
           static_cast<unsigned long long>(g_statPlansBypassed),
@@ -2376,7 +2245,6 @@ void logRaShaderStats(LogFn logFn) {
           static_cast<unsigned long long>(g_statBypassTemplate),
           static_cast<unsigned long long>(g_statBypassInstance),
           static_cast<unsigned long long>(g_statConstWrites),
-          static_cast<unsigned long long>(g_statConstStaged),
           static_cast<unsigned long long>(g_statConstSkipped),
           static_cast<unsigned long long>(g_statTexWrites),
           static_cast<unsigned long long>(g_statTexSkipped),

@@ -44,7 +44,6 @@ struct ThreadPool::Impl {
     void* currentCtx = nullptr;
     uint32_t totalCount = 0;
     uint32_t grain = 64;
-    uint32_t totalThreads = 1;
     std::atomic<uint32_t> nextIndex{0};
 
     struct WorkerStartArg {
@@ -61,24 +60,14 @@ struct ThreadPool::Impl {
 #ifdef _WIN32
 void ThreadPool::Impl::drainSlices(uint32_t workerIdx) {
     const uint32_t total = totalCount;
-    const uint32_t baseGrain = grain;
-    const uint32_t nThreads = totalThreads;
-    const uint32_t tailThreshold = baseGrain * nThreads;
-    const uint32_t minTailChunk = std::max<uint32_t>(4u, baseGrain >> 2);
+    const uint32_t step = grain;
     SliceFn fn = currentFn;
     void* ctx = currentCtx;
 
     for (;;) {
-        const uint32_t approxCur = nextIndex.load(std::memory_order_relaxed);
-        if (approxCur >= total) break;
-        uint32_t chunk = baseGrain;
-        const uint32_t rem = total - approxCur;
-        if (rem < tailThreshold) {
-            chunk = std::max<uint32_t>(minTailChunk, (rem + nThreads - 1u) / nThreads);
-        }
-        const uint32_t begin = nextIndex.fetch_add(chunk, std::memory_order_relaxed);
+        const uint32_t begin = nextIndex.fetch_add(step, std::memory_order_relaxed);
         if (begin >= total) break;
-        const uint32_t end = std::min(begin + chunk, total);
+        const uint32_t end = std::min(begin + step, total);
         fn(begin, end, workerIdx, ctx);
     }
 }
@@ -90,8 +79,13 @@ void ThreadPool::Impl::runWorker(uint32_t workerIdx) {
         if (curGen == seenGen && !stopFlag.load(std::memory_order_acquire)) {
             const int64_t deadline = qpcNow() + workerSpinTicks;
             for (;;) {
-                for (int p = 0; p < 32; ++p) _mm_pause();
-                curGen = jobGen.load(std::memory_order_acquire);
+                for (int p = 0; p < 128; ++p) {
+                    _mm_pause();
+                    if ((p & 31) == 31) {
+                        curGen = jobGen.load(std::memory_order_acquire);
+                        if (curGen != seenGen || stopFlag.load(std::memory_order_acquire)) break;
+                    }
+                }
                 if (curGen != seenGen || stopFlag.load(std::memory_order_acquire)) break;
                 if (qpcNow() >= deadline) break;
             }
@@ -146,9 +140,9 @@ void ThreadPool::start(uint32_t numWorkers) {
     LARGE_INTEGER freq{};
     QueryPerformanceFrequency(&freq);
     impl_->qpcFreq = (freq.QuadPart > 0) ? freq.QuadPart : 1000000;
-    // Stay warm ~250us across consecutive intra-frame dispatches; park with 0% CPU when idle.
-    impl_->workerSpinTicks = std::max<int64_t>(1, impl_->qpcFreq / 4000);
-    impl_->mainSpinTicks   = std::max<int64_t>(1, impl_->qpcFreq / 4000);
+    // Keep workers warm briefly (~30us) across tight intra-frame dispatches without contending with flushWorld.
+    impl_->workerSpinTicks = std::max<int64_t>(1, impl_->qpcFreq / 33000);
+    impl_->mainSpinTicks   = std::max<int64_t>(1, impl_->qpcFreq / 20000);
 
     workerCount_ = numWorkers;
     impl_->threads.reserve(numWorkers);
@@ -156,14 +150,12 @@ void ThreadPool::start(uint32_t numWorkers) {
         auto* arg = new Impl::WorkerStartArg{impl_, i + 1};
         HANDLE h = CreateThread(nullptr, 0, &Impl::workerMain, arg, 0, nullptr);
         if (h) {
-            SetThreadPriority(h, THREAD_PRIORITY_ABOVE_NORMAL);
             impl_->threads.push_back(h);
         } else {
             delete arg;
         }
     }
     workerCount_ = static_cast<uint32_t>(impl_->threads.size());
-    impl_->totalThreads = workerCount_ + 1u;
     if (workerCount_ == 0) {
         delete impl_;
         impl_ = nullptr;
@@ -219,7 +211,11 @@ void ThreadPool::parallelFor(uint32_t count, uint32_t minGrain, SliceFn fn, void
     if (impl_->remainingWorkers.load(std::memory_order_acquire) > 0) {
         const int64_t deadline = qpcNow() + impl_->mainSpinTicks;
         while (impl_->remainingWorkers.load(std::memory_order_acquire) > 0) {
-            for (int p = 0; p < 16; ++p) _mm_pause();
+            for (int p = 0; p < 64; ++p) {
+                _mm_pause();
+                if ((p & 15) == 15 && impl_->remainingWorkers.load(std::memory_order_acquire) == 0) break;
+            }
+            if (impl_->remainingWorkers.load(std::memory_order_acquire) == 0) break;
             if (qpcNow() >= deadline) break;
         }
         if (impl_->remainingWorkers.load(std::memory_order_acquire) > 0) {

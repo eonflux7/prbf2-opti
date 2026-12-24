@@ -28,19 +28,19 @@ class AsyncLane {
 public:
     using JobFn = void (*)(void* ctx);
 
-    void start(int threadPriority = THREAD_PRIORITY_ABOVE_NORMAL) {
+    void start(int threadPriority = THREAD_PRIORITY_NORMAL) {
         if (thread_) return;
         LARGE_INTEGER freq{};
         QueryPerformanceFrequency(&freq);
         const int64_t f = (freq.QuadPart > 0) ? freq.QuadPart : 1000000;
-        // Brief 250us hybrid spin eliminates kernel futex wakeup jitter while parking at 0% CPU when idle.
-        spinTicks_ = std::max<int64_t>(1, f / 4000);
+        // Brief ~35us main-thread join spin avoids kernel sleep when an async job is nearly done.
+        spinTicks_ = std::max<int64_t>(1, f / 28000);
         stopFlag_.store(false, std::memory_order_relaxed);
         busy_.store(false, std::memory_order_relaxed);
         workerSleeping_.store(false, std::memory_order_relaxed);
         mainWaiting_.store(false, std::memory_order_relaxed);
         thread_ = CreateThread(nullptr, 0, &AsyncLane::threadEntry, this, 0, &tid_);
-        if (thread_) {
+        if (thread_ && threadPriority != THREAD_PRIORITY_NORMAL) {
             SetThreadPriority(thread_, threadPriority);
         }
     }
@@ -85,7 +85,11 @@ public:
 
         const int64_t deadline = qpcNowLocal() + spinTicks_;
         while (busy_.load(std::memory_order_acquire)) {
-            for (int p = 0; p < 16; ++p) _mm_pause();
+            for (int p = 0; p < 64; ++p) {
+                _mm_pause();
+                if ((p & 15) == 15 && !busy_.load(std::memory_order_acquire)) break;
+            }
+            if (!busy_.load(std::memory_order_acquire)) break;
             if (qpcNowLocal() >= deadline) break;
         }
         if (!busy_.load(std::memory_order_acquire)) return true;
@@ -116,14 +120,8 @@ private:
 
     void run() {
         for (;;) {
-            if (!busy_.load(std::memory_order_acquire) && !stopFlag_.load(std::memory_order_acquire)) {
-                const int64_t deadline = qpcNowLocal() + spinTicks_;
-                for (;;) {
-                    for (int p = 0; p < 32; ++p) _mm_pause();
-                    if (busy_.load(std::memory_order_acquire) || stopFlag_.load(std::memory_order_acquire)) break;
-                    if (qpcNowLocal() >= deadline) break;
-                }
-            }
+            // AsyncLane jobs arrive once per frame/tick (~3-13ms apart): park immediately instead of
+            // burning CPU cycles and contending with flushWorld on SMT siblings.
             if (!busy_.load(std::memory_order_acquire) && !stopFlag_.load(std::memory_order_acquire)) {
                 AcquireSRWLockExclusive(&lock_);
                 workerSleeping_.store(true, std::memory_order_seq_cst);
