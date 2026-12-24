@@ -1,4 +1,5 @@
 #include "frame_opt.h"
+#include "overlap_opt.h"
 
 #include <algorithm>
 #include <cfloat>
@@ -209,6 +210,9 @@ uint64_t g_statStreamRun = 0;
 uint64_t g_statStreamSkip = 0;
 
 void __attribute__((thiscall)) hookGeomStreamTick(void* renderer) {
+    // Join deferred Stage 2 audio lane strictly at the end of Renderer::renderFrame()
+    // (after ParticleMgr::draw + PostProduction + HudMgr::render + EndScene + Present).
+    onRenderFrameEndOverlapHook();
     if (!renderer) return;
 
     const uint32_t frame = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(renderer) + 0x104);
@@ -1851,12 +1855,16 @@ bool installFrameOptHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Lo
                          reinterpret_cast<void*>(&hookPlayerHandleGasClouds),
                          "Player::handleGasClouds",
                          logFn);
-    ok += patchRel32Call(rendBase,
+    const int geomStreamOk = patchRel32Call(rendBase,
                          proffsets::renddx9::kCallSite_GeomStreamTick,
                          proffsets::renddx9::kFn_GeomStreamTick,
                          reinterpret_cast<void*>(&hookGeomStreamTick),
                          "Renderer::geomStreamTick",
                          logFn);
+    ok += geomStreamOk;
+    if (geomStreamOk) {
+        setRenderEndBarrierActive(true);
+    }
 
     int okInterp = 0;
     const uintptr_t interpSites[4] = {

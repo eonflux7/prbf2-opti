@@ -34,11 +34,13 @@ int64_t g_lastFrameQpc = 0;
 bool g_renderAheadEnforcedOnce = false;
 
 using FnDemoGetFrameTime = double(__thiscall*)(void* demoPtr, double engineFrameTime);
+using FnDemoShouldLockFps = uint8_t(__thiscall*)(void* demoPtr);
 using FnFrameInterpolate = void(__thiscall*)(void* thisPtr, float exactTime, float prevTickTime);
 using FnSetRenderAhead = void(__thiscall*)(void* renderer, uint32_t limit);
 using FnQueryWaitDone = void(__thiscall*)(void* query);
 
 FnDemoGetFrameTime g_origDemoGetFrameTime = nullptr;
+FnDemoShouldLockFps g_origDemoShouldLockFps = nullptr;
 FnFrameInterpolate g_origFrameInterpolate = nullptr;
 FnSetRenderAhead g_fnSetRenderAhead = nullptr;
 FnQueryWaitDone g_origQueryWaitDone = nullptr;
@@ -120,6 +122,14 @@ void paceToTargetSec(double targetSec) {
 // Replaces call at 0x0040CB5E (Demo::getFrameTime)
 double __fastcall hookDemoGetFrameTime(void* demoPtr, void* /*edx*/, double engineFrameTime) {
     double targetSec = g_origDemoGetFrameTime ? g_origDemoGetFrameTime(demoPtr, engineFrameTime) : engineFrameTime;
+
+    // Respect retail Demo::shouldLockFps() (0x00444E70): returns 0 during timedemo playback /
+    // uncapped fast-forward so we never inject unintended frame caps when retail does not lock FPS.
+    const bool engineShouldLock = g_origDemoShouldLockFps ? (g_origDemoShouldLockFps(demoPtr) != 0) : true;
+    if (!engineShouldLock) {
+        g_lastFrameQpc = 0;
+        return targetSec;
+    }
 
     double effectiveSec = targetSec;
     if (!isAppFocused() && g_cfg.fpsCapUnfocused > 0) {
@@ -250,6 +260,7 @@ void installFramePacer(uintptr_t exeBase, uintptr_t rendBase, const QolConfig& c
         if (verifyBytes(site1, kExpectedCall1, sizeof(kExpectedCall1)) &&
             verifyBytes(site2, kExpectedCall2, sizeof(kExpectedCall2))) {
             g_origDemoGetFrameTime = reinterpret_cast<FnDemoGetFrameTime>(exeBase + 0x044EA0);
+            g_origDemoShouldLockFps = reinterpret_cast<FnDemoShouldLockFps>(exeBase + 0x044E70);
             patchCall(site1, reinterpret_cast<const void*>(&hookDemoGetFrameTime));
             patchCall(site2, reinterpret_cast<const void*>(&hookSuppressBusySpin));
 

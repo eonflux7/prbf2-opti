@@ -1,8 +1,10 @@
 #include "overlap_opt.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <emmintrin.h>
 
 #include "pr_offsets.h"
 
@@ -26,20 +28,28 @@ class AsyncLane {
 public:
     using JobFn = void (*)(void* ctx);
 
-    void start() {
+    void start(int threadPriority = THREAD_PRIORITY_ABOVE_NORMAL) {
         if (thread_) return;
-        stopFlag_ = false;
-        busy_ = false;
+        LARGE_INTEGER freq{};
+        QueryPerformanceFrequency(&freq);
+        const int64_t f = (freq.QuadPart > 0) ? freq.QuadPart : 1000000;
+        // Brief 250us hybrid spin eliminates kernel futex wakeup jitter while parking at 0% CPU when idle.
+        spinTicks_ = std::max<int64_t>(1, f / 4000);
+        stopFlag_.store(false, std::memory_order_relaxed);
+        busy_.store(false, std::memory_order_relaxed);
+        workerSleeping_.store(false, std::memory_order_relaxed);
+        mainWaiting_.store(false, std::memory_order_relaxed);
         thread_ = CreateThread(nullptr, 0, &AsyncLane::threadEntry, this, 0, &tid_);
+        if (thread_) {
+            SetThreadPriority(thread_, threadPriority);
+        }
     }
 
     void stop() {
         if (!thread_) return;
+        join();
         AcquireSRWLockExclusive(&lock_);
-        while (busy_) {
-            SleepConditionVariableSRW(&cvDone_, &lock_, INFINITE, 0);
-        }
-        stopFlag_ = true;
+        stopFlag_.store(true, std::memory_order_seq_cst);
         WakeConditionVariable(&cvWork_);
         ReleaseSRWLockExclusive(&lock_);
 
@@ -58,31 +68,47 @@ public:
             fn(ctx);
             return;
         }
-        AcquireSRWLockExclusive(&lock_);
         fn_ = fn;
         ctx_ = ctx;
-        busy_ = true;
-        WakeConditionVariable(&cvWork_);
-        ReleaseSRWLockExclusive(&lock_);
+        busy_.store(true, std::memory_order_seq_cst);
+        if (workerSleeping_.load(std::memory_order_seq_cst)) {
+            AcquireSRWLockExclusive(&lock_);
+            WakeConditionVariable(&cvWork_);
+            ReleaseSRWLockExclusive(&lock_);
+        }
     }
 
     // Block until in-flight job completes. Safe if called recursively from lane thread itself (no-op).
     bool join() {
         if (!thread_ || GetCurrentThreadId() == tid_) return false;
-        if (!busyFlag_.load(std::memory_order_acquire) && !busy_) return false;
+        if (!busy_.load(std::memory_order_acquire)) return false;
+
+        const int64_t deadline = qpcNowLocal() + spinTicks_;
+        while (busy_.load(std::memory_order_acquire)) {
+            for (int p = 0; p < 16; ++p) _mm_pause();
+            if (qpcNowLocal() >= deadline) break;
+        }
+        if (!busy_.load(std::memory_order_acquire)) return true;
+
         AcquireSRWLockExclusive(&lock_);
-        bool waited = false;
-        while (busy_) {
-            waited = true;
+        mainWaiting_.store(true, std::memory_order_seq_cst);
+        while (busy_.load(std::memory_order_seq_cst)) {
             SleepConditionVariableSRW(&cvDone_, &lock_, INFINITE, 0);
         }
+        mainWaiting_.store(false, std::memory_order_release);
         ReleaseSRWLockExclusive(&lock_);
-        return waited;
+        return true;
     }
 
-    void markBusyFast() { busyFlag_.store(true, std::memory_order_release); }
+    void markBusyFast() {}
 
 private:
+    static inline int64_t qpcNowLocal() {
+        LARGE_INTEGER li{};
+        QueryPerformanceCounter(&li);
+        return li.QuadPart;
+    }
+
     static DWORD WINAPI threadEntry(LPVOID raw) {
         static_cast<AsyncLane*>(raw)->run();
         return 0;
@@ -90,38 +116,51 @@ private:
 
     void run() {
         for (;;) {
-            JobFn fn = nullptr;
-            void* ctx = nullptr;
-            AcquireSRWLockExclusive(&lock_);
-            while (!stopFlag_ && !busy_) {
-                SleepConditionVariableSRW(&cvWork_, &lock_, INFINITE, 0);
+            if (!busy_.load(std::memory_order_acquire) && !stopFlag_.load(std::memory_order_acquire)) {
+                const int64_t deadline = qpcNowLocal() + spinTicks_;
+                for (;;) {
+                    for (int p = 0; p < 32; ++p) _mm_pause();
+                    if (busy_.load(std::memory_order_acquire) || stopFlag_.load(std::memory_order_acquire)) break;
+                    if (qpcNowLocal() >= deadline) break;
+                }
             }
-            if (stopFlag_ && !busy_) {
+            if (!busy_.load(std::memory_order_acquire) && !stopFlag_.load(std::memory_order_acquire)) {
+                AcquireSRWLockExclusive(&lock_);
+                workerSleeping_.store(true, std::memory_order_seq_cst);
+                while (!stopFlag_.load(std::memory_order_seq_cst) &&
+                       !busy_.load(std::memory_order_seq_cst)) {
+                    SleepConditionVariableSRW(&cvWork_, &lock_, INFINITE, 0);
+                }
+                workerSleeping_.store(false, std::memory_order_seq_cst);
                 ReleaseSRWLockExclusive(&lock_);
+            }
+            if (stopFlag_.load(std::memory_order_acquire) && !busy_.load(std::memory_order_acquire)) {
                 return;
             }
-            fn = fn_;
-            ctx = ctx_;
-            ReleaseSRWLockExclusive(&lock_);
 
+            JobFn fn = fn_;
+            void* ctx = ctx_;
             if (fn) fn(ctx);
 
-            AcquireSRWLockExclusive(&lock_);
-            busy_ = false;
-            busyFlag_.store(false, std::memory_order_release);
-            WakeConditionVariable(&cvDone_);
-            ReleaseSRWLockExclusive(&lock_);
+            busy_.store(false, std::memory_order_seq_cst);
+            if (mainWaiting_.load(std::memory_order_seq_cst)) {
+                AcquireSRWLockExclusive(&lock_);
+                WakeConditionVariable(&cvDone_);
+                ReleaseSRWLockExclusive(&lock_);
+            }
         }
     }
 
     HANDLE thread_ = nullptr;
     DWORD tid_ = 0;
+    int64_t spinTicks_ = 1;
     SRWLOCK lock_ = SRWLOCK_INIT;
     CONDITION_VARIABLE cvWork_ = CONDITION_VARIABLE_INIT;
     CONDITION_VARIABLE cvDone_ = CONDITION_VARIABLE_INIT;
-    bool stopFlag_ = false;
-    bool busy_ = false;
-    std::atomic<bool> busyFlag_{false};
+    std::atomic<bool> stopFlag_{false};
+    std::atomic<bool> busy_{false};
+    std::atomic<bool> workerSleeping_{false};
+    std::atomic<bool> mainWaiting_{false};
     JobFn fn_ = nullptr;
     void* ctx_ = nullptr;
 };
@@ -184,6 +223,7 @@ bool g_soundInFlight = false;
 uint64_t g_renderFrameSeq = 0;
 uint64_t g_lastSoundFrameSeq = 0;
 bool g_stage2LaunchedThisFrame = false;
+bool g_renderEndBarrierActive = false;
 
 // Telemetry
 int64_t g_qpcFreq = 1;
@@ -327,9 +367,13 @@ void __attribute__((thiscall)) hookPsmUpdate(void* self, float dt) {
 }
 
 void __attribute__((thiscall)) hookPsmOnPathDraw(void* self, bool firstPerson, bool secondPass) {
-    // Ensure both Stage 1 (ParticleMgr::update) and Stage 2 (BfSound::update) are complete.
+    // Stage 1 (ParticleMgr::update) must complete before particles draw.
     joinPsmIfNeeded();
-    joinSoundIfNeeded();
+    // When frame_opt's end-of-renderFrame barrier is active, let Stage 2 (BfSound::update) keep
+    // overlapping ParticleMgr::draw + PostProduction + HudMgr::render + Present!
+    if (!g_renderEndBarrierActive) {
+        joinSoundIfNeeded();
+    }
     g_origPsmOnPathDraw(self, firstPerson, secondPass);
 }
 
@@ -526,6 +570,15 @@ void onEnqueueEndOverlapHook() {
     if (g_terrainHooked) return;
     joinPsmIfNeeded();
     launchPendingSoundAsync();
+}
+
+void setRenderEndBarrierActive(bool active) {
+    g_renderEndBarrierActive = active;
+}
+
+void onRenderFrameEndOverlapHook() {
+    if (!g_enabled) return;
+    joinSoundIfNeeded();
 }
 
 void shutdownOverlapHooks() {

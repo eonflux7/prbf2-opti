@@ -18,6 +18,13 @@ bool installOverlapHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Log
 // Invoked at the end of ObjectDrawer::enqueue (right before Terrain::worldBegin / OverGrowth / flushWorld).
 void onEnqueueEndOverlapHook();
 
+// Registers whether frame_opt's end-of-renderFrame hook (GeomStreamTick) will invoke
+// onRenderFrameEndOverlapHook() so soundAsync can overlap ParticleMgr::draw + HudMgr::render + Present.
+void setRenderEndBarrierActive(bool active);
+
+// Invoked at the end of Renderer::renderFrame() (before returning to mainLoop / next Sim tick).
+void onRenderFrameEndOverlapHook();
+
 // Stop background overlap worker threads cleanly (call only when safe outside loader lock).
 void shutdownOverlapHooks();
 
