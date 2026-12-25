@@ -471,6 +471,7 @@ bool compileParamSet(RaShaderRaw* self,
                      bool isBmShader,
                      bool isSmShader,
                      bool isWaterShader,
+                     bool isRoadShader,
                      bool isInstanceSet,
                      std::vector<DirectOp>& outDirectOps,
                      std::vector<DirectOp>& outFallbackOps,
@@ -577,7 +578,7 @@ bool compileParamSet(RaShaderRaw* self,
                 //   on RaShaderBM & RaShaderSM.
                 // - Template textures (DiffuseMap/DetailMap/NormalMap/DirtMap/CrackMap/CrackNormalMap/GIMap/CubeMap)
                 //   and unpack constants (PosUnpack/NormalUnpack/TexUnpack) on STM/OG/BM/SM shaders.
-                if (!resolvedPreDrawRs && (isMeshShader || isWaterShader) &&
+                if (!resolvedPreDrawRs && (isMeshShader || isWaterShader || isRoadShader) &&
                     (kind == HolderKind::Texture || kind == HolderKind::EngineTexture)) {
                     const char* sampName = nullptr;
                     if (isWaterShader) {
@@ -586,6 +587,15 @@ bool compileParamSet(RaShaderRaw* self,
                         else if (lname == "watermap") sampName = "samplewatermap";
                         else if (lname == "watermapframe0") sampName = "samplewatermap0";
                         else if (lname == "watermapframe1") sampName = "samplewatermap1";
+                        else if (lname == "shadowmap") sampName = "sampleshadowmap";
+                    } else if (isRoadShader) {
+                        // Verified in retail RaShaderRoad.fx / RaShaderRoadDetail*.fx:
+                        // InstanceParameters LightMap binds SampleAccumLightMap; TemplateParameters bind DiffuseMap/DetailMap.
+                        if (isInstanceSet && lname == "lightmap") sampName = "sampleaccumlightmap";
+                        else if (!isInstanceSet) {
+                            if (lname == "diffusemap") sampName = "samplediffusemap";
+                            else if (lname == "detailmap") sampName = "sampledetailmap";
+                        }
                     } else if (isInstanceSet && isStmShader && kind == HolderKind::Texture && lname == "lightmap") {
                         sampName = "samplelightmap";
                     } else if (!isInstanceSet) {
@@ -724,6 +734,8 @@ bool compileParamSet(RaShaderRaw* self,
                         (isMeshShader && !isInstanceSet && kind == HolderKind::Vec4 && lname == "posunpack") ||
                         (isMeshShader && !isInstanceSet && kind == HolderKind::Vec2 && lname == "normalunpack") ||
                         (isMeshShader && !isInstanceSet && (kind == HolderKind::Float || kind == HolderKind::FloatSplat) && lname == "texunpack") ||
+                        (isRoadShader && isInstanceSet && kind == HolderKind::Vec4 && lname == "posunpack") ||
+                        (isRoadShader && isInstanceSet && (kind == HolderKind::Float || kind == HolderKind::FloatSplat) && lname == "texunpack") ||
                         (isBmShader  && !isInstanceSet && kind == HolderKind::Float && lname == "invhemiheightscale") ||
                         ((isBmShader || isSmShader) && !isInstanceSet && (kind == HolderKind::Float || kind == HolderKind::FloatSplat || kind == HolderKind::Vec4) && lname == "staticgloss") ||
                         ((isBmShader || isSmShader) && !isInstanceSet && kind == HolderKind::Float && lname == "reflectivity") ||
@@ -882,6 +894,9 @@ const PassPlan* getOrCompilePlan(RaShaderRaw* self, RenderQueueEntryRaw* entry) 
         (shaderName.rfind("bm", 0) == 0 && shaderName != "bmadditive" && shaderName != "bmzonly");
     const bool isSmShader = (shaderName.rfind("sm", 0) == 0);
     const bool isWaterShader = (shaderName.rfind("water", 0) == 0);
+    // Verified preshader-free in retail RaShaderRoad.fx / RaShaderRoadDetail.fx / RaShaderRoadDetailNoBlend.fx:
+    const bool isRoadShader =
+        (shaderName == "road" || shaderName == "roaddetail" || shaderName == "roaddetailnoblend");
 
     std::unordered_map<std::string, CtabConstant> vsConsts;
     std::unordered_map<std::string, CtabConstant> psConsts;
@@ -892,10 +907,10 @@ const PassPlan* getOrCompilePlan(RaShaderRaw* self, RenderQueueEntryRaw* entry) 
     uint32_t fallbackCnt = 0;
     if ((!vsConsts.empty() || !psConsts.empty()) && !vsHasPres && !psHasPres) {
         bool okT = compileParamSet(self, entry, self->templateParams, vsConsts, psConsts,
-                                   isStmShader, isOgShader, isBmShader, isSmShader, isWaterShader, false,
+                                   isStmShader, isOgShader, isBmShader, isSmShader, isWaterShader, isRoadShader, false,
                                    plan.directTemplateOps, plan.templateFallbackOps, directCnt, fallbackCnt);
         bool okI = okT && compileParamSet(self, entry, self->instanceParams, vsConsts, psConsts,
-                                          isStmShader, isOgShader, isBmShader, isSmShader, isWaterShader, true,
+                                          isStmShader, isOgShader, isBmShader, isSmShader, isWaterShader, isRoadShader, true,
                                           plan.directConstOps, plan.instanceFallbackOps, directCnt, fallbackCnt);
         if (okI && directCnt > 0) {
             plan.canBypass = true;
@@ -1466,6 +1481,12 @@ void executeDirectOps(IDirect3DDevice9* dev,
             IDirect3DBaseTexture9* tex = *reinterpret_cast<IDirect3DBaseTexture9* const*>(payload);
             const uint32_t st = static_cast<uint32_t>(op.samplerStage);
             const uint32_t stBit = 1u << st;
+            if (!(g_lastTexValidMask & stBit) && !(g_directTexTouchedMask & stBit) &&
+                g_stateManagerPtr && *g_stateManagerPtr) {
+                auto* smBase = static_cast<uint8_t*>(*g_stateManagerPtr);
+                g_lastTex[st] = *reinterpret_cast<IDirect3DBaseTexture9**>(smBase + 0x1204 + 4 + st * 16);
+                g_lastTexValidMask |= stBit;
+            }
             if ((g_lastTexValidMask & stBit) && g_lastTex[st] == tex) {
                 ++localTexSkipped;
             } else {
@@ -1484,6 +1505,12 @@ void executeDirectOps(IDirect3DDevice9* dev,
             IDirect3DBaseTexture9* tex = *reinterpret_cast<IDirect3DBaseTexture9* const*>(engTex + 0x08);
             const uint32_t st = static_cast<uint32_t>(op.samplerStage);
             const uint32_t stBit = 1u << st;
+            if (!(g_lastTexValidMask & stBit) && !(g_directTexTouchedMask & stBit) &&
+                g_stateManagerPtr && *g_stateManagerPtr) {
+                auto* smBase = static_cast<uint8_t*>(*g_stateManagerPtr);
+                g_lastTex[st] = *reinterpret_cast<IDirect3DBaseTexture9**>(smBase + 0x1204 + 4 + st * 16);
+                g_lastTexValidMask |= stBit;
+            }
             if ((g_lastTexValidMask & stBit) && g_lastTex[st] == tex) {
                 ++localTexSkipped;
             } else {

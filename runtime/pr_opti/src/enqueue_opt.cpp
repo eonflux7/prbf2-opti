@@ -1845,6 +1845,9 @@ bool tryFastBundledMeshDraw(uint8_t* bm, const FrameSnapshot& snap, RenderEntryP
 }
 
 void __attribute__((thiscall)) hookObjectDrawerEnqueue(ObjectDrawerRaw* self, float time) {
+    // Strictly join async ParticleMgr::update before reading WindManager/LightManager or running
+    // SkinnedMesh/BundledMesh height probes (which share ObjectManager+0x60's scratch std::vector).
+    onEnqueueBeginOverlapHook();
     if (!self || !self->updateVisibleHasRun || !self->byte0E) {
         g_origEnqueue(self, time);
         onEnqueueEndOverlapHook();
@@ -2228,6 +2231,7 @@ bool installEnqueueHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Thr
                                  &orig, "ObjectDrawer::enqueue", logFn);
     if (ok) {
         g_origEnqueue = reinterpret_cast<FnEnqueueOrig>(orig);
+        setEnqueueBarrierActive(true);
         logFn("enqueue hooks installed (mt=%d workers=%u)",
               g_mtEnqueue ? 1 : 0, g_pool ? g_pool->workerCount() : 0u);
     }

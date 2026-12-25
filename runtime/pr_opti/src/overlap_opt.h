@@ -9,11 +9,21 @@ namespace propti {
 using LogFn = void (*)(const char* fmt, ...);
 
 // Install Phase 2C async overlap hooks:
-//   - Stage 1: ParticleSystemManager::update(dt) overlapped with DecalMgr/HudPrep/ShadowMaps/Enqueue,
-//              joined before OverGrowth::render (at enqueue end / Terrain::worldBegin) and ParticleMgr::onPathDraw.
+//   - Stage 1: ParticleSystemManager::update(dt) overlapped with DecalMgr/HudPrep/ShadowMaps,
+//              strictly joined before ObjectDrawer::enqueue (which shares ObjectManager+0x60
+//              raycasts via height probes, WindManager::m_windAffectors, and LightManager)
+//              and before ParticleMgr::onPathDraw.
 //   - Stage 2: BfSound::update(...) deferred from GameClient::update and overlapped with
-//              Terrain/OverGrowth/RenderQueues::flushWorld, joined before ParticleMgr::onPathDraw.
+//              Terrain/OverGrowth/RenderQueues::flushWorld/ParticleMgr::draw/Hud/Present,
+//              joined at GeomStreamTick (end of Renderer::renderFrame).
 bool installOverlapHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, LogFn logFn);
+
+// Registers whether enqueue_opt's ObjectDrawer::enqueue hook will invoke
+// onEnqueueBeginOverlapHook() so PSM async is strictly joined before height probes / WindManager.
+void setEnqueueBarrierActive(bool active);
+
+// Invoked at the start of ObjectDrawer::enqueue (strictly before captureFrameSnapshot & height probes).
+void onEnqueueBeginOverlapHook();
 
 // Invoked at the end of ObjectDrawer::enqueue (right before Terrain::worldBegin / OverGrowth / flushWorld).
 void onEnqueueEndOverlapHook();

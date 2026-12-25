@@ -231,6 +231,7 @@ bool g_soundInFlight = false;
 uint64_t g_renderFrameSeq = 0;
 uint64_t g_lastSoundFrameSeq = 0;
 bool g_stage2LaunchedThisFrame = false;
+bool g_enqueueBarrierActive = false;
 bool g_renderEndBarrierActive = false;
 
 // Telemetry
@@ -339,9 +340,9 @@ void flushPendingSoundSync() {
 // ---------------------------------------------------------------------------
 
 void __attribute__((thiscall)) hookTerrainWorldBegin(void* self) {
-    // Let Terrain::worldBegin run concurrently with async ParticleMgr::update, then strictly
-    // join PSM before launching BfSound::update: both raycast via ObjectManager+0x60's
-    // non-thread-safe scratch std::vector and must never overlap.
+    // Safety fallback when mt_enqueue=0: ensures PSM is joined and BfSound::update is launched
+    // right after Terrain::worldBegin (when mt_enqueue=1, PSM was already joined at enqueue begin
+    // and sound was already launched at enqueue end, so both calls here are O(1) no-ops).
     g_origTerrainWorldBegin(self);
     if (!g_enabled) return;
     joinPsmIfNeeded();
@@ -390,7 +391,10 @@ void __attribute__((thiscall)) hookPsmUpdate(void* self, float dt) {
     g_stage2LaunchedThisFrame = false;
 
     joinPsmIfNeeded();
-    if (g_psmLane.active()) {
+    // Only run PSM::update asynchronously when ObjectDrawer::enqueue guarantees a pre-enqueue
+    // join barrier (PSM::update shares ObjectManager+0x60 raycasts, WindManager, and LightManager
+    // with ObjectDrawer::enqueue's height probes and snapshot capture).
+    if (g_psmLane.active() && g_enqueueBarrierActive) {
         g_psmJob.self = self;
         g_psmJob.dt = dt;
         g_psmInFlight = true;
@@ -584,13 +588,22 @@ bool installOverlapHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Log
     return g_enabled;
 }
 
+void setEnqueueBarrierActive(bool active) {
+    g_enqueueBarrierActive = active;
+}
+
+void onEnqueueBeginOverlapHook() {
+    if (!g_enabled) return;
+    // Strictly join Stage 1 (ParticleMgr::update) before ObjectDrawer::enqueue runs
+    // SkinnedMesh/BundledMesh height probes (ObjectManager+0x60 scratch std::vector),
+    // walks WindManager::m_windAffectors, or snapshots LightManager::visibleLights.
+    joinPsmIfNeeded();
+}
+
 void onEnqueueEndOverlapHook() {
     if (!g_enabled) return;
-    // When Terrain::worldBegin is hooked, defer both Stage 1 join and Stage 2 sound launch
-    // until right after Terrain::worldBegin (strictly before OverGrowth::render).
-    if (g_terrainHooked) return;
-    // Must join Stage 1 (ParticleMgr::update) strictly before launching Stage 2 (BfSound::update):
-    // both raycast via ObjectManager+0x60's non-thread-safe scratch std::vector.
+    // Stage 1 (ParticleMgr::update) was already joined at enqueue begin; launch Stage 2
+    // (BfSound::update) immediately so it overlaps Terrain::worldBegin + OverGrowth + flushWorld.
     joinPsmIfNeeded();
     launchPendingSoundAsync();
 }
