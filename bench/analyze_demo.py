@@ -671,6 +671,7 @@ def find_hot_zones(
             "unique_players": best_players,
             "counts": dict(best_kinds),
             "zone_samples": zone_samples,
+            "win_samples": win_samples,
         })
 
     # Non-maximum suppression: pick top_k non-overlapping windows (at least 60% apart)
@@ -725,13 +726,81 @@ def _look_at_yaw_pitch(eye: tuple[float, float, float], target: tuple[float, flo
     return (yaw_deg, pitch_deg)
 
 
+_FRUSTUM_KIND_WEIGHT = {
+    "veh": 4.5,
+    "death": 3.5,
+    "kit": 2.5,
+    "arty": 2.5,
+    "spawn": 1.5,
+    "destroy": 1.5,
+    "missile": 1.5,
+    "spot": 1.0,
+}
+
+
+def _pick_best_combat_azimuth(
+    sample_target_fn: Any,
+    all_samples: list[CombatSample],
+    radius: float,
+    arc_deg: float,
+    fov_half_deg: float = 42.0,
+    max_dist: float = 650.0,
+) -> tuple[float, float, float]:
+    """
+    Search all 36 start azimuths (10-deg steps) x both sweep directions (+arc, -arc)
+    to maximize weighted vehicles, soldiers (deaths/kits), and combat events inside
+    the camera's forward horizontal frustum across the flyover.
+    Returns (best_start_az_deg, best_signed_arc_deg, best_score).
+    """
+    if not all_samples:
+        return (35.0, arc_deg, 0.0)
+
+    cos_half = math.cos(math.radians(fov_half_deg))
+    # Pre-extract (x, z, w) tuples for fast inner loop
+    pts = [
+        (s.x, s.z, _FRUSTUM_KIND_WEIGHT.get(s.kind, 1.0))
+        for s in all_samples
+    ]
+    probe_us = [i / 8.0 for i in range(9)]
+    probe_tgts = [sample_target_fn(u) for u in probe_us]
+
+    best_score = -1.0
+    best_start = 35.0
+    best_arc = arc_deg
+    for start_deg in range(0, 360, 10):
+        for signed_arc in (arc_deg, -arc_deg):
+            total = 0.0
+            for u, tgt in zip(probe_us, probe_tgts):
+                az = math.radians(start_deg + signed_arc * u)
+                r = radius * (1.0 + 0.12 * math.sin(u * math.pi))
+                ex = tgt[0] + math.sin(az) * r
+                ez = tgt[2] + math.cos(az) * r
+                # Camera looks from eye -> tgt, so forward XZ unit vector is (-sin(az), -cos(az))
+                fx = -math.sin(az)
+                fz = -math.cos(az)
+                for px, pz, pw in pts:
+                    dx = px - ex
+                    dz = pz - ez
+                    dist2 = dx * dx + dz * dz
+                    if dist2 < 25.0 or dist2 > max_dist * max_dist:
+                        continue
+                    dist = math.sqrt(dist2)
+                    if (dx * fx + dz * fz) / dist >= cos_half:
+                        total += pw / (1.0 + (dist / 250.0) ** 2)
+            if total > best_score:
+                best_score = total
+                best_start = float(start_deg)
+                best_arc = float(signed_arc)
+    return (best_start, best_arc, round(best_score, 1))
+
+
 def generate_battle_cam(
     zone: dict[str, Any],
     out_cam: Path,
     height_agl: float = 24.0,
     radius: float = 75.0,
     arc_deg: float = 80.0,
-    start_azimuth_deg: float = 35.0,
+    start_azimuth_deg: float | None = None,
     pre_roll_sec: float = 5.0,
 ) -> dict[str, Any]:
     """
@@ -797,13 +866,21 @@ def generate_battle_cam(
             p0[2] + (p1[2] - p0[2]) * frac,
         )
 
+    frustum_score = 0.0
+    signed_arc_deg = float(arc_deg)
+    if start_azimuth_deg is None:
+        all_samples = zone.get("win_samples") or zone_samples
+        start_azimuth_deg, signed_arc_deg, frustum_score = _pick_best_combat_azimuth(
+            sample_target, all_samples, radius=radius, arc_deg=arc_deg
+        )
+
     buf = bytearray()
     MODE_FREE = 0
     for dt in range(total_ticks + 1):
         tick = cam_start_tick + dt
         u = dt / float(max(1, total_ticks))
         # Gentle slow-pan arc + subtle radius & altitude breathing
-        az = math.radians(start_azimuth_deg + arc_deg * u)
+        az = math.radians(start_azimuth_deg + signed_arc_deg * u)
         r = radius * (1.0 + 0.12 * math.sin(u * math.pi))
         h = height_agl + 4.0 * math.sin(u * math.pi * 2.0)
 
@@ -835,7 +912,9 @@ def generate_battle_cam(
         "duration_sec": round(total_ticks / float(tps), 2),
         "height_agl": height_agl,
         "radius": radius,
-        "arc_deg": arc_deg,
+        "start_azimuth_deg": start_azimuth_deg,
+        "arc_deg": signed_arc_deg,
+        "frustum_combat_score": frustum_score,
         "smoothed_targets": [[round(p[0], 1), round(p[1], 1), round(p[2], 1)] for p in smoothed],
     }
 
@@ -969,7 +1048,7 @@ def main() -> int:
             "unknown_events": parsed["unknown_events"],
             "top_events": dict(list(parsed["event_counts"].items())[:10]),
             "zones": [
-                {k: v for k, v in z.items() if k != "zone_samples"}
+                {k: v for k, v in z.items() if k not in ("zone_samples", "win_samples")}
                 for z in zones
             ],
             "emitted": emitted,

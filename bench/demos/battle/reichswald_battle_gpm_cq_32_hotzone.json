@@ -1,0 +1,80 @@
+{
+  "base_name": "reichswald_battle_gpm_cq_32",
+  "cam": {
+    "cam_path": "/home/eon/Projects/prbf2-opti-concept/bench/demos/battle/reichswald_battle_gpm_cq_32.bf2cam",
+    "cam_start_tick": 10650,
+    "cam_end_tick": 14400,
+    "samples": 3751,
+    "duration_sec": 125.0,
+    "height_agl": 24.0,
+    "radius": 80.0,
+    "start_azimuth_deg": 200.0,
+    "arc_deg": -75.0,
+    "frustum_combat_score": 2927.5,
+    "smoothed_targets": [
+      [
+        236.2,
+        26.3,
+        184.2
+      ],
+      [
+        240.5,
+        26.7,
+        170.3
+      ],
+      [
+        252.7,
+        27.0,
+        147.7
+      ],
+      [
+        256.7,
+        27.0,
+        140.1
+      ],
+      [
+        257.2,
+        27.0,
+        141.9
+      ],
+      [
+        245.8,
+        27.3,
+        148.9
+      ],
+      [
+        237.6,
+        27.3,
+        154.1
+      ],
+      [
+        231.0,
+        27.1,
+        157.2
+      ]
+    ]
+  },
+  "demo": {
+    "demo_path": "/home/eon/Projects/prbf2-opti-concept/bench/demos/battle/reichswald_battle_gpm_cq_32.bf2demo",
+    "kept_frames": 0,
+    "cutoff_tick": 14550,
+    "compressed_mb": 5.96
+  },
+  "demo_start_tick": 7200,
+  "skip_ticks_to_cam": 3450,
+  "zone_rank": 0,
+  "zone_score": 5865.6,
+  "zone_counts": {
+    "death": 21,
+    "spawn": 38,
+    "missile": 25,
+    "destroy": 30,
+    "kit": 46,
+    "veh": 12
+  },
+  "zone_centroid": [
+    245.2,
+    26.8,
+    153.6
+  ]
+}

@@ -1,0 +1,80 @@
+{
+  "base_name": "vadso_city_battle_gpm_cq_64",
+  "cam": {
+    "cam_path": "/home/eon/Projects/prbf2-opti-concept/bench/demos/battle/vadso_city_battle_gpm_cq_64.bf2cam",
+    "cam_start_tick": 74550,
+    "cam_end_tick": 78300,
+    "samples": 3751,
+    "duration_sec": 125.0,
+    "height_agl": 24.0,
+    "radius": 80.0,
+    "start_azimuth_deg": 60.0,
+    "arc_deg": -75.0,
+    "frustum_combat_score": 2005.7,
+    "smoothed_targets": [
+      [
+        314.7,
+        32.0,
+        -100.3
+      ],
+      [
+        316.3,
+        31.8,
+        -94.8
+      ],
+      [
+        330.6,
+        32.2,
+        -75.9
+      ],
+      [
+        328.7,
+        30.8,
+        -77.8
+      ],
+      [
+        336.7,
+        31.0,
+        -68.4
+      ],
+      [
+        356.5,
+        30.7,
+        -51.6
+      ],
+      [
+        329.2,
+        30.6,
+        -71.7
+      ],
+      [
+        322.1,
+        29.9,
+        -79.7
+      ]
+    ]
+  },
+  "demo": {
+    "demo_path": "/home/eon/Projects/prbf2-opti-concept/bench/demos/battle/vadso_city_battle_gpm_cq_64.bf2demo",
+    "kept_frames": 0,
+    "cutoff_tick": 78450,
+    "compressed_mb": 58.11
+  },
+  "demo_start_tick": 7200,
+  "skip_ticks_to_cam": 67350,
+  "zone_rank": 0,
+  "zone_score": 5088.4,
+  "zone_counts": {
+    "spawn": 48,
+    "veh": 9,
+    "kit": 40,
+    "death": 9,
+    "destroy": 45,
+    "missile": 38
+  },
+  "zone_centroid": [
+    326.6,
+    30.5,
+    -79.6
+  ]
+}

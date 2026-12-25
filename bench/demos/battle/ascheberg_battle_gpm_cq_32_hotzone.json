@@ -1,0 +1,80 @@
+{
+  "base_name": "ascheberg_battle_gpm_cq_32",
+  "cam": {
+    "cam_path": "/home/eon/Projects/prbf2-opti-concept/bench/demos/battle/ascheberg_battle_gpm_cq_32.bf2cam",
+    "cam_start_tick": 46050,
+    "cam_end_tick": 49800,
+    "samples": 3751,
+    "duration_sec": 125.0,
+    "height_agl": 24.0,
+    "radius": 80.0,
+    "start_azimuth_deg": 160.0,
+    "arc_deg": 75.0,
+    "frustum_combat_score": 2165.6,
+    "smoothed_targets": [
+      [
+        768.4,
+        10.7,
+        -593.2
+      ],
+      [
+        774.3,
+        10.6,
+        -594.1
+      ],
+      [
+        767.6,
+        10.3,
+        -592.2
+      ],
+      [
+        742.8,
+        10.4,
+        -596.4
+      ],
+      [
+        708.1,
+        10.6,
+        -590.2
+      ],
+      [
+        715.5,
+        10.6,
+        -585.9
+      ],
+      [
+        725.1,
+        11.3,
+        -570.6
+      ],
+      [
+        746.7,
+        11.4,
+        -567.3
+      ]
+    ]
+  },
+  "demo": {
+    "demo_path": "/home/eon/Projects/prbf2-opti-concept/bench/demos/battle/ascheberg_battle_gpm_cq_32.bf2demo",
+    "kept_frames": 0,
+    "cutoff_tick": 49950,
+    "compressed_mb": 33.42
+  },
+  "demo_start_tick": 7200,
+  "skip_ticks_to_cam": 38850,
+  "zone_rank": 0,
+  "zone_score": 4485.1,
+  "zone_counts": {
+    "spawn": 38,
+    "missile": 32,
+    "death": 16,
+    "kit": 37,
+    "destroy": 38,
+    "veh": 6
+  },
+  "zone_centroid": [
+    744.3,
+    10.6,
+    -586.5
+  ]
+}

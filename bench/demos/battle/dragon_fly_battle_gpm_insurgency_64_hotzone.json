@@ -1,0 +1,80 @@
+{
+  "base_name": "dragon_fly_battle_gpm_insurgency_64",
+  "cam": {
+    "cam_path": "/home/eon/Projects/prbf2-opti-concept/bench/demos/battle/dragon_fly_battle_gpm_insurgency_64.bf2cam",
+    "cam_start_tick": 118650,
+    "cam_end_tick": 122400,
+    "samples": 3751,
+    "duration_sec": 125.0,
+    "height_agl": 24.0,
+    "radius": 80.0,
+    "start_azimuth_deg": 250.0,
+    "arc_deg": -75.0,
+    "frustum_combat_score": 2389.3,
+    "smoothed_targets": [
+      [
+        212.1,
+        30.5,
+        54.9
+      ],
+      [
+        216.6,
+        29.2,
+        56.0
+      ],
+      [
+        226.2,
+        26.5,
+        74.7
+      ],
+      [
+        225.8,
+        26.4,
+        70.2
+      ],
+      [
+        229.5,
+        26.9,
+        67.5
+      ],
+      [
+        233.0,
+        27.0,
+        66.1
+      ],
+      [
+        250.1,
+        28.0,
+        65.2
+      ],
+      [
+        256.8,
+        28.1,
+        72.7
+      ]
+    ]
+  },
+  "demo": {
+    "demo_path": "/home/eon/Projects/prbf2-opti-concept/bench/demos/battle/dragon_fly_battle_gpm_insurgency_64.bf2demo",
+    "kept_frames": 0,
+    "cutoff_tick": 122550,
+    "compressed_mb": 91.5
+  },
+  "demo_start_tick": 7200,
+  "skip_ticks_to_cam": 111450,
+  "zone_rank": 0,
+  "zone_score": 6353.4,
+  "zone_counts": {
+    "spawn": 42,
+    "missile": 30,
+    "destroy": 44,
+    "kit": 56,
+    "death": 17,
+    "veh": 10
+  },
+  "zone_centroid": [
+    230.1,
+    27.4,
+    62.6
+  ]
+}

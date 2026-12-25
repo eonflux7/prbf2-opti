@@ -1,0 +1,79 @@
+{
+  "base_name": "nuijamaa_battle_gpm_cq_32",
+  "cam": {
+    "cam_path": "/home/eon/Projects/prbf2-opti-concept/bench/demos/battle/nuijamaa_battle_gpm_cq_32.bf2cam",
+    "cam_start_tick": 61950,
+    "cam_end_tick": 65700,
+    "samples": 3751,
+    "duration_sec": 125.0,
+    "height_agl": 24.0,
+    "radius": 80.0,
+    "start_azimuth_deg": 290.0,
+    "arc_deg": -75.0,
+    "frustum_combat_score": 1900.4,
+    "smoothed_targets": [
+      [
+        -223.9,
+        27.8,
+        -538.4
+      ],
+      [
+        -231.8,
+        29.7,
+        -553.9
+      ],
+      [
+        -249.7,
+        29.2,
+        -578.1
+      ],
+      [
+        -250.8,
+        28.9,
+        -571.8
+      ],
+      [
+        -244.9,
+        27.1,
+        -571.8
+      ],
+      [
+        -244.1,
+        27.2,
+        -566.9
+      ],
+      [
+        -246.2,
+        27.3,
+        -570.4
+      ],
+      [
+        -254.3,
+        27.0,
+        -563.0
+      ]
+    ]
+  },
+  "demo": {
+    "demo_path": "/home/eon/Projects/prbf2-opti-concept/bench/demos/battle/nuijamaa_battle_gpm_cq_32.bf2demo",
+    "kept_frames": 58670,
+    "cutoff_tick": 65850,
+    "compressed_mb": 43.06
+  },
+  "demo_start_tick": 7200,
+  "skip_ticks_to_cam": 54750,
+  "zone_rank": 3,
+  "zone_score": 3476.8,
+  "zone_counts": {
+    "destroy": 22,
+    "death": 10,
+    "kit": 34,
+    "spawn": 19,
+    "missile": 19
+  },
+  "zone_centroid": [
+    -240.3,
+    27.4,
+    -558.1
+  ]
+}
