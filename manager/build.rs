@@ -12,7 +12,7 @@ fn main() {
         return;
     }
 
-    let version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.2.1".to_string());
+    let version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.2.2".to_string());
     let parts: Vec<u32> = version
         .split('.')
         .take(3)

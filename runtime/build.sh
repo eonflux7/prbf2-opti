@@ -6,13 +6,13 @@ REPO_ROOT="$(cd "$RUNTIME_DIR/.." && pwd)"
 OUT_DIR="$RUNTIME_DIR/build"
 mkdir -p "$OUT_DIR/obj" "$OUT_DIR/symbols"
 
-RUNTIME_VERSION="1.2.0"
+RUNTIME_VERSION="1.2.1"
 if [ -f "$RUNTIME_DIR/VERSION" ]; then
   RUNTIME_VERSION="$(tr -d '[:space:]' < "$RUNTIME_DIR/VERSION")"
 fi
 printf '%s\n' "$RUNTIME_VERSION" > "$OUT_DIR/version.txt"
 
-QOL_VERSION="0.4.0"
+QOL_VERSION="0.4.1"
 if [ -f "$RUNTIME_DIR/pr_qol/VERSION" ]; then
   QOL_VERSION="$(tr -d '[:space:]' < "$RUNTIME_DIR/pr_qol/VERSION")"
 fi

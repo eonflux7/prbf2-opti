@@ -1,4 +1,4 @@
-# Runtime CPU Optimization & Targeted Multithreading (`pr_opti.dll` v1.2.0 & OpenBF2)
+# Runtime CPU Optimization & Targeted Multithreading (`pr_opti.dll` v1.2.1 & OpenBF2)
 
 Evidence-based architecture for boosting real-battle CPU frame rates and frametime smoothness in **Project Reality: BF2** (`PRBF2.exe` + `RendDX9.dll`, Refractor 2) — shipped today as client-side `runtime/pr_opti/pr_opti.dll` + thread-safe `runtime/memory_dll/Memory.dll`, with direct 1:1 portability to **OpenBF2** (`runtime/openbf2/`).
 
