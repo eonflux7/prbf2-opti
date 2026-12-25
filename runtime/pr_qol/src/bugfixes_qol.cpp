@@ -339,12 +339,12 @@ bool applyLogoUrlFix(uintptr_t exeBase, LogFn logFn) {
     static const uint8_t kExpected[9] = {0x55, 0x8B, 0xEC, 0x81, 0xEC, 0xCC, 0x00, 0x00, 0x00};
     void* target = reinterpret_cast<void*>(exeBase + proffsets::exe::kFn_ServerLogo_ParseUrl);
     void* tramp = installDetour(target, reinterpret_cast<const void*>(&hookParseLogoUrl),
-                                kExpected, sizeof(kExpected));
+                                kExpected, sizeof(kExpected),
+                                reinterpret_cast<void**>(&g_origParseUrl));
     if (!tramp) {
         if (logFn) logFn("fix_logo_url: prologue mismatch at %p", target);
         return false;
     }
-    g_origParseUrl = reinterpret_cast<FnParseUrl>(tramp);
     if (logFn) logFn("fix_logo_url: installed URL sanitizer at %p", target);
     return true;
 }
@@ -377,12 +377,12 @@ bool applyFirstSpawnKitFix(uintptr_t exeBase, LogFn logFn) {
     static const uint8_t kExpected[6] = {0x55, 0x8B, 0xEC, 0x8A, 0x45, 0x08};
     void* target = reinterpret_cast<void*>(exeBase + proffsets::exe::kFn_HudMgr_SetDone);
     void* tramp = installDetour(target, reinterpret_cast<const void*>(&hookHudSetDone),
-                                kExpected, sizeof(kExpected));
+                                kExpected, sizeof(kExpected),
+                                reinterpret_cast<void**>(&g_origHudSetDone));
     if (!tramp) {
         if (logFn) logFn("fix_first_spawn_kit: prologue mismatch at %p", target);
         return false;
     }
-    g_origHudSetDone = reinterpret_cast<FnHudSetDone>(tramp);
     if (logFn) logFn("fix_first_spawn_kit: installed at %p", target);
     return true;
 }

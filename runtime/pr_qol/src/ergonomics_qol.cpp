@@ -326,9 +326,9 @@ void installErgonomicsQol(uintptr_t exeBase, uintptr_t rendBase, const QolConfig
         static const uint8_t kExpected[6] = {0x55, 0x8B, 0xEC, 0xD9, 0x41, 0x30};
         void* target = reinterpret_cast<void*>(rendBase + proffsets::renddx9::kFn_RenderView_SetAdjustedFov);
         void* tramp = installDetour(target, reinterpret_cast<const void*>(&hookSetAdjustedFov),
-                                    kExpected, sizeof(kExpected));
+                                    kExpected, sizeof(kExpected),
+                                    reinterpret_cast<void**>(&g_origSetAdjustedFov));
         if (tramp) {
-            g_origSetAdjustedFov = reinterpret_cast<FnSetAdjustedFov>(tramp);
             if (logFn) {
                 logFn("ergonomics: RenderView::setAdjustedFov hooked at %p (flash_on_load=%d ultrawide_fov=%d)",
                       target, cfg.flashOnLoad ? 1 : 0, cfg.ultrawideFov ? 1 : 0);

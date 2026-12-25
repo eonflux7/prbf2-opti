@@ -1957,6 +1957,47 @@ impl ManagerApp {
                             "frame_pacer",
                         );
                         row_spacer(ui);
+                        let pm_label = match self.qol_cfg.pacer_mode {
+                            1 => "Reflex (GPU Anti-Bloat)",
+                            2 => "Latent VSync (DWM VBlank)",
+                            _ => "Fixed (Default)",
+                        };
+                        setting_row_with_control(
+                            ui,
+                            "Pacing mode",
+                            "Fixed = QPC cap; Reflex = trims GPU-bound queue bloat; Latent VSync = aligns wake to DWM VBlank.",
+                            "pacer_mode",
+                            RIGHT_CONTROL_W,
+                            |ui| {
+                                egui::ComboBox::from_id_salt("qol_pacer_mode_combo")
+                                    .width(RIGHT_CONTROL_W)
+                                    .selected_text(pm_label)
+                                    .show_ui(ui, |ui| {
+                                        changed |= ui
+                                            .selectable_value(
+                                                &mut self.qol_cfg.pacer_mode,
+                                                0,
+                                                "Fixed (Default)",
+                                            )
+                                            .changed();
+                                        changed |= ui
+                                            .selectable_value(
+                                                &mut self.qol_cfg.pacer_mode,
+                                                1,
+                                                "Reflex (GPU Anti-Bloat)",
+                                            )
+                                            .changed();
+                                        changed |= ui
+                                            .selectable_value(
+                                                &mut self.qol_cfg.pacer_mode,
+                                                2,
+                                                "Latent VSync (DWM VBlank)",
+                                            )
+                                            .changed();
+                                    });
+                            },
+                        );
+                        row_spacer(ui);
                         changed |= setting_slider_i32(
                             ui,
                             &mut self.qol_cfg.fps_cap_game,
@@ -2456,9 +2497,9 @@ impl ManagerApp {
                         changed |= setting_slider_i32(
                             ui,
                             &mut self.qol_cfg.extrap_ms,
-                            50..=1200,
+                            0..=1200,
                             "Extrapolation time",
-                            "Maximum dead-reckoning window on packet delay (50-1200 ms, default 200 ms).",
+                            "Maximum dead-reckoning window on packet delay (0 = preserve retail, or 50-1200 ms, default 200 ms).",
                             "extrap_ms",
                             " ms",
                         );

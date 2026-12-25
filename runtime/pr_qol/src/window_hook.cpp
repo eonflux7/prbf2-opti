@@ -1,12 +1,24 @@
 #include "window_hook.h"
 
 #include <atomic>
+#include <cstdint>
+#include <cstring>
 
 #include "pr_offsets.h"
 
 namespace prqol {
 
 namespace {
+
+// On 64-bit Windows/Wine running 32-bit PRBF2.exe (WOW64), GetRawInputBuffer emits a
+// 24-byte RAWINPUTHEADER (64-bit hDevice & wParam) rather than the 16-byte x86 struct.
+struct RawInputHeader64 {
+    DWORD dwType;
+    DWORD dwSize;
+    uint64_t hDevice;
+    uint64_t wParam;
+};
+static_assert(sizeof(RawInputHeader64) == 24, "RawInputHeader64 must be 24 bytes");
 
 using FnWndProc = LRESULT(CALLBACK*)(HWND, UINT, WPARAM, LPARAM);
 FnWndProc g_origWndProc = nullptr;
@@ -17,19 +29,47 @@ std::atomic<bool> g_appFocused{true};
 std::atomic<bool> g_wantRawMouse{false};
 std::atomic<bool> g_rawMouseRegistered{false};
 std::atomic<bool> g_rawLoggedInitial{false};
+std::atomic<bool> g_rawInputBufferSupported{true};
+std::atomic<bool> g_wow64Checked{false};
+std::atomic<bool> g_isWow64{false};
 std::atomic<uint32_t> g_rawReclaimCount{0};
 std::atomic<uint32_t> g_focusGainEpoch{0};
 std::atomic<uint64_t> g_legacyMouseActivity{0};
 std::atomic<uint64_t> g_suppressedSysMenu{0};
 std::atomic<uint64_t> g_drainedRawMsgs{0};
 
-RawInputCallback g_rawInputCb = nullptr;
+std::atomic<RawInputCallback> g_rawInputCb{nullptr};
+std::atomic<RawMouseDataCallback> g_rawMouseDataCb{nullptr};
 constexpr int kMaxFocusCbs = 4;
-FocusCallback g_focusCbs[kMaxFocusCbs] = {};
-int g_focusCbCount = 0;
+std::atomic<FocusCallback> g_focusCbs[kMaxFocusCbs] = {};
+std::atomic<int> g_focusCbCount{0};
 constexpr int kMaxKeyCbs = 4;
-KeyCallback g_keyCbs[kMaxKeyCbs] = {};
-int g_keyCbCount = 0;
+std::atomic<KeyCallback> g_keyCbs[kMaxKeyCbs] = {};
+std::atomic<int> g_keyCbCount{0};
+
+bool detectWow64() {
+    if (g_wow64Checked.load(std::memory_order_acquire)) {
+        return g_isWow64.load(std::memory_order_relaxed);
+    }
+    BOOL wow64 = FALSE;
+    using FnIsWow64Process = BOOL(WINAPI*)(HANDLE, PBOOL);
+    HMODULE k32 = GetModuleHandleA("kernel32.dll");
+    if (k32) {
+        auto pFn = reinterpret_cast<FnIsWow64Process>(
+            reinterpret_cast<void*>(GetProcAddress(k32, "IsWow64Process")));
+        if (pFn) {
+            pFn(GetCurrentProcess(), &wow64);
+        }
+    }
+    g_isWow64.store(wow64 != FALSE, std::memory_order_relaxed);
+    g_wow64Checked.store(true, std::memory_order_release);
+    return wow64 != FALSE;
+}
+
+bool isLikelyMainGameHwnd(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return false;
+    return GetParent(hwnd) == nullptr;
+}
 
 bool isRawMouseOwnedByHwnd(HWND hwnd) {
     if (!hwnd) return false;
@@ -85,28 +125,42 @@ bool ensureRawMouseRegisteredInternal(HWND hwnd, bool forceReRegister) {
     return false;
 }
 
+void updateFocusState(bool focused, HWND hwnd) {
+    const bool prev = g_appFocused.exchange(focused, std::memory_order_acq_rel);
+    if (prev == focused) return;
+    const int n = g_focusCbCount.load(std::memory_order_acquire);
+    for (int i = 0; i < n; ++i) {
+        FocusCallback cb = g_focusCbs[i].load(std::memory_order_acquire);
+        if (cb) cb(focused, hwnd);
+    }
+}
+
 LRESULT CALLBACK hookWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    if (hwnd) {
-        HWND cur = g_gameHwnd.load(std::memory_order_relaxed);
+    HWND cur = g_gameHwnd.load(std::memory_order_relaxed);
+    if (hwnd && isLikelyMainGameHwnd(hwnd)) {
         if (!cur || cur != hwnd) {
             if (!cur || !IsWindow(cur) ||
                 msg == WM_ACTIVATEAPP || msg == WM_SETFOCUS ||
                 msg == WM_INPUT || msg == WM_MOUSEMOVE || msg == WM_KEYDOWN) {
                 g_gameHwnd.store(hwnd, std::memory_order_release);
+                cur = hwnd;
             }
         }
     }
-    if (hwnd && g_wantRawMouse.load(std::memory_order_relaxed) &&
+    if (hwnd && isLikelyMainGameHwnd(hwnd) &&
+        g_wantRawMouse.load(std::memory_order_relaxed) &&
         !g_rawLoggedInitial.load(std::memory_order_relaxed)) {
         ensureRawMouseRegisteredInternal(hwnd, false);
     }
 
     if (msg == WM_INPUT) {
-        if (g_rawInputCb && lParam != 0) {
-            g_rawInputCb(reinterpret_cast<HRAWINPUT>(lParam));
+        if (GET_RAWINPUT_CODE_WPARAM(wParam) == RIM_INPUT && lParam != 0) {
+            RawInputCallback cb = g_rawInputCb.load(std::memory_order_acquire);
+            if (cb) cb(reinterpret_cast<HRAWINPUT>(lParam));
         }
-        // DefWindowProc cleans up WM_INPUT; pass through to original wndProc
-        return g_origWndProc(hwnd, msg, wParam, lParam);
+        // DefWindowProcA releases kernel HRAWINPUT resources directly without traversing PRBF2's
+        // entire WndProc on every 4-8 kHz mouse packet.
+        return DefWindowProcA(hwnd, msg, wParam, lParam);
     }
 
     if (msg == WM_SYSCOMMAND && ((wParam & 0xFFF0u) == SC_KEYMENU) &&
@@ -122,8 +176,10 @@ LRESULT CALLBACK hookWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         ((lParam & (1L << 30)) == 0)) {
         const uint32_t vk = static_cast<uint32_t>(wParam & 0xFFu);
         const bool isSys = (msg == WM_SYSKEYDOWN);
-        for (int i = 0; i < g_keyCbCount; ++i) {
-            if (g_keyCbs[i]) g_keyCbs[i](vk, isSys, hwnd);
+        const int n = g_keyCbCount.load(std::memory_order_acquire);
+        for (int i = 0; i < n; ++i) {
+            KeyCallback cb = g_keyCbs[i].load(std::memory_order_acquire);
+            if (cb) cb(vk, isSys, hwnd);
         }
     }
 
@@ -131,12 +187,11 @@ LRESULT CALLBACK hookWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         g_legacyMouseActivity.fetch_add(1, std::memory_order_relaxed);
     }
 
-    if (msg == WM_ACTIVATEAPP) {
-        bool focused = (wParam != 0);
-        g_appFocused.store(focused, std::memory_order_release);
-        for (int i = 0; i < g_focusCbCount; ++i) {
-            if (g_focusCbs[i]) g_focusCbs[i](focused, hwnd);
-        }
+    const bool isGameWnd = (!cur || hwnd == cur);
+
+    if (msg == WM_ACTIVATEAPP && isGameWnd) {
+        const bool focused = (wParam != 0);
+        updateFocusState(focused, hwnd);
         // Run PRBF2's original WM_ACTIVATEAPP handler FIRST so DirectInput8 finishes any
         // Acquire() call, then reclaim WM_INPUT ownership for gameHwnd afterward.
         LRESULT res = g_origWndProc(hwnd, msg, wParam, lParam);
@@ -147,8 +202,19 @@ LRESULT CALLBACK hookWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         return res;
     }
 
-    if (msg == WM_SETFOCUS || (msg == WM_ACTIVATE && LOWORD(wParam) != WA_INACTIVE)) {
-        g_appFocused.store(true, std::memory_order_release);
+    if (msg == WM_ACTIVATE && isGameWnd) {
+        const bool active = (LOWORD(wParam) != WA_INACTIVE);
+        updateFocusState(active, hwnd);
+        LRESULT res = g_origWndProc(hwnd, msg, wParam, lParam);
+        if (active && hwnd && g_wantRawMouse.load(std::memory_order_relaxed)) {
+            ensureRawMouseRegisteredInternal(hwnd, false);
+            g_focusGainEpoch.fetch_add(1, std::memory_order_release);
+        }
+        return res;
+    }
+
+    if (msg == WM_SETFOCUS && isGameWnd) {
+        updateFocusState(true, hwnd);
         LRESULT res = g_origWndProc(hwnd, msg, wParam, lParam);
         if (hwnd && g_wantRawMouse.load(std::memory_order_relaxed)) {
             ensureRawMouseRegisteredInternal(hwnd, false);
@@ -157,7 +223,78 @@ LRESULT CALLBACK hookWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         return res;
     }
 
+    if (msg == WM_KILLFOCUS && isGameWnd) {
+        updateFocusState(false, hwnd);
+        return g_origWndProc(hwnd, msg, wParam, lParam);
+    }
+
     return g_origWndProc(hwnd, msg, wParam, lParam);
+}
+
+// Returns number of mouse packets processed, or -1 if GetRawInputBuffer is unusable and caller
+// should fall back to PeekMessageA.
+int drainViaGetRawInputBuffer(RawMouseDataCallback cb) {
+    alignas(8) static uint8_t s_ribBuf[65536];
+    const bool isWow64 = detectWow64();
+    const size_t minMouseSize = isWow64
+        ? (sizeof(RawInputHeader64) + sizeof(RAWMOUSE))
+        : (sizeof(RAWINPUTHEADER) + sizeof(RAWMOUSE));
+    const size_t hdrSize = isWow64 ? sizeof(RawInputHeader64) : sizeof(RAWINPUTHEADER);
+
+    int totalMouse = 0;
+    for (int batch = 0; batch < 8; ++batch) {
+        UINT cbSize = sizeof(s_ribBuf);
+        UINT n = GetRawInputBuffer(reinterpret_cast<PRAWINPUT>(s_ribBuf),
+                                   &cbSize, sizeof(RAWINPUTHEADER));
+        if (n == static_cast<UINT>(-1)) {
+            const DWORD err = GetLastError();
+            if (err == ERROR_CALL_NOT_IMPLEMENTED || err == ERROR_INVALID_PARAMETER) {
+                g_rawInputBufferSupported.store(false, std::memory_order_release);
+                if (g_logFn) {
+                    g_logFn("raw_input: GetRawInputBuffer unsupported (err=%lu); falling back to PeekMessageA",
+                            static_cast<unsigned long>(err));
+                }
+                return -1;
+            }
+            break;
+        }
+        if (n == 0) break;
+
+        uint8_t* ptr = s_ribBuf;
+        const uint8_t* end = s_ribBuf + cbSize;
+        for (UINT i = 0; i < n; ++i) {
+            if (static_cast<size_t>(end - ptr) < sizeof(RAWINPUTHEADER)) break;
+            const auto* hdr32 = reinterpret_cast<const RAWINPUTHEADER*>(ptr);
+            const DWORD dwType = hdr32->dwType;
+            const DWORD dwSize = hdr32->dwSize;
+            if (dwSize < sizeof(RAWINPUTHEADER) || dwSize > static_cast<DWORD>(end - ptr)) {
+                g_rawInputBufferSupported.store(false, std::memory_order_release);
+                if (g_logFn) {
+                    g_logFn("raw_input: unexpected GetRawInputBuffer block dwSize=%lu (wow64=%d); falling back to PeekMessageA",
+                            static_cast<unsigned long>(dwSize), isWow64 ? 1 : 0);
+                }
+                return -1;
+            }
+            if (dwType == RIM_TYPEMOUSE) {
+                if (dwSize >= minMouseSize) {
+                    RAWMOUSE mouse{};
+                    std::memcpy(&mouse, ptr + hdrSize, sizeof(RAWMOUSE));
+                    cb(mouse);
+                    ++totalMouse;
+                } else if (dwSize >= sizeof(RAWINPUTHEADER) + sizeof(RAWMOUSE)) {
+                    // Wine/32-bit thunk returned native 16-byte header despite WOW64
+                    RAWMOUSE mouse{};
+                    std::memcpy(&mouse, ptr + sizeof(RAWINPUTHEADER), sizeof(RAWMOUSE));
+                    cb(mouse);
+                    ++totalMouse;
+                }
+            }
+            const size_t step = (static_cast<size_t>(dwSize) + 7u) & ~size_t(7u);
+            if (step == 0 || step > static_cast<size_t>(end - ptr)) break;
+            ptr += step;
+        }
+    }
+    return totalMouse;
 }
 
 } // namespace
@@ -169,29 +306,46 @@ bool installWindowHook(uintptr_t exeBase, LogFn logFn) {
     // 0x0058DF40: 55 8B EC 56 8B 75 08 (push ebp; mov ebp,esp; push esi; mov esi,[ebp+8])
     static const uint8_t kExpected[7] = {0x55, 0x8B, 0xEC, 0x56, 0x8B, 0x75, 0x08};
     void* target = reinterpret_cast<void*>(exeBase + proffsets::exe::kFn_Window_WndProc);
-    void* tramp = installDetour(target, reinterpret_cast<const void*>(&hookWndProc), kExpected, sizeof(kExpected));
+    void* tramp = installDetour(target, reinterpret_cast<const void*>(&hookWndProc),
+                                kExpected, sizeof(kExpected),
+                                reinterpret_cast<void**>(&g_origWndProc));
     if (!tramp) {
         if (logFn) logFn("window_hook: prologue mismatch at %p", target);
         return false;
     }
-    g_origWndProc = reinterpret_cast<FnWndProc>(tramp);
     if (logFn) logFn("window_hook: installed on Window::wndProc at %p", target);
     return true;
 }
 
 void registerRawInputCallback(RawInputCallback cb) {
-    g_rawInputCb = cb;
+    g_rawInputCb.store(cb, std::memory_order_release);
+}
+
+void registerRawMouseDataCallback(RawMouseDataCallback cb) {
+    g_rawMouseDataCb.store(cb, std::memory_order_release);
 }
 
 void registerFocusCallback(FocusCallback cb) {
-    if (cb && g_focusCbCount < kMaxFocusCbs) {
-        g_focusCbs[g_focusCbCount++] = cb;
+    if (!cb) return;
+    int count = g_focusCbCount.load(std::memory_order_acquire);
+    for (int i = 0; i < count; ++i) {
+        if (g_focusCbs[i].load(std::memory_order_relaxed) == cb) return;
+    }
+    if (count < kMaxFocusCbs) {
+        g_focusCbs[count].store(cb, std::memory_order_release);
+        g_focusCbCount.store(count + 1, std::memory_order_release);
     }
 }
 
 void registerKeyCallback(KeyCallback cb) {
-    if (cb && g_keyCbCount < kMaxKeyCbs) {
-        g_keyCbs[g_keyCbCount++] = cb;
+    if (!cb) return;
+    int count = g_keyCbCount.load(std::memory_order_acquire);
+    for (int i = 0; i < count; ++i) {
+        if (g_keyCbs[i].load(std::memory_order_relaxed) == cb) return;
+    }
+    if (count < kMaxKeyCbs) {
+        g_keyCbs[count].store(cb, std::memory_order_release);
+        g_keyCbCount.store(count + 1, std::memory_order_release);
     }
 }
 
@@ -205,6 +359,10 @@ bool isAppFocused() {
 
 bool isRawMouseRegistered() {
     return g_rawMouseRegistered.load(std::memory_order_acquire);
+}
+
+bool isRawMouseOwnedByGameWindow() {
+    return isRawMouseOwnedByHwnd(getGameHwnd());
 }
 
 void requestRawMouseRegistration() {
@@ -227,18 +385,32 @@ uint64_t getLegacyMouseActivity() {
 }
 
 uint32_t drainPendingRawInputMessages() {
-    if (!g_rawInputCb || !g_rawMouseRegistered.load(std::memory_order_acquire) ||
+    if (!g_rawMouseRegistered.load(std::memory_order_acquire) ||
         !g_appFocused.load(std::memory_order_acquire)) {
         return 0;
     }
     HWND hwnd = g_gameHwnd.load(std::memory_order_acquire);
     if (!hwnd || !IsWindow(hwnd)) return 0;
 
+    RawMouseDataCallback dataCb = g_rawMouseDataCb.load(std::memory_order_acquire);
+    if (dataCb && g_rawInputBufferSupported.load(std::memory_order_acquire)) {
+        const int batchCount = drainViaGetRawInputBuffer(dataCb);
+        if (batchCount >= 0) {
+            if (batchCount > 0) {
+                g_drainedRawMsgs.fetch_add(static_cast<uint64_t>(batchCount), std::memory_order_relaxed);
+            }
+            return static_cast<uint32_t>(batchCount);
+        }
+    }
+
+    RawInputCallback cb = g_rawInputCb.load(std::memory_order_acquire);
+    if (!cb) return 0;
+
     uint32_t drained = 0;
     MSG msg{};
-    while (drained < 256 && PeekMessageA(&msg, hwnd, WM_INPUT, WM_INPUT, PM_REMOVE | PM_NOYIELD)) {
-        if (msg.lParam != 0) {
-            g_rawInputCb(reinterpret_cast<HRAWINPUT>(msg.lParam));
+    while (drained < 2048 && PeekMessageA(&msg, hwnd, WM_INPUT, WM_INPUT, PM_REMOVE | PM_NOYIELD)) {
+        if (GET_RAWINPUT_CODE_WPARAM(msg.wParam) == RIM_INPUT && msg.lParam != 0) {
+            cb(reinterpret_cast<HRAWINPUT>(msg.lParam));
         }
         // DefWindowProcA releases kernel HRAWINPUT resources cleanly without re-entering hookWndProc.
         DefWindowProcA(msg.hwnd, msg.message, msg.wParam, msg.lParam);
@@ -248,6 +420,10 @@ uint32_t drainPendingRawInputMessages() {
         g_drainedRawMsgs.fetch_add(drained, std::memory_order_relaxed);
     }
     return drained;
+}
+
+uint64_t getDrainedRawMsgCount() {
+    return g_drainedRawMsgs.load(std::memory_order_relaxed);
 }
 
 uint64_t getSuppressedSysMenuCount() {

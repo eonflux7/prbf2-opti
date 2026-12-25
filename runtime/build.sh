@@ -23,7 +23,7 @@ COMPILE_CMD='
 set -euo pipefail
 mkdir -p "$OUT/obj"
 CXXFLAGS=(
-  -O2 -msse2 -mfpmath=sse -fno-math-errno -flto -std=c++17
+  -O2 -msse2 -mfpmath=sse -mstackrealign -fno-math-errno -flto -std=c++17
   -Wall -Wextra -Wno-unused-parameter
   -D_WIN32_WINNT=0x0601 -DWIN32_LEAN_AND_MEAN -DNOMINMAX
   "-DPR_OPTI_VERSION_STR=\"${RUNTIME_VERSION}\""
@@ -121,7 +121,7 @@ ls -lh "$OUT/pr_opti.dll"
 # Build Phase 0 drop-in thread-safe Memory.dll
 MEM_OBJ="$OUT/obj/memory_dll.o"
 if [ ! -f "$MEM_OBJ" ] || [ "$RT/memory_dll/memory_dll.cpp" -nt "$MEM_OBJ" ] || [ "$RT/memory_dll/Memory.def" -nt "$MEM_OBJ" ]; then
-  i686-w64-mingw32-g++ -O2 -msse2 -mfpmath=sse -fno-math-errno -flto -std=c++17 -Wall -Wextra -Wno-unused-parameter \
+  i686-w64-mingw32-g++ -O2 -msse2 -mfpmath=sse -mstackrealign -fno-math-errno -flto -std=c++17 -Wall -Wextra -Wno-unused-parameter \
     -D_WIN32_WINNT=0x0601 -DWIN32_LEAN_AND_MEAN -DNOMINMAX \
     -c "$RT/memory_dll/memory_dll.cpp" -o "$MEM_OBJ"
 fi
@@ -137,7 +137,7 @@ ls -lh "$OUT/Memory.dll"
 # Build standalone zero-overhead d3d9.dll loader shim (auto-loads sibling pr_opti.dll + optional pr_qol.dll in PRBF2.exe)
 LOADER_OBJ="$OUT/obj/d3d9_loader.o"
 if [ ! -f "$LOADER_OBJ" ] || [ "$RT/loader/d3d9_loader.cpp" -nt "$LOADER_OBJ" ] || [ "$RT/loader/d3d9.def" -nt "$LOADER_OBJ" ]; then
-  i686-w64-mingw32-g++ -O2 -msse2 -mfpmath=sse -std=c++17 -Wall -Wextra -Wno-unused-parameter \
+  i686-w64-mingw32-g++ -O2 -msse2 -mfpmath=sse -mstackrealign -std=c++17 -Wall -Wextra -Wno-unused-parameter \
     -D_WIN32_WINNT=0x0601 -DWIN32_LEAN_AND_MEAN -DNOMINMAX \
     -c "$RT/loader/d3d9_loader.cpp" -o "$LOADER_OBJ"
 fi
@@ -153,7 +153,7 @@ ls -lh "$OUT/d3d9.dll"
 
 # Build sibling pr_qol.dll (client-side QoL & verified retail PR bugfixes)
 QOL_CXXFLAGS=(
-  -O2 -msse2 -mfpmath=sse -fno-math-errno -flto -std=c++17
+  -O2 -msse2 -mfpmath=sse -mstackrealign -fno-math-errno -flto -std=c++17
   -Wall -Wextra -Wno-unused-parameter
   -D_WIN32_WINNT=0x0601 -DWIN32_LEAN_AND_MEAN -DNOMINMAX
   "-DPR_QOL_VERSION_STR=\"${QOL_VERSION}\""

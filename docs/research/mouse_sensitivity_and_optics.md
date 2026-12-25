@@ -29,7 +29,7 @@ Refractor 2 splits mouse look into **two parallel paths**: the authoritative 30 
 ### Path B — High-Refresh Render-Frame Interpolation
 1. **`BF2FrameInterpolator::interpolateObjectStates` (`PRBF2.exe +0x05C40D` / `0x0045C40D`):**
    Calls `MouseDevice::peakXYAxis(dx, dy)` (`0x006D8200`), summing unconsumed events with `dwSequence > m_lastConsumedSequence` and multiplying by `axisScale * mouseSens` (and `invertMouse` on Y).
-   - **Vanilla Engine Bug #1:** `peakXYAxis` does **not** apply `ControlMap::getYawFactor()` (`vtable +0xB8`) / `getPitchFactor()` (`vtable +0xC0`), causing render-frame vs 30 Hz sim-tick drift for players using unequal X/Y factors.
+   - **Vanilla Engine Bug #1:** `peakXYAxis` does **not** apply `ControlMap::getYawFactor()` (`vtable +0xA8`, `0x006B0D10`) / `getPitchFactor()` (`vtable +0xAC`, `0x006B0D20`), causing render-frame vs 30 Hz sim-tick drift for players using unequal X/Y factors.
 2. **`Soldier::increaseSoldierCameraTransformation` (`PRBF2.exe +0x1A99A0` / `0x005A99A0`):**
    Calls `Soldier::getMouseSpeedMod()` (`0x005A99AF` → `call 0x005A61A0`) and adds `dx * mod * 5.0` / `dy * mod * 5.0` to `m_cameraYaw` / `m_cameraPitch`.
    - **Vanilla Engine Bug #2:** No `0.001f` deadzone is applied here, so any input eaten by `Soldier::handlePlayerInput`'s deadzone drifts visually between ticks and snaps back every 33.3 ms.
@@ -124,4 +124,4 @@ To keep `pr_qol.dll` **100% fair and faithful to PR's design intent**:
    - Checks `IWeaponObject::getZoom()` (`vtable +0x108`) > 0 (or `playerFov < activeFov - 0.01f`) to detect ADS even on 1× iron sights/RDS (`1.099` rad), scales `desiredMod *= ads_sens_scale`, and clamps `<= retailMod`.
 3. **Look Deadzone & X/Y Parity Fix (`fix_look_deadzone = 1`):**
    - Converts `jp +7` (`0x7A`) → `jmp +7` (`0xEB`) at `0x005AE242` and `0x005AE25B` (verified against full 9-byte patterns) so `Soldier::handlePlayerInput` no longer drops sub-`0.001` micro-aiming on 30 Hz sim ticks.
-   - Applies `ControlMap::getYawFactor()` (`+0xB8`) / `getPitchFactor()` (`+0xC0`) inside `hookMousePeakXYAxis` to match `ControlMap::axisToAxis` 1:1.
+   - Applies `ControlMap::getYawFactor()` (`+0xA8`) / `getPitchFactor()` (`+0xAC`) inside `hookMousePeakXYAxis` to match `ControlMap::axisToAxis` 1:1.

@@ -16,15 +16,6 @@ namespace prqol {
 
 namespace {
 
-// Minimal COM/DirectInput8 vtable definitions (no dinput8.lib dependency needed)
-struct DIDeviceObjectData {
-    DWORD dwOfs;
-    DWORD dwData;
-    DWORD dwTimeStamp;
-    DWORD dwSequence;
-};
-static_assert(sizeof(DIDeviceObjectData) == 16 || sizeof(DIDeviceObjectData) == 20 || true, "");
-
 // Retail PRBF2 uses DirectInput8 (sizeof(DIDEVICEOBJECTDATA) == 20 with uAppData)
 struct DIDeviceObjectData8 {
     DWORD dwOfs;
@@ -37,6 +28,7 @@ static_assert(sizeof(DIDeviceObjectData8) == 20, "DIDEVICEOBJECTDATA8 must be 20
 
 constexpr HRESULT kDI_OK = 0;
 constexpr HRESULT kDI_BUFFEROVERFLOW = 1;
+constexpr HRESULT kDIERR_NOTACQUIRED = static_cast<HRESULT>(0x8007000C);
 constexpr HRESULT kDIERR_INPUTLOST = static_cast<HRESULT>(0x8007001E);
 
 struct RawEvent {
@@ -68,11 +60,13 @@ uint64_t g_lastConsumedSeq = 0;
 double g_pollTimeMs = 0.0;
 double g_sampleTimeMs = 0.0;
 double g_qpcFreqMs = 1.0;
+int32_t g_wheelAccum = 0; // fractional wheel residual guarded by g_rawCs
 uint32_t g_deferredBtnUpMask = 0;
 uint8_t g_deferredKeyUp[256] = {};
 uint32_t g_deferredKeyUpCount = 0;
 const void* g_lastValidKbdHead = nullptr;
 std::atomic<bool> g_pendingMouseFocusReset{false};
+std::atomic<bool> g_mouseDeviceActive{false};
 
 // Delta-sigma fractional residual state for PlayerAction::set mouse-look axes (PIMouseLookX/Y)
 double g_axisQuantRem[2] = {0.0, 0.0};
@@ -107,44 +101,41 @@ double nowMs() {
     return static_cast<double>(li.QuadPart) / g_qpcFreqMs;
 }
 
-void onRawInput(HRAWINPUT hRawInput) {
-    // Fast single-syscall path for standard mouse RAWINPUT packets (40 bytes on x86);
-    // only query required size and allocate heap buffer if the packet exceeds 128 bytes.
-    alignas(8) uint8_t stackBuf[128];
-    std::vector<uint8_t> heapBuf;
-    uint8_t* buf = stackBuf;
-    UINT size = sizeof(stackBuf);
-    UINT copied = GetRawInputData(hRawInput, RID_INPUT, stackBuf, &size, sizeof(RAWINPUTHEADER));
-    if (copied == static_cast<UINT>(-1)) {
-        UINT reqSize = 0;
-        if (GetRawInputData(hRawInput, RID_INPUT, nullptr, &reqSize, sizeof(RAWINPUTHEADER)) != 0 ||
-            reqSize == 0) {
-            return;
+bool isPureMotion(const RawEvent& ev) {
+    return ev.wheel == 0 && ev.buttonDownMask == 0 && ev.buttonUpMask == 0;
+}
+
+void compactQueuePreserveButtons(std::vector<RawEvent>& q) {
+    if (q.size() <= 1) return;
+    size_t out = 0;
+    for (size_t i = 0; i < q.size(); ++i) {
+        const RawEvent& cur = q[i];
+        if (out > 0 && isPureMotion(cur) && isPureMotion(q[out - 1])) {
+            q[out - 1].dx += cur.dx;
+            q[out - 1].dy += cur.dy;
+            q[out - 1].timeMs = cur.timeMs;
+            if (cur.seq > q[out - 1].seq) q[out - 1].seq = cur.seq;
+        } else {
+            q[out++] = cur;
         }
-        heapBuf.resize(reqSize);
-        buf = heapBuf.data();
-        copied = GetRawInputData(hRawInput, RID_INPUT, buf, &reqSize, sizeof(RAWINPUTHEADER));
-        if (copied == static_cast<UINT>(-1) || copied < sizeof(RAWINPUTHEADER)) {
-            return;
-        }
-    } else if (copied < sizeof(RAWINPUTHEADER)) {
-        return;
     }
-    const auto* ri = reinterpret_cast<const RAWINPUT*>(buf);
-    if (ri->header.dwType != RIM_TYPEMOUSE) return;
-    const RAWMOUSE& m = ri->data.mouse;
+    q.resize(out);
+}
 
-    // Ignore absolute-mode events (tablets/remote desktop) unless relative
-    if (m.usFlags & MOUSE_MOVE_ABSOLUTE) return;
-
+void processRawMouseData(const RAWMOUSE& m) {
     RawEvent ev{};
-    ev.dx = m.lLastX;
-    ev.dy = m.lLastY;
+    // On absolute-mode events (RDP/tablets/Steam Input/Wine virtual mouse), zero relative
+    // motion instead of returning early so button clicks and scroll wheel are preserved.
+    if ((m.usFlags & MOUSE_MOVE_ABSOLUTE) == 0) {
+        ev.dx = m.lLastX;
+        ev.dy = m.lLastY;
+    }
     ev.timeMs = nowMs();
 
     const USHORT bf = m.usButtonFlags;
+    int32_t rawWheelDelta = 0;
     if (bf & RI_MOUSE_WHEEL) {
-        ev.wheel = static_cast<int16_t>(m.usButtonData);
+        rawWheelDelta = static_cast<int16_t>(m.usButtonData);
     }
     if (bf & RI_MOUSE_LEFT_BUTTON_DOWN)   ev.buttonDownMask |= (1u << 0);
     if (bf & RI_MOUSE_LEFT_BUTTON_UP)     ev.buttonUpMask   |= (1u << 0);
@@ -157,21 +148,81 @@ void onRawInput(HRAWINPUT hRawInput) {
     if (bf & RI_MOUSE_BUTTON_5_DOWN)      ev.buttonDownMask |= (1u << 4);
     if (bf & RI_MOUSE_BUTTON_5_UP)        ev.buttonUpMask   |= (1u << 4);
 
-    if (ev.dx == 0 && ev.dy == 0 && ev.wheel == 0 &&
+    if (ev.dx == 0 && ev.dy == 0 && rawWheelDelta == 0 &&
         ev.buttonDownMask == 0 && ev.buttonUpMask == 0) {
         return;
     }
 
     EnterCriticalSection(&g_rawCs);
-    if (g_incomingEvents.size() < 4096) {
+    if (rawWheelDelta != 0) {
+        g_wheelAccum += rawWheelDelta;
+        const int32_t notches = g_wheelAccum / WHEEL_DELTA;
+        if (notches != 0) {
+            ev.wheel = notches * WHEEL_DELTA;
+            g_wheelAccum -= ev.wheel;
+        }
+    }
+    if (ev.dx == 0 && ev.dy == 0 && ev.wheel == 0 &&
+        ev.buttonDownMask == 0 && ev.buttonUpMask == 0) {
+        LeaveCriticalSection(&g_rawCs);
+        return;
+    }
+
+    const bool pure = isPureMotion(ev);
+    if (pure && !g_incomingEvents.empty() && isPureMotion(g_incomingEvents.back()) &&
+        (ev.timeMs - g_incomingEvents.back().timeMs) <= 0.5) {
+        RawEvent& back = g_incomingEvents.back();
+        back.dx += ev.dx;
+        back.dy += ev.dy;
+        back.timeMs = ev.timeMs;
+    } else if (g_incomingEvents.size() < 4096) {
         g_incomingEvents.push_back(ev);
+    } else {
+        compactQueuePreserveButtons(g_incomingEvents);
+        if (g_incomingEvents.size() < 4096 || (!pure && g_incomingEvents.size() < 8192)) {
+            g_incomingEvents.push_back(ev);
+        } else if (pure && !g_incomingEvents.empty() && isPureMotion(g_incomingEvents.back())) {
+            g_incomingEvents.back().dx += ev.dx;
+            g_incomingEvents.back().dy += ev.dy;
+            g_incomingEvents.back().timeMs = ev.timeMs;
+        }
     }
     LeaveCriticalSection(&g_rawCs);
+
     uint64_t prev = g_rawPacketCount.fetch_add(1, std::memory_order_relaxed);
     if (prev == 0 && g_logFn) {
         g_logFn("raw_input: first WM_INPUT mouse packet received (dx=%d dy=%d btnDown=0x%x)",
                 ev.dx, ev.dy, ev.buttonDownMask);
     }
+}
+
+void onRawInput(HRAWINPUT hRawInput) {
+    // Fast single-syscall path for standard mouse RAWINPUT packets (40 bytes on x86);
+    // only query required size and allocate heap buffer if the packet exceeds 128 bytes.
+    constexpr UINT kMinMouseRawSize = static_cast<UINT>(sizeof(RAWINPUTHEADER) + sizeof(RAWMOUSE));
+    alignas(8) uint8_t stackBuf[128];
+    std::vector<uint8_t> heapBuf;
+    uint8_t* buf = stackBuf;
+    UINT size = sizeof(stackBuf);
+    UINT copied = GetRawInputData(hRawInput, RID_INPUT, stackBuf, &size, sizeof(RAWINPUTHEADER));
+    if (copied == static_cast<UINT>(-1)) {
+        UINT reqSize = 0;
+        if (GetRawInputData(hRawInput, RID_INPUT, nullptr, &reqSize, sizeof(RAWINPUTHEADER)) != 0 ||
+            reqSize < kMinMouseRawSize) {
+            return;
+        }
+        heapBuf.resize(reqSize);
+        buf = heapBuf.data();
+        copied = GetRawInputData(hRawInput, RID_INPUT, buf, &reqSize, sizeof(RAWINPUTHEADER));
+        if (copied == static_cast<UINT>(-1) || copied < kMinMouseRawSize) {
+            return;
+        }
+    } else if (copied < kMinMouseRawSize) {
+        return;
+    }
+    const auto* ri = reinterpret_cast<const RAWINPUT*>(buf);
+    if (ri->header.dwType != RIM_TYPEMOUSE) return;
+    processRawMouseData(ri->data.mouse);
 }
 
 void onFocusChanged(bool focused, HWND) {
@@ -191,6 +242,8 @@ void onFocusChanged(bool focused, HWND) {
             g_sampleQueue.clear();
             g_peakQueue.clear();
             g_pollTimeMs = 0.0;
+            g_sampleTimeMs = 0.0;
+            g_wheelAccum = 0;
             LeaveCriticalSection(&g_rawCs);
         }
     }
@@ -198,16 +251,26 @@ void onFocusChanged(bool focused, HWND) {
 
 void transferIncomingRawEventsLocked() {
     if (g_incomingEvents.empty()) return;
-    if (g_sampleQueue.size() > 1024) {
-        g_sampleQueue.clear();
+    const bool mouseActive = g_mouseDeviceActive.load(std::memory_order_relaxed);
+    if (mouseActive && g_sampleQueue.size() > 1024) {
+        compactQueuePreserveButtons(g_sampleQueue);
     }
     if (g_peakQueue.size() > 1024) {
-        g_peakQueue.clear();
+        compactQueuePreserveButtons(g_peakQueue);
     }
     for (auto ev : g_incomingEvents) {
         ev.seq = ++g_nextSeq;
-        g_sampleQueue.push_back(ev);
-        g_peakQueue.push_back(ev);
+        if (mouseActive) {
+            g_sampleQueue.push_back(ev);
+        }
+        if (g_peakQueue.size() < 4096) {
+            g_peakQueue.push_back(ev);
+        } else if (isPureMotion(ev) && !g_peakQueue.empty()) {
+            g_peakQueue.back().dx += ev.dx;
+            g_peakQueue.back().dy += ev.dy;
+            g_peakQueue.back().timeMs = ev.timeMs;
+            g_peakQueue.back().seq = ev.seq;
+        }
     }
     g_incomingEvents.clear();
 }
@@ -264,9 +327,9 @@ bool isHudPointerActive() {
 // Applies opt-in Uniform Soldier Aiming / focal-length optic scaling and/or ADS scalar,
 // strictly clamped <= retailMod so deployed LMGs / heavy AT can never turn faster than retail PR.
 float __fastcall hookSoldierMouseLookMod(void* soldier, void* /*edx*/) {
-    if (!g_origSoldierMouseMod) return 1.0f;
+    if (!soldier || !g_origSoldierMouseMod) return 1.0f;
     const float retailMod = g_origSoldierMouseMod(soldier);
-    if (!soldier || !(retailMod > 0.0f) || isHudPointerActive()) {
+    if (!(retailMod > 0.0f) || isHudPointerActive()) {
         return retailMod;
     }
     if (!g_zoomSensScale && g_adsSensScale >= 0.9999f) {
@@ -299,10 +362,13 @@ float __fastcall hookSoldierMouseLookMod(void* soldier, void* /*edx*/) {
     bool isZoomed = (activeFov > playerFov + 0.01f);
     if (!isZoomed && g_adsSensScale < 0.9999f) {
         const int activeIdx = *reinterpret_cast<int*>(s + 0x1E0);
-        uint8_t* itemCont = s + 0x158;
-        auto** itemVt = *reinterpret_cast<void***>(itemCont);
-        using FnGetItem = void*(__thiscall*)(void*, int);
-        void* item = reinterpret_cast<FnGetItem>(itemVt[0x14 / 4])(itemCont, activeIdx);
+        void* item = nullptr;
+        if (activeIdx >= 0) {
+            uint8_t* itemCont = s + 0x158;
+            auto** itemVt = *reinterpret_cast<void***>(itemCont);
+            using FnGetItem = void*(__thiscall*)(void*, int);
+            item = reinterpret_cast<FnGetItem>(itemVt[0x14 / 4])(itemCont, activeIdx);
+        }
         if (item) {
             const uint32_t iidWeapon =
                 *reinterpret_cast<uint32_t*>(g_exeBase + proffsets::exe::kGlobal_IID_IWeaponObject);
@@ -401,8 +467,14 @@ void __fastcall hookSampleInputActionSet(void* actionPtr, void* /*edx*/, const v
 
         const double vAdj = v + g_axisQuantRem[i];
         double scaled = vAdj * kAxisScale;
-        if (scaled > 32767.0) scaled = 32767.0;
-        else if (scaled < -32767.0) scaled = -32767.0;
+        bool saturated = false;
+        if (scaled > 32767.0) {
+            scaled = 32767.0;
+            saturated = true;
+        } else if (scaled < -32767.0) {
+            scaled = -32767.0;
+            saturated = true;
+        }
 
         const int16_t q = static_cast<int16_t>(std::llround(scaled));
         const int16_t origQ = mAxis[axis];
@@ -410,8 +482,12 @@ void __fastcall hookSampleInputActionSet(void* actionPtr, void* /*edx*/, const v
             mAxis[axis] = q;
             g_axisQuantAdjusted.fetch_add(1, std::memory_order_relaxed);
         }
-        double newRem = vAdj - static_cast<double>(q) * kInvAxisScale;
-        g_axisQuantRem[i] = std::clamp(newRem, -kHalfStep, kHalfStep);
+        if (saturated) {
+            g_axisQuantRem[i] = 0.0;
+        } else {
+            double newRem = vAdj - static_cast<double>(q) * kInvAxisScale;
+            g_axisQuantRem[i] = std::clamp(newRem, -kHalfStep, kHalfStep);
+        }
     }
 }
 
@@ -494,8 +570,26 @@ void __fastcall hookMouseUpdate(void* thisPtr, void* /*edx*/, float dt) {
     static uint8_t s_prevActive = 0;
     static bool s_pendingActiveReclaim = false;
     uint8_t curActive = self[0x30];
+    g_mouseDeviceActive.store(curActive != 0, std::memory_order_relaxed);
     if (curActive != 0 && s_prevActive == 0) {
         s_pendingActiveReclaim = true;
+        // Flush stale menu/spawn-map state so returning to active 3D look never fires a ghost click or jerk.
+        *reinterpret_cast<uint32_t*>(self + 0x10) = 0;
+        *reinterpret_cast<uint32_t*>(self + 0x14) = 0;
+        auto* axesClr = reinterpret_cast<float*>(self + 0x18);
+        axesClr[0] = 0.0f;
+        axesClr[1] = 0.0f;
+        axesClr[2] = 0.0f;
+        axesClr[3] = 0.0f;
+        g_deferredBtnUpMask = 0;
+        EnterCriticalSection(&g_rawCs);
+        g_incomingEvents.clear();
+        g_sampleQueue.clear();
+        g_peakQueue.clear();
+        g_pollTimeMs = 0.0;
+        g_sampleTimeMs = 0.0;
+        g_wheelAccum = 0;
+        LeaveCriticalSection(&g_rawCs);
     }
     s_prevActive = curActive;
     if (curActive == 0) return; // !m_active
@@ -512,6 +606,7 @@ void __fastcall hookMouseUpdate(void* thisPtr, void* /*edx*/, float dt) {
         axes[0] = 0.0f;
         axes[1] = 0.0f;
         axes[2] = 0.0f;
+        axes[3] = 0.0f;
         *prevButtons = *buttons;
 
         // Release any sub-tick latched button from the previous 30Hz tick now that
@@ -612,9 +707,9 @@ void __fastcall hookMouseUpdate(void* thisPtr, void* /*edx*/, float dt) {
     static uint32_t s_seenFocusEpoch = 0;
     static double s_deferredReclaimAtMs = 0.0;
     static double s_lastActivityCheckMs = 0.0;
+    static double s_watchdogBackoffMs = 150.0;
     static uint64_t s_lastRawPkts = 0;
     static uint64_t s_lastLegacyAct = 0;
-    static POINT s_lastCursorPt = {0, 0};
 
     const uint32_t curEpoch = getFocusGainEpoch();
     if (!s_reclaimedAfterInit || curEpoch != s_seenFocusEpoch || s_pendingActiveReclaim) {
@@ -624,28 +719,27 @@ void __fastcall hookMouseUpdate(void* thisPtr, void* /*edx*/, float dt) {
             s_seenFocusEpoch = curEpoch;
             s_deferredReclaimAtMs = now + 250.0;
             s_lastActivityCheckMs = now;
+            s_watchdogBackoffMs = 150.0;
             s_lastRawPkts = g_rawPacketCount.load(std::memory_order_relaxed);
             s_lastLegacyAct = getLegacyMouseActivity();
-            GetCursorPos(&s_lastCursorPt);
         }
     } else if (s_deferredReclaimAtMs > 0.0 && now >= s_deferredReclaimAtMs) {
         s_deferredReclaimAtMs = 0.0;
         ensureRawMouseRegistered(true);
-    } else if (isAppFocused() && now - s_lastActivityCheckMs >= 150.0) {
+    } else if (isAppFocused() && now - s_lastActivityCheckMs >= s_watchdogBackoffMs) {
         s_lastActivityCheckMs = now;
         uint64_t curRaw = g_rawPacketCount.load(std::memory_order_relaxed);
         uint64_t curLegacy = getLegacyMouseActivity();
-        POINT curPt = s_lastCursorPt;
-        GetCursorPos(&curPt);
-        const bool cursorMoved = (curPt.x != s_lastCursorPt.x || curPt.y != s_lastCursorPt.y);
-        if (curRaw == s_lastRawPkts && (curLegacy != s_lastLegacyAct || cursorMoved)) {
-            // User is actively moving/clicking the mouse on the focused window, but WM_INPUT
-            // did not arrive — DirectInput8 stole raw input registration; reclaim immediately!
+        if (curRaw != s_lastRawPkts) {
+            s_watchdogBackoffMs = 150.0;
+        } else if (!isRawMouseOwnedByGameWindow() || curLegacy != s_lastLegacyAct) {
+            // Raw input ownership lost or legacy mouse messages arriving while WM_INPUT is flat;
+            // reclaim with exponential backoff so overlays/Wine never thrash registration.
             ensureRawMouseRegistered(true);
+            s_watchdogBackoffMs = std::min(s_watchdogBackoffMs * 2.0, 1000.0);
         }
         s_lastRawPkts = curRaw;
         s_lastLegacyAct = curLegacy;
-        s_lastCursorPt = curPt;
     }
 
     if (g_pollTimeMs == 0.0) {
@@ -655,9 +749,9 @@ void __fastcall hookMouseUpdate(void* thisPtr, void* /*edx*/, float dt) {
     }
     g_pollTimeMs = now;
 
-    // Keep retail m_pollTime / m_sampleTime fields populated for any external readers
-    *reinterpret_cast<uint32_t*>(self + 0xCC) = static_cast<uint32_t>(g_sampleTimeMs);
-    *reinterpret_cast<uint32_t*>(self + 0xC8) = static_cast<uint32_t>(g_pollTimeMs);
+    // Keep retail m_pollTime / m_sampleTime fields populated without double->uint32 UB past 49.7d
+    *reinterpret_cast<uint32_t*>(self + 0xCC) = static_cast<uint32_t>(static_cast<uint64_t>(g_sampleTimeMs));
+    *reinterpret_cast<uint32_t*>(self + 0xC8) = static_cast<uint32_t>(static_cast<uint64_t>(g_pollTimeMs));
 
     EnterCriticalSection(&g_rawCs);
     transferIncomingRawEventsLocked();
@@ -715,7 +809,7 @@ void __fastcall hookKeyboardUpdate(void* thisPtr, void* /*edx*/, float dt) {
         if (!listEmpty) {
             bool haveFirstTs = false;
             DWORD firstTs = 0;
-            DWORD boundary = 0;
+            const DWORD spanMs = static_cast<DWORD>(static_cast<int32_t>(static_cast<double>(dt) * 1000.0));
             int guard = 0;
             for (KbdListNode* node = head->next;
                  node && node != head && guard < 2048;
@@ -723,9 +817,9 @@ void __fastcall hookKeyboardUpdate(void* thisPtr, void* /*edx*/, float dt) {
                 if (!haveFirstTs) {
                     haveFirstTs = true;
                     firstTs = node->ev.dwTimeStamp;
-                    boundary = firstTs - static_cast<DWORD>(static_cast<int32_t>(static_cast<double>(dt) * -1000.0));
                 }
-                if (node->ev.dwTimeStamp >= boundary) break;
+                // Wrap-safe unsigned modular comparison across 49.7-day GetTickCount rollover.
+                if (static_cast<DWORD>(node->ev.dwTimeStamp - firstTs) >= spanMs) break;
                 const DWORD ofs = node->ev.dwOfs;
                 if (ofs < 255) {
                     const uint8_t down = static_cast<uint8_t>((node->ev.dwData >> 7) & 1u);
@@ -789,7 +883,7 @@ void __fastcall hookKeyboardUpdate(void* thisPtr, void* /*edx*/, float dt) {
     for (int iter = 0; iter < 16; ++iter) {
         DWORD count = 256;
         HRESULT hr = fnGetDeviceData(diDev, sizeof(DIDeviceObjectData8), buf, &count, 0);
-        if (hr == kDIERR_INPUTLOST) {
+        if (hr == kDIERR_INPUTLOST || hr == kDIERR_NOTACQUIRED) {
             fnListClear(self + 0x0C);
             std::memset(self + 0x18, 0, 256);
             std::memset(g_deferredKeyUp, 0, sizeof(g_deferredKeyUp));
@@ -806,6 +900,9 @@ void __fastcall hookKeyboardUpdate(void* thisPtr, void* /*edx*/, float dt) {
             if (hr == kDI_BUFFEROVERFLOW) {
                 g_kbdOverflowDrains.fetch_add(1, std::memory_order_relaxed);
                 continue; // keep draining without wiping m_keys
+            }
+            if (count == 256) {
+                continue; // buffer filled cleanly; drain remaining events
             }
         }
         break;
@@ -836,6 +933,7 @@ void installInputQol(uintptr_t exeBase, uintptr_t rendBase, const QolConfig& cfg
         }
         g_incomingEvents.reserve(512);
         g_sampleQueue.reserve(512);
+        g_peakQueue.reserve(512);
 
         // Belt-and-suspenders: bump MouseDevice::init DIPROP_BUFFERSIZE 0x80 -> 0x400
         static const uint8_t kMouseBufExpected[7] = {0xC7, 0x45, 0xFC, 0x80, 0x00, 0x00, 0x00};
@@ -857,15 +955,16 @@ void installInputQol(uintptr_t exeBase, uintptr_t rendBase, const QolConfig& cfg
             verifyBytes(mousePeakTarget, kMousePeakExpected, sizeof(kMousePeakExpected))) {
             void* mouseUpdTramp = installDetour(mouseUpdTarget,
                                                 reinterpret_cast<const void*>(&hookMouseUpdate),
-                                                kMouseUpdExpected, sizeof(kMouseUpdExpected));
+                                                kMouseUpdExpected, sizeof(kMouseUpdExpected),
+                                                reinterpret_cast<void**>(&g_origMouseUpdate));
             void* mousePeakTramp = installDetour(mousePeakTarget,
                                                  reinterpret_cast<const void*>(&hookMousePeakXYAxis),
-                                                 kMousePeakExpected, sizeof(kMousePeakExpected));
-            if (mouseUpdTramp) g_origMouseUpdate = reinterpret_cast<FnMouseUpdate>(mouseUpdTramp);
-            if (mousePeakTramp) g_origMousePeakXY = reinterpret_cast<FnMousePeakXY>(mousePeakTramp);
+                                                 kMousePeakExpected, sizeof(kMousePeakExpected),
+                                                 reinterpret_cast<void**>(&g_origMousePeakXY));
 
             if (mouseUpdTramp && mousePeakTramp) {
                 registerRawInputCallback(&onRawInput);
+                registerRawMouseDataCallback(&processRawMouseData);
                 registerFocusCallback(&onFocusChanged);
                 focusRegistered = true;
                 requestRawMouseRegistration();
@@ -898,9 +997,9 @@ void installInputQol(uintptr_t exeBase, uintptr_t rendBase, const QolConfig& cfg
         void* kbdUpdTarget = reinterpret_cast<void*>(exeBase + proffsets::exe::kFn_KeyboardDevice_Update);
         void* kbdUpdTramp = installDetour(kbdUpdTarget,
                                           reinterpret_cast<const void*>(&hookKeyboardUpdate),
-                                          kKbdUpdExpected, sizeof(kKbdUpdExpected));
+                                          kKbdUpdExpected, sizeof(kKbdUpdExpected),
+                                          reinterpret_cast<void**>(&g_origKbdUpdate));
         if (kbdUpdTramp) {
-            g_origKbdUpdate = reinterpret_cast<FnKbdUpdate>(kbdUpdTramp);
             if (!focusRegistered && cfg.fixDroppedTaps) {
                 registerFocusCallback(&onFocusChanged);
                 focusRegistered = true;
@@ -911,6 +1010,9 @@ void installInputQol(uintptr_t exeBase, uintptr_t rendBase, const QolConfig& cfg
             }
         } else {
             if (logFn) logFn("kbd_qol: prologue mismatch at %p (buf_1024=%d)", kbdUpdTarget, bufOk ? 1 : 0);
+        }
+        if (logFn && cfg.fixDroppedTaps && !cfg.rawInput) {
+            logFn("fix_dropped_taps: mouse tap latching requires raw_input=1 (keyboard tap latching remains active)");
         }
     }
 
@@ -981,9 +1083,10 @@ void installInputQol(uintptr_t exeBase, uintptr_t rendBase, const QolConfig& cfg
 
 void logInputQolStats(LogFn logFn) {
     if (!logFn) return;
-    logFn("input_stats: raw_registered=%d raw_packets=%llu post_pacer_drains=%llu pre_render_drains=%llu sysmenu_suppressed=%llu kbd_overflow_drains=%llu axis_quant_adjusted=%llu zoom_scaled_calls=%llu preserved_mouse_taps=%llu preserved_key_taps=%llu",
+    logFn("input_stats: raw_registered=%d raw_packets=%llu raw_drained=%llu post_pacer_drains=%llu pre_render_drains=%llu sysmenu_suppressed=%llu kbd_overflow_drains=%llu axis_quant_adjusted=%llu zoom_scaled_calls=%llu preserved_mouse_taps=%llu preserved_key_taps=%llu",
           isRawMouseRegistered() ? 1 : 0,
           static_cast<unsigned long long>(g_rawPacketCount.load(std::memory_order_relaxed)),
+          static_cast<unsigned long long>(getDrainedRawMsgCount()),
           static_cast<unsigned long long>(g_postPacerDrains.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(g_preRenderDrains.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(getSuppressedSysMenuCount()),

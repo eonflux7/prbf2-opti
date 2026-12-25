@@ -19,7 +19,7 @@ pub struct PrQolConfig {
     pub net_interp_fix: bool,
     pub force_lan_rate: bool,
     pub interp_ms: i32, // 0 = keep Usersettings.con, else 50..=200
-    pub extrap_ms: i32, // 50..=1200
+    pub extrap_ms: i32, // 0 = preserve retail, else 50..=1200
     pub net_socket_tuning: bool,
     pub net_qos_priority: bool,
     pub fix_remote_soldier_interp: bool,
@@ -27,6 +27,7 @@ pub struct PrQolConfig {
 
     // Phase 3: Hybrid frame pacer & display latency
     pub frame_pacer: bool,
+    pub pacer_mode: i32,        // 0 = fixed, 1 = reflex, 2 = latent_vsync
     pub fps_cap_game: i32,      // 0 = engine lockFPS
     pub fps_cap_menu: i32,      // default 0 (opt-in)
     pub fps_cap_unfocused: i32, // default 0 (opt-in)
@@ -105,6 +106,7 @@ impl PrQolConfig {
             fix_remote_soldier_interp: true,
             fix_remote_turret_interp: true,
             frame_pacer: true,
+            pacer_mode: 0,
             fps_cap_game: 0,
             fps_cap_menu: 0,
             fps_cap_unfocused: 0,
@@ -151,6 +153,7 @@ impl PrQolConfig {
         c.net_interp_fix = false;
         c.net_qos_priority = false;
         c.frame_pacer = false;
+        c.pacer_mode = 0;
         c.render_ahead_limit = 0;
         c.flash_on_load = false;
         c.unfocused_volume = 1.0;
@@ -229,7 +232,7 @@ impl PrQolConfig {
                 }
                 "extrap_ms" => {
                     if let Ok(n) = v.parse::<i32>() {
-                        cfg.extrap_ms = n.clamp(50, 1200);
+                        cfg.extrap_ms = if n == 0 { 0 } else { n.clamp(50, 1200) };
                     }
                 }
                 "net_socket_tuning" => cfg.net_socket_tuning = parse_bool(v),
@@ -237,6 +240,9 @@ impl PrQolConfig {
                 "fix_remote_soldier_interp" => cfg.fix_remote_soldier_interp = parse_bool(v),
                 "fix_remote_turret_interp" => cfg.fix_remote_turret_interp = parse_bool(v),
                 "frame_pacer" => cfg.frame_pacer = parse_bool(v),
+                "pacer_mode" => {
+                    cfg.pacer_mode = parse_pacer_mode(v, cfg.pacer_mode);
+                }
                 "fps_cap_game" => {
                     if let Ok(n) = v.parse::<i32>() {
                         cfg.fps_cap_game = n.clamp(0, 500);
@@ -356,7 +362,11 @@ impl PrQolConfig {
         } else {
             self.interp_ms.clamp(50, 200)
         };
-        let extrap = self.extrap_ms.clamp(50, 1200);
+        let extrap = if self.extrap_ms == 0 {
+            0
+        } else {
+            self.extrap_ms.clamp(50, 1200)
+        };
         let mut out = String::new();
         out.push_str("[pr_qol]\n");
         out.push_str("# PR:BF2 Client QoL & Retail Bugfix Configuration (managed by PR Opti Manager)\n");
@@ -393,6 +403,7 @@ impl PrQolConfig {
 
         out.push_str("; Phase 3: Hybrid frame pacer & display latency\n");
         out.push_str(&format!("frame_pacer = {}\n", b(self.frame_pacer)));
+        out.push_str(&format!("pacer_mode = {}\n", self.pacer_mode.clamp(0, 2)));
         out.push_str(&format!("fps_cap_game = {}\n", self.fps_cap_game.clamp(0, 500)));
         out.push_str(&format!("fps_cap_menu = {}\n", self.fps_cap_menu.clamp(0, 500)));
         out.push_str(&format!(
@@ -516,6 +527,15 @@ fn parse_bool(v: &str) -> bool {
     )
 }
 
+fn parse_pacer_mode(v: &str, fallback: i32) -> i32 {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "0" | "fixed" | "default" => 0,
+        "1" | "reflex" | "auto" => 1,
+        "2" | "latent" | "latent_vsync" | "vsync" => 2,
+        _ => fallback,
+    }
+}
+
 fn parse_audio_hrtf(v: &str, fallback: i32) -> i32 {
     match v.trim().to_ascii_lowercase().as_str() {
         "0" | "auto" | "default" => 0,
@@ -573,6 +593,7 @@ mod tests {
     fn qol_round_trip_preserves_values_and_extras() {
         let mut cfg = PrQolConfig::bugfixes_only();
         cfg.interp_ms = 75;
+        cfg.pacer_mode = 1;
         cfg.render_ahead_limit = 1;
         cfg.fix_dropped_taps = false;
         cfg.fix_axis_quantization = false;
@@ -613,5 +634,9 @@ mod tests {
         assert_eq!(parsed.interp_ms, 50);
         assert_eq!(parsed.extrap_ms, 1200);
         assert!((parsed.unfocused_volume - 1.0).abs() < 1e-6);
+        let preserve = PrQolConfig::parse("interp_ms = 0\nextrap_ms = 0\npacer_mode = latent_vsync\n");
+        assert_eq!(preserve.interp_ms, 0);
+        assert_eq!(preserve.extrap_ms, 0);
+        assert_eq!(preserve.pacer_mode, 2);
     }
 }

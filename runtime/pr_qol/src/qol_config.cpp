@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -43,7 +44,7 @@ float parseFloat(const std::string& v, float fallback) {
     if (t.empty()) return fallback;
     char* end = nullptr;
     float val = std::strtof(t.c_str(), &end);
-    if (end == t.c_str()) return fallback;
+    if (end == t.c_str() || !std::isfinite(val)) return fallback;
     return val;
 }
 
@@ -99,6 +100,18 @@ void applyKeyValue(QolConfig& cfg, const std::string& rawKey, const std::string&
     else if (k == "fix_remote_soldier_interp") cfg.fixRemoteSoldierInterp = parseBool(v);
     else if (k == "fix_remote_turret_interp") cfg.fixRemoteTurretInterp = parseBool(v);
     else if (k == "frame_pacer") cfg.framePacer = parseBool(v);
+    else if (k == "pacer_mode") {
+        std::string l = toLower(trim(v));
+        if (l == "0" || l == "fixed" || l == "default") {
+            cfg.pacerMode = 0;
+        } else if (l == "1" || l == "reflex" || l == "auto") {
+            cfg.pacerMode = 1;
+        } else if (l == "2" || l == "latent" || l == "latent_vsync" || l == "vsync") {
+            cfg.pacerMode = 2;
+        } else {
+            cfg.pacerMode = std::clamp(parseInt(v, cfg.pacerMode), 0, 2);
+        }
+    }
     else if (k == "fps_cap_game") cfg.fpsCapGame = std::max(0, parseInt(v, cfg.fpsCapGame));
     else if (k == "fps_cap_menu") cfg.fpsCapMenu = std::max(0, parseInt(v, cfg.fpsCapMenu));
     else if (k == "fps_cap_unfocused") cfg.fpsCapUnfocused = std::max(0, parseInt(v, cfg.fpsCapUnfocused));
@@ -224,7 +237,10 @@ QolConfig loadQolConfig(const char* iniPath) {
     if (cfg.interpMs != 0) {
         cfg.interpMs = std::clamp(cfg.interpMs, 50, 200);
     }
-    cfg.extrapMs = std::clamp(cfg.extrapMs, 50, 1200);
+    if (cfg.extrapMs != 0) {
+        cfg.extrapMs = std::clamp(cfg.extrapMs, 50, 1200);
+    }
+    cfg.pacerMode = std::clamp(cfg.pacerMode, 0, 2);
     return cfg;
 }
 

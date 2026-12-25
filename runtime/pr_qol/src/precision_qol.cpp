@@ -852,11 +852,9 @@ void installPrecisionQol(uintptr_t exeBase, uintptr_t rendBase, const QolConfig&
     bool ok1 = patchJump(fnInvView, reinterpret_cast<const void*>(&hookGetInverseViewMatrixPtr), 5);
     bool ok2 = patchJump(fnViewProj, reinterpret_cast<const void*>(&hookGetViewProjectionMatrixPtr), 5);
     void* mat4Tramp = installDetour(fnMat4Mult, reinterpret_cast<const void*>(&hookMat4Mult),
-                                    kExpMat4Mult, sizeof(kExpMat4Mult));
+                                    kExpMat4Mult, sizeof(kExpMat4Mult),
+                                    reinterpret_cast<void**>(&g_origMat4Mult));
     bool ok3 = (mat4Tramp != nullptr);
-    if (ok3) {
-        g_origMat4Mult = reinterpret_cast<FnMat4Mult>(mat4Tramp);
-    }
     bool ok4 = installBundledMeshCamRelHooks(rendBase);
     bool ok5 = install1pWeaponBoneCaptureHook(exeBase);
 

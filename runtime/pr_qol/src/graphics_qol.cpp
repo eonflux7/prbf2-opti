@@ -637,9 +637,9 @@ void installShadowQol(uintptr_t rendBase, const QolConfig& cfg, LogFn logFn) {
         void* createTarget = reinterpret_cast<void*>(rendBase + proffsets::renddx9::kFn_LightMgr_CreateShadowRes);
         void* tramp = installDetour(createTarget,
                                     reinterpret_cast<const void*>(&hookCreateShadowResources),
-                                    kCreatePrologue, sizeof(kCreatePrologue));
+                                    kCreatePrologue, sizeof(kCreatePrologue),
+                                    reinterpret_cast<void**>(&g_origCreateShadowRes));
         if (tramp) {
-            g_origCreateShadowRes = reinterpret_cast<CreateShadowResFn>(tramp);
             if (logFn) {
                 logFn("shadows: installed resolution override (%dpx) at %p", g_requestedShadowSize, createTarget);
             }
@@ -684,10 +684,9 @@ void installGraphicsQol(uintptr_t rendBase, const QolConfig& cfg, LogFn logFn) {
         void* resetTarget = reinterpret_cast<void*>(rendBase + proffsets::renddx9::kFn_StateMgr_OnResetDevice);
         void* tramp = installDetour(resetTarget,
                                     reinterpret_cast<const void*>(&hookStateMgrOnResetDevice),
-                                    kResetPrologue, sizeof(kResetPrologue));
-        if (tramp) {
-            g_origOnResetDevice = reinterpret_cast<OnResetDeviceFn>(tramp);
-        } else if (logFn) {
+                                    kResetPrologue, sizeof(kResetPrologue),
+                                    reinterpret_cast<void**>(&g_origOnResetDevice));
+        if (!tramp && logFn) {
             logFn("graphics: StateManager::onResetDevice prologue mismatch at %p", resetTarget);
         }
     }
@@ -737,10 +736,8 @@ void installGraphicsQol(uintptr_t rendBase, const QolConfig& cfg, LogFn logFn) {
         void* rsTarget = reinterpret_cast<void*>(rendBase + proffsets::renddx9::kFn_StateMgr_RenderStateIssue);
         void* rsTramp = installDetour(rsTarget,
                                       reinterpret_cast<const void*>(&hookRenderStateIssue),
-                                      kRsPrologue, sizeof(kRsPrologue));
-        if (rsTramp) {
-            g_origRenderStateIssue = reinterpret_cast<RenderStateIssueFn>(rsTramp);
-        }
+                                      kRsPrologue, sizeof(kRsPrologue),
+                                      reinterpret_cast<void**>(&g_origRenderStateIssue));
         if (logFn) {
             logFn("msaa_atoc: installed (vendor_fix=%d/%d cutout_hook=%d)",
                   vc1Ok ? 1 : 0, vc2Ok ? 1 : 0, rsTramp ? 1 : 0);

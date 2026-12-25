@@ -168,3 +168,25 @@ Verified in retail `GameControllerDevice::update` (`0x006D6DD0–0x006D6DF6`):
 * **Enabling `phy-latencyComp-useRenderAhead = 1`:** Inflates reported latency to compensate for queued GPU frames; eliminating the queued frame directly via `render_ahead_limit = 1` is strictly better.
 * **Sub-frame `peakXYAxis` or zoom scaling on vehicle turrets (`RotationalBundle`):** Velocity/acceleration-driven turrets would desync from server `RotationalBundle::maxSpeed` / acceleration dynamics.
 * **Changing `NetClient` post-join 3,000 ms keepalive ping cadence:** Modifies server-visible packet rate for minimal client-side benefit.
+
+---
+
+## 4. Wave 2 Forensic Audit & Hardening (OpenBF2 + Retail `PRBF2.exe` Verification)
+
+Live verification against OpenBF2 source and retail `PRBF2.exe` confirmed the following additional items:
+
+* **`ControlMap::getYawFactor` / `getPitchFactor` vtable slots:** Verified at `0x00910E40` in retail `PRBF2.exe` — slots are **`+0xA8` (`0x006B0D10`)** and **`+0xAC` (`0x006B0D20`)**, matching `input_qol.cpp` (fixed stale `+0xB8`/`+0xC0` typo in `mouse_sensitivity_and_optics.md`).
+* **`Demo::shouldLockFps()` (`0x00444E70`):** Returns `1` during normal gameplay and `0` only during timedemo playback / uncapped demo mode — confirming `frame_pacer.cpp`'s gating is exact.
+* **`Quat::Slerp` (`0x006D9290`):** Already handles quaternion double-cover sign flips (`dot < 0`).
+* **`ClientConnection::m_playerInterpolationTime` (`ClientConnection.cpp:321`):** Reads live `io::networkManager->getInterpolationTime()` (`netMgr + 0x50`), confirming client visual interpolation and server-reported lag-comp remain locked together.
+* **`NetClient::send()` (`NetClient.cpp:251–257`):** Calls `m_connection->send(m_socket)` synchronously on the main thread under the mutex — no `NetClientThread` `select()` wakeup socket is required.
+* **Sibling `Networkable::predict` classes:** Only `RotationalBundleNetworkable::predict` contained the `(m_tail + m_count - 1) & 3 == m_head` extrapolation bug; `SoldierNetworkable::predict` already uses `(m_head + 3) & 3`.
+* **`MouseDevice::peakXYAxis` (`MouseDevice.cpp:215–228`):** Intentionally drains `m_peakSamples` on every call because `Soldier::increaseSoldierCameraTransformation` accumulates deltas incrementally; `g_peakQueue.clear()` must be preserved.
+
+**Wave A/B hardening implemented in `pr_qol.dll` / `pr_opti.dll`:**
+1. **`runtime/build.sh`:** Added `-mstackrealign` to all 32-bit x86 `-msse2 -mfpmath=sse` builds for safe interop with MSVC 7.1's 4-byte stack alignment.
+2. **`patch_util.h`:** Fixed `isReadable()` overflow check and updated `installDetour()` to publish `*outOrigTramp` with release ordering *before* patching `target`.
+3. **`window_hook.cpp` / `input_qol.cpp`:** Upgraded to WOW64-safe `GetRawInputBuffer` batching (cap-2048 `PeekMessageA` fallback), fast-path `WM_INPUT` `DefWindowProcA` return, unified `WM_ACTIVATEAPP`/`WM_ACTIVATE`/`WM_SETFOCUS`/`WM_KILLFOCUS` state machine, pure-motion coalescing (eliminating button-UP loss), `WHEEL_DELTA` fractional accumulator, `MOUSE_MOVE_ABSOLUTE` click/wheel preservation, short-`GetRawInputData` guard, `m_active 0 → 1` flush, `axes[3]` zeroing, `DIERR_NOTACQUIRED` recovery, wrap-safe keyboard tap timestamps, and saturation residual reset.
+4. **`net_qol.cpp`:** Replaced `while` angle-wrap loops with O(1) finite-guarded `std::remainderf`, guarded all `RotationalBundleNetworkable` record reads, clamped `predictTime < oldest` to ring tail, added reversal protection on extrapolated speed, skipped redundant soldier double-transforms, fixed `interp_ms = 0`/`extrap_ms = 0` preserve modes, added `SIO_UDP_NETRESET` (`0x9800000F`) + `getsockopt` buffer telemetry, locked `qwave.dll` lifecycle (`DestAddr = nullptr`, `QOSRemoveSocketFromFlow`, loader-lock safe detach), and added `IP_TOS` (`0x88` DSCP AF41) fallback for Wine/Linux.
+5. **`frame_pacer.cpp` / `overlap_opt.cpp`:** Fixed >100 ms unfocused busy-spin, replaced `queryWaitDone`'s repeated `D3DGETDATA_FLUSH` + `SwitchToThread` storm with single-`FLUSH` calibrated spin + progressive yield + 2.0 s safety escape, demoted `g_psmLane`/`g_soundLane` to `THREAD_PRIORITY_NORMAL` (fixing priority inversion), added Win11 `ProcessPowerThrottling` opt-out + focused `timeBeginPeriod(1)` + hybrid Intel P-core `CpuSet` hint, and added opt-in `pacer_mode` (`0 = fixed`, `1 = reflex`, `2 = latent_vsync`).
+

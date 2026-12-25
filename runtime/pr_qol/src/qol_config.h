@@ -20,7 +20,7 @@ struct QolConfig {
     bool netInterpFix = true;
     bool forceLanRate = true;
     int interpMs = 100;              // 0 = preserve Usersettings.con GSInterpolationTime; else clamped [50, 200]
-    int extrapMs = 200;              // clamped [50, 1200]
+    int extrapMs = 200;              // 0 = preserve retail m_extrapolationTime; else clamped [50, 1200]
     bool netSocketTuning = true;     // SO_RCVBUF=512KB, SO_SNDBUF=256KB, SIO_UDP_CONNRESET=FALSE
     bool netQosPriority = false;     // opt-in Windows qWave QoS / WMM AudioVideo flow prioritization on UDP socket
     bool fixRemoteSoldierInterp = true; // shortest-arc yaw + smooth look-angle interpolation on remote soldiers
@@ -28,6 +28,7 @@ struct QolConfig {
 
     // Phase 3: Frame pacer & display latency
     bool framePacer = true;
+    int pacerMode = 0;        // 0 = fixed (default), 1 = reflex (adaptive GPU-queue anti-bloat), 2 = latent_vsync (DWM VBlank-aligned)
     int fpsCapGame = 0;       // 0 = respect engine lockFPS
     int fpsCapMenu = 0;       // 0 = uncapped / opt-in (e.g. 60)
     int fpsCapUnfocused = 0;  // 0 = uncapped / opt-in (e.g. 30)

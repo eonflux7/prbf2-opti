@@ -75,7 +75,7 @@ void initOnce() {
 #define PR_QOL_VERSION_STR "0.4.0"
 #endif
 
-    logLine("loaded: version=%s enabled=%d raw_input=%d kbd_fix=%d deadzone_fix=%d axis_quant=%d dropped_taps=%d joy_fix=%d net_interp=%d(lan=%d,interp=%d,extrap=%d) sock_tune=%d qos=%d rem_soldier=%d rem_turret=%d pacer=%d(%d/%d/%d) render_ahead=%d interp_prec=%d gtime=%d af=%dx(lod=%.2f) atoc=%d shadow_res=%d shadow_stab=%d doppler=%d hotplug=%d render_listener=%d max_voices=%d hrtf=%d(id=%d) limiter=%d flash=%d duck=%.2f load_vol=%.2f earplugs=0x%02X(%.2f) uw_fov=%d zoom_sens=%d(coeff=%.2f) ads_sens=%.2f",
+    logLine("loaded: version=%s enabled=%d raw_input=%d kbd_fix=%d deadzone_fix=%d axis_quant=%d dropped_taps=%d joy_fix=%d net_interp=%d(lan=%d,interp=%d,extrap=%d) sock_tune=%d qos=%d rem_soldier=%d rem_turret=%d pacer=%d(mode=%d,%d/%d/%d) render_ahead=%d interp_prec=%d gtime=%d af=%dx(lod=%.2f) atoc=%d shadow_res=%d shadow_stab=%d doppler=%d hotplug=%d render_listener=%d max_voices=%d hrtf=%d(id=%d) limiter=%d flash=%d duck=%.2f load_vol=%.2f earplugs=0x%02X(%.2f) uw_fov=%d zoom_sens=%d(coeff=%.2f) ads_sens=%.2f",
             PR_QOL_VERSION_STR,
             g_cfg.enabled ? 1 : 0,
             g_cfg.rawInput ? 1 : 0,
@@ -93,6 +93,7 @@ void initOnce() {
             g_cfg.fixRemoteSoldierInterp ? 1 : 0,
             g_cfg.fixRemoteTurretInterp ? 1 : 0,
             g_cfg.framePacer ? 1 : 0,
+            g_cfg.pacerMode,
             g_cfg.fpsCapGame,
             g_cfg.fpsCapMenu,
             g_cfg.fpsCapUnfocused,
@@ -173,14 +174,14 @@ void logAllStatsOnce() {
     prqol::logErgonomicsQolStats(&logLine);
 }
 
-void shutdownOnce() {
+void shutdownOnce(bool underLoaderLock) {
     if (!g_initialized.load(std::memory_order_acquire)) return;
     if (g_shutdownDone.exchange(true, std::memory_order_acq_rel)) return;
     logAllStatsOnce();
     prqol::shutdownAudioQol();
     prqol::shutdownErgonomicsQol();
-    prqol::shutdownFramePacer();
-    prqol::shutdownNetQol();
+    prqol::shutdownFramePacer(underLoaderLock);
+    prqol::shutdownNetQol(underLoaderLock);
 }
 
 } // namespace
@@ -197,7 +198,7 @@ __declspec(dllexport) void WINAPI PrQol_FlushStats() {
 }
 
 __declspec(dllexport) void WINAPI PrQol_Shutdown() {
-    shutdownOnce();
+    shutdownOnce(false);
 }
 
 __declspec(dllexport) int WINAPI PrQol_Version() {
@@ -212,7 +213,7 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
         DisableThreadLibraryCalls(hinstDLL);
     } else if (fdwReason == DLL_PROCESS_DETACH) {
         if (lpvReserved == nullptr) {
-            shutdownOnce();
+            shutdownOnce(true);
         } else {
             // Normal ExitProcess(): worker threads are already terminated, so never join
             // threads or touch COM — just flush atomic *_stats summaries to pr_qol.log.

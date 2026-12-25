@@ -2,6 +2,7 @@
 
 #include <windows.h>
 
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 
@@ -15,9 +16,10 @@ inline bool isReadable(const void* ptr, size_t len) {
     if (VirtualQuery(ptr, &mbi, sizeof(mbi)) == 0) return false;
     if (mbi.State != MEM_COMMIT) return false;
     if (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) return false;
+    uintptr_t base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
     uintptr_t p = reinterpret_cast<uintptr_t>(ptr);
-    uintptr_t end = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
-    return (p + len) <= end;
+    uintptr_t end = base + mbi.RegionSize;
+    return p >= base && p < end && len <= (end - p);
 }
 
 inline bool verifyBytes(const void* addr, const uint8_t* expected, size_t len) {
@@ -61,8 +63,12 @@ inline bool patchCall(void* src, const void* dst) {
 // (assumed position-independent — no relative branches/calls inside stolenLen)
 // followed by a JMP back to (target + stolenLen), and patches a JMP at `target`
 // to `detour`.
+// If `outOrigTramp` is provided, writes the trampoline pointer with release ordering BEFORE
+// patching `target`, eliminating any window where another thread enters the detour with a null
+// original-function pointer.
 inline void* installDetour(void* target, const void* detour,
-                           const uint8_t* expectedPrologue, size_t stolenLen) {
+                           const uint8_t* expectedPrologue, size_t stolenLen,
+                           void** outOrigTramp = nullptr) {
     if (stolenLen < 5 || stolenLen > 24) return nullptr;
     if (expectedPrologue && !verifyBytes(target, expectedPrologue, stolenLen)) {
         return nullptr;
@@ -79,7 +85,15 @@ inline void* installDetour(void* target, const void* detour,
     std::memcpy(tramp + stolenLen + 1, &backRel, 4);
     FlushInstructionCache(GetCurrentProcess(), tramp, stolenLen + 5);
 
+    if (outOrigTramp) {
+        *outOrigTramp = tramp;
+        std::atomic_thread_fence(std::memory_order_release);
+    }
+
     if (!patchJump(target, detour, stolenLen)) {
+        if (outOrigTramp) {
+            *outOrigTramp = nullptr;
+        }
         VirtualFree(tramp, 0, MEM_RELEASE);
         return nullptr;
     }

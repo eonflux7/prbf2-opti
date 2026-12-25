@@ -203,7 +203,12 @@ BOOL CALLBACK initQolDllCallback(PINIT_ONCE, PVOID, PVOID*) {
         return TRUE;
     }
 
-    g_qolDll = LoadLibraryA(qolPath.c_str());
+    HMODULE m = LoadLibraryA(qolPath.c_str());
+    if (m == g_selfModule) {
+        g_qolDll = nullptr;
+        return TRUE;
+    }
+    g_qolDll = m;
     if (g_qolDll) {
         auto pInit = reinterpret_cast<FnPrOptiInit>(GetProcAddress(g_qolDll, "PrQol_Init"));
         if (pInit) pInit();

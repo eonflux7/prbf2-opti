@@ -556,7 +556,7 @@ bool installOverlapHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Log
     }
 
     if (psmOk == 8) {
-        g_psmLane.start(THREAD_PRIORITY_ABOVE_NORMAL);
+        g_psmLane.start(THREAD_PRIORITY_NORMAL);
     }
 
     int soundOk = 0;
@@ -575,7 +575,7 @@ bool installOverlapHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Log
             ++soundOk;
         }
         if (soundOk == 2) {
-            g_soundLane.start(THREAD_PRIORITY_ABOVE_NORMAL);
+            g_soundLane.start(THREAD_PRIORITY_NORMAL);
         }
     }
 

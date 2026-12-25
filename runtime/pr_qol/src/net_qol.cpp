@@ -17,7 +17,11 @@ namespace {
 constexpr int kSolSocket = 0xFFFF;
 constexpr int kSoSndBuf = 0x1001;
 constexpr int kSoRcvBuf = 0x1002;
+constexpr int kIpProtoIp = 0;
+constexpr int kIpTos = 3;
+constexpr int kDscpAf41Tos = 0x88; // DSCP AF41 (WMM AC_VI without strict EF throttling)
 constexpr DWORD kSioUdpConnReset = 0x9800000Cu; // _WSAIOW(IOC_VENDOR, 12)
+constexpr DWORD kSioUdpNetReset = 0x9800000Fu;  // _WSAIOW(IOC_VENDOR, 15)
 constexpr uintptr_t kInvalidSocket = ~uintptr_t(0);
 
 // qWave (qwave.dll) ABI definitions (Win Vista+)
@@ -29,6 +33,7 @@ constexpr DWORD kQosTrafficTypeAudioVideo = 3; // DSCP 40 / WMM AC_VI (recommend
 constexpr DWORD kQosNonAdaptiveFlow = 2;
 
 using FnSetSockOpt = int(WINAPI*)(uintptr_t s, int level, int optname, const char* optval, int optlen);
+using FnGetSockOpt = int(WINAPI*)(uintptr_t s, int level, int optname, char* optval, int* optlen);
 using FnWsaIoctl = int(WINAPI*)(uintptr_t s, DWORD code, void* inBuf, DWORD inLen,
                                 void* outBuf, DWORD outLen, DWORD* bytesRet,
                                 void* overlapped, void* completion);
@@ -36,6 +41,12 @@ using FnQosCreateHandle = BOOL(WINAPI*)(const QosVersion* version, PHANDLE qosHa
 using FnQosCloseHandle = BOOL(WINAPI*)(HANDLE qosHandle);
 using FnQosAddSocketToFlow = BOOL(WINAPI*)(HANDLE qosHandle, uintptr_t socket, const void* destAddr,
                                            DWORD trafficType, DWORD flags, ULONG* flowId);
+using FnQosRemoveSocketFromFlow = BOOL(WINAPI*)(HANDLE qosHandle, uintptr_t socket, ULONG flowId, DWORD flags);
+
+struct QosFlowEntry {
+    uintptr_t sock = 0;
+    ULONG flowId = 0;
+};
 
 uintptr_t g_exeBase = 0;
 QolConfig g_cfg{};
@@ -60,14 +71,22 @@ FnRotBundlePredict g_origRotBundlePredict = nullptr;
 FnRotBundleSetState g_fnRotBundleSetState = nullptr;
 
 FnSetSockOpt g_fnSetSockOpt = nullptr;
+FnGetSockOpt g_fnGetSockOpt = nullptr;
 FnWsaIoctl g_fnWsaIoctl = nullptr;
+INIT_ONCE g_winsockInitOnce = INIT_ONCE_STATIC_INIT;
+
+SRWLOCK g_qosLock = SRWLOCK_INIT;
+bool g_qosInitAttempted = false;
+bool g_qosShutDown = false;
 HMODULE g_qwaveMod = nullptr;
 HANDLE g_qosHandle = nullptr;
 FnQosCreateHandle g_fnQosCreateHandle = nullptr;
 FnQosCloseHandle g_fnQosCloseHandle = nullptr;
 FnQosAddSocketToFlow g_fnQosAddSocketToFlow = nullptr;
-INIT_ONCE g_winsockInitOnce = INIT_ONCE_STATIC_INIT;
-INIT_ONCE g_qwaveInitOnce = INIT_ONCE_STATIC_INIT;
+FnQosRemoveSocketFromFlow g_fnQosRemoveSocketFromFlow = nullptr;
+constexpr size_t kMaxQosFlows = 16;
+QosFlowEntry g_qosFlowsTable[kMaxQosFlows] = {};
+size_t g_qosEvictCursor = 0;
 
 std::atomic<uint32_t> g_setConnCalls{0};
 std::atomic<int> g_lastAppliedType{-1};
@@ -75,11 +94,13 @@ std::atomic<uint32_t> g_lastAppliedInterp{0};
 std::atomic<uint32_t> g_lastAppliedExtrap{0};
 std::atomic<uint32_t> g_tunedSockets{0};
 std::atomic<uint32_t> g_qosFlows{0};
+std::atomic<uint32_t> g_qosFailures{0};
+std::atomic<uint32_t> g_tosTaggedSockets{0};
 std::atomic<uint64_t> g_remoteSoldierInterps{0};
 std::atomic<uint64_t> g_remoteSoldierSeamWraps{0};
-uint64_t g_remoteTurretInterps = 0;
-uint64_t g_remoteTurretExtraps = 0;
-uint64_t g_remoteTurretSeamWraps = 0;
+std::atomic<uint64_t> g_remoteTurretInterps{0};
+std::atomic<uint64_t> g_remoteTurretExtraps{0};
+std::atomic<uint64_t> g_remoteTurretSeamWraps{0};
 
 BOOL CALLBACK resolveWinsockOnceCb(PINIT_ONCE, PVOID, PVOID*) {
     HMODULE ws2 = GetModuleHandleA("ws2_32.dll");
@@ -87,6 +108,8 @@ BOOL CALLBACK resolveWinsockOnceCb(PINIT_ONCE, PVOID, PVOID*) {
     if (ws2) {
         g_fnSetSockOpt = reinterpret_cast<FnSetSockOpt>(
             reinterpret_cast<void*>(GetProcAddress(ws2, "setsockopt")));
+        g_fnGetSockOpt = reinterpret_cast<FnGetSockOpt>(
+            reinterpret_cast<void*>(GetProcAddress(ws2, "getsockopt")));
         g_fnWsaIoctl = reinterpret_cast<FnWsaIoctl>(
             reinterpret_cast<void*>(GetProcAddress(ws2, "WSAIoctl")));
     }
@@ -95,6 +118,8 @@ BOOL CALLBACK resolveWinsockOnceCb(PINIT_ONCE, PVOID, PVOID*) {
         if (ws1) {
             g_fnSetSockOpt = reinterpret_cast<FnSetSockOpt>(
                 reinterpret_cast<void*>(GetProcAddress(ws1, "setsockopt")));
+            g_fnGetSockOpt = reinterpret_cast<FnGetSockOpt>(
+                reinterpret_cast<void*>(GetProcAddress(ws1, "getsockopt")));
         }
     }
     return TRUE;
@@ -106,12 +131,23 @@ void resolveWinsockFns() {
 
 void __fastcall hookSetConnectionType(void* thisPtr, void* /*edx*/, int connType) {
     uint8_t* netMgr = nullptr;
-    uint32_t prevInterp = 100;
+    bool havePrevInterp = false;
+    uint32_t prevInterp = 0;
+    bool havePrevExtrap = false;
+    uint32_t prevExtrap = 0;
     if (g_exeBase) {
         netMgr = *reinterpret_cast<uint8_t**>(g_exeBase + proffsets::exe::kGlobal_NetworkManager);
         if (netMgr && isReadable(netMgr + proffsets::exe::kNetMgr_InterpTimeOff, 8)) {
-            uint32_t cur = *reinterpret_cast<uint32_t*>(netMgr + proffsets::exe::kNetMgr_InterpTimeOff);
-            if (cur >= 50 && cur <= 200) prevInterp = cur;
+            uint32_t curInterp = *reinterpret_cast<uint32_t*>(netMgr + proffsets::exe::kNetMgr_InterpTimeOff);
+            if (curInterp >= 50 && curInterp <= 200) {
+                prevInterp = curInterp;
+                havePrevInterp = true;
+            }
+            uint32_t curExtrap = *reinterpret_cast<uint32_t*>(netMgr + proffsets::exe::kNetMgr_ExtrapTimeOff);
+            if (curExtrap >= 50 && curExtrap <= 1200) {
+                prevExtrap = curExtrap;
+                havePrevExtrap = true;
+            }
         }
     }
 
@@ -126,33 +162,49 @@ void __fastcall hookSetConnectionType(void* thisPtr, void* /*edx*/, int connType
     if (g_exeBase) {
         netMgr = *reinterpret_cast<uint8_t**>(g_exeBase + proffsets::exe::kGlobal_NetworkManager);
     }
+    uint32_t appliedInterp = 0;
+    uint32_t appliedExtrap = 0;
     if (netMgr && isReadable(netMgr + proffsets::exe::kNetMgr_InterpTimeOff, 8)) {
-        uint32_t targetInterp = (g_cfg.interpMs > 0)
-            ? static_cast<uint32_t>(std::clamp(g_cfg.interpMs, 50, 200))
-            : prevInterp;
-        uint32_t targetExtrap = static_cast<uint32_t>(std::clamp(g_cfg.extrapMs, 50, 1200));
+        auto* pInterp = reinterpret_cast<uint32_t*>(netMgr + proffsets::exe::kNetMgr_InterpTimeOff);
+        auto* pExtrap = reinterpret_cast<uint32_t*>(netMgr + proffsets::exe::kNetMgr_ExtrapTimeOff);
 
         // Both visual interpolation and server-reported m_playerInterpolationTime read
         // NetworkManager::m_interpolationTime (+0x50), keeping client & server strictly matched.
-        *reinterpret_cast<uint32_t*>(netMgr + proffsets::exe::kNetMgr_InterpTimeOff) = targetInterp;
-        *reinterpret_cast<uint32_t*>(netMgr + proffsets::exe::kNetMgr_ExtrapTimeOff) = targetExtrap;
+        if (g_cfg.interpMs > 0) {
+            appliedInterp = static_cast<uint32_t>(std::clamp(g_cfg.interpMs, 50, 200));
+            *pInterp = appliedInterp;
+        } else if (havePrevInterp) {
+            appliedInterp = prevInterp;
+            *pInterp = appliedInterp;
+        } else {
+            appliedInterp = *pInterp;
+        }
 
-        g_lastAppliedInterp.store(targetInterp, std::memory_order_relaxed);
-        g_lastAppliedExtrap.store(targetExtrap, std::memory_order_relaxed);
+        if (g_cfg.extrapMs > 0) {
+            appliedExtrap = static_cast<uint32_t>(std::clamp(g_cfg.extrapMs, 50, 1200));
+            *pExtrap = appliedExtrap;
+        } else if (havePrevExtrap) {
+            appliedExtrap = prevExtrap;
+            *pExtrap = appliedExtrap;
+        } else {
+            appliedExtrap = *pExtrap;
+        }
+
+        g_lastAppliedInterp.store(appliedInterp, std::memory_order_relaxed);
+        g_lastAppliedExtrap.store(appliedExtrap, std::memory_order_relaxed);
     }
 
     g_lastAppliedType.store(effectiveType, std::memory_order_relaxed);
     uint32_t n = g_setConnCalls.fetch_add(1, std::memory_order_relaxed) + 1;
     if (g_logFn && n <= 8) {
         g_logFn("net_interp: setConnectionType(%d -> %d) interp=%ums extrap=%ums",
-                connType, effectiveType,
-                g_lastAppliedInterp.load(std::memory_order_relaxed),
-                g_lastAppliedExtrap.load(std::memory_order_relaxed));
+                connType, effectiveType, appliedInterp, appliedExtrap);
     }
 }
 
 // UDPSocket::create (0x006AD0C0): raise kernel UDP buffers (512KB recv / 256KB send) and
-// disable SIO_UDP_CONNRESET to prevent silent packet drops on 100-player bursts or ICMP errors.
+// disable SIO_UDP_CONNRESET & SIO_UDP_NETRESET to prevent spurious receive-loop aborts on
+// ICMP Port Unreachable / TTL-expired / net-unreachable packets.
 bool __fastcall hookUdpSocketCreate(void* thisPtr, void* /*edx*/, bool blocking) {
     const bool ok = g_origUdpCreate(thisPtr, blocking);
     if (!ok || !thisPtr) return ok;
@@ -160,31 +212,56 @@ bool __fastcall hookUdpSocketCreate(void* thisPtr, void* /*edx*/, bool blocking)
     const uintptr_t sock = *reinterpret_cast<const uintptr_t*>(static_cast<const uint8_t*>(thisPtr) + 0x04);
     if (sock != kInvalidSocket && sock != 0) {
         resolveWinsockFns();
+        int rcvApplied = -1;
+        int sndApplied = -1;
+        int rcvRc = -1;
+        int sndRc = -1;
         if (g_fnSetSockOpt) {
             const int rcvBuf = 524288; // 512 KB
             const int sndBuf = 262144; // 256 KB
-            g_fnSetSockOpt(sock, kSolSocket, kSoRcvBuf, reinterpret_cast<const char*>(&rcvBuf), sizeof(rcvBuf));
-            g_fnSetSockOpt(sock, kSolSocket, kSoSndBuf, reinterpret_cast<const char*>(&sndBuf), sizeof(sndBuf));
+            rcvRc = g_fnSetSockOpt(sock, kSolSocket, kSoRcvBuf,
+                                   reinterpret_cast<const char*>(&rcvBuf), sizeof(rcvBuf));
+            sndRc = g_fnSetSockOpt(sock, kSolSocket, kSoSndBuf,
+                                   reinterpret_cast<const char*>(&sndBuf), sizeof(sndBuf));
         }
+        if (g_fnGetSockOpt) {
+            int optLen = sizeof(rcvApplied);
+            if (g_fnGetSockOpt(sock, kSolSocket, kSoRcvBuf,
+                               reinterpret_cast<char*>(&rcvApplied), &optLen) != 0) {
+                rcvApplied = -1;
+            }
+            optLen = sizeof(sndApplied);
+            if (g_fnGetSockOpt(sock, kSolSocket, kSoSndBuf,
+                               reinterpret_cast<char*>(&sndApplied), &optLen) != 0) {
+                sndApplied = -1;
+            }
+        }
+        int connResetRc = -1;
+        int netResetRc = -1;
         if (g_fnWsaIoctl) {
             BOOL newBehavior = FALSE;
             DWORD bytesReturned = 0;
-            g_fnWsaIoctl(sock, kSioUdpConnReset, &newBehavior, sizeof(newBehavior),
-                         nullptr, 0, &bytesReturned, nullptr, nullptr);
+            connResetRc = g_fnWsaIoctl(sock, kSioUdpConnReset, &newBehavior, sizeof(newBehavior),
+                                       nullptr, 0, &bytesReturned, nullptr, nullptr);
+            netResetRc = g_fnWsaIoctl(sock, kSioUdpNetReset, &newBehavior, sizeof(newBehavior),
+                                      nullptr, 0, &bytesReturned, nullptr, nullptr);
         }
         uint32_t n = g_tunedSockets.fetch_add(1, std::memory_order_relaxed) + 1;
         if (g_logFn && n <= 4) {
-            g_logFn("net_socket_tuning: tuned UDP socket #%u (rcv=512KB snd=256KB connreset=0)", n);
+            g_logFn("net_socket_tuning: UDP socket #%u rcv=%dB(rc=%d) snd=%dB(rc=%d) connreset_rc=%d netreset_rc=%d",
+                    n, rcvApplied, rcvRc, sndApplied, sndRc, connResetRc, netResetRc);
         }
     }
     return ok;
 }
 
-BOOL CALLBACK resolveQwaveOnceCb(PINIT_ONCE, PVOID, PVOID*) {
+void ensureQwaveInitializedLocked() {
+    if (g_qosInitAttempted || g_qosShutDown) return;
+    g_qosInitAttempted = true;
     g_qwaveMod = LoadLibraryA("qwave.dll");
     if (!g_qwaveMod) {
-        if (g_logFn) g_logFn("net_qos_priority: qwave.dll unavailable on this OS/runtime; skipping");
-        return TRUE;
+        if (g_logFn) g_logFn("net_qos_priority: qwave.dll unavailable; will use IP_TOS fallback");
+        return;
     }
     g_fnQosCreateHandle = reinterpret_cast<FnQosCreateHandle>(
         reinterpret_cast<void*>(GetProcAddress(g_qwaveMod, "QOSCreateHandle")));
@@ -192,25 +269,35 @@ BOOL CALLBACK resolveQwaveOnceCb(PINIT_ONCE, PVOID, PVOID*) {
         reinterpret_cast<void*>(GetProcAddress(g_qwaveMod, "QOSCloseHandle")));
     g_fnQosAddSocketToFlow = reinterpret_cast<FnQosAddSocketToFlow>(
         reinterpret_cast<void*>(GetProcAddress(g_qwaveMod, "QOSAddSocketToFlow")));
+    g_fnQosRemoveSocketFromFlow = reinterpret_cast<FnQosRemoveSocketFromFlow>(
+        reinterpret_cast<void*>(GetProcAddress(g_qwaveMod, "QOSRemoveSocketFromFlow")));
     if (g_fnQosCreateHandle) {
         QosVersion ver{1, 0};
         if (!g_fnQosCreateHandle(&ver, &g_qosHandle)) {
             g_qosHandle = nullptr;
             if (g_logFn) {
-                g_logFn("net_qos_priority: QOSCreateHandle failed (err=%lu)",
+                g_logFn("net_qos_priority: QOSCreateHandle failed (err=%lu); will use IP_TOS fallback",
                         static_cast<unsigned long>(GetLastError()));
             }
         }
     }
-    return TRUE;
 }
 
-void resolveQwaveFns() {
-    InitOnceExecuteOnce(&g_qwaveInitOnce, resolveQwaveOnceCb, nullptr, nullptr);
+void applyIpTosFallback(uintptr_t sock) {
+    resolveWinsockFns();
+    if (!g_fnSetSockOpt) return;
+    const int tos = kDscpAf41Tos;
+    if (g_fnSetSockOpt(sock, kIpProtoIp, kIpTos, reinterpret_cast<const char*>(&tos), sizeof(tos)) == 0) {
+        uint32_t n = g_tosTaggedSockets.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (g_logFn && n <= 4) {
+            g_logFn("net_qos_priority: applied IP_TOS=0x%02X (DSCP AF41) fallback on socket #%u", tos, n);
+        }
+    }
 }
 
 // UDPSocket::connect (0x006AD5C0): attach Windows qWave AudioVideo (WMM AC_VI / DSCP) flow
-// once m_peerAddress (+0x1A) holds the real PR game server sockaddr_in.
+// (with flow tracking/cleanup and DestAddr=nullptr per Microsoft contract for connected UDP),
+// falling back to IP_TOS=0x88 (DSCP AF41) on Wine/Linux or when qWave is unavailable.
 bool __fastcall hookUdpSocketConnect(void* thisPtr, void* /*edx*/, const void* peerAddr, bool blocking) {
     const bool ok = g_origUdpConnect(thisPtr, peerAddr, blocking);
     if (!ok || !thisPtr) return ok;
@@ -218,42 +305,98 @@ bool __fastcall hookUdpSocketConnect(void* thisPtr, void* /*edx*/, const void* p
     const auto* self = static_cast<const uint8_t*>(thisPtr);
     const uintptr_t sock = *reinterpret_cast<const uintptr_t*>(self + 0x04);
     const void* destSockAddr = self + 0x1A; // ISocket::Address m_peerAddress (16-byte sockaddr_in)
-    if (sock != kInvalidSocket && sock != 0) {
-        resolveQwaveFns();
+    if (sock == kInvalidSocket || sock == 0) return ok;
+
+    bool attachedQwave = false;
+    AcquireSRWLockExclusive(&g_qosLock);
+    if (!g_qosShutDown) {
+        ensureQwaveInitializedLocked();
         if (g_qosHandle && g_fnQosAddSocketToFlow) {
+            // Remove any prior flow on this socket before re-adding
+            for (auto& entry : g_qosFlowsTable) {
+                if (entry.sock == sock && entry.flowId != 0) {
+                    if (g_fnQosRemoveSocketFromFlow) {
+                        g_fnQosRemoveSocketFromFlow(g_qosHandle, entry.sock, entry.flowId, 0);
+                    }
+                    entry.sock = 0;
+                    entry.flowId = 0;
+                    break;
+                }
+            }
+
             ULONG flowId = 0;
-            if (g_fnQosAddSocketToFlow(g_qosHandle, sock, destSockAddr,
-                                       kQosTrafficTypeAudioVideo, kQosNonAdaptiveFlow, &flowId)) {
+            BOOL added = g_fnQosAddSocketToFlow(g_qosHandle, sock, nullptr,
+                                                kQosTrafficTypeAudioVideo, kQosNonAdaptiveFlow, &flowId);
+            if (!added && GetLastError() == ERROR_INVALID_PARAMETER &&
+                isReadable(destSockAddr, 16) &&
+                *reinterpret_cast<const uint16_t*>(destSockAddr) == 2 /* AF_INET */) {
+                added = g_fnQosAddSocketToFlow(g_qosHandle, sock, destSockAddr,
+                                               kQosTrafficTypeAudioVideo, kQosNonAdaptiveFlow, &flowId);
+            }
+            if (added) {
+                attachedQwave = true;
+                bool stored = false;
+                for (auto& entry : g_qosFlowsTable) {
+                    if (entry.sock == 0) {
+                        entry.sock = sock;
+                        entry.flowId = flowId;
+                        stored = true;
+                        break;
+                    }
+                }
+                if (!stored) {
+                    auto& victim = g_qosFlowsTable[g_qosEvictCursor % kMaxQosFlows];
+                    ++g_qosEvictCursor;
+                    if (g_fnQosRemoveSocketFromFlow && victim.sock != 0 && victim.flowId != 0) {
+                        g_fnQosRemoveSocketFromFlow(g_qosHandle, victim.sock, victim.flowId, 0);
+                    }
+                    victim.sock = sock;
+                    victim.flowId = flowId;
+                }
                 uint32_t n = g_qosFlows.fetch_add(1, std::memory_order_relaxed) + 1;
                 if (g_logFn && n <= 4) {
                     g_logFn("net_qos_priority: attached qWave AudioVideo flow #%u (flowId=%lu)",
                             n, static_cast<unsigned long>(flowId));
                 }
-            } else if (g_logFn && g_qosFlows.load(std::memory_order_relaxed) == 0) {
-                g_logFn("net_qos_priority: QOSAddSocketToFlow failed (err=%lu)",
-                        static_cast<unsigned long>(GetLastError()));
+            } else {
+                uint32_t fails = g_qosFailures.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (g_logFn && fails <= 4) {
+                    g_logFn("net_qos_priority: QOSAddSocketToFlow failed (err=%lu); trying IP_TOS fallback",
+                            static_cast<unsigned long>(GetLastError()));
+                }
             }
         }
+    }
+    ReleaseSRWLockExclusive(&g_qosLock);
+
+    if (!attachedQwave) {
+        applyIpTosFallback(sock);
     }
     return ok;
 }
 
-inline float wrapAngleDiff180(float d, bool& wrapped) {
-    while (d > 180.0f) {
-        d -= 360.0f;
-        wrapped = true;
-    }
-    while (d < -180.0f) {
-        d += 360.0f;
-        wrapped = true;
-    }
-    return d;
+inline bool isFiniteAngle(float a) {
+    return std::isfinite(a) && std::fabs(a) <= 1e6f;
+}
+
+inline bool isFiniteVec3(const float* v) {
+    return std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]) &&
+           std::fabs(v[0]) <= 1e6f && std::fabs(v[1]) <= 1e6f && std::fabs(v[2]) <= 1e6f;
 }
 
 inline float wrapAngle180(float a) {
-    while (a > 180.0f) a -= 360.0f;
-    while (a < -180.0f) a += 360.0f;
-    return a;
+    if (!isFiniteAngle(a)) return 0.0f;
+    const float r = std::remainderf(a, 360.0f);
+    return (r == -180.0f) ? 180.0f : r;
+}
+
+inline float wrapAngleDiff180(float d, bool& wrapped) {
+    if (!isFiniteAngle(d)) return 0.0f;
+    if (d > 180.0f || d < -180.0f) {
+        wrapped = true;
+        return wrapAngle180(d);
+    }
+    return d;
 }
 
 // RotationalBundleNetworkable::predict (0x00631C80, thisPtr = INetworkableObject* subobject at +0x3C):
@@ -264,7 +407,7 @@ inline float wrapAngle180(float a) {
 //   2. Interpolation wrongly applied ±360-deg angle wrap to angular velocity `speed`, while
 //      extrapolation lacked ±360-deg shortest-arc wrap on `rotation`.
 void __fastcall hookRotBundlePredict(void* netObjThis, void* /*edx*/, float now) {
-    if (!netObjThis || !g_fnRotBundleSetState || !g_exeBase) {
+    if (!netObjThis || !g_fnRotBundleSetState || !g_exeBase || !std::isfinite(now)) {
         if (g_origRotBundlePredict) g_origRotBundlePredict(netObjThis, now);
         return;
     }
@@ -273,10 +416,8 @@ void __fastcall hookRotBundlePredict(void* netObjThis, void* /*edx*/, float now)
     // Verified retail offsets relative to INetworkableObject* (RotationalBundleNetworkable + 0x3C):
     //   -0x34 m_networkableInfo, -0x20 m_forceFullUpdate, -0x18 m_count,
     //   -0x14 m_head, -0x10 m_tail, -0x04 m_next, +0x08 m_object, +0x1C m_records (stride 0x30)
-    const uint32_t head = *reinterpret_cast<const uint32_t*>(esi - 0x14) & 3u;
-    *reinterpret_cast<uint32_t*>(esi - 0x04) = head; // m_next = m_head
-
     if (*(esi - 0x20) != 0) { // m_forceFullUpdate
+        *reinterpret_cast<uint32_t*>(esi - 0x04) = *reinterpret_cast<const uint32_t*>(esi - 0x14) & 3u;
         return;
     }
 
@@ -301,6 +442,9 @@ void __fastcall hookRotBundlePredict(void* netObjThis, void* /*edx*/, float now)
         if (g_origRotBundlePredict) g_origRotBundlePredict(netObjThis, now);
         return;
     }
+
+    const uint32_t head = *reinterpret_cast<const uint32_t*>(esi - 0x14) & 3u;
+    *reinterpret_cast<uint32_t*>(esi - 0x04) = head; // m_next = m_head
 
     auto* rotDst = reinterpret_cast<float*>(bundle + 0x158);
     auto* spdDst = reinterpret_cast<float*>(bundle + 0x164);
@@ -328,70 +472,101 @@ void __fastcall hookRotBundlePredict(void* netObjThis, void* /*edx*/, float now)
 
     const float predictTime = now - interpMs;
     const float newestTime = recTime(head);
+    if (!std::isfinite(predictTime) || !std::isfinite(newestTime)) {
+        return;
+    }
 
     if (predictTime <= newestTime) {
-        // Interpolate between bracketing records [lo, hi]
-        if (count > 1 && count <= 4 && recTime(tail) <= predictTime) {
-            uint32_t lo = tail;
-            uint32_t hi = tail;
-            bool found = false;
-            for (uint32_t i = 1; i < count; ++i) {
-                uint32_t idx = (tail + i) & 3u;
-                hi = idx;
-                if (recTime(idx) >= predictTime) {
-                    found = true;
-                    break;
+        if (count > 1 && count <= 4) {
+            const float oldestTime = recTime(tail);
+            if (!std::isfinite(oldestTime)) return;
+            if (predictTime < oldestTime) {
+                // Clamp to oldest sample instead of snapping forward to head
+                const float* rTail = recRot(tail);
+                const float* sTail = recSpd(tail);
+                if (isFiniteVec3(rTail) && isFiniteVec3(sTail)) {
+                    for (int a = 0; a < 3; ++a) {
+                        spdDst[a] = sTail[a];
+                        rotDst[a] = rTail[a];
+                    }
+                    g_fnRotBundleSetState(bundle);
+                    return;
                 }
-                lo = idx;
-            }
-            if (found) {
-                const float t0 = recTime(lo);
-                const float span = recTime(hi) - t0;
-                if (span > 0.0f && span < 500.0f) {
-                    const float frac = (span <= 1.0f) ? 1.0f : std::clamp((predictTime - t0) / span, 0.0f, 1.0f);
+            } else {
+                uint32_t lo = tail;
+                uint32_t hi = tail;
+                bool found = false;
+                for (uint32_t i = 1; i < count; ++i) {
+                    uint32_t idx = (tail + i) & 3u;
+                    hi = idx;
+                    const float ti = recTime(idx);
+                    if (!std::isfinite(ti)) break;
+                    if (ti >= predictTime) {
+                        found = true;
+                        break;
+                    }
+                    lo = idx;
+                }
+                if (found) {
+                    const float t0 = recTime(lo);
+                    const float t1 = recTime(hi);
+                    const float span = t1 - t0;
                     const float* s0 = recSpd(lo);
                     const float* s1 = recSpd(hi);
                     const float* r0 = recRot(lo);
                     const float* r1 = recRot(hi);
-                    bool wrapped = false;
-                    for (int a = 0; a < 3; ++a) {
-                        spdDst[a] = s0[a] + (s1[a] - s0[a]) * frac;
-                        const float diff = wrapAngleDiff180(r1[a] - r0[a], wrapped);
-                        rotDst[a] = wrapAngle180(r0[a] + diff * frac);
+                    if (std::isfinite(span) && span > 0.0f && span < 500.0f &&
+                        isFiniteVec3(s0) && isFiniteVec3(s1) &&
+                        isFiniteVec3(r0) && isFiniteVec3(r1)) {
+                        const float frac = (span <= 1.0f) ? 1.0f : std::clamp((predictTime - t0) / span, 0.0f, 1.0f);
+                        bool wrapped = false;
+                        for (int a = 0; a < 3; ++a) {
+                            spdDst[a] = s0[a] + (s1[a] - s0[a]) * frac;
+                            const float diff = wrapAngleDiff180(r1[a] - r0[a], wrapped);
+                            rotDst[a] = wrapAngle180(r0[a] + diff * frac);
+                        }
+                        g_fnRotBundleSetState(bundle);
+                        g_remoteTurretInterps.fetch_add(1, std::memory_order_relaxed);
+                        if (wrapped) g_remoteTurretSeamWraps.fetch_add(1, std::memory_order_relaxed);
+                        return;
                     }
-                    g_fnRotBundleSetState(bundle);
-                    ++g_remoteTurretInterps;
-                    if (wrapped) ++g_remoteTurretSeamWraps;
-                    return;
                 }
             }
         }
     } else {
         // Extrapolate smoothly within extrapMs using actual previous record (head + 3) & 3
         const float over = predictTime - newestTime;
-        if (over <= extrapMs) {
+        if (std::isfinite(over) && over <= extrapMs) {
             const float* rCur = recRot(head);
             const float* sCur = recSpd(head);
+            if (!isFiniteVec3(rCur) || !isFiniteVec3(sCur)) return;
             if (count > 1 && count <= 4) {
                 const uint32_t prevIdx = (head + 3u) & 3u;
-                const float span = newestTime - recTime(prevIdx);
-                if (span > 1.0f && span < 500.0f) {
+                const float prevTime = recTime(prevIdx);
+                const float span = newestTime - prevTime;
+                const float* rPrev = recRot(prevIdx);
+                const float* sPrev = recSpd(prevIdx);
+                if (std::isfinite(prevTime) && std::isfinite(span) && span > 1.0f && span < 500.0f &&
+                    isFiniteVec3(rPrev) && isFiniteVec3(sPrev)) {
                     const float rawFrac = over / span;
                     // Smoothly damp extrapolation beyond 1 update interval so turrets never overspin
                     const float frac = (rawFrac <= 1.0f)
                         ? rawFrac
                         : std::min(1.0f + (rawFrac - 1.0f) * 0.5f, 1.75f);
-                    const float* rPrev = recRot(prevIdx);
-                    const float* sPrev = recSpd(prevIdx);
                     bool wrapped = false;
                     for (int a = 0; a < 3; ++a) {
-                        spdDst[a] = sCur[a] + (sCur[a] - sPrev[a]) * std::min(frac, 0.5f);
+                        // Avoid extrapolating through direction reversals
+                        if (sCur[a] * sPrev[a] < 0.0f) {
+                            spdDst[a] = sCur[a];
+                        } else {
+                            spdDst[a] = sCur[a] + (sCur[a] - sPrev[a]) * std::min(frac, 0.5f);
+                        }
                         const float diff = wrapAngleDiff180(rCur[a] - rPrev[a], wrapped);
                         rotDst[a] = wrapAngle180(rCur[a] + diff * frac);
                     }
                     g_fnRotBundleSetState(bundle);
-                    ++g_remoteTurretExtraps;
-                    if (wrapped) ++g_remoteTurretSeamWraps;
+                    g_remoteTurretExtraps.fetch_add(1, std::memory_order_relaxed);
+                    if (wrapped) g_remoteTurretSeamWraps.fetch_add(1, std::memory_order_relaxed);
                     return;
                 }
             } else if (count == 1) {
@@ -401,7 +576,7 @@ void __fastcall hookRotBundlePredict(void* netObjThis, void* /*edx*/, float now)
                     rotDst[a] = wrapAngle180(rCur[a] + sCur[a] * dtSec);
                 }
                 g_fnRotBundleSetState(bundle);
-                ++g_remoteTurretExtraps;
+                g_remoteTurretExtraps.fetch_add(1, std::memory_order_relaxed);
                 return;
             }
         }
@@ -410,6 +585,7 @@ void __fastcall hookRotBundlePredict(void* netObjThis, void* /*edx*/, float now)
     // Fallback snap to latest record (identical to retail snap tail)
     const float* rSnap = recRot(head);
     const float* sSnap = recSpd(head);
+    if (!isFiniteVec3(rSnap) || !isFiniteVec3(sSnap)) return;
     for (int a = 0; a < 3; ++a) {
         spdDst[a] = sSnap[a];
         rotDst[a] = rSnap[a];
@@ -427,7 +603,7 @@ void __fastcall hookSoldierSetPredState(void* thisPtr, void* /*edx*/, void* sold
     if (!soldier || !update1 || !update2 || !g_fnSoldierUpdateTrans || !g_fnSoldierUpdateCam) {
         return;
     }
-    if (!(fraction >= 0.0f && fraction <= 1.0f)) {
+    if (!(fraction >= 0.0f && fraction < 1.0f - 1e-6f)) {
         return;
     }
 
@@ -446,24 +622,19 @@ void __fastcall hookSoldierSetPredState(void* thisPtr, void* /*edx*/, void* sold
     const float ud0 = *reinterpret_cast<const float*>(u1 + 0x50);
     const float ud1 = *reinterpret_cast<const float*>(u2 + 0x50);
 
-    if (!std::isfinite(f0) || !std::isfinite(f1) ||
-        !std::isfinite(lr0) || !std::isfinite(lr1) ||
-        !std::isfinite(ud0) || !std::isfinite(ud1)) {
+    if (!isFiniteAngle(f0) || !isFiniteAngle(f1) ||
+        !isFiniteAngle(lr0) || !isFiniteAngle(lr1) ||
+        !isFiniteAngle(ud0) || !isFiniteAngle(ud1)) {
         return;
     }
 
-    float diff = f1 - f0;
-    bool wrapped = false;
-    while (diff > 180.0f) {
-        diff -= 360.0f;
-        wrapped = true;
-    }
-    while (diff < -180.0f) {
-        diff += 360.0f;
-        wrapped = true;
+    if (f0 == f1 && lr0 == lr1 && ud0 == ud1) {
+        return; // Unchanged pose; retail already applied exact angles
     }
 
-    *reinterpret_cast<float*>(s + 0x224) = f0 + diff * fraction;
+    bool wrapped = false;
+    const float diff = wrapAngleDiff180(f1 - f0, wrapped);
+    *reinterpret_cast<float*>(s + 0x224) = wrapAngle180(f0 + diff * fraction);
     *reinterpret_cast<float*>(s + 0x240) = lr0 + (lr1 - lr0) * fraction;
     *reinterpret_cast<float*>(s + 0x238) = ud0 + (ud1 - ud0) * fraction;
 
@@ -488,9 +659,9 @@ void installNetQol(uintptr_t exeBase, const QolConfig& cfg, LogFn logFn) {
         static const uint8_t kExpected[8] = {0x55, 0x8B, 0xEC, 0x51, 0x53, 0x8B, 0x5D, 0x08};
         void* target = reinterpret_cast<void*>(exeBase + proffsets::exe::kFn_GameClient_SetConnType);
         void* tramp = installDetour(target, reinterpret_cast<const void*>(&hookSetConnectionType),
-                                    kExpected, sizeof(kExpected));
+                                    kExpected, sizeof(kExpected),
+                                    reinterpret_cast<void**>(&g_origSetConnType));
         if (tramp) {
-            g_origSetConnType = reinterpret_cast<FnSetConnectionType>(tramp);
             if (logFn) {
                 logFn("net_interp: installed at %p (force_lan=%d interp_ms=%d extrap_ms=%d)",
                       target, cfg.forceLanRate ? 1 : 0, cfg.interpMs, cfg.extrapMs);
@@ -505,9 +676,9 @@ void installNetQol(uintptr_t exeBase, const QolConfig& cfg, LogFn logFn) {
         static const uint8_t kUdpExpected[9] = {0x55, 0x8B, 0xEC, 0x81, 0xEC, 0x08, 0x01, 0x00, 0x00};
         void* target = reinterpret_cast<void*>(exeBase + proffsets::exe::kFn_UDPSocket_Create);
         void* tramp = installDetour(target, reinterpret_cast<const void*>(&hookUdpSocketCreate),
-                                    kUdpExpected, sizeof(kUdpExpected));
+                                    kUdpExpected, sizeof(kUdpExpected),
+                                    reinterpret_cast<void**>(&g_origUdpCreate));
         if (tramp) {
-            g_origUdpCreate = reinterpret_cast<FnUdpSocketCreate>(tramp);
             if (logFn) logFn("net_socket_tuning: installed at %p", target);
         } else {
             if (logFn) logFn("net_socket_tuning: prologue mismatch at %p", target);
@@ -519,27 +690,28 @@ void installNetQol(uintptr_t exeBase, const QolConfig& cfg, LogFn logFn) {
         static const uint8_t kConnExpected[6] = {0x55, 0x8B, 0xEC, 0x56, 0x6A, 0x00};
         void* target = reinterpret_cast<void*>(exeBase + proffsets::exe::kFn_UDPSocket_Connect);
         void* tramp = installDetour(target, reinterpret_cast<const void*>(&hookUdpSocketConnect),
-                                    kConnExpected, sizeof(kConnExpected));
+                                    kConnExpected, sizeof(kConnExpected),
+                                    reinterpret_cast<void**>(&g_origUdpConnect));
         if (tramp) {
-            g_origUdpConnect = reinterpret_cast<FnUdpSocketConnect>(tramp);
-            if (logFn) logFn("net_qos_priority: installed at %p (qWave AudioVideo)", target);
+            if (logFn) logFn("net_qos_priority: installed at %p (qWave AudioVideo + IP_TOS AF41 fallback)", target);
         } else {
             if (logFn) logFn("net_qos_priority: prologue mismatch at %p", target);
         }
     }
 
     if (cfg.fixRemoteSoldierInterp) {
+        // Assign helper pointers BEFORE activating the detour
+        g_fnSoldierUpdateTrans = reinterpret_cast<FnSoldierVoid>(
+            exeBase + proffsets::exe::kFn_Soldier_UpdateTransform);
+        g_fnSoldierUpdateCam = reinterpret_cast<FnSoldierVoid>(
+            exeBase + proffsets::exe::kFn_Soldier_UpdateCamTransform);
         // SoldierNetworkable::setPredictedState (0x0062CF90): 55 8B EC 83 EC 08
         static const uint8_t kPredExpected[6] = {0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x08};
         void* target = reinterpret_cast<void*>(exeBase + proffsets::exe::kFn_SoldierNet_SetPredState);
         void* tramp = installDetour(target, reinterpret_cast<const void*>(&hookSoldierSetPredState),
-                                    kPredExpected, sizeof(kPredExpected));
+                                    kPredExpected, sizeof(kPredExpected),
+                                    reinterpret_cast<void**>(&g_origSoldierSetPred));
         if (tramp) {
-            g_origSoldierSetPred = reinterpret_cast<FnSoldierSetPredState>(tramp);
-            g_fnSoldierUpdateTrans = reinterpret_cast<FnSoldierVoid>(
-                exeBase + proffsets::exe::kFn_Soldier_UpdateTransform);
-            g_fnSoldierUpdateCam = reinterpret_cast<FnSoldierVoid>(
-                exeBase + proffsets::exe::kFn_Soldier_UpdateCamTransform);
             if (logFn) logFn("fix_remote_soldier_interp: installed at %p", target);
         } else {
             if (logFn) logFn("fix_remote_soldier_interp: prologue mismatch at %p", target);
@@ -547,15 +719,16 @@ void installNetQol(uintptr_t exeBase, const QolConfig& cfg, LogFn logFn) {
     }
 
     if (cfg.fixRemoteTurretInterp) {
+        // Assign helper pointer BEFORE activating the detour
+        g_fnRotBundleSetState = reinterpret_cast<FnRotBundleSetState>(
+            exeBase + proffsets::exe::kFn_RotBundle_SetState);
         // RotationalBundleNetworkable::predict (0x00631C80): 55 8B EC 81 EC 90 00 00 00
         static const uint8_t kRotPredExpected[9] = {0x55, 0x8B, 0xEC, 0x81, 0xEC, 0x90, 0x00, 0x00, 0x00};
         void* target = reinterpret_cast<void*>(exeBase + proffsets::exe::kFn_RotBundleNet_Predict);
         void* tramp = installDetour(target, reinterpret_cast<const void*>(&hookRotBundlePredict),
-                                    kRotPredExpected, sizeof(kRotPredExpected));
+                                    kRotPredExpected, sizeof(kRotPredExpected),
+                                    reinterpret_cast<void**>(&g_origRotBundlePredict));
         if (tramp) {
-            g_origRotBundlePredict = reinterpret_cast<FnRotBundlePredict>(tramp);
-            g_fnRotBundleSetState = reinterpret_cast<FnRotBundleSetState>(
-                exeBase + proffsets::exe::kFn_RotBundle_SetState);
             if (logFn) logFn("fix_remote_turret_interp: installed at %p", target);
         } else {
             if (logFn) logFn("fix_remote_turret_interp: prologue mismatch at %p", target);
@@ -563,31 +736,61 @@ void installNetQol(uintptr_t exeBase, const QolConfig& cfg, LogFn logFn) {
     }
 }
 
-void shutdownNetQol() {
-    if (g_qosHandle && g_fnQosCloseHandle) {
-        g_fnQosCloseHandle(g_qosHandle);
-        g_qosHandle = nullptr;
+void shutdownNetQol(bool underLoaderLock) {
+    AcquireSRWLockExclusive(&g_qosLock);
+    g_qosShutDown = true;
+    HANDLE handle = g_qosHandle;
+    HMODULE mod = g_qwaveMod;
+    FnQosRemoveSocketFromFlow fnRemove = g_fnQosRemoveSocketFromFlow;
+    FnQosCloseHandle fnClose = g_fnQosCloseHandle;
+
+    if (!underLoaderLock && handle) {
+        for (auto& entry : g_qosFlowsTable) {
+            if (entry.sock != 0 && entry.flowId != 0 && fnRemove) {
+                fnRemove(handle, entry.sock, entry.flowId, 0);
+            }
+            entry.sock = 0;
+            entry.flowId = 0;
+        }
+        if (fnClose) {
+            fnClose(handle);
+        }
+    } else {
+        for (auto& entry : g_qosFlowsTable) {
+            entry.sock = 0;
+            entry.flowId = 0;
+        }
     }
-    if (g_qwaveMod) {
-        FreeLibrary(g_qwaveMod);
-        g_qwaveMod = nullptr;
+
+    g_qosHandle = nullptr;
+    g_fnQosCreateHandle = nullptr;
+    g_fnQosCloseHandle = nullptr;
+    g_fnQosAddSocketToFlow = nullptr;
+    g_fnQosRemoveSocketFromFlow = nullptr;
+    g_qwaveMod = nullptr;
+    ReleaseSRWLockExclusive(&g_qosLock);
+
+    if (!underLoaderLock && mod) {
+        FreeLibrary(mod);
     }
 }
 
 void logNetQolStats(LogFn logFn) {
     if (!logFn) return;
-    logFn("net_stats: setConnectionType_calls=%u last_type=%d interp=%ums extrap=%ums tuned_sockets=%u qos_flows=%u remote_soldier_interps=%llu soldier_wraps=%llu remote_turret_interps=%llu turret_extraps=%llu turret_wraps=%llu",
+    logFn("net_stats: setConnectionType_calls=%u last_type=%d interp=%ums extrap=%ums tuned_sockets=%u qos_flows=%u qos_failures=%u tos_tagged=%u remote_soldier_interps=%llu soldier_wraps=%llu remote_turret_interps=%llu turret_extraps=%llu turret_wraps=%llu",
           g_setConnCalls.load(std::memory_order_relaxed),
           g_lastAppliedType.load(std::memory_order_relaxed),
           g_lastAppliedInterp.load(std::memory_order_relaxed),
           g_lastAppliedExtrap.load(std::memory_order_relaxed),
           g_tunedSockets.load(std::memory_order_relaxed),
           g_qosFlows.load(std::memory_order_relaxed),
+          g_qosFailures.load(std::memory_order_relaxed),
+          g_tosTaggedSockets.load(std::memory_order_relaxed),
           static_cast<unsigned long long>(g_remoteSoldierInterps.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(g_remoteSoldierSeamWraps.load(std::memory_order_relaxed)),
-          static_cast<unsigned long long>(g_remoteTurretInterps),
-          static_cast<unsigned long long>(g_remoteTurretExtraps),
-          static_cast<unsigned long long>(g_remoteTurretSeamWraps));
+          static_cast<unsigned long long>(g_remoteTurretInterps.load(std::memory_order_relaxed)),
+          static_cast<unsigned long long>(g_remoteTurretExtraps.load(std::memory_order_relaxed)),
+          static_cast<unsigned long long>(g_remoteTurretSeamWraps.load(std::memory_order_relaxed)));
 }
 
 } // namespace prqol

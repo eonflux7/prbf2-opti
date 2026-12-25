@@ -8,7 +8,7 @@
 namespace prqol {
 
 void installFramePacer(uintptr_t exeBase, uintptr_t rendBase, const QolConfig& cfg, LogFn logFn);
-void shutdownFramePacer();
+void shutdownFramePacer(bool underLoaderLock = false);
 void logFramePacerStats(LogFn logFn);
 
 } // namespace prqol

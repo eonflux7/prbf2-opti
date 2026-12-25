@@ -772,12 +772,12 @@ bool applyBfSoundOpenHook(uintptr_t exeBase, LogFn logFn) {
     static const uint8_t kExpected[6] = {0x55, 0x8B, 0xEC, 0x53, 0x8B, 0xD9};
     void* target = reinterpret_cast<void*>(exeBase + proffsets::exe::kFn_BF2Sound_Open);
     void* tramp = installDetour(target, reinterpret_cast<const void*>(&hookBfSoundOpen),
-                                kExpected, sizeof(kExpected));
+                                kExpected, sizeof(kExpected),
+                                reinterpret_cast<void**>(&g_origBfSoundOpen));
     if (!tramp) {
         if (logFn) logFn("audio_voices: prologue mismatch at %p", target);
         return false;
     }
-    g_origBfSoundOpen = reinterpret_cast<FnBfSoundOpen>(tramp);
     if (logFn) logFn("audio_voices: hooked BfSound::open at %p (audio_max_voices=%d)", target, g_audioMaxVoices);
     return true;
 }
@@ -887,12 +887,12 @@ bool applyBfSoundUpdateHook(uintptr_t exeBase, LogFn logFn) {
     static const uint8_t kExpected[6] = {0x55, 0x8B, 0xEC, 0x56, 0x8B, 0xF1};
     void* target = reinterpret_cast<void*>(exeBase + proffsets::exe::kFn_BF2Sound_UpdateDemo);
     void* tramp = installDetour(target, reinterpret_cast<const void*>(&hookBfSoundUpdate4),
-                                kExpected, sizeof(kExpected));
+                                kExpected, sizeof(kExpected),
+                                reinterpret_cast<void**>(&g_origBfSoundUpdate4));
     if (!tramp) {
         if (logFn) logFn("audio_update: prologue mismatch at %p", target);
         return false;
     }
-    g_origBfSoundUpdate4 = reinterpret_cast<FnBfSoundUpdate4>(tramp);
     if (logFn) {
         logFn("audio_update: hooked BfSound::update at %p (doppler=%d render_listener=%d)",
               target, g_fixAudioDoppler ? 1 : 0, g_audioRenderListener ? 1 : 0);
