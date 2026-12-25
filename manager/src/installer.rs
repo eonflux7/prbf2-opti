@@ -141,8 +141,19 @@ pub fn save_state(game_dir: &Path, state: &InstalledState) -> Result<(), String>
     let tmp = game_dir.join(format!("{}.tmp", STATE_FILE_NAME));
     let json = serde_json::to_string_pretty(state)
         .map_err(|e| format!("Failed to serialize state: {}", e))?;
-    fs::write(&tmp, json).map_err(|e| format!("Failed to write {}: {}", tmp.display(), e))?;
-    fs::rename(&tmp, &p).map_err(|e| format!("Failed to save {}: {}", p.display(), e))?;
+    fs::write(&tmp, json)
+        .map_err(|e| crate::support::format_io_error_with_uac_hint("Failed to write", &tmp, &e))?;
+    if let Err(e) = fs::rename(&tmp, &p) {
+        let _ = fs::remove_file(&p);
+        fs::rename(&tmp, &p).map_err(|e2| {
+            let _ = fs::remove_file(&tmp);
+            crate::support::format_io_error_with_uac_hint(
+                &format!("Failed to save (initial: {})", e),
+                &p,
+                &e2,
+            )
+        })?;
+    }
     Ok(())
 }
 
@@ -376,8 +387,9 @@ pub fn install_components(
     // 1. Only touch Memory.dll backup when installing PR Opti (PR QoL alone never touches stock Memory.dll!)
     if components.opti {
         let backup_dir = game_dir.join(BACKUP_DIR_NAME);
-        fs::create_dir_all(&backup_dir)
-            .map_err(|e| format!("Failed to create {}: {}", backup_dir.display(), e))?;
+        fs::create_dir_all(&backup_dir).map_err(|e| {
+            crate::support::format_io_error_with_uac_hint("Failed to create", &backup_dir, &e)
+        })?;
         let mem_backup_path = backup_dir.join(MEMORY_BACKUP_NAME);
 
         let is_known_stock_hash = |h: &str| {
@@ -466,8 +478,9 @@ pub fn install_components(
     // 1b. Back up stock BF2OpenAL.dll when installing OpenAL Soft.
     if components.openal {
         let backup_dir = game_dir.join(BACKUP_DIR_NAME);
-        fs::create_dir_all(&backup_dir)
-            .map_err(|e| format!("Failed to create {}: {}", backup_dir.display(), e))?;
+        fs::create_dir_all(&backup_dir).map_err(|e| {
+            crate::support::format_io_error_with_uac_hint("Failed to create", &backup_dir, &e)
+        })?;
         let oal_backup_path = backup_dir.join(OPENAL_BACKUP_NAME);
 
         let is_known_stock_oal = |h: &str| {
@@ -929,17 +942,17 @@ fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
         .and_then(|s| s.to_str())
         .unwrap_or("file");
     let tmp: PathBuf = target.with_file_name(format!(".{}.propti.tmp", file_name));
-    fs::write(&tmp, bytes).map_err(|e| format!("Failed writing {}: {}", tmp.display(), e))?;
+    fs::write(&tmp, bytes)
+        .map_err(|e| crate::support::format_io_error_with_uac_hint("Failed writing", &tmp, &e))?;
     if let Err(e) = fs::rename(&tmp, target) {
         // On Windows, rename fails if target exists in some cases unless removed first or using replace.
         let _ = fs::remove_file(target);
         fs::rename(&tmp, target).map_err(|e2| {
             let _ = fs::remove_file(&tmp);
-            format!(
-                "Failed replacing {} ({}; retry: {})",
-                target.display(),
-                e,
-                e2
+            crate::support::format_io_error_with_uac_hint(
+                &format!("Failed replacing (initial: {})", e),
+                target,
+                &e2,
             )
         })?;
     }

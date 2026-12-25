@@ -21,6 +21,9 @@ pub const INI_FILE_NAME: &str = "pr_opti.ini";
 pub const LOG_FILE_NAME: &str = "pr_opti.log";
 pub const QOL_INI_FILE_NAME: &str = "pr_qol.ini";
 pub const QOL_LOG_FILE_NAME: &str = "pr_qol.log";
+pub const LOADER_LOG_FILE_NAME: &str = "d3d9_loader.log";
+pub const CRASH_LOG_FILE_NAME: &str = "pr_opti_crash.log";
+pub const CRASH_DUMP_FILE_NAME: &str = "pr_opti_crash.dmp";
 
 pub const MANAGED_DLLS: [&str; 3] = [DLL_PR_OPTI, DLL_MEMORY, DLL_D3D9];
 pub const OPTIONAL_DLLS: [&str; 2] = [DLL_PR_QOL, DLL_BF2_OPENAL];

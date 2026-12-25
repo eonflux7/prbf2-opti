@@ -7,7 +7,9 @@ use crate::installer::{
     inspect_install, install_components, uninstall_components, InstallComponents, InstallHealth,
 };
 use crate::manifest::{compare_versions, UpdateSource};
+use crate::support::export_support_bundle;
 use crate::updater::{fetch_manifest, self_update_manager, stage_payload};
+use crate::wine::discover_wine_prefixes;
 
 pub enum CliOutcome {
     LaunchGui,
@@ -30,7 +32,7 @@ pub fn maybe_run_cli(args: &[String]) -> CliOutcome {
             return CliOutcome::Exit(0);
         }
         "gui" => return CliOutcome::LaunchGui,
-        "status" | "install" | "update" | "uninstall" | "check-update" | "self-update" => {}
+        "status" | "install" | "update" | "uninstall" | "check-update" | "self-update" | "diag" => {}
         _ => {
             eprintln!("Unknown command '{}'. Run with --help for usage.", cmd);
             return CliOutcome::Exit(2);
@@ -42,6 +44,7 @@ pub fn maybe_run_cli(args: &[String]) -> CliOutcome {
     let mut manifest_url_arg: Option<String> = None;
     let mut local_dir_arg: Option<PathBuf> = None;
     let mut bundle_arg: Option<PathBuf> = None;
+    let mut out_arg: Option<PathBuf> = None;
     let mut allow_unverified = false;
     let mut purge_config = false;
     let mut opti_only = false;
@@ -80,6 +83,12 @@ pub fn maybe_run_cli(args: &[String]) -> CliOutcome {
                 i += 1;
                 if let Some(v) = args.get(i) {
                     bundle_arg = Some(PathBuf::from(v));
+                }
+            }
+            "--out" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    out_arg = Some(PathBuf::from(v));
                 }
             }
             "--allow-unverified" | "--force" => allow_unverified = true,
@@ -274,6 +283,43 @@ pub fn maybe_run_cli(args: &[String]) -> CliOutcome {
                 }
             }
         }
+        "diag" => {
+            let report = inspect_install(&game_dir, None);
+            let out_zip = out_arg.unwrap_or_else(|| PathBuf::from("pr-opti-support-bundle.zip"));
+            let wine_pfx = if cfg!(target_os = "linux") {
+                discover_wine_prefixes().into_iter().next()
+            } else {
+                None
+            };
+            match export_support_bundle(
+                &game_dir,
+                wine_pfx.as_deref(),
+                Some(&report),
+                &[],
+                &out_zip,
+            ) {
+                Ok(summary) => {
+                    println!(
+                        "Created support bundle: {} ({} files{})",
+                        summary.dest.display(),
+                        summary.included_files.len(),
+                        if summary.has_crash_report {
+                            ", includes crash report"
+                        } else {
+                            ""
+                        }
+                    );
+                    for f in &summary.included_files {
+                        println!("  - {}", f);
+                    }
+                    CliOutcome::Exit(0)
+                }
+                Err(e) => {
+                    eprintln!("Failed creating support bundle: {}", e);
+                    CliOutcome::Exit(1)
+                }
+            }
+        }
         "uninstall" => {
             let components = if openal_only && !opti_only && !qol_only {
                 InstallComponents::OPENAL_ONLY
@@ -313,9 +359,11 @@ USAGE:
   pr-opti-manager uninstall [OPTIONS]        Restore stock Memory.dll & remove DLLs
   pr-opti-manager check-update [OPTIONS]     Check latest release manifest
   pr-opti-manager self-update [OPTIONS]      Update PR Opti Manager itself
+  pr-opti-manager diag [OPTIONS]             Export a support bundle ZIP (logs, configs, hashes)
 
 OPTIONS:
   --path <dir>            PR:BF2 installation directory (auto-detected if omitted)
+  --out <file.zip>        (diag) Output path for support bundle ZIP (default: pr-opti-support-bundle.zip)
   --repo <owner/repo>     GitHub repository (default: {repo})
   --manifest-url <url>    Custom manifest.json URL (http/https/file)
   --local-dir <dir>       Install from local built DLL directory (e.g. runtime/build)

@@ -7,6 +7,8 @@ namespace prqol {
 struct QolConfig {
     bool enabled = true;
     bool logEnabled = true;
+    bool crashDumps = true;      // write pr_opti_crash.log + compact pr_opti_crash.dmp on unhandled crash
+    bool allowUnverified = false;// allow hooking non-1.9.0.1 PRBF2.exe / RendDX9.dll binaries
 
     // Phase 1: Input
     bool rawInput = true;

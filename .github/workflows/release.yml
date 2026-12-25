@@ -35,6 +35,9 @@ jobs:
             runtime/build/d3d9.dll
             runtime/build/version.txt
             runtime/build/qol_version.txt
+            runtime/build/git_sha.txt
+            runtime/build/symbols/*.map
+            runtime/build/symbols/*.debug
 
   build-openal-dll:
     runs-on: ubuntu-latest
@@ -130,5 +133,6 @@ jobs:
             dist/release/manifest.json
             dist/release/SHA256SUMS.txt
             dist/release/pr-opti-runtime-*.zip
+            dist/release/pr-opti-symbols-*.zip
             dist/release/pr-opti-manager-linux-x64
             dist/release/pr-opti-manager-windows-x64.exe

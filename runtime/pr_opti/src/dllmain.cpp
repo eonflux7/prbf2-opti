@@ -9,6 +9,7 @@
 
 #include "config.h"
 #include "console_opt.h"
+#include "diag.h"
 #include "enqueue_opt.h"
 #include "file_index_opt.h"
 #include "frame_opt.h"
@@ -34,9 +35,10 @@ propti::Config g_cfg{};
 propti::ThreadPool g_pool;
 INIT_ONCE g_initOnce = INIT_ONCE_STATIC_INIT;
 std::atomic<bool> g_shutdownDone{false};
-SRWLOCK g_logLock = SRWLOCK_INIT;
-std::string g_logPath;
+prdiag::LogSink g_log;
 std::atomic<bool> g_statsLogged{false};
+std::atomic<uint32_t> g_levelResetCount{0};
+std::atomic<uint32_t> g_deviceResetCount{0};
 
 using FnStateMgrOnResetDevice = void (__attribute__((thiscall)) *)(void* self);
 FnStateMgrOnResetDevice g_origStateMgrOnResetDevice = nullptr;
@@ -51,19 +53,10 @@ void __attribute__((thiscall)) hookStateMgrOnResetDevice(void* self) {
 bool installStateMgrResetVtableHook(HMODULE rendMod);
 
 void logLine(const char* fmt, ...) {
-    if (!g_cfg.logEnabled || g_logPath.empty()) return;
-    AcquireSRWLockExclusive(&g_logLock);
-    std::FILE* fp = std::fopen(g_logPath.c_str(), "ab");
-    if (fp) {
-        std::fprintf(fp, "[pr_opti] ");
-        va_list ap;
-        va_start(ap, fmt);
-        std::vfprintf(fp, fmt, ap);
-        va_end(ap);
-        std::fprintf(fp, "\n");
-        std::fclose(fp);
-    }
-    ReleaseSRWLockExclusive(&g_logLock);
+    va_list ap;
+    va_start(ap, fmt);
+    g_log.writev(fmt, ap, false);
+    va_end(ap);
 }
 
 void logAllStatsOnce() {
@@ -98,12 +91,7 @@ BOOL CALLBACK initOnceCallback(PINIT_ONCE, PVOID, PVOID*) {
     std::string iniPath = dir + "\\pr_opti.ini";
     g_cfg = propti::loadConfig(iniPath.c_str());
 
-    const char* benchOut = std::getenv("PRBENCH_OUT_DIR");
-    if (benchOut && benchOut[0]) {
-        g_logPath = std::string(benchOut) + "\\pr_opti.log";
-    } else {
-        g_logPath = dir + "\\pr_opti.log";
-    }
+    g_log.init(dir.c_str(), "pr_opti.log", "pr_opti", g_cfg.logEnabled);
 
     HMODULE exeMod = GetModuleHandleA(nullptr);
     HMODULE rendMod = GetModuleHandleA("RendDX9.dll");
@@ -112,10 +100,16 @@ BOOL CALLBACK initOnceCallback(PINIT_ONCE, PVOID, PVOID*) {
 #ifndef PR_OPTI_VERSION_STR
 #define PR_OPTI_VERSION_STR "1.2.0"
 #endif
+#ifndef PR_OPTI_GIT_SHA_STR
+#define PR_OPTI_GIT_SHA_STR "unknown"
+#endif
 
-    logLine("loaded: version=%s enabled=%d cull=%d sim=%d light_fast=%d rashader=%d terrain=%d hud_render=%d mt_cull=%d mt_enq=%d mt_ovl=%d mt_og=%d l1_gsi=%d l2a=%d l2b=%d l2c=%d l5=%d l6=%d l7=%d l8=%d threads=%d",
+    logLine("loaded: version=%s git=%s enabled=%d crash_dumps=%d allow_unverified=%d cull=%d sim=%d light_fast=%d rashader=%d terrain=%d hud_render=%d mt_cull=%d mt_enq=%d mt_ovl=%d mt_og=%d l1_gsi=%d l2a=%d l2b=%d l2c=%d l5=%d l6=%d l7=%d l8=%d threads=%d",
             PR_OPTI_VERSION_STR,
+            PR_OPTI_GIT_SHA_STR,
             g_cfg.enabled ? 1 : 0,
+            g_cfg.crashDumps ? 1 : 0,
+            g_cfg.allowUnverified ? 1 : 0,
             g_cfg.optCullPrep ? 1 : 0,
             g_cfg.optSimOpt ? 1 : 0,
             g_cfg.optLightFast ? 1 : 0,
@@ -135,11 +129,39 @@ BOOL CALLBACK initOnceCallback(PINIT_ONCE, PVOID, PVOID*) {
             g_cfg.optTexPrefetch ? 1 : 0,
             g_cfg.optFastHudInit ? 1 : 0,
             g_cfg.workerThreads);
-    logLine("modules: exe=%p RendDX9=%p Memory=%p", exeMod, rendMod, memMod);
+    if (g_log.fallbackUsed) {
+        logLine("WARN: game folder (%s) not writable; writing logs to fallback %s",
+                dir.c_str(), g_log.path.c_str());
+    }
+    logLine("modules: exe=%p RendDX9=%p Memory=%p self=%p", exeMod, rendMod, memMod, g_self);
+    prdiag::logEnvironmentCensus(&logLine, g_self);
 
     if (!g_cfg.enabled) {
         logLine("disabled by config; standing down");
         return TRUE;
+    }
+
+    prdiag::installCrashHandler("pr_opti", PR_OPTI_VERSION_STR, PR_OPTI_GIT_SHA_STR,
+                                g_log.dir.c_str(), &g_log, g_cfg.crashDumps);
+
+    if (!prdiag::verifyRetailBinaries(exeMod, rendMod, g_cfg.allowUnverified, &logLine)) {
+        g_cfg.enabled = false;
+        return TRUE;
+    }
+
+    // Critical safety guard: verify thread-safe Memory.dll before enabling any Tier 2 worker threads.
+    // Prevents crashes if PRLauncher restores stock Memory.dll or a manual install omits Memory.dll.
+    std::string memStatus;
+    const bool safeMem = prdiag::isThreadSafeMemoryDll(memMod, memStatus);
+    logLine("Memory.dll check: thread_safe=%d status=\"%s\"", safeMem ? 1 : 0, memStatus.c_str());
+    if (!safeMem && (g_cfg.mtCullPrep || g_cfg.mtEnqueue || g_cfg.mtOverlap || g_cfg.mtOverGrowth)) {
+        logLine("WARN: stock or unverified Memory.dll detected; automatically disabling Tier 2 multithreading "
+                "(mt_cull/mt_enqueue/mt_overlap/mt_overgrowth -> 0) to prevent ChunkPools crash. "
+                "Reinstall PR Opti via PR Opti Manager to restore thread-safe Memory.dll.");
+        g_cfg.mtCullPrep = false;
+        g_cfg.mtEnqueue = false;
+        g_cfg.mtOverlap = false;
+        g_cfg.mtOverGrowth = false;
     }
 
     // Load-time optimizations (install early, before SwiffHost::init / level load)
@@ -226,6 +248,11 @@ void shutdownOnce() {
 namespace propti {
 
 void notifyLevelReset() {
+    prdiag::noteLevelReset();
+    const uint32_t n = g_levelResetCount.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 32) {
+        logLine("event: level_reset #%u", static_cast<unsigned>(n));
+    }
     resetRaShaderCaches();
     resetTerrainCaches();
     resetEnqueueCaches();
@@ -237,6 +264,11 @@ void notifyLevelReset() {
 }
 
 void notifyDeviceReset() {
+    prdiag::noteDeviceReset();
+    const uint32_t n = g_deviceResetCount.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 32) {
+        logLine("event: device_reset #%u", static_cast<unsigned>(n));
+    }
     resetRaShaderCaches();
     resetTerrainCaches();
     resetEnqueueCaches();

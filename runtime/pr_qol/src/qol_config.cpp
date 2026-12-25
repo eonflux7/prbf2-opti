@@ -85,6 +85,8 @@ void applyKeyValue(QolConfig& cfg, const std::string& rawKey, const std::string&
 
     if (k == "enabled") cfg.enabled = parseBool(v);
     else if (k == "log") cfg.logEnabled = parseBool(v);
+    else if (k == "crash_dumps" || k == "crash_dump") cfg.crashDumps = parseBool(v);
+    else if (k == "allow_unverified") cfg.allowUnverified = parseBool(v);
     else if (k == "raw_input") cfg.rawInput = parseBool(v);
     else if (k == "kbd_overflow_fix") cfg.kbdOverflowFix = parseBool(v);
     else if (k == "fix_look_deadzone") cfg.fixLookDeadzone = parseBool(v);

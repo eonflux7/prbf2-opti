@@ -1,6 +1,9 @@
 # Documentation Index
 
-Documentation is organized across three areas:
+Documentation is organized across four areas:
+
+## Support & Troubleshooting
+- [TROUBLESHOOTING.md](TROUBLESHOOTING.md) — **Troubleshooting, Support Bundles & Crash Symbolization** — exporting one-click Support Bundles, Defender/SmartScreen, `Program Files` UAC fallback logs, Wine/Proton overrides, ReShade/overlay conflicts, crash bisection, and maintainer symbol resolution.
 
 ## Architecture & Implementation (`docs/architecture/`)
 - [runtime_cpu_optimization.md](architecture/runtime_cpu_optimization.md) — **Runtime CPU optimization & targeted multithreading (`pr_opti.dll` v1.2.0 + `Memory.dll`)** — measured per-subsystem CPU profiles, Tier 1 algorithmic fixes & direct `RaShader` constant coalescing / fused `drawWalkNear`, Tier 2 lock-free hybrid-spin worker-thread culling/enqueue/OverGrowth/overlap, Wave 3–8 frametime, terrain/HUD, stutter reduction & zero-rebuild `sim_opt` passes, and OpenBF2 porting guide.

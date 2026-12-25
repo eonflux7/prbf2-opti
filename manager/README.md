@@ -15,9 +15,9 @@ Lightweight multiplatform (Windows + Linux) Rust + `egui` installer, updater, an
 - **GUI Config Editors & Log Diagnostics:**
   - **`pr_opti.ini` editor:** Presets (`Recommended`, `Safe (Single-Thread)`, `Load-Time Only`) and per-feature toggles matching `runtime/common/config.h`.
   - **`pr_qol.ini` editor:** Subsystem-grouped controls across Input & Aiming, Network, Frame Pacing, Graphics (16× AF, MSAA ATOC, shadows, large-map precision), Audio (HRTF, limiter, render-rate listener, voice cap, OpenAL Soft), Verified Bugfixes, and Ergonomics matching `runtime/pr_qol/pr_qol.ini`.
-  - Live `pr_opti.log` and `pr_qol.log` viewers inside the Diagnostics tab.
+  - Live `pr_opti.log`, `pr_qol.log`, `d3d9_loader.log`, and `pr_opti_crash.log` viewers inside the Diagnostics tab (with `%LOCALAPPDATA%\PROpti\logs\` fallback detection) plus one-click **Export Support Bundle (.zip)**.
 - **Linux / Wine / Proton helper:** Displays `WINEDLLOVERRIDES="d3d9=n,b" %command%` and can inspect/patch `<prefix>/user.reg` (with `.propti.bak` backup).
-- **Headless CLI included** in the same binary (`status`, `install`, `update`, `uninstall`, `check-update`, `self-update`).
+- **Headless CLI included** in the same binary (`status`, `install`, `update`, `uninstall`, `check-update`, `self-update`, `diag`).
 
 ## Building
 

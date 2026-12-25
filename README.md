@@ -39,7 +39,7 @@ The easiest way to install, configure, update, or cleanly uninstall the runtime 
    - Any existing third-party `d3d9.dll` (e.g. DXVK / ReShade) is preserved and chained via `d3d9_chain.dll`.
    - On Linux/Wine/Proton, the manager shows the exact `WINEDLLOVERRIDES="d3d9=n,b" %command%` launch option and can configure your prefix `user.reg`.
 
-See [manager/README.md](manager/README.md) for CLI commands and release packaging details.
+See [manager/README.md](manager/README.md) for CLI commands and release packaging details, and [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) for issue reporting, support bundles, and common fixes.
 
 ---
 

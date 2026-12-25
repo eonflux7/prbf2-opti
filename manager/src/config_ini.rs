@@ -6,6 +6,8 @@ use std::path::Path;
 pub struct PrOptiConfig {
     pub enabled: bool,
     pub log: bool,
+    pub crash_dumps: bool,
+    pub allow_unverified: bool,
 
     // Tier 1 (Single-threaded algorithmic fixes)
     pub cull: bool,
@@ -55,6 +57,8 @@ impl PrOptiConfig {
         Self {
             enabled: true,
             log: true,
+            crash_dumps: true,
+            allow_unverified: false,
             cull: true,
             sim: true,
             light_fast: true,
@@ -141,6 +145,8 @@ impl PrOptiConfig {
             match k.as_str() {
                 "enabled" | "enable" => cfg.enabled = parse_bool(v),
                 "log" => cfg.log = parse_bool(v),
+                "crash_dumps" | "crash_dump" => cfg.crash_dumps = parse_bool(v),
+                "allow_unverified" => cfg.allow_unverified = parse_bool(v),
                 "cull" | "cull_prep" | "1a" => cfg.cull = parse_bool(v),
                 "sim" | "sim_opt" | "w5" => cfg.sim = parse_bool(v),
                 "light_fast" | "1b_light" => cfg.light_fast = parse_bool(v),
@@ -180,7 +186,9 @@ impl PrOptiConfig {
         out.push_str("# PR:BF2 Runtime Optimization Configuration (managed by PR Opti Manager)\n");
         out.push_str("# Changes take effect on next game launch. PR_OPTI_FLAGS env var overrides this file.\n\n");
         out.push_str(&format!("enabled={}\n", b(self.enabled)));
-        out.push_str(&format!("log={}\n\n", b(self.log)));
+        out.push_str(&format!("log={}\n", b(self.log)));
+        out.push_str(&format!("crash_dumps={}\n", b(self.crash_dumps)));
+        out.push_str(&format!("allow_unverified={}\n\n", b(self.allow_unverified)));
 
         out.push_str("# Tier 1: Single-threaded CPU optimizations\n");
         out.push_str(&format!("cull={}\n", b(self.cull)));
@@ -223,9 +231,18 @@ impl PrOptiConfig {
     pub fn save_to_file(&self, path: &Path) -> Result<(), String> {
         let tmp = path.with_extension("ini.tmp");
         fs::write(&tmp, self.serialize())
-            .map_err(|e| format!("Failed to write {}: {}", tmp.display(), e))?;
-        fs::rename(&tmp, path)
-            .map_err(|e| format!("Failed to replace {}: {}", path.display(), e))?;
+            .map_err(|e| crate::support::format_io_error_with_uac_hint("Failed to write", &tmp, &e))?;
+        if let Err(e) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(path);
+            fs::rename(&tmp, path).map_err(|e2| {
+                let _ = fs::remove_file(&tmp);
+                crate::support::format_io_error_with_uac_hint(
+                    &format!("Failed to replace (initial: {})", e),
+                    path,
+                    &e2,
+                )
+            })?;
+        }
         Ok(())
     }
 }

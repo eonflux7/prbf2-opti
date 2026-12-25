@@ -1,13 +1,12 @@
 use eframe::egui::{self, Color32, RichText, Rounding, Stroke, Vec2};
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 
 use crate::config_ini::{ConfigPreset, PrOptiConfig};
 use crate::constants::{
-    github_releases_page_url, APP_NAME, APP_VERSION, DLL_BF2_OPENAL, DLL_D3D9, DLL_D3D9_CHAIN,
-    DLL_MEMORY, DLL_PR_OPTI, DLL_PR_QOL, INI_FILE_NAME, LOG_FILE_NAME, QOL_INI_FILE_NAME,
-    QOL_LOG_FILE_NAME,
+    github_releases_page_url, APP_NAME, APP_VERSION, CRASH_LOG_FILE_NAME, DLL_BF2_OPENAL,
+    DLL_D3D9, DLL_D3D9_CHAIN, DLL_MEMORY, DLL_PR_OPTI, DLL_PR_QOL, INI_FILE_NAME,
+    LOADER_LOG_FILE_NAME, LOG_FILE_NAME, QOL_INI_FILE_NAME, QOL_LOG_FILE_NAME,
 };
 use crate::detect::discover_pr_installs;
 use crate::hash::short_hash;
@@ -18,6 +17,7 @@ use crate::installer::{
 use crate::manifest::{compare_versions, ManagerBinaryInfo, ReleaseManifest, UpdateSource};
 use crate::qol_ini::{PrQolConfig, QolPreset};
 use crate::settings::{AppPreferences, SourceKind};
+use crate::support::{export_support_bundle, read_runtime_log, resolve_runtime_log};
 use crate::updater::{fetch_manifest, relaunch_manager, self_update_manager, stage_payload};
 use crate::wine::{
     apply_d3d9_override, check_d3d9_override, discover_wine_prefixes, WineOverrideStatus,
@@ -103,6 +103,8 @@ impl QolCategory {
 enum LogView {
     Opti,
     Qol,
+    Loader,
+    Crash,
 }
 
 enum WorkerMsg {
@@ -133,6 +135,9 @@ pub struct ManagerApp {
 
     log_view: LogView,
     log_preview: String,
+    log_full: String,
+    log_source_note: String,
+    crash_log_present: bool,
     activity_log: Vec<String>,
     status_banner: Option<(Color32, String)>,
 
@@ -180,6 +185,9 @@ impl ManagerApp {
             qol_loaded_from: None,
             log_view: LogView::Opti,
             log_preview: String::new(),
+            log_full: String::new(),
+            log_source_note: String::new(),
+            crash_log_present: false,
             activity_log: Vec::new(),
             status_banner: None,
             purge_config_on_uninstall: false,
@@ -251,6 +259,9 @@ impl ManagerApp {
         } else {
             self.report = None;
             self.log_preview.clear();
+            self.log_full.clear();
+            self.log_source_note.clear();
+            self.crash_log_present = false;
         }
     }
 
@@ -327,17 +338,84 @@ impl ManagerApp {
     }
 
     fn refresh_log_preview(&mut self, dir: &Path) {
+        self.crash_log_present = resolve_runtime_log(dir, CRASH_LOG_FILE_NAME).is_some();
         let fname = match self.log_view {
             LogView::Opti => LOG_FILE_NAME,
             LogView::Qol => QOL_LOG_FILE_NAME,
+            LogView::Loader => LOADER_LOG_FILE_NAME,
+            LogView::Crash => CRASH_LOG_FILE_NAME,
         };
-        let log_path = dir.join(fname);
-        if let Ok(text) = fs::read_to_string(&log_path) {
+        if let Some((resolved, text)) = read_runtime_log(dir, fname) {
             let lines: Vec<&str> = text.lines().collect();
-            let start = lines.len().saturating_sub(120);
+            let total = lines.len();
+            let start = total.saturating_sub(200);
             self.log_preview = lines[start..].join("\n");
+            self.log_full = text;
+            let where_str = if resolved.from_fallback {
+                format!("fallback: {}", resolved.path.display())
+            } else {
+                resolved.path.display().to_string()
+            };
+            if start > 0 {
+                self.log_source_note = format!(
+                    "Showing last {} of {} lines ({}) — Copy Full Log copies all lines.",
+                    total - start,
+                    total,
+                    where_str
+                );
+            } else {
+                self.log_source_note = format!("{} lines ({})", total, where_str);
+            }
         } else {
-            self.log_preview = format!("No {} found in game directory yet.", fname);
+            self.log_preview = format!("No {} found in game folder or fallback logs yet.", fname);
+            self.log_full.clear();
+            self.log_source_note.clear();
+        }
+    }
+
+    fn export_support_bundle_dialog(&mut self) {
+        if !self.valid_game_dir() {
+            return;
+        }
+        let Some(dest) = rfd::FileDialog::new()
+            .set_title("Save PR Opti Support Bundle")
+            .set_file_name("pr-opti-support-bundle.zip")
+            .add_filter("ZIP archive", &["zip"])
+            .save_file()
+        else {
+            return;
+        };
+        let game_dir = self.game_dir_path();
+        let wine_pfx = if cfg!(target_os = "linux") && !self.prefs.wine_prefix.trim().is_empty() {
+            Some(PathBuf::from(self.prefs.wine_prefix.trim()))
+        } else {
+            None
+        };
+        match export_support_bundle(
+            &game_dir,
+            wine_pfx.as_deref(),
+            self.report.as_ref(),
+            &self.activity_log,
+            &dest,
+        ) {
+            Ok(summary) => {
+                let msg = format!(
+                    "Saved support bundle ({} files{}) to {}",
+                    summary.included_files.len(),
+                    if summary.has_crash_report {
+                        ", includes crash report"
+                    } else {
+                        ""
+                    },
+                    summary.dest.display()
+                );
+                self.push_log(msg.clone());
+                self.status_banner = Some((ACCENT_GREEN, msg));
+            }
+            Err(e) => {
+                self.push_log(format!("Support bundle error: {}", e));
+                self.status_banner = Some((ACCENT_RED, e));
+            }
         }
     }
 
@@ -1452,8 +1530,16 @@ impl ManagerApp {
                     ui,
                     &mut self.ini_cfg.log,
                     "Write startup & shutdown stats to pr_opti.log",
-                    "Logs active hooks, worker count, and load timings for diagnostics.",
+                    "Logs active hooks, hardware/overlay census, and load timings (rotates per session).",
                     "log",
+                );
+                row_spacer(ui);
+                changed |= setting_toggle(
+                    ui,
+                    &mut self.ini_cfg.crash_dumps,
+                    "Write crash report & minidump on unexpected crash",
+                    "Captures pr_opti_crash.log + compact pr_opti_crash.dmp on CTD for troubleshooting.",
+                    "crash_dumps",
                 );
             },
         );
@@ -1800,8 +1886,16 @@ impl ManagerApp {
                         ui,
                         &mut self.qol_cfg.log,
                         "Write hook status & telemetry to pr_qol.log",
-                        "Records detected modules, OpenAL parity stats, and active fixes.",
+                        "Records detected modules, OpenAL parity stats, and active fixes (rotates per session).",
                         "log",
+                    );
+                    row_spacer(ui);
+                    changed |= setting_toggle(
+                        ui,
+                        &mut self.qol_cfg.crash_dumps,
+                        "Write crash report & minidump on unexpected crash",
+                        "Captures pr_opti_crash.log + compact pr_opti_crash.dmp on CTD for troubleshooting.",
+                        "crash_dumps",
                     );
                 },
             );
@@ -2647,6 +2741,49 @@ impl ManagerApp {
     // Diagnostics Tab
     // -----------------------------------------------------------------------
     fn draw_diagnostics_tab(&mut self, ui: &mut egui::Ui) {
+        // One-click Support Bundle card
+        let valid_dir = self.valid_game_dir();
+        let mut do_export_bundle = false;
+        section_card_with_header_action(
+            ui,
+            ACCENT_TEAL,
+            "Issue Reporting & Support Bundle",
+            Some("Bundles all runtime logs (current & previous session), loader log, crash reports/minidumps, .ini configs, and SHA-256 verification into one ZIP file to attach to bug reports."),
+            |ui| {
+                let btn = egui::Button::new(
+                    RichText::new("Export Support Bundle (.zip)")
+                        .strong()
+                        .color(Color32::WHITE),
+                )
+                .fill(ACCENT_TEAL)
+                .min_size(Vec2::new(190.0, 26.0));
+                if ui.add_enabled(valid_dir, btn).clicked() {
+                    do_export_bundle = true;
+                }
+            },
+            |ui| {
+                if self.crash_log_present {
+                    callout_banner(
+                        ui,
+                        Color32::from_rgb(58, 28, 30),
+                        Color32::from_rgb(136, 56, 60),
+                        Color32::from_rgb(245, 148, 142),
+                        "Crash report detected (pr_opti_crash.log). Export a Support Bundle above and attach it when reporting the issue.",
+                    );
+                } else {
+                    ui.label(
+                        RichText::new("Logs rotate cleanly each launch (current + .prev.log) and fall back to %LOCALAPPDATA%\\PROpti\\logs if PR:BF2 is inside Program Files.")
+                            .size(11.5)
+                            .color(TEXT_MUTED),
+                    );
+                }
+            },
+        );
+        if do_export_bundle {
+            self.export_support_bundle_dialog();
+        }
+        ui.add_space(10.0);
+
         if cfg!(target_os = "linux") {
             self.draw_wine_helper_card(ui);
             ui.add_space(10.0);
@@ -2803,16 +2940,32 @@ impl ManagerApp {
                     switched |= ui
                         .selectable_value(&mut self.log_view, LogView::Qol, QOL_LOG_FILE_NAME)
                         .changed();
+                    switched |= ui
+                        .selectable_value(&mut self.log_view, LogView::Loader, LOADER_LOG_FILE_NAME)
+                        .changed();
+                    let crash_lbl = if self.crash_log_present {
+                        "pr_opti_crash.log (!)"
+                    } else {
+                        CRASH_LOG_FILE_NAME
+                    };
+                    switched |= ui
+                        .selectable_value(&mut self.log_view, LogView::Crash, crash_lbl)
+                        .changed();
                     if switched {
                         let dir = self.game_dir_path();
                         self.refresh_log_preview(&dir);
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("Copy Log").clicked() {
-                            ui.ctx().copy_text(self.log_preview.clone());
+                        if ui.small_button("Copy Full Log").clicked() {
+                            let to_copy = if self.log_full.is_empty() {
+                                self.log_preview.clone()
+                            } else {
+                                self.log_full.clone()
+                            };
+                            ui.ctx().copy_text(to_copy);
                             self.status_banner = Some((
                                 ACCENT_GREEN,
-                                "Copied log preview to clipboard.".to_string(),
+                                "Copied full log to clipboard.".to_string(),
                             ));
                         }
                         if ui.small_button("Refresh").clicked() {
@@ -2821,6 +2974,14 @@ impl ManagerApp {
                         }
                     });
                 });
+                if !self.log_source_note.is_empty() {
+                    ui.add_space(3.0);
+                    ui.label(
+                        RichText::new(&self.log_source_note)
+                            .size(11.0)
+                            .color(TEXT_DIM),
+                    );
+                }
                 ui.add_space(6.0);
                 egui::Frame::none()
                     .fill(BG_CODE)

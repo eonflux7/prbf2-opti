@@ -9,6 +9,7 @@
 
 #include "audio_qol.h"
 #include "bugfixes_qol.h"
+#include "diag.h"
 #include "ergonomics_qol.h"
 #include "frame_pacer.h"
 #include "graphics_qol.h"
@@ -25,23 +26,13 @@ prqol::QolConfig g_cfg{};
 std::atomic<bool> g_initialized{false};
 std::atomic<bool> g_statsLogged{false};
 std::atomic<bool> g_shutdownDone{false};
-SRWLOCK g_logLock = SRWLOCK_INIT;
-std::string g_logPath;
+prdiag::LogSink g_log;
 
 void logLine(const char* fmt, ...) {
-    if (!g_cfg.logEnabled || g_logPath.empty()) return;
-    AcquireSRWLockExclusive(&g_logLock);
-    std::FILE* fp = std::fopen(g_logPath.c_str(), "ab");
-    if (fp) {
-        std::fprintf(fp, "[pr_qol] ");
-        va_list ap;
-        va_start(ap, fmt);
-        std::vfprintf(fp, fmt, ap);
-        va_end(ap);
-        std::fprintf(fp, "\n");
-        std::fclose(fp);
-    }
-    ReleaseSRWLockExclusive(&g_logLock);
+    va_list ap;
+    va_start(ap, fmt);
+    g_log.writev(fmt, ap, false);
+    va_end(ap);
 }
 
 std::string getModuleDir(HMODULE mod) {
@@ -60,12 +51,7 @@ void initOnce() {
     std::string iniPath = dir + "\\pr_qol.ini";
     g_cfg = prqol::loadQolConfig(iniPath.c_str());
 
-    const char* benchOut = std::getenv("PRBENCH_OUT_DIR");
-    if (benchOut && benchOut[0]) {
-        g_logPath = std::string(benchOut) + "\\pr_qol.log";
-    } else {
-        g_logPath = dir + "\\pr_qol.log";
-    }
+    g_log.init(dir.c_str(), "pr_qol.log", "pr_qol", g_cfg.logEnabled);
 
     HMODULE exeMod = GetModuleHandleA(nullptr);
     HMODULE rendMod = GetModuleHandleA("RendDX9.dll");
@@ -74,10 +60,16 @@ void initOnce() {
 #ifndef PR_QOL_VERSION_STR
 #define PR_QOL_VERSION_STR "0.4.0"
 #endif
+#ifndef PR_OPTI_GIT_SHA_STR
+#define PR_OPTI_GIT_SHA_STR "unknown"
+#endif
 
-    logLine("loaded: version=%s enabled=%d raw_input=%d kbd_fix=%d deadzone_fix=%d axis_quant=%d dropped_taps=%d joy_fix=%d net_interp=%d(lan=%d,interp=%d,extrap=%d) sock_tune=%d qos=%d rem_soldier=%d rem_turret=%d pacer=%d(mode=%d,%d/%d/%d) render_ahead=%d interp_prec=%d gtime=%d af=%dx(lod=%.2f) atoc=%d shadow_res=%d shadow_stab=%d doppler=%d hotplug=%d render_listener=%d max_voices=%d hrtf=%d(id=%d) limiter=%d flash=%d duck=%.2f load_vol=%.2f earplugs=0x%02X(%.2f) uw_fov=%d zoom_sens=%d(coeff=%.2f) ads_sens=%.2f",
+    logLine("loaded: version=%s git=%s enabled=%d crash_dumps=%d allow_unverified=%d raw_input=%d kbd_fix=%d deadzone_fix=%d axis_quant=%d dropped_taps=%d joy_fix=%d net_interp=%d(lan=%d,interp=%d,extrap=%d) sock_tune=%d qos=%d rem_soldier=%d rem_turret=%d pacer=%d(mode=%d,%d/%d/%d) render_ahead=%d interp_prec=%d gtime=%d af=%dx(lod=%.2f) atoc=%d shadow_res=%d shadow_stab=%d doppler=%d hotplug=%d render_listener=%d max_voices=%d hrtf=%d(id=%d) limiter=%d flash=%d duck=%.2f load_vol=%.2f earplugs=0x%02X(%.2f) uw_fov=%d zoom_sens=%d(coeff=%.2f) ads_sens=%.2f",
             PR_QOL_VERSION_STR,
+            PR_OPTI_GIT_SHA_STR,
             g_cfg.enabled ? 1 : 0,
+            g_cfg.crashDumps ? 1 : 0,
+            g_cfg.allowUnverified ? 1 : 0,
             g_cfg.rawInput ? 1 : 0,
             g_cfg.kbdOverflowFix ? 1 : 0,
             g_cfg.fixLookDeadzone ? 1 : 0,
@@ -121,10 +113,23 @@ void initOnce() {
             g_cfg.zoomSensScale ? 1 : 0,
             g_cfg.zoomSensCoeff,
             g_cfg.adsSensScale);
-    logLine("modules: exe=%p RendDX9=%p rhooks=%p", exeMod, rendMod, rhooksMod);
+    if (g_log.fallbackUsed) {
+        logLine("WARN: game folder (%s) not writable; writing logs to fallback %s",
+                dir.c_str(), g_log.path.c_str());
+    }
+    logLine("modules: exe=%p RendDX9=%p rhooks=%p self=%p", exeMod, rendMod, rhooksMod, g_self);
+    prdiag::logEnvironmentCensus(&logLine, g_self);
 
     if (!g_cfg.enabled) {
         logLine("disabled by config; standing down");
+        return;
+    }
+
+    prdiag::installCrashHandler("pr_qol", PR_QOL_VERSION_STR, PR_OPTI_GIT_SHA_STR,
+                                g_log.dir.c_str(), &g_log, g_cfg.crashDumps);
+
+    if (!prdiag::verifyRetailBinaries(exeMod, rendMod, g_cfg.allowUnverified, &logLine)) {
+        g_cfg.enabled = false;
         return;
     }
 

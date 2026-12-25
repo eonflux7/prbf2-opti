@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Troubleshooting & FAQ
+    url: https://github.com/eonflux7/prbf2-opti/blob/main/docs/TROUBLESHOOTING.md
+    about: Quick fixes for Defender/SmartScreen, Program Files UAC, Wine overrides, overlays, and crash isolation.

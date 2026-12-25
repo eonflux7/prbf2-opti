@@ -12,12 +12,22 @@ mod installer;
 mod manifest;
 mod qol_ini;
 mod settings;
+mod support;
 mod ui;
 mod updater;
 mod wine;
 
 use cli::{maybe_run_cli, CliOutcome};
 use constants::APP_NAME;
+
+fn show_fatal_error(title: &str, msg: &str) {
+    eprintln!("{}: {}", title, msg);
+    rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Error)
+        .set_title(title)
+        .set_description(msg)
+        .show();
+}
 
 fn main() {
     updater::cleanup_old_self_update();
@@ -27,6 +37,15 @@ fn main() {
         CliOutcome::Exit(code) => std::process::exit(code),
         CliOutcome::LaunchGui => {}
     }
+
+    // In Windows GUI subsystem builds stderr is hidden, so surface unexpected panics in a native dialog.
+    std::panic::set_hook(Box::new(|info| {
+        let msg = format!(
+            "{} encountered an unexpected error:\n\n{}\n\nPlease report this issue with your support bundle.",
+            APP_NAME, info
+        );
+        show_fatal_error(&format!("{} — Unexpected Error", APP_NAME), &msg);
+    }));
 
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
@@ -41,7 +60,11 @@ fn main() {
         options,
         Box::new(|cc| Ok(Box::new(ui::ManagerApp::new(cc)))),
     ) {
-        eprintln!("Failed to launch GUI: {}", e);
+        let msg = format!(
+            "Failed to launch {} GUI:\n\n{}\n\nMake sure your graphics driver supports OpenGL 2.0+, or use the headless CLI (--help).",
+            APP_NAME, e
+        );
+        show_fatal_error(&format!("{} — Startup Failed", APP_NAME), &msg);
         std::process::exit(1);
     }
 }

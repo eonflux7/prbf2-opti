@@ -109,6 +109,16 @@ def main() -> int:
                 zf.write(ep, arcname=extra)
     zip_sha = sha256_file(zip_path)
 
+    # Optionally bundle debug symbols (.debug + .map) into a separate developer archive for crash symbolization
+    symbols_dir = runtime_dir / "symbols"
+    if symbols_dir.is_dir():
+        sym_files = sorted(p for p in symbols_dir.iterdir() if p.is_file() and p.suffix in (".debug", ".map"))
+        if sym_files:
+            sym_zip = out_dir / f"pr-opti-symbols-{tag}.zip"
+            with zipfile.ZipFile(sym_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as szf:
+                for sf in sym_files:
+                    szf.write(sf, arcname=sf.name)
+
     manager_section: dict[str, dict[str, str]] = {}
     win_src = manager_dist / "pr-opti-manager-windows-x64.exe"
     if win_src.is_file():

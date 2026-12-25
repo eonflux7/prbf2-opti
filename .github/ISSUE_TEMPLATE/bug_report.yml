@@ -1,0 +1,58 @@
+name: Bug / Crash Report
+description: Report a crash, visual/audio bug, stutter, or installation issue with PR Opti, PR QoL, OpenAL Soft, or PR Opti Manager.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please attach a **Support Bundle (.zip)** so we have your logs, crash report, configs, and binary hashes in one file:
+        - **GUI:** Open **PR Opti Manager** -> **Diagnostics** tab -> **Export Support Bundle (.zip)**
+        - **CLI:** `pr-opti-manager diag --out pr-opti-support-bundle.zip`
+        - See [docs/TROUBLESHOOTING.md](https://github.com/eonflux7/prbf2-opti/blob/main/docs/TROUBLESHOOTING.md) for quick fixes before posting.
+
+  - type: checkboxes
+    id: components
+    attributes:
+      label: Installed Components
+      options:
+        - label: PR Opti (`pr_opti.dll` + `Memory.dll`)
+        - label: PR QoL (`pr_qol.dll`)
+        - label: OpenAL Soft (`BF2OpenAL.dll`)
+        - label: PR Opti Manager
+        - label: Third-party D3D9 wrapper (`d3d9_chain.dll` / ReShade / DXVK)
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      options:
+        - Windows 11
+        - Windows 10
+        - Linux (Wine / Proton)
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the crash, glitch, or issue clearly. Include the map name, game mode (e.g., 100p AAS/INS, local skirmish), and roughly how long into the round it occurred.
+      placeholder: "e.g., Crashed to desktop ~20 minutes into Fallujah West INS64 when switching seats in a vehicle..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: isolation
+    attributes:
+      label: Isolation Check (if tested)
+      description: Does the issue still happen with PR Opti set to **Safe (Single-Thread)**, or with **PR Opti** / **PR QoL** disabled individually?
+      placeholder: "e.g., Happens on Recommended, did not happen when PR Opti was set to Safe (Single-Thread)..."
+
+  - type: textarea
+    id: bundle
+    attributes:
+      label: Support Bundle / Logs
+      description: Drag and drop your `pr-opti-support-bundle.zip` here (or paste `pr_opti.log`, `pr_qol.log`, `d3d9_loader.log`, and `pr_opti_crash.log` if present).
+    validations:
+      required: true
