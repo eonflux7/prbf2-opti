@@ -339,14 +339,13 @@ void flushPendingSoundSync() {
 // ---------------------------------------------------------------------------
 
 void __attribute__((thiscall)) hookTerrainWorldBegin(void* self) {
-    if (g_enabled) {
-        launchPendingSoundAsync();
-    }
-    // Let Terrain::worldBegin run concurrently with async ParticleMgr::update and BfSound::update,
-    // then join PSM strictly before OverGrowth::render touches WindManager.
+    // Let Terrain::worldBegin run concurrently with async ParticleMgr::update, then strictly
+    // join PSM before launching BfSound::update: both raycast via ObjectManager+0x60's
+    // non-thread-safe scratch std::vector and must never overlap.
     g_origTerrainWorldBegin(self);
     if (!g_enabled) return;
     joinPsmIfNeeded();
+    launchPendingSoundAsync();
 }
 
 void ensureTerrainHooked() {
@@ -587,13 +586,13 @@ bool installOverlapHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Log
 
 void onEnqueueEndOverlapHook() {
     if (!g_enabled) return;
-    // Safe earliest launch for BfSound::update (BF2Audio raycasts share CollisionManager's
-    // scratch vector with enqueue's SkinnedMesh/BundledMesh height probes).
-    launchPendingSoundAsync();
-    // When Terrain::worldBegin is hooked, defer Stage 1 join until right after Terrain::worldBegin
-    // (strictly before OverGrowth::render) for +0.2-0.4ms extra ParticleMgr::update overlap.
+    // When Terrain::worldBegin is hooked, defer both Stage 1 join and Stage 2 sound launch
+    // until right after Terrain::worldBegin (strictly before OverGrowth::render).
     if (g_terrainHooked) return;
+    // Must join Stage 1 (ParticleMgr::update) strictly before launching Stage 2 (BfSound::update):
+    // both raycast via ObjectManager+0x60's non-thread-safe scratch std::vector.
     joinPsmIfNeeded();
+    launchPendingSoundAsync();
 }
 
 void setRenderEndBarrierActive(bool active) {
