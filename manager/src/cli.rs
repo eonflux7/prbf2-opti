@@ -47,7 +47,6 @@ pub fn maybe_run_cli(args: &[String]) -> CliOutcome {
     let mut out_arg: Option<PathBuf> = None;
     let mut allow_unverified = false;
     let mut purge_config = false;
-    let mut reset_config = false;
     let mut opti_only = false;
     let mut qol_only = false;
     let mut openal_only = false;
@@ -94,7 +93,6 @@ pub fn maybe_run_cli(args: &[String]) -> CliOutcome {
             }
             "--allow-unverified" | "--force" => allow_unverified = true,
             "--purge-config" => purge_config = true,
-            "--reset-config" => reset_config = true,
             "--opti-only" => opti_only = true,
             "--qol-only" => qol_only = true,
             "--openal-only" => openal_only = true,
@@ -262,7 +260,6 @@ pub fn maybe_run_cli(args: &[String]) -> CliOutcome {
                 components,
                 &manifest.compatible_targets,
                 allow_unverified,
-                reset_config,
             ) {
                 Ok(lines) => {
                     for line in lines {
@@ -370,7 +367,6 @@ OPTIONS:
   --with-openal           Include OpenAL Soft (BF2OpenAL.dll) (default on full install; combine with --opti-only/--qol-only)
   --no-openal             Skip OpenAL Soft (BF2OpenAL.dll) on full install/update/uninstall
   --allow-unverified      Allow installing onto unverified PRBF2.exe / RendDX9.dll
-  --reset-config          (install/update) Reset .ini files for installed component(s) to defaults
   --purge-config          (uninstall) Also remove .ini and .log files for uninstalled component(s)
   -h, --help              Show this help message
   -V, --version           Print version",

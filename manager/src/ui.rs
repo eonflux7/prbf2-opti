@@ -205,10 +205,7 @@ enum LogView {
 
 enum WorkerMsg {
     ManifestFetched(Result<ReleaseManifest, String>),
-    InstallFinished {
-        result: Result<Vec<String>, String>,
-        reset_components: InstallComponents,
-    },
+    InstallFinished(Result<Vec<String>, String>),
     UninstallFinished(Result<Vec<String>, String>),
     SelfUpdateFinished(Result<(PathBuf, String), String>),
 }
@@ -241,7 +238,6 @@ pub struct ManagerApp {
     status_banner: Option<(Color32, String)>,
 
     purge_config_on_uninstall: bool,
-    reset_configs_on_update: bool,
     last_check_was_startup: bool,
     auto_self_update_attempted: bool,
     update_source_expanded: bool,
@@ -297,7 +293,6 @@ impl ManagerApp {
             activity_log: Vec::new(),
             status_banner: None,
             purge_config_on_uninstall: false,
-            reset_configs_on_update: false,
             last_check_was_startup: false,
             auto_self_update_attempted: false,
             update_source_expanded,
@@ -591,7 +586,6 @@ impl ManagerApp {
         };
         let game_dir = self.game_dir_path();
         let allow_unverified = self.prefs.allow_unverified_game;
-        let reset_configs = self.reset_configs_on_update;
         let cached_manifest = self.manifest.clone();
 
         let label = match (components.opti, components.qol, components.openal) {
@@ -607,11 +601,6 @@ impl ManagerApp {
         self.busy = Some(label.to_string());
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let mut reset_components = InstallComponents {
-                opti: false,
-                qol: false,
-                openal: false,
-            };
             let res = (|| -> Result<Vec<String>, String> {
                 let manifest = match cached_manifest {
                     Some(m) => m,
@@ -632,23 +621,15 @@ impl ManagerApp {
                 {
                     effective.openal = false;
                 }
-                let lines = install_components(
+                install_components(
                     &game_dir,
                     &payload,
                     effective,
                     &manifest.compatible_targets,
                     allow_unverified,
-                    reset_configs,
-                )?;
-                if reset_configs {
-                    reset_components = effective;
-                }
-                Ok(lines)
+                )
             })();
-            let _ = tx.send(WorkerMsg::InstallFinished {
-                result: res,
-                reset_components,
-            });
+            let _ = tx.send(WorkerMsg::InstallFinished(res));
         });
     }
 
@@ -762,38 +743,22 @@ impl ManagerApp {
                         self.status_banner = Some((ACCENT_RED, e));
                     }
                 }
-                WorkerMsg::InstallFinished {
-                    result: Ok(lines),
-                    reset_components,
-                } => {
+                WorkerMsg::InstallFinished(Ok(lines)) => {
+                    let migrated_qol = lines.iter().any(|l| l.starts_with("Migrated pr_qol.ini"));
                     for l in lines {
                         self.push_log(l);
                     }
-                    let did_reset = reset_components.opti || reset_components.qol;
-                    if reset_components.opti {
-                        self.ini_dirty = false;
-                    }
-                    if reset_components.qol {
+                    if migrated_qol {
                         self.qol_dirty = false;
                     }
-                    if did_reset {
-                        self.reset_configs_on_update = false;
-                        self.status_banner = Some((
-                            ACCENT_GREEN,
-                            "Runtime DLLs installed and config(s) reset to defaults.".to_string(),
-                        ));
-                    } else {
-                        self.status_banner = Some((
-                            ACCENT_GREEN,
-                            "Runtime DLLs installed successfully.".to_string(),
-                        ));
-                    }
-                    // Reload .ini files (preserves unsaved edits unless reset was requested).
+                    self.status_banner = Some((
+                        ACCENT_GREEN,
+                        "Runtime DLLs installed successfully.".to_string(),
+                    ));
+                    // Preserve any unsaved in-memory .ini edits unless a migration updated pr_qol.ini on disk.
                     self.refresh_local_state();
                 }
-                WorkerMsg::InstallFinished {
-                    result: Err(e), ..
-                } => {
+                WorkerMsg::InstallFinished(Err(e)) => {
                     self.push_log(format!("Install error: {}", e));
                     self.status_banner = Some((ACCENT_RED, e));
                     self.refresh_local_state();
@@ -1439,16 +1404,13 @@ impl ManagerApp {
                     && (!qol_available || matches!(qol_health, ComponentHealth::UpToDate { .. }))
                     && (!openal_available
                         || matches!(openal_health, ComponentHealth::UpToDate { .. }));
-                let all_enabled = can_act
-                    && qol_available
-                    && (!all_up_to_date || self.reset_configs_on_update);
+                let all_enabled = can_act && qol_available && !all_up_to_date;
 
                 ui.horizontal(|ui| {
-                    let all_label = match (openal_available, all_up_to_date && self.reset_configs_on_update) {
-                        (true, true) => "Reinstall & Reset All",
-                        (false, true) => "Reinstall & Reset Both",
-                        (true, false) => "Install / Update All",
-                        (false, false) => "Install / Update Both",
+                    let all_label = if openal_available {
+                        "Install / Update All"
+                    } else {
+                        "Install / Update Both"
                     };
                     let (btn_fill, btn_fg) = if all_enabled {
                         (ACCENT_BLUE, Color32::WHITE)
@@ -1489,20 +1451,14 @@ impl ManagerApp {
                     {
                         self.trigger_uninstall(InstallComponents::ALL);
                     }
-                });
-                ui.add_space(6.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 16.0;
-                    ui.checkbox(
-                        &mut self.reset_configs_on_update,
-                        "Reset .ini to defaults on install/update",
-                    )
-                    .on_hover_text("Overwrite existing pr_opti.ini / pr_qol.ini for installed or updated components with the latest recommended defaults (clears automatically after install).");
-                    ui.checkbox(
-                        &mut self.purge_config_on_uninstall,
-                        "Purge .ini / .log on uninstall",
-                    )
-                    .on_hover_text("Also delete pr_opti.ini, pr_qol.ini, and runtime .log files on uninstall.");
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.checkbox(
+                            &mut self.purge_config_on_uninstall,
+                            "Purge .ini / .log",
+                        )
+                        .on_hover_text("Also delete pr_opti.ini, pr_qol.ini, and runtime .log files on uninstall.");
+                    });
                 });
             },
         );

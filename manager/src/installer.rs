@@ -44,6 +44,23 @@ pub enum ComponentHealth {
     Unmanaged { details: String },
 }
 
+const LATEST_QOL_CONFIG_VERSION: u32 = 1;
+
+/// Applies one-time default migrations for `pr_qol.ini` flags whose defaults changed across releases.
+/// Returns `true` if any flag value was modified.
+fn migrate_qol_config(cfg: &mut PrQolConfig, from_version: u32, log: &mut Vec<String>) -> bool {
+    let mut changed = false;
+    if from_version < 1 && !cfg.fix_remote_soldier_interp {
+        cfg.fix_remote_soldier_interp = true;
+        changed = true;
+        log.push(format!(
+            "Migrated {} (v1): enabled fix_remote_soldier_interp",
+            QOL_INI_FILE_NAME
+        ));
+    }
+    changed
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InstalledState {
     pub schema_version: u32,
@@ -54,6 +71,8 @@ pub struct InstalledState {
     pub qol_version: Option<String>,
     #[serde(default)]
     pub openal_version: Option<String>,
+    #[serde(default)]
+    pub qol_config_version: u32,
     pub installed_at_unix: u64,
     pub source_desc: String,
     /// SHA-256 of each managed DLL we installed (`d3d9.dll`, plus `pr_opti.dll`, `pr_qol.dll`, `BF2OpenAL.dll`).
@@ -334,7 +353,6 @@ pub fn install_payload(
         },
         manifest_targets,
         allow_unverified_game,
-        false,
     )
 }
 
@@ -344,7 +362,6 @@ pub fn install_components(
     components: InstallComponents,
     manifest_targets: &[crate::manifest::CompatibleTarget],
     allow_unverified_game: bool,
-    reset_configs: bool,
 ) -> Result<Vec<String>, String> {
     if !components.opti && !components.qol && !components.openal {
         return Err("No components selected to install.".to_string());
@@ -617,33 +634,47 @@ pub fn install_components(
         installed_hashes.remove(DLL_MEMORY);
     }
 
-    // 4. Create default .ini files for installed components if missing, or reset them when explicitly requested.
+    // 4. Create default .ini files for installed components only if missing; run one-time flag migrations on existing configs.
     if components.opti {
         let ini_path = game_dir.join(INI_FILE_NAME);
-        let existed = ini_path.is_file();
-        if !existed || reset_configs {
+        if !ini_path.is_file() {
             PrOptiConfig::recommended().save_to_file(&ini_path)?;
-            log.push(if existed {
-                format!("Reset {} to default settings", INI_FILE_NAME)
-            } else {
-                format!("Created default {}", INI_FILE_NAME)
-            });
+            log.push(format!("Created default {}", INI_FILE_NAME));
         } else {
             log.push(format!("Preserved existing {}", INI_FILE_NAME));
         }
     }
+    let prev_qol_config_version = prev_state
+        .as_ref()
+        .map(|s| s.qol_config_version)
+        .unwrap_or(0);
+    let mut qol_config_version = prev_qol_config_version;
     if components.qol {
         let qol_ini_path = game_dir.join(QOL_INI_FILE_NAME);
-        let existed = qol_ini_path.is_file();
-        if !existed || reset_configs {
+        if !qol_ini_path.is_file() {
             PrQolConfig::recommended().save_to_file(&qol_ini_path)?;
-            log.push(if existed {
-                format!("Reset {} to default settings", QOL_INI_FILE_NAME)
-            } else {
-                format!("Created default {}", QOL_INI_FILE_NAME)
-            });
+            log.push(format!("Created default {}", QOL_INI_FILE_NAME));
+            qol_config_version = LATEST_QOL_CONFIG_VERSION;
+        } else if prev_qol_config_version < LATEST_QOL_CONFIG_VERSION {
+            match PrQolConfig::load_from_file(&qol_ini_path) {
+                Ok(mut cfg) => {
+                    if migrate_qol_config(&mut cfg, prev_qol_config_version, &mut log) {
+                        cfg.save_to_file(&qol_ini_path)?;
+                    } else {
+                        log.push(format!("Preserved existing {}", QOL_INI_FILE_NAME));
+                    }
+                    qol_config_version = LATEST_QOL_CONFIG_VERSION;
+                }
+                Err(e) => {
+                    log.push(format!(
+                        "Warning: skipped {} migration (failed to read: {})",
+                        QOL_INI_FILE_NAME, e
+                    ));
+                }
+            }
         } else {
             log.push(format!("Preserved existing {}", QOL_INI_FILE_NAME));
+            qol_config_version = LATEST_QOL_CONFIG_VERSION;
         }
     }
 
@@ -690,6 +721,7 @@ pub fn install_components(
         opti_version: opti_version.clone(),
         qol_version: qol_version.clone(),
         openal_version: openal_version.clone(),
+        qol_config_version,
         installed_at_unix: now_unix,
         source_desc: payload.source_desc.clone(),
         installed_hashes,
@@ -1010,7 +1042,7 @@ mod tests {
         };
 
         // Install PR Opti only -> leaves stock Memory.dll completely untouched on disk
-        let log = install_components(&dir, &payload, InstallComponents::OPTI_ONLY, &[], true, false).unwrap();
+        let log = install_components(&dir, &payload, InstallComponents::OPTI_ONLY, &[], true).unwrap();
         assert!(!log.is_empty());
         assert_eq!(fs::read(dir.join("d3d9_chain.dll")).unwrap(), b"reshade-d3d9-bytes");
         assert_eq!(fs::read(dir.join("d3d9.dll")).unwrap(), b"loader-d3d9-v1");
@@ -1028,15 +1060,9 @@ mod tests {
         payload_v2
             .dll_hashes
             .insert(DLL_PR_OPTI.to_string(), sha256_bytes(b"opti-v2"));
-        install_components(&dir, &payload_v2, InstallComponents::OPTI_ONLY, &[], true, false).unwrap();
+        install_components(&dir, &payload_v2, InstallComponents::OPTI_ONLY, &[], true).unwrap();
         assert_eq!(fs::read_to_string(dir.join("pr_opti.ini")).unwrap(), "threads=2\n");
         assert_eq!(fs::read(dir.join("pr_opti.dll")).unwrap(), b"opti-v2");
-
-        // Re-running with reset_configs=true overwrites pr_opti.ini with recommended defaults
-        let reset_log = install_components(&dir, &payload_v2, InstallComponents::OPTI_ONLY, &[], true, true).unwrap();
-        assert!(reset_log.iter().any(|l| l.contains("Reset pr_opti.ini")));
-        let reset_cfg = PrOptiConfig::load_from_file(&dir.join("pr_opti.ini")).unwrap();
-        assert_eq!(reset_cfg, PrOptiConfig::recommended());
 
         // Uninstall restores original ReShade d3d9.dll and keeps stock Memory.dll intact
         uninstall_runtime(&dir, true).unwrap();
@@ -1078,6 +1104,7 @@ mod tests {
             opti_version: Some("1.3.0".to_string()),
             qol_version: None,
             openal_version: None,
+            qol_config_version: 0,
             installed_at_unix: 1,
             source_desc: "legacy".to_string(),
             installed_hashes: legacy_hashes,
@@ -1105,7 +1132,7 @@ mod tests {
             dll_hashes,
         };
 
-        install_components(&dir, &payload, InstallComponents::OPTI_ONLY, &[], true, false).unwrap();
+        install_components(&dir, &payload, InstallComponents::OPTI_ONLY, &[], true).unwrap();
         assert_eq!(fs::read(dir.join("Memory.dll")).unwrap(), b"stock-memory-bytes");
         assert!(!backup_dir.join(MEMORY_BACKUP_NAME).exists());
         let st = load_state(&dir).unwrap();
@@ -1143,7 +1170,7 @@ mod tests {
         };
 
         // 1. Install PR QoL ONLY -> must NOT touch stock Memory.dll or create pr_opti.dll!
-        install_components(&dir, &payload, InstallComponents::QOL_ONLY, &[], true, false).unwrap();
+        install_components(&dir, &payload, InstallComponents::QOL_ONLY, &[], true).unwrap();
         assert!(dir.join("pr_qol.dll").is_file());
         assert!(dir.join("pr_qol.ini").is_file());
         assert!(dir.join("d3d9.dll").is_file());
@@ -1152,16 +1179,10 @@ mod tests {
         let st1 = load_state(&dir).unwrap();
         assert_eq!(st1.effective_opti_version(), None);
         assert_eq!(st1.effective_qol_version(), Some("0.1.0"));
-
-        // Verify reset_configs=true restores latest pr_qol.ini defaults (incl. fix_remote_soldier_interp)
-        fs::write(dir.join("pr_qol.ini"), "fix_remote_soldier_interp = 0\n").unwrap();
-        install_components(&dir, &payload, InstallComponents::QOL_ONLY, &[], true, true).unwrap();
-        let reset_qol = PrQolConfig::load_from_file(&dir.join("pr_qol.ini")).unwrap();
-        assert!(reset_qol.fix_remote_soldier_interp);
-        assert_eq!(reset_qol, PrQolConfig::recommended());
+        assert_eq!(st1.qol_config_version, LATEST_QOL_CONFIG_VERSION);
 
         // 2. Add PR Opti on top -> both tracked with independent versions; stock Memory.dll stays untouched
-        install_components(&dir, &payload, InstallComponents::OPTI_ONLY, &[], true, false).unwrap();
+        install_components(&dir, &payload, InstallComponents::OPTI_ONLY, &[], true).unwrap();
         assert!(dir.join("pr_opti.dll").is_file());
         assert!(dir.join("pr_qol.dll").is_file());
         assert_eq!(fs::read(dir.join("Memory.dll")).unwrap(), b"stock-memory-bytes");
@@ -1213,7 +1234,7 @@ mod tests {
             dll_hashes,
         };
 
-        install_components(&dir, &payload, InstallComponents::OPTI_ONLY, &[], true, false).unwrap();
+        install_components(&dir, &payload, InstallComponents::OPTI_ONLY, &[], true).unwrap();
         // Must NOT chain our own older d3d9.dll loader to d3d9_chain.dll!
         assert!(!dir.join("d3d9_chain.dll").exists());
         assert_eq!(fs::read(dir.join("d3d9.dll")).unwrap(), b"new-loader-PR_OPTI_REAL_D3D9");
@@ -1245,7 +1266,7 @@ mod tests {
         };
 
         // Install OpenAL Soft ONLY -> does not require or write d3d9.dll or Memory.dll
-        install_components(&dir, &payload, InstallComponents::OPENAL_ONLY, &[], true, false).unwrap();
+        install_components(&dir, &payload, InstallComponents::OPENAL_ONLY, &[], true).unwrap();
         assert_eq!(fs::read(dir.join("BF2OpenAL.dll")).unwrap(), oal_bytes);
         assert!(!dir.join("d3d9.dll").exists());
         assert!(dir.join(BACKUP_DIR_NAME).join(OPENAL_BACKUP_NAME).is_file());
@@ -1310,6 +1331,59 @@ mod tests {
         assert_eq!(fs::read(dir.join("BF2OpenAL.dll")).unwrap(), b"stock-creative-openal");
         assert!(!dir.join(BACKUP_DIR_NAME).exists());
         assert!(load_state(&dir).is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn qol_config_migration_v1_flips_flag_once_and_preserves_other_settings() {
+        let dir = make_temp_dir("qol_migrate_v1");
+        fs::write(dir.join("PRBF2.exe"), b"fake-exe").unwrap();
+        fs::write(dir.join("RendDX9.dll"), b"fake-rend").unwrap();
+        fs::write(
+            dir.join(QOL_INI_FILE_NAME),
+            "fix_remote_soldier_interp = 0\nraw_input = 0\nanisotropy = 4\nextra_flag = 7\n",
+        )
+        .unwrap();
+
+        let mut dll_bytes = BTreeMap::new();
+        let mut dll_hashes = BTreeMap::new();
+        for (name, content) in [
+            (DLL_PR_QOL, b"qol-v051".as_slice()),
+            (DLL_D3D9, b"loader-d3d9-PR_OPTI_REAL_D3D9".as_slice()),
+        ] {
+            dll_bytes.insert(name.to_string(), content.to_vec());
+            dll_hashes.insert(name.to_string(), sha256_bytes(content));
+        }
+        let payload = StagedPayload {
+            version: "1.4.3".to_string(),
+            qol_version: Some("0.5.1".to_string()),
+            source_desc: "test".to_string(),
+            dll_bytes,
+            dll_hashes,
+        };
+
+        // Pre-v1 install: migration v1 enables fix_remote_soldier_interp and keeps all other settings
+        let log1 = install_components(&dir, &payload, InstallComponents::QOL_ONLY, &[], true).unwrap();
+        assert!(log1.iter().any(|l| l.contains("Migrated pr_qol.ini (v1)")));
+        let cfg1 = PrQolConfig::load_from_file(&dir.join(QOL_INI_FILE_NAME)).unwrap();
+        assert!(cfg1.fix_remote_soldier_interp);
+        assert!(!cfg1.raw_input);
+        assert_eq!(cfg1.anisotropy, 4);
+        assert_eq!(cfg1.extra_lines, vec!["extra_flag = 7".to_string()]);
+        assert_eq!(load_state(&dir).unwrap().qol_config_version, 1);
+
+        // User turns it back off manually; subsequent update at v1 must respect the choice
+        let mut user_cfg = cfg1;
+        user_cfg.fix_remote_soldier_interp = false;
+        user_cfg.save_to_file(&dir.join(QOL_INI_FILE_NAME)).unwrap();
+
+        let log2 = install_components(&dir, &payload, InstallComponents::QOL_ONLY, &[], true).unwrap();
+        assert!(!log2.iter().any(|l| l.contains("Migrated pr_qol.ini")));
+        let cfg2 = PrQolConfig::load_from_file(&dir.join(QOL_INI_FILE_NAME)).unwrap();
+        assert!(!cfg2.fix_remote_soldier_interp);
+        assert!(!cfg2.raw_input);
+        assert_eq!(cfg2.anisotropy, 4);
 
         let _ = fs::remove_dir_all(&dir);
     }
