@@ -334,6 +334,7 @@ pub fn install_payload(
         },
         manifest_targets,
         allow_unverified_game,
+        false,
     )
 }
 
@@ -343,6 +344,7 @@ pub fn install_components(
     components: InstallComponents,
     manifest_targets: &[crate::manifest::CompatibleTarget],
     allow_unverified_game: bool,
+    reset_configs: bool,
 ) -> Result<Vec<String>, String> {
     if !components.opti && !components.qol && !components.openal {
         return Err("No components selected to install.".to_string());
@@ -615,21 +617,31 @@ pub fn install_components(
         installed_hashes.remove(DLL_MEMORY);
     }
 
-    // 4. Create default .ini files for installed components only if missing (never clobber user settings).
+    // 4. Create default .ini files for installed components if missing, or reset them when explicitly requested.
     if components.opti {
         let ini_path = game_dir.join(INI_FILE_NAME);
-        if !ini_path.is_file() {
+        let existed = ini_path.is_file();
+        if !existed || reset_configs {
             PrOptiConfig::recommended().save_to_file(&ini_path)?;
-            log.push(format!("Created default {}", INI_FILE_NAME));
+            log.push(if existed {
+                format!("Reset {} to default settings", INI_FILE_NAME)
+            } else {
+                format!("Created default {}", INI_FILE_NAME)
+            });
         } else {
             log.push(format!("Preserved existing {}", INI_FILE_NAME));
         }
     }
     if components.qol {
         let qol_ini_path = game_dir.join(QOL_INI_FILE_NAME);
-        if !qol_ini_path.is_file() {
+        let existed = qol_ini_path.is_file();
+        if !existed || reset_configs {
             PrQolConfig::recommended().save_to_file(&qol_ini_path)?;
-            log.push(format!("Created default {}", QOL_INI_FILE_NAME));
+            log.push(if existed {
+                format!("Reset {} to default settings", QOL_INI_FILE_NAME)
+            } else {
+                format!("Created default {}", QOL_INI_FILE_NAME)
+            });
         } else {
             log.push(format!("Preserved existing {}", QOL_INI_FILE_NAME));
         }
@@ -998,7 +1010,7 @@ mod tests {
         };
 
         // Install PR Opti only -> leaves stock Memory.dll completely untouched on disk
-        let log = install_components(&dir, &payload, InstallComponents::OPTI_ONLY, &[], true).unwrap();
+        let log = install_components(&dir, &payload, InstallComponents::OPTI_ONLY, &[], true, false).unwrap();
         assert!(!log.is_empty());
         assert_eq!(fs::read(dir.join("d3d9_chain.dll")).unwrap(), b"reshade-d3d9-bytes");
         assert_eq!(fs::read(dir.join("d3d9.dll")).unwrap(), b"loader-d3d9-v1");
@@ -1016,9 +1028,15 @@ mod tests {
         payload_v2
             .dll_hashes
             .insert(DLL_PR_OPTI.to_string(), sha256_bytes(b"opti-v2"));
-        install_components(&dir, &payload_v2, InstallComponents::OPTI_ONLY, &[], true).unwrap();
+        install_components(&dir, &payload_v2, InstallComponents::OPTI_ONLY, &[], true, false).unwrap();
         assert_eq!(fs::read_to_string(dir.join("pr_opti.ini")).unwrap(), "threads=2\n");
         assert_eq!(fs::read(dir.join("pr_opti.dll")).unwrap(), b"opti-v2");
+
+        // Re-running with reset_configs=true overwrites pr_opti.ini with recommended defaults
+        let reset_log = install_components(&dir, &payload_v2, InstallComponents::OPTI_ONLY, &[], true, true).unwrap();
+        assert!(reset_log.iter().any(|l| l.contains("Reset pr_opti.ini")));
+        let reset_cfg = PrOptiConfig::load_from_file(&dir.join("pr_opti.ini")).unwrap();
+        assert_eq!(reset_cfg, PrOptiConfig::recommended());
 
         // Uninstall restores original ReShade d3d9.dll and keeps stock Memory.dll intact
         uninstall_runtime(&dir, true).unwrap();
@@ -1087,7 +1105,7 @@ mod tests {
             dll_hashes,
         };
 
-        install_components(&dir, &payload, InstallComponents::OPTI_ONLY, &[], true).unwrap();
+        install_components(&dir, &payload, InstallComponents::OPTI_ONLY, &[], true, false).unwrap();
         assert_eq!(fs::read(dir.join("Memory.dll")).unwrap(), b"stock-memory-bytes");
         assert!(!backup_dir.join(MEMORY_BACKUP_NAME).exists());
         let st = load_state(&dir).unwrap();
@@ -1125,7 +1143,7 @@ mod tests {
         };
 
         // 1. Install PR QoL ONLY -> must NOT touch stock Memory.dll or create pr_opti.dll!
-        install_components(&dir, &payload, InstallComponents::QOL_ONLY, &[], true).unwrap();
+        install_components(&dir, &payload, InstallComponents::QOL_ONLY, &[], true, false).unwrap();
         assert!(dir.join("pr_qol.dll").is_file());
         assert!(dir.join("pr_qol.ini").is_file());
         assert!(dir.join("d3d9.dll").is_file());
@@ -1135,8 +1153,15 @@ mod tests {
         assert_eq!(st1.effective_opti_version(), None);
         assert_eq!(st1.effective_qol_version(), Some("0.1.0"));
 
+        // Verify reset_configs=true restores latest pr_qol.ini defaults (incl. fix_remote_soldier_interp)
+        fs::write(dir.join("pr_qol.ini"), "fix_remote_soldier_interp = 0\n").unwrap();
+        install_components(&dir, &payload, InstallComponents::QOL_ONLY, &[], true, true).unwrap();
+        let reset_qol = PrQolConfig::load_from_file(&dir.join("pr_qol.ini")).unwrap();
+        assert!(reset_qol.fix_remote_soldier_interp);
+        assert_eq!(reset_qol, PrQolConfig::recommended());
+
         // 2. Add PR Opti on top -> both tracked with independent versions; stock Memory.dll stays untouched
-        install_components(&dir, &payload, InstallComponents::OPTI_ONLY, &[], true).unwrap();
+        install_components(&dir, &payload, InstallComponents::OPTI_ONLY, &[], true, false).unwrap();
         assert!(dir.join("pr_opti.dll").is_file());
         assert!(dir.join("pr_qol.dll").is_file());
         assert_eq!(fs::read(dir.join("Memory.dll")).unwrap(), b"stock-memory-bytes");
@@ -1188,7 +1213,7 @@ mod tests {
             dll_hashes,
         };
 
-        install_components(&dir, &payload, InstallComponents::OPTI_ONLY, &[], true).unwrap();
+        install_components(&dir, &payload, InstallComponents::OPTI_ONLY, &[], true, false).unwrap();
         // Must NOT chain our own older d3d9.dll loader to d3d9_chain.dll!
         assert!(!dir.join("d3d9_chain.dll").exists());
         assert_eq!(fs::read(dir.join("d3d9.dll")).unwrap(), b"new-loader-PR_OPTI_REAL_D3D9");
@@ -1220,7 +1245,7 @@ mod tests {
         };
 
         // Install OpenAL Soft ONLY -> does not require or write d3d9.dll or Memory.dll
-        install_components(&dir, &payload, InstallComponents::OPENAL_ONLY, &[], true).unwrap();
+        install_components(&dir, &payload, InstallComponents::OPENAL_ONLY, &[], true, false).unwrap();
         assert_eq!(fs::read(dir.join("BF2OpenAL.dll")).unwrap(), oal_bytes);
         assert!(!dir.join("d3d9.dll").exists());
         assert!(dir.join(BACKUP_DIR_NAME).join(OPENAL_BACKUP_NAME).is_file());
