@@ -744,9 +744,13 @@ impl ManagerApp {
                     }
                 }
                 WorkerMsg::InstallFinished(Ok(lines)) => {
+                    let migrated_opti = lines.iter().any(|l| l.starts_with("Migrated pr_opti.ini"));
                     let migrated_qol = lines.iter().any(|l| l.starts_with("Migrated pr_qol.ini"));
                     for l in lines {
                         self.push_log(l);
+                    }
+                    if migrated_opti {
+                        self.ini_dirty = false;
                     }
                     if migrated_qol {
                         self.qol_dirty = false;
@@ -755,7 +759,7 @@ impl ManagerApp {
                         ACCENT_GREEN,
                         "Runtime DLLs installed successfully.".to_string(),
                     ));
-                    // Preserve any unsaved in-memory .ini edits unless a migration updated pr_qol.ini on disk.
+                    // Preserve any unsaved in-memory .ini edits unless a migration updated the file on disk.
                     self.refresh_local_state();
                 }
                 WorkerMsg::InstallFinished(Err(e)) => {

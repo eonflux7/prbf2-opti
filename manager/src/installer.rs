@@ -44,7 +44,15 @@ pub enum ComponentHealth {
     Unmanaged { details: String },
 }
 
+const LATEST_OPTI_CONFIG_VERSION: u32 = 0;
 const LATEST_QOL_CONFIG_VERSION: u32 = 1;
+
+/// Applies one-time default migrations for `pr_opti.ini` flags whose defaults changed across releases.
+/// Returns `true` if any flag value was modified.
+fn migrate_opti_config(cfg: &mut PrOptiConfig, from_version: u32, log: &mut Vec<String>) -> bool {
+    let _ = (cfg, from_version, log);
+    false
+}
 
 /// Applies one-time default migrations for `pr_qol.ini` flags whose defaults changed across releases.
 /// Returns `true` if any flag value was modified.
@@ -71,6 +79,8 @@ pub struct InstalledState {
     pub qol_version: Option<String>,
     #[serde(default)]
     pub openal_version: Option<String>,
+    #[serde(default)]
+    pub opti_config_version: u32,
     #[serde(default)]
     pub qol_config_version: u32,
     pub installed_at_unix: u64,
@@ -635,13 +645,37 @@ pub fn install_components(
     }
 
     // 4. Create default .ini files for installed components only if missing; run one-time flag migrations on existing configs.
+    let prev_opti_config_version = prev_state
+        .as_ref()
+        .map(|s| s.opti_config_version)
+        .unwrap_or(0);
+    let mut opti_config_version = prev_opti_config_version;
     if components.opti {
         let ini_path = game_dir.join(INI_FILE_NAME);
         if !ini_path.is_file() {
             PrOptiConfig::recommended().save_to_file(&ini_path)?;
             log.push(format!("Created default {}", INI_FILE_NAME));
+            opti_config_version = LATEST_OPTI_CONFIG_VERSION;
+        } else if prev_opti_config_version < LATEST_OPTI_CONFIG_VERSION {
+            match PrOptiConfig::load_from_file(&ini_path) {
+                Ok(mut cfg) => {
+                    if migrate_opti_config(&mut cfg, prev_opti_config_version, &mut log) {
+                        cfg.save_to_file(&ini_path)?;
+                    } else {
+                        log.push(format!("Preserved existing {}", INI_FILE_NAME));
+                    }
+                    opti_config_version = LATEST_OPTI_CONFIG_VERSION;
+                }
+                Err(e) => {
+                    log.push(format!(
+                        "Warning: skipped {} migration (failed to read: {})",
+                        INI_FILE_NAME, e
+                    ));
+                }
+            }
         } else {
             log.push(format!("Preserved existing {}", INI_FILE_NAME));
+            opti_config_version = LATEST_OPTI_CONFIG_VERSION;
         }
     }
     let prev_qol_config_version = prev_state
@@ -721,6 +755,7 @@ pub fn install_components(
         opti_version: opti_version.clone(),
         qol_version: qol_version.clone(),
         openal_version: openal_version.clone(),
+        opti_config_version,
         qol_config_version,
         installed_at_unix: now_unix,
         source_desc: payload.source_desc.clone(),
@@ -1104,6 +1139,7 @@ mod tests {
             opti_version: Some("1.3.0".to_string()),
             qol_version: None,
             openal_version: None,
+            opti_config_version: 0,
             qol_config_version: 0,
             installed_at_unix: 1,
             source_desc: "legacy".to_string(),
