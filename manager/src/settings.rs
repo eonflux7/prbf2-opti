@@ -3,6 +3,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use crate::constants::DEFAULT_GITHUB_REPO;
+use crate::i18n::Language;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SourceKind {
@@ -34,6 +35,8 @@ pub struct AppPreferences {
     pub auto_check_on_startup: bool,
     #[serde(default = "default_true")]
     pub auto_update_manager_on_startup: bool,
+    #[serde(default)]
+    pub language: Language,
 }
 
 impl Default for AppPreferences {
@@ -73,6 +76,7 @@ impl Default for AppPreferences {
             allow_unverified_game: false,
             auto_check_on_startup: true,
             auto_update_manager_on_startup: true,
+            language: Language::En,
         }
     }
 }
@@ -188,5 +192,26 @@ mod tests {
         assert!(!did_migrate_v2);
         assert!(!v2.auto_check_on_startup);
         assert!(!v2.auto_update_manager_on_startup);
+        assert_eq!(v2.language, Language::En);
+    }
+
+    #[test]
+    fn persists_selected_language() {
+        let json = r#"{
+            "prefs_version": 2,
+            "game_dir": "C:\\PRBF2",
+            "source_kind": "GitHub",
+            "github_repo": "eonflux7/prbf2-opti",
+            "custom_manifest_url": "",
+            "local_dir": "",
+            "local_zip": "",
+            "wine_prefix": "",
+            "allow_unverified_game": false,
+            "auto_check_on_startup": true,
+            "auto_update_manager_on_startup": true,
+            "language": "Ru"
+        }"#;
+        let (prefs, _) = AppPreferences::from_json_str(json);
+        assert_eq!(prefs.language, Language::Ru);
     }
 }

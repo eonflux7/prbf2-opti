@@ -12,6 +12,7 @@ use crate::constants::{
 };
 use crate::detect::discover_pr_installs;
 use crate::hash::short_hash;
+use crate::i18n::{strings, Language, SettingText, Strings, EN};
 use crate::installer::{
     inspect_install, install_components, uninstall_components, ComponentHealth, InstallComponents,
     InstallReport,
@@ -27,55 +28,62 @@ use crate::wine::{
     apply_d3d9_override, check_d3d9_override, discover_wine_prefixes, WineOverrideStatus,
 };
 
-// Site-Native Tactical 2005 Palette Tokens (matching site/index.html)
-const BG_OUTER: Color32 = Color32::from_rgb(16, 19, 17);       // #101311
-const BG_CANVAS: Color32 = Color32::from_rgb(18, 21, 19);      // #121513
-const BG_CHROME: Color32 = Color32::from_rgb(21, 25, 22);      // #151916
-const BG_BANNER_TOP: Color32 = Color32::from_rgb(43, 50, 43);  // #2b322b
-const BG_BANNER_BOT: Color32 = Color32::from_rgb(22, 26, 23);  // #161a17
-const BG_CARD: Color32 = Color32::from_rgb(23, 27, 24);        // #171b18 (.box)
-const BG_BOX_HEAD_TOP: Color32 = Color32::from_rgb(43, 50, 44);// #2b322c
-const BG_BOX_HEAD_BOT: Color32 = Color32::from_rgb(31, 36, 32);// #1f2420
-const BG_SUBCARD: Color32 = Color32::from_rgb(27, 31, 28);     // #1b1f1c (.shell / toolbar)
-const BG_ROW_ALT: Color32 = Color32::from_rgb(26, 31, 27);     // #1a1f1b
-const BG_INSET: Color32 = Color32::from_rgb(18, 22, 19);       // #121613 (status well)
-const BG_CODE: Color32 = Color32::from_rgb(16, 20, 17);        // #101411 (log well)
+// Site-Native Tactical 2005 Palette Tokens (matching site/index.html & option1_tactical_2005.html)
+const BG_OUTER: Color32 = Color32::from_rgb(16, 19, 17); // #101311
+const BG_CANVAS: Color32 = Color32::from_rgb(18, 21, 19); // #121513
+const BG_CHROME: Color32 = Color32::from_rgb(21, 25, 22); // #151916
+const BG_BANNER_TOP: Color32 = Color32::from_rgb(43, 50, 43); // #2b322b
+const BG_BANNER_BOT: Color32 = Color32::from_rgb(22, 26, 23); // #161a17
+const BG_CARD: Color32 = Color32::from_rgb(23, 27, 24); // #171b18 (.box)
+const BG_BOX_HEAD_TOP: Color32 = Color32::from_rgb(43, 50, 44); // #2b322c
+const BG_BOX_HEAD_BOT: Color32 = Color32::from_rgb(31, 36, 32); // #1f2420
+const BG_BULK_BAR: Color32 = Color32::from_rgb(29, 34, 30); // #1d221e (.bulk-bar)
+const BG_SUBCARD: Color32 = Color32::from_rgb(27, 31, 28); // #1b1f1c (.toolbar)
+const BG_ROW_ALT: Color32 = Color32::from_rgb(26, 31, 27); // #1a1f1b
+const BG_INSET: Color32 = Color32::from_rgb(18, 22, 19); // #121613 (status well)
+const BG_CODE: Color32 = Color32::from_rgb(16, 20, 17); // #101411 (log well)
 
-const BORDER_SUBTLE: Color32 = Color32::from_rgb(53, 61, 54);  // #353d36 (.box border)
-const BORDER_DIM: Color32 = Color32::from_rgb(41, 48, 42);     // #29302a
-const BORDER_STRONG: Color32 = Color32::from_rgb(76, 86, 77);  // #4c564d (bevel hi)
-const BEVEL_LO: Color32 = Color32::from_rgb(30, 35, 31);       // #1e231f (bevel lo)
+const BORDER_SUBTLE: Color32 = Color32::from_rgb(53, 61, 54); // #353d36 (.box border)
+const BORDER_DIM: Color32 = Color32::from_rgb(41, 48, 42); // #29302a
+const BORDER_STRONG: Color32 = Color32::from_rgb(76, 86, 77); // #4c564d (bevel hi)
+const BEVEL_LO: Color32 = Color32::from_rgb(30, 35, 31); // #1e231f (bevel lo)
 
-const TEXT_PRIMARY: Color32 = Color32::from_rgb(239, 244, 238);// #eff4ee
-const TEXT_SECONDARY: Color32 = Color32::from_rgb(207, 214, 206);// #cfd6ce
-const TEXT_MUTED: Color32 = Color32::from_rgb(147, 158, 148);  // #939e94
-const TEXT_DIM: Color32 = Color32::from_rgb(111, 122, 112);    // #6f7a70
+const TEXT_PRIMARY: Color32 = Color32::from_rgb(239, 244, 238); // #eff4ee
+const TEXT_SECONDARY: Color32 = Color32::from_rgb(207, 214, 206); // #cfd6ce
+const TEXT_MUTED: Color32 = Color32::from_rgb(147, 158, 148); // #939e94
+const TEXT_DIM: Color32 = Color32::from_rgb(111, 122, 112); // #6f7a70
 
-const ACCENT_GOLD: Color32 = Color32::from_rgb(226, 177, 74);  // #e2b14a
-const ACCENT_GOLD_BAR: Color32 = Color32::from_rgb(212, 161, 60);// #d4a13c
-const ACCENT_GOLD_TOP: Color32 = Color32::from_rgb(236, 192, 94);// #ecc05e
-const ACCENT_GOLD_BOT: Color32 = Color32::from_rgb(184, 135, 41);// #b88729
-const ACCENT_GOLD_HI: Color32 = Color32::from_rgb(250, 224, 158);// #fae09e
-const ACCENT_GOLD_LO: Color32 = Color32::from_rgb(110, 79, 18);// #6e4f12
-const GOLD_BTN_TEXT: Color32 = Color32::from_rgb(17, 20, 17);  // #111411
+const ACCENT_GOLD: Color32 = Color32::from_rgb(226, 177, 74); // #e2b14a
+const ACCENT_GOLD_BAR: Color32 = Color32::from_rgb(212, 161, 60); // #d4a13c
+const ACCENT_GOLD_TOP: Color32 = Color32::from_rgb(236, 192, 94); // #ecc05e
+const ACCENT_GOLD_BOT: Color32 = Color32::from_rgb(184, 135, 41); // #b88729
+const ACCENT_GOLD_HI: Color32 = Color32::from_rgb(250, 224, 158); // #fae09e
+const ACCENT_GOLD_LO: Color32 = Color32::from_rgb(110, 79, 18); // #6e4f12
+const GOLD_BTN_TEXT: Color32 = Color32::from_rgb(17, 20, 17); // #111411
 
-const ACCENT_GREEN: Color32 = Color32::from_rgb(114, 212, 126);// #72d47e
-const GREEN_BG: Color32 = Color32::from_rgb(23, 43, 27);       // #172b1b
-const GREEN_BD: Color32 = Color32::from_rgb(46, 93, 54);       // #2e5d36
-const FILE_SAGE: Color32 = Color32::from_rgb(141, 184, 143);   // #8db88f
+const ACCENT_GREEN: Color32 = Color32::from_rgb(114, 212, 126); // #72d47e
+const GREEN_BG: Color32 = Color32::from_rgb(23, 43, 27); // #172b1b
+const GREEN_BD: Color32 = Color32::from_rgb(46, 93, 54); // #2e5d36
+const FILE_SAGE: Color32 = Color32::from_rgb(141, 184, 143); // #8db88f
 
 const ACCENT_BLUE: Color32 = Color32::from_rgb(126, 196, 245); // #7ec4f5
-const BLUE_BG: Color32 = Color32::from_rgb(22, 37, 51);        // #162533
-const BLUE_BD: Color32 = Color32::from_rgb(49, 86, 120);       // #315678
+const BLUE_BG: Color32 = Color32::from_rgb(22, 37, 51); // #162533
+const BLUE_BD: Color32 = Color32::from_rgb(49, 86, 120); // #315678
 
-const AMBER_BG: Color32 = Color32::from_rgb(44, 36, 20);       // #2c2414
-const AMBER_BD: Color32 = Color32::from_rgb(105, 80, 34);      // #695022
+const AMBER_BG: Color32 = Color32::from_rgb(44, 36, 20); // #2c2414
+const AMBER_BD: Color32 = Color32::from_rgb(105, 80, 34); // #695022
 
-const ACCENT_RED: Color32 = Color32::from_rgb(229, 122, 116);  // #e57a74
-const RED_BG: Color32 = Color32::from_rgb(46, 24, 24);         // #2e1818
-const RED_BD: Color32 = Color32::from_rgb(109, 49, 49);        // #6d3131
+const ACCENT_RED: Color32 = Color32::from_rgb(229, 122, 116); // #e57a74
+const RED_BG: Color32 = Color32::from_rgb(46, 24, 24); // #2e1818
+const RED_BD: Color32 = Color32::from_rgb(109, 49, 49); // #6d3131
 
 const RIGHT_CONTROL_W: f32 = 196.0;
+const SCROLL_BAR_W: f32 = 9.0;
+const SCROLL_INNER_MARGIN: f32 = 4.0;
+const SCROLL_CONTENT_RIGHT_PAD: i8 = 4;
+// Sticky toolbars align pixel-for-pixel with scrolled section_box cards:
+// ScrollArea reserves SCROLL_BAR_W + SCROLL_INNER_MARGIN (13) + content right pad (4) = 17px.
+const STICKY_BAR_RIGHT_PAD: i8 = 17;
 
 const ICON_W: u32 = 32;
 const ICON_H: u32 = 32;
@@ -90,7 +98,8 @@ pub fn app_icon_data() -> egui::IconData {
 }
 
 fn load_logo_texture(ctx: &egui::Context) -> egui::TextureHandle {
-    let image = egui::ColorImage::from_rgba_unmultiplied([ICON_W as usize, ICON_H as usize], ICON_RGBA);
+    let image =
+        egui::ColorImage::from_rgba_unmultiplied([ICON_W as usize, ICON_H as usize], ICON_RGBA);
     ctx.load_texture("pr-opti-dogtags-logo", image, egui::TextureOptions::NEAREST)
 }
 
@@ -192,7 +201,9 @@ fn configure_fonts(ctx: &egui::Context) {
     mono_semibold.push(FONT_PLEX_MONO_SEMIBOLD.to_owned());
     mono_semibold.push(FONT_PLEX_MONO_REGULAR.to_owned());
     mono_semibold.extend(fallback_monospace);
-    fonts.families.insert(mono_semibold_family(), mono_semibold);
+    fonts
+        .families
+        .insert(mono_semibold_family(), mono_semibold);
 
     ctx.set_fonts(fonts);
 }
@@ -225,14 +236,14 @@ impl QolCategory {
         Self::Bugfixes,
     ];
 
-    fn label(self) -> &'static str {
+    fn label(self, s: &Strings) -> &'static str {
         match self {
-            Self::All => "[ ALL ]",
-            Self::Graphics => "GRAPHICS",
-            Self::Audio => "AUDIO",
-            Self::Input => "INPUT",
-            Self::Network => "NETWORK",
-            Self::Bugfixes => "BUGFIXES",
+            Self::All => s.cat_all,
+            Self::Graphics => s.cat_graphics,
+            Self::Audio => s.cat_audio,
+            Self::Input => s.cat_input,
+            Self::Network => s.cat_network,
+            Self::Bugfixes => s.cat_bugfixes,
         }
     }
 }
@@ -360,6 +371,14 @@ impl ManagerApp {
         app
     }
 
+    fn lang(&self) -> Language {
+        self.prefs.language
+    }
+
+    fn tr(&self) -> &'static Strings {
+        strings(self.prefs.language)
+    }
+
     fn current_source(&self) -> Result<UpdateSource, String> {
         match self.prefs.source_kind {
             SourceKind::GitHub => {
@@ -461,7 +480,7 @@ impl ManagerApp {
         match self.ini_cfg.save_to_file(&ini_path) {
             Ok(()) => {
                 self.ini_dirty = false;
-                let msg = format!("Saved {}", ini_path.display());
+                let msg = Strings::saved_file(self.lang(), &ini_path.display().to_string());
                 self.push_log(msg.clone());
                 self.status_banner = Some((ACCENT_GREEN, msg));
             }
@@ -479,7 +498,7 @@ impl ManagerApp {
         match self.qol_cfg.save_to_file(&qol_path) {
             Ok(()) => {
                 self.qol_dirty = false;
-                let msg = format!("Saved {}", qol_path.display());
+                let msg = Strings::saved_file(self.lang(), &qol_path.display().to_string());
                 self.push_log(msg.clone());
                 self.status_banner = Some((ACCENT_GREEN, msg));
             }
@@ -490,6 +509,7 @@ impl ManagerApp {
     }
 
     fn refresh_log_preview(&mut self, dir: &Path) {
+        let lang = self.lang();
         self.crash_log_present = resolve_runtime_log(dir, CRASH_LOG_FILE_NAME).is_some()
             || resolve_runtime_log(dir, CRASH_PREV_LOG_FILE_NAME).is_some();
         let (fname, resolved_opt) = match self.log_view {
@@ -522,17 +542,13 @@ impl ManagerApp {
                 resolved.path.display().to_string()
             };
             if start > 0 {
-                self.log_source_note = format!(
-                    "Showing last {} of {} lines ({}) — Copy Full Log copies all lines.",
-                    total - start,
-                    total,
-                    where_str
-                );
+                self.log_source_note =
+                    Strings::log_lines_partial(lang, total - start, total, &where_str);
             } else {
-                self.log_source_note = format!("{} lines ({})", total, where_str);
+                self.log_source_note = Strings::log_lines_all(lang, total, &where_str);
             }
         } else {
-            self.log_preview = format!("No {} found in game folder or fallback logs yet.", fname);
+            self.log_preview = Strings::no_log_found(lang, fname);
             self.log_full.clear();
             self.log_source_note.clear();
         }
@@ -543,7 +559,7 @@ impl ManagerApp {
             return;
         }
         let Some(dest) = rfd::FileDialog::new()
-            .set_title("Save PR Opti Support Bundle")
+            .set_title(self.tr().btn_export_bundle)
             .set_file_name("pr-opti-support-bundle.zip")
             .add_filter("ZIP archive", &["zip"])
             .save_file()
@@ -606,10 +622,11 @@ impl ManagerApp {
         };
 
         self.last_check_was_startup = is_startup;
+        let s = self.tr();
         self.busy = Some(if is_startup {
-            "Checking for updates...".to_string()
+            s.checking_updates.to_string()
         } else {
-            "Checking release manifest...".to_string()
+            s.checking_manifest.to_string()
         });
         self.manifest_error = None;
         let tx = self.tx.clone();
@@ -653,9 +670,6 @@ impl ManagerApp {
                     None => fetch_manifest(&source)?,
                 };
                 let payload = stage_payload(&source, &manifest)?;
-                // For bulk installs (PR Opti + optional components), gracefully clamp optional
-                // DLLs to those actually present in the staged payload (e.g. if triggered before
-                // the manifest finished loading or against a local dir without BF2OpenAL.dll).
                 let mut effective = components;
                 if components.opti && components.qol && !payload.dll_bytes.contains_key(DLL_PR_QOL)
                 {
@@ -716,6 +730,8 @@ impl ManagerApp {
     }
 
     fn poll_worker(&mut self, ctx: &egui::Context) {
+        let lang = self.lang();
+        let s = strings(lang);
         while let Ok(msg) = self.rx.try_recv() {
             self.busy = None;
             match msg {
@@ -729,8 +745,6 @@ impl ManagerApp {
                     self.manifest_error = None;
                     self.refresh_local_state();
 
-                    // Auto-update the manager binary on startup when enabled (release builds only,
-                    // remote manifest sources only, at most once per process, and never over dirty .ini edits).
                     let allow_auto_self_update = self.last_check_was_startup
                         && self.prefs.auto_update_manager_on_startup
                         && !self.auto_self_update_attempted
@@ -755,23 +769,23 @@ impl ManagerApp {
 
                     if let Some(mgr_update) = self.available_manager_update() {
                         self.status_banner = Some((
-                            Color32::from_rgb(138, 202, 255),
-                            format!("{} v{} is available.", APP_NAME, mgr_update.version),
+                            ACCENT_BLUE,
+                            Strings::status_mgr_avail(lang, APP_NAME, &mgr_update.version),
                         ));
                     } else if self.has_runtime_update_available() {
                         self.status_banner = Some((
-                            Color32::from_rgb(138, 202, 255),
-                            format!("Updates available (PR Opti v{}).", version_label),
+                            ACCENT_BLUE,
+                            Strings::status_updates_avail(lang, &version_label),
                         ));
                     } else if self.all_available_components_up_to_date() {
                         self.status_banner = Some((
                             ACCENT_GREEN,
-                            format!("Up to date (PR Opti v{}).", version_label),
+                            Strings::status_up_to_date(lang, &version_label),
                         ));
                     } else {
                         self.status_banner = Some((
                             TEXT_SECONDARY,
-                            format!("Latest release: PR Opti v{}.", version_label),
+                            Strings::status_latest_release(lang, &version_label),
                         ));
                     }
                 }
@@ -779,11 +793,7 @@ impl ManagerApp {
                     self.push_log(format!("Check failed: {}", e));
                     self.manifest_error = Some(e.clone());
                     if self.last_check_was_startup && self.prefs.source_kind == SourceKind::GitHub {
-                        self.status_banner = Some((
-                            TEXT_MUTED,
-                            "Offline — couldn't reach GitHub Releases (click Check Updates to retry)."
-                                .to_string(),
-                        ));
+                        self.status_banner = Some((TEXT_MUTED, s.offline_github_msg.to_string()));
                     } else {
                         self.update_source_expanded = true;
                         self.status_banner = Some((ACCENT_RED, e));
@@ -801,11 +811,7 @@ impl ManagerApp {
                     if migrated_qol {
                         self.qol_dirty = false;
                     }
-                    self.status_banner = Some((
-                        ACCENT_GREEN,
-                        "Runtime DLLs installed successfully.".to_string(),
-                    ));
-                    // Preserve any unsaved in-memory .ini edits unless a migration updated the file on disk.
+                    self.status_banner = Some((ACCENT_GREEN, s.runtime_installed_ok.to_string()));
                     self.refresh_local_state();
                 }
                 WorkerMsg::InstallFinished(Err(e)) => {
@@ -817,10 +823,7 @@ impl ManagerApp {
                     for l in lines {
                         self.push_log(l);
                     }
-                    self.status_banner = Some((
-                        ACCENT_GREEN,
-                        "Uninstalled and restored vanilla files.".to_string(),
-                    ));
+                    self.status_banner = Some((ACCENT_GREEN, s.uninstalled_ok.to_string()));
                     self.refresh_local_state();
                 }
                 WorkerMsg::UninstallFinished(Err(e)) => {
@@ -901,7 +904,6 @@ impl eframe::App for ManagerApp {
             ctx.request_repaint();
         }
 
-        // Ctrl+S saves active config tab; Esc clears active filter
         if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S)) {
             match self.tab {
                 Tab::Settings => self.save_opti_ini(),
@@ -917,7 +919,10 @@ impl eframe::App for ManagerApp {
             }
         }
 
+        let s = self.tr();
+
         // Classic 2005 top banner (mirrors site/index.html .banner with 2px gold bottom rule)
+        let mut lang_changed = false;
         egui::Panel::top("banner_panel")
             .frame(
                 egui::Frame::NONE
@@ -931,25 +936,25 @@ impl eframe::App for ManagerApp {
                         left: 14,
                         right: 14,
                         top: 9,
-                        bottom: 10,
+                        bottom: 11, // 9px visual padding + 2px gold rule
                     })
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
                             // Beveled logo box (crisp nearest-neighbor pixel art dog tags)
-                            let (logo_rect, _) = ui.allocate_exact_size(
-                                Vec2::splat(34.0),
-                                egui::Sense::hover(),
-                            );
-                            ui.painter().rect_filled(logo_rect, CornerRadius::ZERO, BG_INSET);
+                            let (logo_rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(34.0), egui::Sense::hover());
+                            ui.painter()
+                                .rect_filled(logo_rect, CornerRadius::ZERO, BG_INSET);
                             paint_bevel(ui.painter(), logo_rect, BORDER_STRONG, BEVEL_LO);
                             let img_rect = logo_rect.shrink(2.0);
                             egui::Image::new(&self.logo_tex).paint_at(ui, img_rect);
 
                             ui.add_space(4.0);
                             ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 1.0;
+                                ui.spacing_mut().item_spacing.y = 2.0;
                                 ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 7.0;
                                     ui.label(
                                         RichText::new("PR OPTI MANAGER")
                                             .size(16.0)
@@ -964,40 +969,37 @@ impl eframe::App for ManagerApp {
                                         ACCENT_GOLD,
                                     );
                                 });
-                                ui.label(
-                                    RichText::new(
-                                        "Client-Side Runtime Installer, Updater & .INI Configurator",
-                                    )
-                                    .size(11.0)
-                                    .color(TEXT_MUTED),
-                                );
+                                ui.label(RichText::new(s.brand_sub).size(11.0).color(TEXT_MUTED));
                             });
 
-                            // Right-aligned compact inset monospace status readout box (hug-content width)
                             let (t_lbl, t_col) = match &self.report {
                                 Some(rep) => {
                                     if let Some(lbl) = &rep.check.matched_version_label {
                                         (lbl.to_uppercase(), ACCENT_GREEN)
                                     } else if rep.check.valid_dir {
-                                        ("UNVERIFIED BUILD".to_string(), ACCENT_GOLD)
+                                        (s.target_unverified.to_string(), ACCENT_GOLD)
                                     } else {
-                                        ("INVALID FOLDER".to_string(), ACCENT_RED)
+                                        (s.target_invalid.to_string(), ACCENT_RED)
                                     }
                                 }
-                                None => ("NO FOLDER".to_string(), TEXT_DIM),
+                                None => (s.target_none.to_string(), TEXT_DIM),
                             };
                             let (r_lbl, r_col) = if let Some(m) = &self.manifest {
                                 (format!("v{}", m.version), ACCENT_GOLD)
                             } else if self.busy.is_some() {
-                                ("CHECKING...".to_string(), ACCENT_BLUE)
+                                (s.release_checking.to_string(), ACCENT_BLUE)
                             } else {
-                                ("OFFLINE".to_string(), TEXT_DIM)
+                                (s.release_offline.to_string(), TEXT_DIM)
                             };
 
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    paint_banner_status_box(ui, &t_lbl, t_col, &r_lbl, r_col);
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    paint_banner_status_box(ui, s, &t_lbl, t_col, &r_lbl, r_col);
+                                    if lang_switch(ui, &mut self.prefs.language) {
+                                        lang_changed = true;
+                                    }
                                 },
                             );
                         });
@@ -1006,13 +1008,28 @@ impl eframe::App for ManagerApp {
                 let br = inner.response.rect;
                 let mut mesh = egui::epaint::Mesh::default();
                 let uv = egui::epaint::WHITE_UV;
-                mesh.vertices.push(egui::epaint::Vertex { pos: br.left_top(), uv, color: BG_BANNER_TOP });
-                mesh.vertices.push(egui::epaint::Vertex { pos: br.right_top(), uv, color: BG_BANNER_TOP });
-                mesh.vertices.push(egui::epaint::Vertex { pos: br.right_bottom(), uv, color: BG_BANNER_BOT });
-                mesh.vertices.push(egui::epaint::Vertex { pos: br.left_bottom(), uv, color: BG_BANNER_BOT });
+                mesh.vertices.push(egui::epaint::Vertex {
+                    pos: br.left_top(),
+                    uv,
+                    color: BG_BANNER_TOP,
+                });
+                mesh.vertices.push(egui::epaint::Vertex {
+                    pos: br.right_top(),
+                    uv,
+                    color: BG_BANNER_TOP,
+                });
+                mesh.vertices.push(egui::epaint::Vertex {
+                    pos: br.right_bottom(),
+                    uv,
+                    color: BG_BANNER_BOT,
+                });
+                mesh.vertices.push(egui::epaint::Vertex {
+                    pos: br.left_bottom(),
+                    uv,
+                    color: BG_BANNER_BOT,
+                });
                 mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
                 ui.painter().set(bg_slot, egui::Shape::mesh(mesh));
-                // Signature 2px brass-gold accent divider
                 ui.painter().rect_filled(
                     egui::Rect::from_min_max(
                         egui::pos2(br.left(), br.bottom() - 2.0),
@@ -1023,7 +1040,40 @@ impl eframe::App for ManagerApp {
                 );
             });
 
-        // Subchrome: compact PR:BF2 path bar + attached 2005 folder tabs (custom bottom border so active tab connects seamlessly!)
+        if lang_changed {
+            self.prefs.save();
+            let dir = self.game_dir_path();
+            if !self.prefs.game_dir.trim().is_empty() {
+                self.refresh_log_preview(&dir);
+            }
+            if let Some(m) = &self.manifest {
+                let ver = m.version.clone();
+                if let Some(mgr_upd) = self.available_manager_update() {
+                    self.status_banner = Some((
+                        ACCENT_BLUE,
+                        Strings::status_mgr_avail(self.lang(), APP_NAME, &mgr_upd.version),
+                    ));
+                } else if self.has_runtime_update_available() {
+                    self.status_banner = Some((
+                        ACCENT_BLUE,
+                        Strings::status_updates_avail(self.lang(), &ver),
+                    ));
+                } else if self.all_available_components_up_to_date() {
+                    self.status_banner = Some((
+                        ACCENT_GREEN,
+                        Strings::status_up_to_date(self.lang(), &ver),
+                    ));
+                } else {
+                    self.status_banner = Some((
+                        TEXT_SECONDARY,
+                        Strings::status_latest_release(self.lang(), &ver),
+                    ));
+                }
+            }
+        }
+        let s = self.tr();
+
+        // Subchrome: compact PR:BF2 path bar + attached 2005 folder tabs
         egui::Panel::top("subchrome_panel")
             .frame(
                 egui::Frame::NONE
@@ -1037,33 +1087,47 @@ impl eframe::App for ManagerApp {
             )
             .show(ui, |ui| {
                 let checking = self.busy.is_some();
-                // Row 1: PR:BF2 directory picker
+
+                // Row 1: PR:BF2 directory picker (uniform 23px control heights, dynamic widths for PT/RU)
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().interact_size.y = 23.0;
                     ui.label(
-                        RichText::new("PR:BF2 DIR ::")
+                        RichText::new(s.dir_label)
                             .size(11.0)
                             .family(mono_semibold_family())
                             .color(ACCENT_GOLD),
                     );
-                    let right_reserve = if self.discovered_dirs.is_empty() {
-                        152.0
+                    let browse_w = measure_btn_w(ui, s.browse, 72.0);
+                    let rescan_w = measure_btn_w(ui, s.rescan, 62.0);
+                    let det_w = if self.discovered_dirs.is_empty() {
+                        0.0
                     } else {
-                        246.0
+                        92.0
                     };
-                    let edit_w = (ui.available_width() - right_reserve).max(160.0);
-                    let resp = ui.add(
+                    let right_reserve = browse_w
+                        + rescan_w
+                        + det_w
+                        + if self.discovered_dirs.is_empty() {
+                            16.0
+                        } else {
+                            24.0
+                        };
+                    let edit_w = (ui.available_width() - right_reserve).max(140.0);
+                    let resp = ui.add_sized(
+                        [edit_w, 23.0],
                         egui::TextEdit::singleline(&mut self.prefs.game_dir)
                             .font(egui::TextStyle::Monospace)
-                            .desired_width(edit_w)
-                            .hint_text("Select folder containing PRBF2.exe and RendDX9.dll"),
+                            .margin(egui::Margin::symmetric(7, 4))
+                            .hint_text(s.dir_hint),
                     );
                     if resp.changed() {
                         self.prefs.save();
                         self.refresh_local_state();
                     }
-                    if retro_button(ui, "Browse...", Vec2::new(72.0, 23.0), true, false).clicked() {
+                    if retro_button(ui, s.browse, Vec2::new(browse_w, 23.0), true, false).clicked()
+                    {
                         if let Some(dir) = rfd::FileDialog::new()
-                            .set_title("Select Project Reality: BF2 Directory")
+                            .set_title(s.dir_dialog_title)
                             .pick_folder()
                         {
                             self.prefs.game_dir = dir.to_string_lossy().into_owned();
@@ -1073,7 +1137,8 @@ impl eframe::App for ManagerApp {
                     }
                     if !self.discovered_dirs.is_empty() {
                         egui::ComboBox::from_id_salt("detected_dirs_combo")
-                            .selected_text("Detected")
+                            .selected_text(s.detected)
+                            .height(23.0)
                             .width(86.0)
                             .show_ui(ui, |ui| {
                                 for p in self.discovered_dirs.clone() {
@@ -1089,7 +1154,8 @@ impl eframe::App for ManagerApp {
                                 }
                             });
                     }
-                    if retro_button(ui, "Rescan", Vec2::new(62.0, 23.0), !checking, false).clicked()
+                    if retro_button(ui, s.rescan, Vec2::new(rescan_w, 23.0), !checking, false)
+                        .clicked()
                     {
                         self.discovered_dirs = discover_pr_installs();
                         self.discovered_prefixes = discover_wine_prefixes();
@@ -1099,7 +1165,7 @@ impl eframe::App for ManagerApp {
 
                 ui.add_space(7.0);
 
-                // Row 2: Classic attached 2005 folder tabs + Check Updates on right
+                // Row 2: Classic attached 2005 folder tabs + Check Updates (5px bottom cushion above rule!)
                 let has_any_update = self.has_runtime_update_available()
                     || self.available_manager_update().is_some();
                 let mut active_tab_rect: Option<egui::Rect> = None;
@@ -1109,7 +1175,7 @@ impl eframe::App for ManagerApp {
                         ui,
                         &mut self.tab,
                         Tab::Install,
-                        "Install & Update",
+                        s.tab_install,
                         if has_any_update {
                             Some(ACCENT_BLUE)
                         } else {
@@ -1122,7 +1188,7 @@ impl eframe::App for ManagerApp {
                         ui,
                         &mut self.tab,
                         Tab::Settings,
-                        "Opti (pr_opti.ini)",
+                        s.tab_opti,
                         if self.ini_dirty {
                             Some(ACCENT_GOLD)
                         } else {
@@ -1135,7 +1201,7 @@ impl eframe::App for ManagerApp {
                         ui,
                         &mut self.tab,
                         Tab::Qol,
-                        "QoL (pr_qol.ini)",
+                        s.tab_qol,
                         if self.qol_dirty {
                             Some(ACCENT_GOLD)
                         } else {
@@ -1145,9 +1211,9 @@ impl eframe::App for ManagerApp {
                         active_tab_rect = Some(r);
                     }
                     let diag_label = if cfg!(target_os = "linux") {
-                        "Diagnostics & Linux"
+                        s.tab_diag_linux
                     } else {
-                        "Diagnostics"
+                        s.tab_diag
                     };
                     if let Some(r) = nav_tab_button(
                         ui,
@@ -1163,18 +1229,28 @@ impl eframe::App for ManagerApp {
                         active_tab_rect = Some(r);
                     }
 
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if retro_button(
-                            ui,
-                            "Check Updates",
-                            Vec2::new(102.0, 22.0),
-                            !checking,
-                            false,
-                        )
-                        .clicked()
-                        {
-                            self.trigger_check_updates(false);
-                        }
+                    // Pin Check Updates to the far right edge with exact 5px bottom cushion above the rule
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                        egui::Frame::NONE
+                            .inner_margin(egui::Margin {
+                                left: 0,
+                                right: 0,
+                                top: 1,
+                                bottom: 5,
+                            })
+                            .show(ui, |ui| {
+                                if retro_button(
+                                    ui,
+                                    s.check_updates,
+                                    Vec2::new(96.0, 21.0),
+                                    !checking,
+                                    false,
+                                )
+                                .clicked()
+                                {
+                                    self.trigger_check_updates(false);
+                                }
+                            });
                     });
                 });
 
@@ -1213,21 +1289,21 @@ impl eframe::App for ManagerApp {
                     if let Some(busy_msg) = &self.busy {
                         ui.spinner();
                         ui.label(
-                            RichText::new(format!("BUSY :: {}", busy_msg))
+                            RichText::new(format!("{}{}", s.busy_prefix, busy_msg))
                                 .monospace()
                                 .size(11.0)
                                 .color(ACCENT_BLUE),
                         );
                     } else if let Some((color, msg)) = &self.status_banner {
                         ui.label(
-                            RichText::new(format!("STATUS :: {}", msg))
+                            RichText::new(format!("{}{}", s.status_prefix, msg))
                                 .monospace()
                                 .size(11.0)
                                 .color(*color),
                         );
                     } else {
                         ui.label(
-                            RichText::new("READY :: 100% client-side runtime DLL manager")
+                            RichText::new(s.ready_default)
                                 .monospace()
                                 .size(11.0)
                                 .color(ACCENT_GREEN),
@@ -1235,16 +1311,11 @@ impl eframe::App for ManagerApp {
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let hint = if matches!(self.tab, Tab::Settings | Tab::Qol) {
-                            "Ctrl+S Save · Esc Clear Filter · 100% Client-Side"
+                            s.footer_hint_ini
                         } else {
-                            "100% Client-Side · Unmodified Retail PR:BF2"
+                            s.footer_hint_default
                         };
-                        ui.label(
-                            RichText::new(hint)
-                                .monospace()
-                                .size(11.0)
-                                .color(TEXT_DIM),
-                        );
+                        ui.label(RichText::new(hint).monospace().size(11.0).color(TEXT_DIM));
                     });
                 });
             });
@@ -1256,7 +1327,7 @@ impl eframe::App for ManagerApp {
                     .fill(BG_CANVAS)
                     .inner_margin(egui::Margin {
                         left: 14,
-                        right: 12,
+                        right: 10,
                         top: 10,
                         bottom: 10,
                     }),
@@ -1267,44 +1338,56 @@ impl eframe::App for ManagerApp {
 
                 // Optional manager self-update banner
                 if let Some(mgr_update) = self.available_manager_update() {
-                    full_width_card(ui, BLUE_BG, BLUE_BD, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} v{} is available (current: v{})",
-                                    APP_NAME, mgr_update.version, APP_VERSION
-                                ))
-                                .family(semibold_family())
-                                .size(12.0)
-                                .color(ACCENT_BLUE),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if gold_cta_button(
-                                        ui,
-                                        "Update & Restart",
-                                        Vec2::new(124.0, 24.0),
-                                        self.busy.is_none(),
-                                    )
-                                    .clicked()
-                                    {
-                                        self.trigger_self_update(mgr_update);
-                                    }
-                                },
-                            );
+                    egui::Frame::NONE
+                        .inner_margin(egui::Margin {
+                            left: 0,
+                            right: STICKY_BAR_RIGHT_PAD,
+                            top: 0,
+                            bottom: 0,
+                        })
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            full_width_card(ui, BLUE_BG, BLUE_BD, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(Strings::mgr_update_avail(
+                                            self.lang(),
+                                            APP_NAME,
+                                            &mgr_update.version,
+                                            APP_VERSION,
+                                        ))
+                                        .family(semibold_family())
+                                        .size(12.0)
+                                        .color(ACCENT_BLUE),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if gold_cta_button(
+                                                ui,
+                                                s.update_and_restart,
+                                                Vec2::new(124.0, 23.0),
+                                                self.busy.is_none(),
+                                            )
+                                            .clicked()
+                                            {
+                                                self.trigger_self_update(mgr_update);
+                                            }
+                                        },
+                                    );
+                                });
+                            });
                         });
-                    });
                     ui.add_space(9.0);
                 }
 
-                // Sticky action/filter bar for Opti & QoL tabs
+                // Sticky action/filter bar for Opti & QoL tabs (aligned pixel-perfectly with scrolled boxes)
                 match self.tab {
                     Tab::Settings => {
                         egui::Frame::NONE
                             .inner_margin(egui::Margin {
                                 left: 0,
-                                right: 12,
+                                right: STICKY_BAR_RIGHT_PAD,
                                 top: 0,
                                 bottom: 0,
                             })
@@ -1318,7 +1401,7 @@ impl eframe::App for ManagerApp {
                         egui::Frame::NONE
                             .inner_margin(egui::Margin {
                                 left: 0,
-                                right: 12,
+                                right: STICKY_BAR_RIGHT_PAD,
                                 top: 0,
                                 bottom: 0,
                             })
@@ -1343,7 +1426,7 @@ impl eframe::App for ManagerApp {
                         egui::Frame::NONE
                             .inner_margin(egui::Margin {
                                 left: 0,
-                                right: 8,
+                                right: SCROLL_CONTENT_RIGHT_PAD,
                                 top: 0,
                                 bottom: 4,
                             })
@@ -1366,6 +1449,7 @@ impl ManagerApp {
     // Install & Update Tab
     // -----------------------------------------------------------------------
     fn draw_install_tab(&mut self, ui: &mut egui::Ui) {
+        let s = self.tr();
         let valid_dir = self.valid_game_dir();
         let can_act = self.busy.is_none() && valid_dir;
         let qol_available = self
@@ -1395,34 +1479,84 @@ impl ManagerApp {
             .map(|r| r.openal_health.clone())
             .unwrap_or(ComponentHealth::NotInstalled);
 
-        section_box(
+        let (opti_txt, opti_bg, opti_bd, opti_fg, opti_btn, opti_installed, opti_pri) =
+            format_comp_status(s, &opti_health);
+        let (qol_txt, qol_bg, qol_bd, qol_fg, qol_btn, qol_installed, qol_pri) =
+            format_comp_status(s, &qol_health);
+        let (oal_txt, oal_bg, oal_bd, oal_fg, oal_btn, oal_installed, oal_pri) =
+            format_comp_status(s, &openal_health);
+
+        let any_installed = opti_installed || qol_installed || oal_installed;
+        let all_up_to_date = matches!(opti_health, ComponentHealth::UpToDate { .. })
+            && (!qol_available || matches!(qol_health, ComponentHealth::UpToDate { .. }))
+            && (!openal_available || matches!(openal_health, ComponentHealth::UpToDate { .. }));
+        let all_enabled = can_act && qol_available && !all_up_to_date;
+
+        let mut install_action: Option<InstallComponents> = None;
+        let mut uninstall_action: Option<InstallComponents> = None;
+        let mut bulk_install_action: Option<InstallComponents> = None;
+        let mut bulk_uninstall_action: Option<InstallComponents> = None;
+
+        let has_runtime_update = self.has_runtime_update_available();
+        let whats_new_note = if has_runtime_update {
+            self.manifest.as_ref().and_then(|m| {
+                let notes = m.notes.trim();
+                if notes.is_empty() {
+                    None
+                } else {
+                    Some(format!("{}{}: {}", s.whats_new_prefix, m.version, notes))
+                }
+            })
+        } else {
+            None
+        };
+        let chain_note: Option<&'static str> = self.report.as_ref().and_then(|rep| {
+            if rep.check.d3d9_chain_present {
+                Some(s.chain_active_msg)
+            } else if rep.state.is_none()
+                && rep.check.d3d9_dll_sha256.is_some()
+                && !rep.check.d3d9_is_propti_loader
+            {
+                Some(s.chain_detected_msg)
+            } else {
+                None
+            }
+        });
+
+        // Compute uniform right-side button column width across all 3 component rows (handles PT/RU labels cleanly!)
+        let max_pri_w = [opti_btn, qol_btn, oal_btn]
+            .iter()
+            .map(|l| measure_btn_w(ui, l, 80.0))
+            .fold(80.0_f32, f32::max);
+        let max_sec_w = [s.btn_uninstall, s.btn_restore_stock]
+            .iter()
+            .map(|l| measure_btn_w(ui, l, 90.0))
+            .fold(90.0_f32, f32::max);
+        let comp_buttons_w = max_pri_w + max_sec_w + 8.0;
+
+        section_box_with_footer(
             ui,
-            "Runtime Components",
-            Some("Toggleable · Stock DLLs backed up automatically"),
+            s.sec_components,
+            Some(s.sec_components_sub),
             |_| {},
             |ui| {
                 if !valid_dir {
-                    callout_banner(
-                        ui,
-                        RED_BG,
-                        RED_BD,
-                        ACCENT_RED,
-                        "Select a valid Project Reality: BF2 folder above containing PRBF2.exe and RendDX9.dll.",
-                    );
+                    callout_banner(ui, RED_BG, RED_BD, ACCENT_RED, s.invalid_dir_callout);
                     return;
                 }
 
                 // 1. PR Opti
-                let (opti_txt, opti_bg, opti_bd, opti_fg, opti_btn, opti_installed, opti_pri) =
-                    format_comp_status(&opti_health);
-                let mut install_opti = false;
-                let mut uninstall_opti = false;
+                let mut p_click = false;
+                let mut s_click = false;
                 component_row(
                     ui,
                     false,
-                    "PR Opti — Performance",
+                    comp_buttons_w,
+                    max_pri_w,
+                    max_sec_w,
+                    s.comp_opti_title,
                     DLL_PR_OPTI,
-                    "SM 3.0 hardware instancing, physical-core MT culling/OverGrowth, thread-safe allocator & ~4x faster loads.",
+                    s.comp_opti_desc,
                     &opti_txt,
                     opti_bg,
                     opti_bd,
@@ -1430,31 +1564,32 @@ impl ManagerApp {
                     opti_btn,
                     opti_pri,
                     can_act,
-                    "Uninstall",
+                    s.btn_uninstall,
                     can_act && opti_installed,
-                    &mut install_opti,
-                    &mut uninstall_opti,
+                    &mut p_click,
+                    &mut s_click,
                 );
-                if install_opti {
-                    self.trigger_install(InstallComponents::OPTI_ONLY);
+                if p_click {
+                    install_action = Some(InstallComponents::OPTI_ONLY);
                 }
-                if uninstall_opti {
-                    self.trigger_uninstall(InstallComponents::OPTI_ONLY);
+                if s_click {
+                    uninstall_action = Some(InstallComponents::OPTI_ONLY);
                 }
 
                 ui.add_space(5.0);
 
                 // 2. PR QoL
-                let (qol_txt, qol_bg, qol_bd, qol_fg, qol_btn, qol_installed, qol_pri) =
-                    format_comp_status(&qol_health);
-                let mut install_qol = false;
-                let mut uninstall_qol = false;
+                p_click = false;
+                s_click = false;
                 component_row(
                     ui,
                     true,
-                    "PR QoL — Graphics, Audio & Fixes",
+                    comp_buttons_w,
+                    max_pri_w,
+                    max_sec_w,
+                    s.comp_qol_title,
                     DLL_PR_QOL,
-                    "Raw Input, net interp, frame pacer, 16x AF, MSAA ATOC, 2048-4096px shadows, 3D audio & verified bugfixes.",
+                    s.comp_qol_desc,
                     &qol_txt,
                     qol_bg,
                     qol_bd,
@@ -1462,39 +1597,40 @@ impl ManagerApp {
                     qol_btn,
                     qol_pri,
                     can_act && qol_available,
-                    "Uninstall",
+                    s.btn_uninstall,
                     can_act && qol_installed,
-                    &mut install_qol,
-                    &mut uninstall_qol,
+                    &mut p_click,
+                    &mut s_click,
                 );
-                if install_qol {
-                    self.trigger_install(InstallComponents::QOL_ONLY);
+                if p_click {
+                    install_action = Some(InstallComponents::QOL_ONLY);
                 }
-                if uninstall_qol {
-                    self.trigger_uninstall(InstallComponents::QOL_ONLY);
+                if s_click {
+                    uninstall_action = Some(InstallComponents::QOL_ONLY);
                 }
 
                 ui.add_space(5.0);
 
                 // 3. OpenAL Soft
-                let (oal_txt, oal_bg, oal_bd, oal_fg, oal_btn, oal_installed, oal_pri) =
-                    format_comp_status(&openal_health);
                 let oal_status_display = if !oal_installed && !openal_available {
-                    "NOT IN SOURCE".to_string()
+                    s.st_not_in_source.to_string()
                 } else {
                     oal_txt
                 };
                 let oal_desc = if !oal_installed && !openal_available {
-                    "OpenAL Soft 1.25.2 (cuts audio frametime spikes, adds HRTF & EAX 3/5) — build runtime/openal/build_openal.sh for local install."
+                    s.comp_oal_missing_desc
                 } else {
-                    "OpenAL Soft 1.25.2 — cuts audio frametime spikes, adds EAX 3.0/5.0, binaural HRTF & hot-plug; backs up stock Creative DLL."
+                    s.comp_oal_desc
                 };
-                let mut install_oal = false;
-                let mut uninstall_oal = false;
+                p_click = false;
+                s_click = false;
                 component_row(
                     ui,
                     false,
-                    "OpenAL Soft 3D Audio + HRTF",
+                    comp_buttons_w,
+                    max_pri_w,
+                    max_sec_w,
+                    s.comp_oal_title,
                     DLL_BF2_OPENAL,
                     oal_desc,
                     &oal_status_display,
@@ -1504,83 +1640,53 @@ impl ManagerApp {
                     oal_btn,
                     oal_pri,
                     can_act && openal_available,
-                    "Restore Stock",
+                    s.btn_restore_stock,
                     can_act && oal_installed,
-                    &mut install_oal,
-                    &mut uninstall_oal,
+                    &mut p_click,
+                    &mut s_click,
                 );
-                if install_oal {
-                    self.trigger_install(InstallComponents::OPENAL_ONLY);
+                if p_click {
+                    install_action = Some(InstallComponents::OPENAL_ONLY);
                 }
-                if uninstall_oal {
-                    self.trigger_uninstall(InstallComponents::OPENAL_ONLY);
+                if s_click {
+                    uninstall_action = Some(InstallComponents::OPENAL_ONLY);
                 }
 
                 // Inline release notes callout when an update is available
-                let has_runtime_update = self.has_runtime_update_available();
-                if has_runtime_update {
-                    if let Some(m) = &self.manifest {
-                        let notes = m.notes.trim();
-                        if !notes.is_empty() {
-                            ui.add_space(7.0);
-                            callout_banner(
-                                ui,
-                                BLUE_BG,
-                                BLUE_BD,
-                                Color32::from_rgb(184, 220, 250),
-                                &format!("What's new in v{}: {}", m.version, notes),
-                            );
-                        }
-                    }
+                if let Some(note_text) = &whats_new_note {
+                    ui.add_space(7.0);
+                    callout_banner(
+                        ui,
+                        BLUE_BG,
+                        BLUE_BD,
+                        Color32::from_rgb(184, 220, 250),
+                        note_text,
+                    );
                 }
 
                 // Third-party d3d9 chaining note
-                if let Some(rep) = &self.report {
-                    if rep.check.d3d9_chain_present {
-                        ui.add_space(7.0);
-                        callout_banner(
-                            ui,
-                            AMBER_BG,
-                            AMBER_BD,
-                            Color32::from_rgb(235, 208, 140),
-                            "Chaining active: existing third-party d3d9.dll -> d3d9_chain.dll",
-                        );
-                    } else if rep.state.is_none()
-                        && rep.check.d3d9_dll_sha256.is_some()
-                        && !rep.check.d3d9_is_propti_loader
-                    {
-                        ui.add_space(7.0);
-                        callout_banner(
-                            ui,
-                            AMBER_BG,
-                            AMBER_BD,
-                            Color32::from_rgb(235, 208, 140),
-                            "Detected an existing third-party d3d9.dll (e.g. DXVK/ReShade). On install it will be preserved as d3d9_chain.dll and chained automatically.",
-                        );
-                    }
+                if let Some(chain_text) = chain_note {
+                    ui.add_space(7.0);
+                    callout_banner(
+                        ui,
+                        AMBER_BG,
+                        AMBER_BD,
+                        Color32::from_rgb(235, 208, 140),
+                        chain_text,
+                    );
                 }
-
-                ui.add_space(9.0);
-                subtle_divider(ui);
-                ui.add_space(8.0);
-
-                // Bulk actions row
-                let any_installed = opti_installed || qol_installed || oal_installed;
-                let all_up_to_date = matches!(opti_health, ComponentHealth::UpToDate { .. })
-                    && (!qol_available || matches!(qol_health, ComponentHealth::UpToDate { .. }))
-                    && (!openal_available
-                        || matches!(openal_health, ComponentHealth::UpToDate { .. }));
-                let all_enabled = can_act && qol_available && !all_up_to_date;
-
+            },
+            valid_dir,
+            |ui| {
                 ui.horizontal(|ui| {
                     let all_label = if openal_available {
-                        "INSTALL / UPDATE ALL"
+                        s.btn_install_update_all
                     } else {
-                        "INSTALL / UPDATE BOTH"
+                        s.btn_install_update_both
                     };
-                    if gold_cta_button(ui, all_label, Vec2::new(166.0, 28.0), all_enabled).clicked()
+                    if gold_cta_button(ui, all_label, Vec2::new(166.0, 27.0), all_enabled).clicked()
                     {
-                        self.trigger_install(if openal_available {
+                        bulk_install_action = Some(if openal_available {
                             InstallComponents::ALL
                         } else {
                             InstallComponents::BOTH
@@ -1589,45 +1695,50 @@ impl ManagerApp {
 
                     if all_up_to_date {
                         ui.add_space(4.0);
-                        rect_tag(ui, "ALL UP TO DATE", GREEN_BG, GREEN_BD, ACCENT_GREEN);
+                        rect_tag(ui, s.st_all_up_to_date, GREEN_BG, GREEN_BD, ACCENT_GREEN);
                     }
 
                     ui.add_space(4.0);
                     if retro_button(
                         ui,
-                        "Uninstall All / Restore Stock",
-                        Vec2::new(172.0, 28.0),
+                        s.btn_uninstall_all,
+                        Vec2::new(160.0, 27.0),
                         can_act && any_installed,
                         true,
                     )
                     .clicked()
                     {
-                        self.trigger_uninstall(InstallComponents::ALL);
+                        bulk_uninstall_action = Some(InstallComponents::ALL);
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.checkbox(&mut self.purge_config_on_uninstall, "Purge .ini / .log")
-                            .on_hover_text(
-                                "Also delete pr_opti.ini, pr_qol.ini, and runtime .log files on uninstall.",
-                            );
+                        ui.checkbox(&mut self.purge_config_on_uninstall, s.chk_purge_ini)
+                            .on_hover_text(s.chk_purge_ini_tip);
                     });
                 });
             },
         );
+
+        if let Some(c) = install_action.or(bulk_install_action) {
+            self.trigger_install(c);
+        }
+        if let Some(c) = uninstall_action.or(bulk_uninstall_action) {
+            self.trigger_uninstall(c);
+        }
 
         ui.add_space(10.0);
 
         // 2. Release Source box (collapsible by default in GitHub mode)
         let source_summary = match self.prefs.source_kind {
             SourceKind::GitHub => format!("GitHub: {}", self.prefs.github_repo.trim()),
-            SourceKind::LocalDir => "Local DLL Folder".to_string(),
-            SourceKind::LocalZip => "Local ZIP Bundle".to_string(),
-            SourceKind::CustomManifestUrl => "Custom Manifest URL".to_string(),
+            SourceKind::LocalDir => s.src_local_dir.to_string(),
+            SourceKind::LocalZip => s.src_local_zip.to_string(),
+            SourceKind::CustomManifestUrl => s.src_custom_url.to_string(),
         };
         let manifest_ver_pill = self
             .manifest
             .as_ref()
-            .map(|m| format!("Latest v{}", m.version));
+            .map(|m| format!("{}{}", s.latest_prefix, m.version));
         let force_show_error = self.manifest_error.is_some();
         let header_sub = if let Some(ver) = &manifest_ver_pill {
             format!("{} · {}", source_summary, ver)
@@ -1639,11 +1750,11 @@ impl ManagerApp {
         let expanded = self.update_source_expanded;
         section_box(
             ui,
-            "Update Source & Startup",
+            s.sec_source,
             Some(&header_sub),
             |ui| {
-                let toggle_lbl = if expanded { "Hide" } else { "Configure" };
-                if retro_button(ui, toggle_lbl, Vec2::new(72.0, 21.0), true, false).clicked() {
+                let toggle_lbl = if expanded { s.btn_hide } else { s.btn_configure };
+                if retro_button(ui, toggle_lbl, Vec2::new(66.0, 20.0), true, false).clicked() {
                     toggle_source = true;
                 }
             },
@@ -1658,7 +1769,7 @@ impl ManagerApp {
                             if ui
                                 .checkbox(
                                     &mut self.prefs.auto_check_on_startup,
-                                    "Check for updates on launch",
+                                    s.chk_check_on_launch,
                                 )
                                 .changed()
                             {
@@ -1670,7 +1781,7 @@ impl ManagerApp {
                                     auto_mgr_enabled,
                                     egui::Checkbox::new(
                                         &mut self.prefs.auto_update_manager_on_startup,
-                                        "Auto-update Manager on launch",
+                                        s.chk_auto_update_mgr,
                                     ),
                                 )
                                 .changed()
@@ -1679,17 +1790,33 @@ impl ManagerApp {
                             }
                         } else {
                             ui.label(
-                                RichText::new(format!("Active source: {}", source_summary))
-                                    .size(12.0)
-                                    .color(TEXT_MUTED),
+                                RichText::new(format!(
+                                    "{}{}",
+                                    s.active_source_prefix, source_summary
+                                ))
+                                .size(12.0)
+                                .color(TEXT_MUTED),
                             );
                         }
                         if self.prefs.source_kind == SourceKind::GitHub {
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if retro_button(ui, "Open Releases »", Vec2::new(104.0, 22.0), true, false).clicked() {
-                                    let _ = open::that(github_releases_page_url(&self.prefs.github_repo));
-                                }
-                            });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if retro_button(
+                                        ui,
+                                        s.btn_open_releases_arrows,
+                                        Vec2::new(104.0, 22.0),
+                                        true,
+                                        false,
+                                    )
+                                    .clicked()
+                                    {
+                                        let _ = open::that(github_releases_page_url(
+                                            &self.prefs.github_repo,
+                                        ));
+                                    }
+                                },
+                            );
                         }
                     });
                     if let Some(err) = &self.manifest_error {
@@ -1703,31 +1830,27 @@ impl ManagerApp {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 12.0;
                     source_changed |= ui
-                        .radio_value(
-                            &mut self.prefs.source_kind,
-                            SourceKind::GitHub,
-                            "GitHub Releases",
-                        )
+                        .radio_value(&mut self.prefs.source_kind, SourceKind::GitHub, s.src_github)
                         .changed();
                     source_changed |= ui
                         .radio_value(
                             &mut self.prefs.source_kind,
                             SourceKind::LocalDir,
-                            "Local DLL Folder",
+                            s.src_local_dir,
                         )
                         .changed();
                     source_changed |= ui
                         .radio_value(
                             &mut self.prefs.source_kind,
                             SourceKind::LocalZip,
-                            "Local ZIP Bundle",
+                            s.src_local_zip,
                         )
                         .changed();
                     source_changed |= ui
                         .radio_value(
                             &mut self.prefs.source_kind,
                             SourceKind::CustomManifestUrl,
-                            "Custom Manifest URL",
+                            s.src_custom_url,
                         )
                         .changed();
                 });
@@ -1741,46 +1864,58 @@ impl ManagerApp {
                 match self.prefs.source_kind {
                     SourceKind::GitHub => {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("Repository:").color(TEXT_SECONDARY));
-                            let w = (ui.available_width() - 122.0).max(160.0);
+                            ui.label(RichText::new(s.lbl_repo).color(TEXT_SECONDARY));
+                            let btn_w = measure_btn_w(ui, s.btn_open_releases, 102.0);
+                            let w = (ui.available_width() - btn_w - 14.0).max(160.0);
                             if ui
-                                .add(
+                                .add_sized(
+                                    [w, 23.0],
                                     egui::TextEdit::singleline(&mut self.prefs.github_repo)
                                         .font(egui::TextStyle::Monospace)
-                                        .desired_width(w)
+                                        .margin(egui::Margin::symmetric(7, 4))
                                         .hint_text("owner/prbf2-opti"),
                                 )
                                 .changed()
                             {
                                 self.prefs.save();
                             }
-                            if retro_button(ui, "Open Releases", Vec2::new(102.0, 23.0), true, false)
-                                .clicked()
+                            if retro_button(
+                                ui,
+                                s.btn_open_releases,
+                                Vec2::new(btn_w, 23.0),
+                                true,
+                                false,
+                            )
+                            .clicked()
                             {
-                                let _ = open::that(github_releases_page_url(&self.prefs.github_repo));
+                                let _ = open::that(github_releases_page_url(
+                                    &self.prefs.github_repo,
+                                ));
                             }
                         });
                     }
                     SourceKind::LocalDir => {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("DLL Folder:").color(TEXT_SECONDARY));
-                            let w = (ui.available_width() - 88.0).max(160.0);
+                            ui.label(RichText::new(s.lbl_dll_folder).color(TEXT_SECONDARY));
+                            let btn_w = measure_btn_w(ui, s.browse, 74.0);
+                            let w = (ui.available_width() - btn_w - 14.0).max(160.0);
                             if ui
-                                .add(
+                                .add_sized(
+                                    [w, 23.0],
                                     egui::TextEdit::singleline(&mut self.prefs.local_dir)
                                         .font(egui::TextStyle::Monospace)
-                                        .desired_width(w)
-                                        .hint_text("Path to runtime/build containing the DLLs"),
+                                        .margin(egui::Margin::symmetric(7, 4))
+                                        .hint_text(s.hint_local_dir),
                                 )
                                 .changed()
                             {
                                 self.prefs.save();
                             }
-                            if retro_button(ui, "Browse...", Vec2::new(74.0, 23.0), true, false)
+                            if retro_button(ui, s.browse, Vec2::new(btn_w, 23.0), true, false)
                                 .clicked()
                             {
                                 if let Some(dir) = rfd::FileDialog::new()
-                                    .set_title("Select folder containing pr_opti.dll and d3d9.dll")
+                                    .set_title(s.hint_local_dir)
                                     .pick_folder()
                                 {
                                     self.prefs.local_dir = dir.to_string_lossy().into_owned();
@@ -1792,20 +1927,22 @@ impl ManagerApp {
                     }
                     SourceKind::LocalZip => {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("ZIP Bundle:").color(TEXT_SECONDARY));
-                            let w = (ui.available_width() - 88.0).max(160.0);
+                            ui.label(RichText::new(s.lbl_zip_bundle).color(TEXT_SECONDARY));
+                            let btn_w = measure_btn_w(ui, s.browse, 74.0);
+                            let w = (ui.available_width() - btn_w - 14.0).max(160.0);
                             if ui
-                                .add(
+                                .add_sized(
+                                    [w, 23.0],
                                     egui::TextEdit::singleline(&mut self.prefs.local_zip)
                                         .font(egui::TextStyle::Monospace)
-                                        .desired_width(w)
-                                        .hint_text("Path to pr-opti-runtime-vX.Y.Z.zip"),
+                                        .margin(egui::Margin::symmetric(7, 4))
+                                        .hint_text(s.hint_local_zip),
                                 )
                                 .changed()
                             {
                                 self.prefs.save();
                             }
-                            if retro_button(ui, "Browse...", Vec2::new(74.0, 23.0), true, false)
+                            if retro_button(ui, s.browse, Vec2::new(btn_w, 23.0), true, false)
                                 .clicked()
                             {
                                 if let Some(file) = rfd::FileDialog::new()
@@ -1821,13 +1958,14 @@ impl ManagerApp {
                     }
                     SourceKind::CustomManifestUrl => {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("Manifest URL:").color(TEXT_SECONDARY));
+                            ui.label(RichText::new(s.lbl_manifest_url).color(TEXT_SECONDARY));
                             let w = (ui.available_width() - 8.0).max(160.0);
                             if ui
-                                .add(
+                                .add_sized(
+                                    [w, 23.0],
                                     egui::TextEdit::singleline(&mut self.prefs.custom_manifest_url)
                                         .font(egui::TextStyle::Monospace)
-                                        .desired_width(w)
+                                        .margin(egui::Margin::symmetric(7, 4))
                                         .hint_text(
                                             "https://.../manifest.json or file:///.../manifest.json",
                                         ),
@@ -1850,7 +1988,7 @@ impl ManagerApp {
                         if ui
                             .checkbox(
                                 &mut self.prefs.auto_check_on_startup,
-                                "Check for updates on launch",
+                                s.chk_check_on_launch,
                             )
                             .changed()
                         {
@@ -1862,12 +2000,10 @@ impl ManagerApp {
                                 auto_mgr_enabled,
                                 egui::Checkbox::new(
                                     &mut self.prefs.auto_update_manager_on_startup,
-                                    "Auto-update Manager on launch",
+                                    s.chk_auto_update_mgr,
                                 ),
                             )
-                            .on_hover_text(
-                                "Automatically download, verify SHA-256, and relaunch when a newer PR Opti Manager is released.",
-                            )
+                            .on_hover_text(s.chk_auto_update_mgr_tip)
                             .changed()
                         {
                             self.prefs.save();
@@ -1881,7 +2017,7 @@ impl ManagerApp {
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
-                            RichText::new("AVAILABLE:")
+                            RichText::new(s.available_lbl)
                                 .size(11.0)
                                 .family(mono_semibold_family())
                                 .color(TEXT_MUTED),
@@ -1947,10 +2083,10 @@ impl ManagerApp {
             let mut clear_log = false;
             section_box(
                 ui,
-                "Activity Log",
+                s.sec_activity,
                 None,
                 |ui| {
-                    if retro_button(ui, "Clear", Vec2::new(50.0, 20.0), true, false).clicked() {
+                    if retro_button(ui, s.btn_clear, Vec2::new(50.0, 20.0), true, false).clicked() {
                         clear_log = true;
                     }
                 },
@@ -1986,30 +2122,34 @@ impl ManagerApp {
     // Opti (pr_opti.ini) Sticky Bar + Tab
     // -----------------------------------------------------------------------
     fn draw_opti_sticky_bar(&mut self, ui: &mut egui::Ui) {
+        let s = self.tr();
         let valid_dir = self.valid_game_dir();
         full_width_card(ui, BG_SUBCARD, BORDER_SUBTLE, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 5.0;
                 ui.label(
-                    RichText::new("PRESETS:")
-                        .size(10.5)
+                    RichText::new(s.presets_lbl)
+                        .size(11.0)
                         .family(mono_semibold_family())
                         .color(TEXT_MUTED),
                 );
-                if retro_button(ui, "Recommended", Vec2::new(0.0, 23.0), true, false).clicked() {
+                if retro_button(ui, s.preset_recommended, Vec2::new(0.0, 23.0), true, false)
+                    .clicked()
+                {
                     self.ini_cfg.apply_preset(ConfigPreset::Recommended);
                     self.ini_dirty = true;
                 }
-                if retro_button(ui, "Safe (1T)", Vec2::new(0.0, 23.0), true, false).clicked() {
+                if retro_button(ui, s.preset_safe_1t, Vec2::new(0.0, 23.0), true, false).clicked() {
                     self.ini_cfg.apply_preset(ConfigPreset::SafeSingleThread);
                     self.ini_dirty = true;
                 }
-                if retro_button(ui, "Load-Time", Vec2::new(0.0, 23.0), true, false).clicked() {
+                if retro_button(ui, s.preset_load_time, Vec2::new(0.0, 23.0), true, false).clicked()
+                {
                     self.ini_cfg.apply_preset(ConfigPreset::LoadTimeOnly);
                     self.ini_dirty = true;
                 }
-                if retro_button(ui, "Off", Vec2::new(0.0, 23.0), true, false)
-                    .on_hover_text("Disable PR Opti master switch")
+                if retro_button(ui, s.preset_off, Vec2::new(0.0, 23.0), true, false)
+                    .on_hover_text(s.preset_off_tip)
                     .clicked()
                 {
                     self.ini_cfg.apply_preset(ConfigPreset::Disabled);
@@ -2018,31 +2158,33 @@ impl ManagerApp {
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 5.0;
-                    if gold_cta_button(ui, "Save pr_opti.ini", Vec2::new(112.0, 23.0), valid_dir)
+                    if gold_cta_button(ui, s.btn_save_opti, Vec2::new(108.0, 23.0), valid_dir)
                         .clicked()
                     {
                         self.save_opti_ini();
                     }
-                    if retro_button(ui, "Reload", Vec2::new(54.0, 23.0), valid_dir, false).clicked()
+                    if retro_button(ui, s.btn_reload, Vec2::new(54.0, 23.0), valid_dir, false)
+                        .clicked()
                     {
                         self.ini_dirty = false;
                         let dir = self.game_dir_path();
                         self.reload_ini_if_needed(&dir);
                     }
                     if self.ini_dirty {
-                        rect_tag(ui, "UNSAVED", AMBER_BG, AMBER_BD, ACCENT_GOLD);
+                        rect_tag(ui, s.unsaved_tag, AMBER_BG, AMBER_BD, ACCENT_GOLD);
                     }
                     if !self.opti_filter.is_empty()
-                        && retro_button(ui, "×", Vec2::new(22.0, 23.0), true, false).clicked()
+                        && retro_button(ui, "×", Vec2::new(23.0, 23.0), true, false).clicked()
                     {
                         self.opti_filter.clear();
                     }
-                    let fw = ui.available_width().clamp(115.0, 190.0);
-                    ui.add(
+                    let fw = ui.available_width().clamp(88.0, 180.0);
+                    ui.add_sized(
+                        [fw, 23.0],
                         egui::TextEdit::singleline(&mut self.opti_filter)
                             .font(egui::TextStyle::Monospace)
-                            .desired_width(fw)
-                            .hint_text("Filter name or key..."),
+                            .margin(egui::Margin::symmetric(7, 4))
+                            .hint_text(s.opti_filter_hint),
                     );
                 });
             });
@@ -2050,54 +2192,40 @@ impl ManagerApp {
     }
 
     fn draw_settings_tab(&mut self, ui: &mut egui::Ui) {
+        let s = self.tr();
         let mut changed = false;
         let q = self.opti_filter.clone();
         let mut any_shown = false;
 
         // Master switches
         {
-            let rows: [(&str, &str, &str, bool); 3] = [
-                (
-                    "Enable PR Opti runtime hooks",
-                    "Master switch for all CPU, renderer, and load-time hooks in pr_opti.dll.",
-                    "enabled",
-                    self.ini_cfg.enabled,
-                ),
-                (
-                    "Write startup & shutdown stats to pr_opti.log",
-                    "Logs active hooks, hardware/overlay census, and load timings (rotates per session).",
-                    "log",
-                    self.ini_cfg.log,
-                ),
-                (
-                    "Write crash report & minidump on unexpected crash",
-                    "Captures pr_opti_crash.log + compact pr_opti_crash.dmp on CTD for troubleshooting.",
-                    "crash_dumps",
-                    self.ini_cfg.crash_dumps,
-                ),
-            ];
-            let visible: Vec<usize> = rows
-                .iter()
-                .enumerate()
-                .filter(|(_, (t, d, k, _))| matches_filter(&q, t, d, k))
-                .map(|(i, _)| i)
+            const KEYS: [&str; 3] = ["enabled", "log", "crash_dumps"];
+            let vals = [self.ini_cfg.enabled, self.ini_cfg.log, self.ini_cfg.crash_dumps];
+            let visible: Vec<usize> = (0..3)
+                .filter(|&i| matches_setting(&q, s.opti_general[i], EN.opti_general[i], KEYS[i]))
                 .collect();
             if !visible.is_empty() {
                 any_shown = true;
-                let on_count = rows.iter().filter(|r| r.3).count();
-                let sub = format!("{}/{} ON · Master runtime controls for pr_opti.dll", on_count, rows.len());
-                section_box(ui, "General", Some(&sub), |_| {}, |ui| {
-                    for (pos, idx) in visible.iter().enumerate() {
+                let on_count = vals.iter().filter(|&&v| v).count();
+                let sub = format!(
+                    "{}/{} {} · {}",
+                    on_count,
+                    vals.len(),
+                    s.on_word,
+                    s.opti_sec_general_sub
+                );
+                section_box(ui, s.opti_sec_general, Some(&sub), |_| {}, |ui| {
+                    for (pos, &idx) in visible.iter().enumerate() {
                         if pos > 0 {
                             row_spacer(ui);
                         }
-                        let (t, d, k, _) = rows[*idx];
+                        let st = s.opti_general[idx];
                         let val = match idx {
                             0 => &mut self.ini_cfg.enabled,
                             1 => &mut self.ini_cfg.log,
                             _ => &mut self.ini_cfg.crash_dumps,
                         };
-                        changed |= setting_toggle(ui, val, t, d, k);
+                        changed |= setting_toggle(ui, val, st.title, st.desc, KEYS[idx]);
                     }
                 });
                 ui.add_space(10.0);
@@ -2106,272 +2234,173 @@ impl ManagerApp {
 
         let master_enabled = self.ini_cfg.enabled;
         if !master_enabled {
-            callout_banner(
-                ui,
-                AMBER_BG,
-                AMBER_BD,
-                ACCENT_GOLD,
-                "PR Opti master switch is disabled — the options below will not take effect until enabled.",
-            );
+            callout_banner(ui, AMBER_BG, AMBER_BD, ACCENT_GOLD, s.opti_master_disabled);
             ui.add_space(10.0);
         }
 
         ui.add_enabled_ui(master_enabled, |ui| {
             // Tier 1
             {
-                let rows: [(&str, &str, &str, bool); 7] = [
-                    (
-                        "Occluder culling prep & flat plane arena",
-                        "Flattens occluder plane storage for faster cache-friendly visibility tests.",
-                        "cull",
-                        self.ini_cfg.cull,
-                    ),
-                    (
-                        "Flat ObjectMgr / PhysicsNode / FrameInterp updates",
-                        "Replaces pointer-chasing traversal in simulation and frame interpolation loops.",
-                        "sim",
-                        self.ini_cfg.sim,
-                    ),
-                    (
-                        "Fast-skip empty visible light gather",
-                        "Skips redundant per-object dynamic light gather work when no lights are active.",
-                        "light_fast",
-                        self.ini_cfg.light_fast,
-                    ),
-                    (
-                        "Direct D3D9 shader constant binding",
-                        "Bypasses redundant wrapper indirection during renderer shader constant uploads.",
-                        "rashader",
-                        self.ini_cfg.rashader,
-                    ),
-                    (
-                        "D3D9 SM 3.0 hardware instancing (StaticMesh & OverGrowth)",
-                        "Collapses repeated opaque static/foliage draws into single instanced draw calls (-62% to -72% DCs).",
-                        "instancing",
-                        self.ini_cfg.instancing,
-                    ),
-                    (
-                        "Terrain drawDetailPass & effect param dedup",
-                        "Caches terrain effect techniques and deduplicates redundant parameter uploads.",
-                        "terrain",
-                        self.ini_cfg.terrain,
-                    ),
-                    (
-                        "Fast HUD & split/cull node rendering",
-                        "Optimizes per-frame Ref2, HudManager, SplitNode, and CullNode render paths.",
-                        "hud_render",
-                        self.ini_cfg.hud_render,
-                    ),
+                const KEYS: [&str; 7] = [
+                    "cull",
+                    "sim",
+                    "light_fast",
+                    "rashader",
+                    "instancing",
+                    "terrain",
+                    "hud_render",
                 ];
-                let visible: Vec<usize> = rows
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, (t, d, k, _))| matches_filter(&q, t, d, k))
-                    .map(|(i, _)| i)
+                let vals = [
+                    self.ini_cfg.cull,
+                    self.ini_cfg.sim,
+                    self.ini_cfg.light_fast,
+                    self.ini_cfg.rashader,
+                    self.ini_cfg.instancing,
+                    self.ini_cfg.terrain,
+                    self.ini_cfg.hud_render,
+                ];
+                let visible: Vec<usize> = (0..7)
+                    .filter(|&i| matches_setting(&q, s.opti_tier1[i], EN.opti_tier1[i], KEYS[i]))
                     .collect();
                 if !visible.is_empty() {
                     any_shown = true;
-                    let on_count = rows.iter().filter(|r| r.3).count();
-                    let sub = format!("{}/{} ON · Zero threading overhead", on_count, rows.len());
-                    section_box(
-                        ui,
-                        "Tier 1 — Single-Threaded CPU Optimizations",
-                        Some(&sub),
-                        |_| {},
-                        |ui| {
-                            for (pos, idx) in visible.iter().enumerate() {
-                                if pos > 0 {
-                                    row_spacer(ui);
-                                }
-                                let (t, d, k, _) = rows[*idx];
-                                let val = match idx {
-                                    0 => &mut self.ini_cfg.cull,
-                                    1 => &mut self.ini_cfg.sim,
-                                    2 => &mut self.ini_cfg.light_fast,
-                                    3 => &mut self.ini_cfg.rashader,
-                                    4 => &mut self.ini_cfg.instancing,
-                                    5 => &mut self.ini_cfg.terrain,
-                                    _ => &mut self.ini_cfg.hud_render,
-                                };
-                                changed |= setting_toggle(ui, val, t, d, k);
-                            }
-                        },
+                    let on_count = vals.iter().filter(|&&v| v).count();
+                    let sub = format!(
+                        "{}/{} {} · {}",
+                        on_count,
+                        vals.len(),
+                        s.on_word,
+                        s.opti_sec_tier1_sub
                     );
+                    section_box(ui, s.opti_sec_tier1, Some(&sub), |_| {}, |ui| {
+                        for (pos, &idx) in visible.iter().enumerate() {
+                            if pos > 0 {
+                                row_spacer(ui);
+                            }
+                            let st = s.opti_tier1[idx];
+                            let val = match idx {
+                                0 => &mut self.ini_cfg.cull,
+                                1 => &mut self.ini_cfg.sim,
+                                2 => &mut self.ini_cfg.light_fast,
+                                3 => &mut self.ini_cfg.rashader,
+                                4 => &mut self.ini_cfg.instancing,
+                                5 => &mut self.ini_cfg.terrain,
+                                _ => &mut self.ini_cfg.hud_render,
+                            };
+                            changed |= setting_toggle(ui, val, st.title, st.desc, KEYS[idx]);
+                        }
+                    });
                     ui.add_space(10.0);
                 }
             }
 
             // Tier 2 MT
             {
-                let bool_rows: [(&str, &str, &str, bool); 4] = [
-                    (
-                        "Parallel occluder culling",
-                        "Splits scene occluder visibility checks across worker threads.",
-                        "mt_cull",
-                        self.ini_cfg.mt_cull,
-                    ),
-                    (
-                        "Parallel ObjectDrawer enqueue & queue merge",
-                        "Builds per-worker draw lists in parallel and merges them before submission.",
-                        "mt_enqueue",
-                        self.ini_cfg.mt_enqueue,
-                    ),
-                    (
-                        "Async ParticleMgr / BfSound overlap",
-                        "Overlaps particle and sound frame updates with renderer work.",
-                        "mt_overlap",
-                        self.ini_cfg.mt_overlap,
-                    ),
-                    (
-                        "Parallel OverGrowth culling & StaticMesh enqueue",
-                        "Parallelizes foliage/overgrowth culling and static mesh enqueue passes.",
-                        "mt_overgrowth",
-                        self.ini_cfg.mt_overgrowth,
-                    ),
+                const KEYS: [&str; 4] = ["mt_cull", "mt_enqueue", "mt_overlap", "mt_overgrowth"];
+                let vals = [
+                    self.ini_cfg.mt_cull,
+                    self.ini_cfg.mt_enqueue,
+                    self.ini_cfg.mt_overlap,
+                    self.ini_cfg.mt_overgrowth,
                 ];
-                let visible_bools: Vec<usize> = bool_rows
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, (t, d, k, _))| matches_filter(&q, t, d, k))
-                    .map(|(i, _)| i)
+                let visible_bools: Vec<usize> = (0..4)
+                    .filter(|&i| {
+                        matches_setting(&q, s.opti_tier2_bools[i], EN.opti_tier2_bools[i], KEYS[i])
+                    })
                     .collect();
-                let show_threads = matches_filter(
-                    &q,
-                    "Worker thread count",
-                    "0 = auto (based on physical CPU cores, max 4); recommended for all CPUs.",
-                    "threads",
-                );
+                let show_threads = matches_setting(&q, s.opti_threads, EN.opti_threads, "threads");
                 if !visible_bools.is_empty() || show_threads {
                     any_shown = true;
-                    let on_count = bool_rows.iter().filter(|r| r.3).count();
-                    let sub = format!("{}/{} ON · Physical-core-aware worker pool", on_count, bool_rows.len());
-                    section_box(
-                        ui,
-                        "Tier 2 — Worker-Thread Parallelization",
-                        Some(&sub),
-                        |_| {},
-                        |ui| {
-                            let mut rendered = 0usize;
-                            for idx in visible_bools {
-                                if rendered > 0 {
-                                    row_spacer(ui);
-                                }
-                                let (t, d, k, _) = bool_rows[idx];
-                                let val = match idx {
-                                    0 => &mut self.ini_cfg.mt_cull,
-                                    1 => &mut self.ini_cfg.mt_enqueue,
-                                    2 => &mut self.ini_cfg.mt_overlap,
-                                    _ => &mut self.ini_cfg.mt_overgrowth,
-                                };
-                                changed |= setting_toggle(ui, val, t, d, k);
-                                rendered += 1;
-                            }
-                            if show_threads {
-                                if rendered > 0 {
-                                    row_spacer(ui);
-                                }
-                                changed |= setting_slider_i32(
-                                    ui,
-                                    &mut self.ini_cfg.threads,
-                                    0..=16,
-                                    "Worker thread count",
-                                    "0 = auto (based on physical CPU cores, max 4); recommended for all CPUs.",
-                                    "threads",
-                                    "",
-                                );
-                            }
-                        },
+                    let on_count = vals.iter().filter(|&&v| v).count();
+                    let sub = format!(
+                        "{}/{} {} · {}",
+                        on_count,
+                        vals.len(),
+                        s.on_word,
+                        s.opti_sec_tier2_sub
                     );
+                    section_box(ui, s.opti_sec_tier2, Some(&sub), |_| {}, |ui| {
+                        let mut rendered = 0usize;
+                        for idx in visible_bools {
+                            if rendered > 0 {
+                                row_spacer(ui);
+                            }
+                            let st = s.opti_tier2_bools[idx];
+                            let val = match idx {
+                                0 => &mut self.ini_cfg.mt_cull,
+                                1 => &mut self.ini_cfg.mt_enqueue,
+                                2 => &mut self.ini_cfg.mt_overlap,
+                                _ => &mut self.ini_cfg.mt_overgrowth,
+                            };
+                            changed |= setting_toggle(ui, val, st.title, st.desc, KEYS[idx]);
+                            rendered += 1;
+                        }
+                        if show_threads {
+                            if rendered > 0 {
+                                row_spacer(ui);
+                            }
+                            changed |= setting_slider_i32(
+                                ui,
+                                &mut self.ini_cfg.threads,
+                                0..=16,
+                                s.opti_threads.title,
+                                s.opti_threads.desc,
+                                "threads",
+                                "",
+                            );
+                        }
+                    });
                     ui.add_space(10.0);
                 }
             }
 
             // Load-time L1-L11
             {
-                let rows: [(&str, &str, &str, bool); 11] = [
-                    (
-                        "Bypass dead GameSpy availability timeout",
-                        "Eliminates the startup stall waiting on deprecated GameSpy endpoints.",
-                        "fast_gamespy_check",
-                        self.ini_cfg.fast_gamespy_check,
-                    ),
-                    (
-                        "Skip redundant first-load shader reload",
-                        "Avoids compiling the full shader set twice during initial boot.",
-                        "skip_first_shader_reload",
-                        self.ini_cfg.skip_first_shader_reload,
-                    ),
-                    (
-                        "Fix double-read .cfx shader cache bug",
-                        "Reads each cached .cfx shader file once instead of twice per map load.",
-                        "single_read_cfx",
-                        self.ini_cfg.single_read_cfx,
-                    ),
-                    (
-                        "Unified O(1) archive hash index",
-                        "Replaces linear ZIP archive scans with a single O(1) hash table lookup.",
-                        "fast_archive_index",
-                        self.ini_cfg.fast_archive_index,
-                    ),
-                    (
-                        "Zero-alloc console parser & O(1) lookup",
-                        "Speeds up parsing thousands of .con script commands during map load.",
-                        "fast_console",
-                        self.ini_cfg.fast_console,
-                    ),
-                    (
-                        "Parallel ZIP asset inflate prefetch during load",
-                        "Decompresses textures, meshes, and audio asynchronously ahead of upload.",
-                        "tex_prefetch",
-                        self.ini_cfg.tex_prefetch,
-                    ),
-                    (
-                        "O(1) HUD texture & NameTree cache",
-                        "Eliminates quadratic HUD template and texture lookups at map start.",
-                        "fast_hud_init",
-                        self.ini_cfg.fast_hud_init,
-                    ),
-                    (
-                        "Fast startup CPU frequency probe",
-                        "Shortens the 1000ms startup CPU MHz Sleep probe to 20ms (~1.0s saved).",
-                        "fast_cpu_probe",
-                        self.ini_cfg.fast_cpu_probe,
-                    ),
-                    (
-                        "Persistent binary .fx shader cache",
-                        "Caches compiled D3DX .fx shaders on disk to cut startup black screen by ~4.4s.",
-                        "shader_fx_cache",
-                        self.ini_cfg.shader_fx_cache,
-                    ),
-                    (
-                        "Fast Swiff/UI texture loader",
-                        "Skips unnecessary CPU mipmap generation and dithering on UI textures (~1.2s saved).",
-                        "fast_ui_tex_load",
-                        self.ini_cfg.fast_ui_tex_load,
-                    ),
-                    (
-                        "Lazy deferred shader compile (opt-in)",
-                        "Off by default to prevent mid-match shader compilation hitches.",
-                        "deferred_shaders",
-                        self.ini_cfg.deferred_shaders,
-                    ),
+                const KEYS: [&str; 11] = [
+                    "fast_gamespy_check",
+                    "skip_first_shader_reload",
+                    "single_read_cfx",
+                    "fast_archive_index",
+                    "fast_console",
+                    "tex_prefetch",
+                    "fast_hud_init",
+                    "fast_cpu_probe",
+                    "shader_fx_cache",
+                    "fast_ui_tex_load",
+                    "deferred_shaders",
                 ];
-                let visible: Vec<usize> = rows
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, (t, d, k, _))| matches_filter(&q, t, d, k))
-                    .map(|(i, _)| i)
+                let vals = [
+                    self.ini_cfg.fast_gamespy_check,
+                    self.ini_cfg.skip_first_shader_reload,
+                    self.ini_cfg.single_read_cfx,
+                    self.ini_cfg.fast_archive_index,
+                    self.ini_cfg.fast_console,
+                    self.ini_cfg.tex_prefetch,
+                    self.ini_cfg.fast_hud_init,
+                    self.ini_cfg.fast_cpu_probe,
+                    self.ini_cfg.shader_fx_cache,
+                    self.ini_cfg.fast_ui_tex_load,
+                    self.ini_cfg.deferred_shaders,
+                ];
+                let visible: Vec<usize> = (0..11)
+                    .filter(|&i| matches_setting(&q, s.opti_load[i], EN.opti_load[i], KEYS[i]))
                     .collect();
                 if !visible.is_empty() {
                     any_shown = true;
-                    let on_count = rows.iter().filter(|r| r.3).count();
-                    let sub = format!("{}/{} ON · ~80s -> ~20s map loads", on_count, rows.len());
-                    section_box(ui, "Load-Time Optimizations", Some(&sub), |_| {}, |ui| {
-                        for (pos, idx) in visible.iter().enumerate() {
+                    let on_count = vals.iter().filter(|&&v| v).count();
+                    let sub = format!(
+                        "{}/{} {} · {}",
+                        on_count,
+                        vals.len(),
+                        s.on_word,
+                        s.opti_sec_load_sub
+                    );
+                    section_box(ui, s.opti_sec_load, Some(&sub), |_| {}, |ui| {
+                        for (pos, &idx) in visible.iter().enumerate() {
                             if pos > 0 {
                                 row_spacer(ui);
                             }
-                            let (t, d, k, _) = rows[*idx];
+                            let st = s.opti_load[idx];
                             let val = match idx {
                                 0 => &mut self.ini_cfg.fast_gamespy_check,
                                 1 => &mut self.ini_cfg.skip_first_shader_reload,
@@ -2385,7 +2414,7 @@ impl ManagerApp {
                                 9 => &mut self.ini_cfg.fast_ui_tex_load,
                                 _ => &mut self.ini_cfg.deferred_shaders,
                             };
-                            changed |= setting_toggle(ui, val, t, d, k);
+                            changed |= setting_toggle(ui, val, st.title, st.desc, KEYS[idx]);
                         }
                     });
                 }
@@ -2395,10 +2424,14 @@ impl ManagerApp {
         if !any_shown {
             full_width_card(ui, BG_CARD, BORDER_SUBTLE, |ui| {
                 ui.label(
-                    RichText::new(format!("No pr_opti.ini settings match \"{}\".", q.trim()))
-                        .monospace()
-                        .size(12.0)
-                        .color(TEXT_MUTED),
+                    RichText::new(Strings::no_settings_match(
+                        self.lang(),
+                        "pr_opti.ini",
+                        q.trim(),
+                    ))
+                    .monospace()
+                    .size(12.0)
+                    .color(TEXT_MUTED),
                 );
             });
         }
@@ -2409,46 +2442,56 @@ impl ManagerApp {
     }
 
     // -----------------------------------------------------------------------
-    // QoL (pr_qol.ini) Sticky Bar + Tab (Graphics & Audio cleanly separated!)
+    // QoL (pr_qol.ini) Sticky Bar + Tab
     // -----------------------------------------------------------------------
     fn draw_qol_sticky_bar(&mut self, ui: &mut egui::Ui) {
+        let s = self.tr();
         let valid_dir = self.valid_game_dir();
         full_width_card(ui, BG_SUBCARD, BORDER_SUBTLE, |ui| {
-            // Row 1: Presets + Filter + Save / Reload
+            // Row 1: Presets + Save / Reload (all exact 23px height!)
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
                 ui.label(
-                    RichText::new("PRESETS:")
-                        .size(10.5)
+                    RichText::new(s.presets_lbl)
+                        .size(11.0)
                         .family(mono_semibold_family())
                         .color(TEXT_MUTED),
                 );
-                if retro_button(ui, "Recommended", Vec2::new(0.0, 23.0), true, false).clicked() {
+                if retro_button(ui, s.preset_recommended, Vec2::new(0.0, 23.0), true, false)
+                    .clicked()
+                {
                     self.qol_cfg.apply_preset(QolPreset::Recommended);
                     self.qol_dirty = true;
                 }
-                if retro_button(ui, "Bugfixes Only", Vec2::new(0.0, 23.0), true, false).clicked() {
+                if retro_button(ui, s.preset_bugfixes_only, Vec2::new(0.0, 23.0), true, false)
+                    .clicked()
+                {
                     self.qol_cfg.apply_preset(QolPreset::BugfixesOnly);
                     self.qol_dirty = true;
                 }
-                if retro_button(ui, "Disable All", Vec2::new(0.0, 23.0), true, false).clicked() {
+                if retro_button(ui, s.preset_disable_all, Vec2::new(0.0, 23.0), true, false)
+                    .clicked()
+                {
                     self.qol_cfg.apply_preset(QolPreset::Disabled);
                     self.qol_dirty = true;
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if gold_cta_button(ui, "Save pr_qol.ini", Vec2::new(116.0, 24.0), valid_dir)
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    if gold_cta_button(ui, s.btn_save_qol, Vec2::new(108.0, 23.0), valid_dir)
                         .clicked()
                     {
                         self.save_qol_ini();
                     }
-                    if retro_button(ui, "Reload", Vec2::new(58.0, 24.0), valid_dir, false).clicked()
+                    if retro_button(ui, s.btn_reload, Vec2::new(54.0, 23.0), valid_dir, false)
+                        .clicked()
                     {
                         self.qol_dirty = false;
                         let dir = self.game_dir_path();
                         self.reload_qol_if_needed(&dir);
                     }
                     if self.qol_dirty {
-                        rect_tag(ui, "UNSAVED", AMBER_BG, AMBER_BD, ACCENT_GOLD);
+                        rect_tag(ui, s.unsaved_tag, AMBER_BG, AMBER_BD, ACCENT_GOLD);
                     }
                 });
             });
@@ -2457,7 +2500,7 @@ impl ManagerApp {
             subtle_divider(ui);
             ui.add_space(6.0);
 
-            // Row 2: Crisp rectangular category buttons + live filter box
+            // Row 2: Crisp rectangular category buttons + live filter box (all 23px height!)
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 for cat in QolCategory::ALL {
@@ -2474,7 +2517,7 @@ impl ManagerApp {
                         Stroke::new(1.0_f32, BORDER_SUBTLE)
                     };
                     let btn = egui::Button::new(
-                        RichText::new(cat.label())
+                        RichText::new(cat.label(s))
                             .size(11.0)
                             .family(mono_semibold_family())
                             .color(text_col),
@@ -2482,7 +2525,7 @@ impl ManagerApp {
                     .fill(fill)
                     .stroke(stroke)
                     .corner_radius(CornerRadius::ZERO)
-                    .min_size(Vec2::new(0.0, 22.0));
+                    .min_size(Vec2::new(0.0, 23.0));
                     if ui.add(btn).clicked() {
                         self.qol_cat = cat;
                     }
@@ -2490,16 +2533,17 @@ impl ManagerApp {
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if !self.qol_filter.is_empty()
-                        && retro_button(ui, "×", Vec2::new(22.0, 22.0), true, false).clicked()
+                        && retro_button(ui, "×", Vec2::new(23.0, 23.0), true, false).clicked()
                     {
                         self.qol_filter.clear();
                     }
-                    let fw = ui.available_width().clamp(110.0, 200.0);
-                    ui.add(
+                    let fw = ui.available_width().clamp(100.0, 200.0);
+                    ui.add_sized(
+                        [fw, 23.0],
                         egui::TextEdit::singleline(&mut self.qol_filter)
                             .font(egui::TextStyle::Monospace)
-                            .desired_width(fw)
-                            .hint_text("Filter (hrtf, shadow, af)..."),
+                            .margin(egui::Margin::symmetric(7, 4))
+                            .hint_text(s.qol_filter_hint),
                     );
                 });
             });
@@ -2507,74 +2551,38 @@ impl ManagerApp {
     }
 
     fn draw_qol_tab(&mut self, ui: &mut egui::Ui) {
+        let s = self.tr();
         let mut changed = false;
         let q = self.qol_filter.clone();
         let has_q = !q.trim().is_empty();
-        // When typing a filter query in All or a specific category, filter every item cleanly
         let show_all = self.qol_cat == QolCategory::All;
-        let m = |t: &str, d: &str, k: &str| matches_filter(&q, t, d, k);
         let mut any_shown = false;
 
         // General box shown in All view
         if show_all {
-            let show_en = m(
-                "Enable PR QoL hooks",
-                "Master switch for all Graphics, Audio, Input, Network, and Bugfix hooks.",
-                "enabled",
-            );
-            let show_log = m(
-                "Write hook status & telemetry to pr_qol.log",
-                "Records detected modules, OpenAL parity stats, and active fixes (rotates per session).",
-                "log",
-            );
-            let show_cd = m(
-                "Write crash report & minidump on unexpected crash",
-                "Captures pr_opti_crash.log + compact pr_opti_crash.dmp on CTD for troubleshooting.",
-                "crash_dumps",
-            );
-            if show_en || show_log || show_cd {
+            const KEYS: [&str; 3] = ["enabled", "log", "crash_dumps"];
+            let vis: Vec<usize> = (0..3)
+                .filter(|&i| matches_setting(&q, s.qol_general[i], EN.qol_general[i], KEYS[i]))
+                .collect();
+            if !vis.is_empty() {
                 any_shown = true;
                 section_box(
                     ui,
-                    "General",
-                    Some("Master controls for pr_qol.dll · Changes apply on next launch"),
+                    s.qol_sec_general,
+                    Some(s.qol_sec_general_sub),
                     |_| {},
                     |ui| {
-                        let mut n = 0usize;
-                        if show_en {
-                            changed |= setting_toggle(
-                                ui,
-                                &mut self.qol_cfg.enabled,
-                                "Enable PR QoL hooks",
-                                "Master switch for all Graphics, Audio, Input, Network, and Bugfix hooks.",
-                                "enabled",
-                            );
-                            n += 1;
-                        }
-                        if show_log {
-                            if n > 0 {
+                        for (pos, &idx) in vis.iter().enumerate() {
+                            if pos > 0 {
                                 row_spacer(ui);
                             }
-                            changed |= setting_toggle(
-                                ui,
-                                &mut self.qol_cfg.log,
-                                "Write hook status & telemetry to pr_qol.log",
-                                "Records detected modules, OpenAL parity stats, and active fixes (rotates per session).",
-                                "log",
-                            );
-                            n += 1;
-                        }
-                        if show_cd {
-                            if n > 0 {
-                                row_spacer(ui);
-                            }
-                            changed |= setting_toggle(
-                                ui,
-                                &mut self.qol_cfg.crash_dumps,
-                                "Write crash report & minidump on unexpected crash",
-                                "Captures pr_opti_crash.log + compact pr_opti_crash.dmp on CTD for troubleshooting.",
-                                "crash_dumps",
-                            );
+                            let st = s.qol_general[idx];
+                            let val = match idx {
+                                0 => &mut self.qol_cfg.enabled,
+                                1 => &mut self.qol_cfg.log,
+                                _ => &mut self.qol_cfg.crash_dumps,
+                            };
+                            changed |= setting_toggle(ui, val, st.title, st.desc, KEYS[idx]);
                         }
                     },
                 );
@@ -2584,13 +2592,7 @@ impl ManagerApp {
 
         let master_enabled = self.qol_cfg.enabled;
         if !master_enabled {
-            callout_banner(
-                ui,
-                AMBER_BG,
-                AMBER_BD,
-                ACCENT_GOLD,
-                "PR QoL master switch is disabled — enable it in [ ALL ] -> General for changes to take effect.",
-            );
+            callout_banner(ui, AMBER_BG, AMBER_BD, ACCENT_GOLD, s.qol_master_disabled);
             ui.add_space(10.0);
         }
 
@@ -2599,31 +2601,36 @@ impl ManagerApp {
         ui.add_enabled_ui(master_enabled, |ui| {
             // 1. GRAPHICS & DISPLAY
             if show_all || self.qol_cat == QolCategory::Graphics {
-                let s_af = m("World anisotropic filtering", "Lifts retail 2x terrain/static & 4x road/vehicle texture filtering caps.", "anisotropy");
-                let s_lod = self.qol_cfg.anisotropy >= 2 && m("Texture mipmap LOD bias", "0.00 = stock mip selection; -0.25 to -0.50 yields crisper ground & road detail.", "aniso_lod_bias");
-                let s_atoc = m("MSAA Alpha-to-Coverage & AMD/Intel vendor fix", "Smooths chain-link fences, wires, and foliage cutouts under MSAA on all GPUs.", "msaa_atoc");
-                let s_sm = m("Dynamic shadow map resolution", "Raises dynamic sun shadow map resolution above stock PR's 1024px.", "shadow_map_size");
-                let s_ss = m("World-space texel-snapped sun shadows", "Eliminates shimmering and edge-crawling on dynamic sun shadows while moving.", "shadow_stabilize");
-                let s_uw = m("Ultrawide Hor+ FOV beyond 16:9", "Expands horizontal FOV cleanly on 21:9 and 32:9 monitors without vertical crop.", "ultrawide_fov");
+                let s_af = matches_setting(&q, s.qol_graphics[0], EN.qol_graphics[0], "anisotropy");
+                let s_lod = self.qol_cfg.anisotropy >= 2
+                    && matches_setting(&q, s.qol_graphics[1], EN.qol_graphics[1], "aniso_lod_bias");
+                let s_atoc =
+                    matches_setting(&q, s.qol_graphics[2], EN.qol_graphics[2], "msaa_atoc");
+                let s_sm =
+                    matches_setting(&q, s.qol_graphics[3], EN.qol_graphics[3], "shadow_map_size");
+                let s_ss =
+                    matches_setting(&q, s.qol_graphics[4], EN.qol_graphics[4], "shadow_stabilize");
+                let s_uw =
+                    matches_setting(&q, s.qol_graphics[5], EN.qol_graphics[5], "ultrawide_fov");
 
                 if s_af || s_lod || s_atoc || s_sm || s_ss || s_uw {
                     any_shown = true;
                     section_box(
                         ui,
-                        "Graphics & Visual Fidelity",
-                        Some("Texture filtering, MSAA ATOC, sun shadows & ultrawide FOV"),
+                        s.qol_sec_graphics,
+                        Some(s.qol_sec_graphics_sub),
                         |_| {},
                         |ui| {
                             let mut n = 0usize;
                             if s_af {
                                 let af_label = match self.qol_cfg.anisotropy {
-                                    0 => "Vanilla (2x/4x)".to_string(),
-                                    n => format!("{}x AF", n),
+                                    0 => s.combo_vanilla_af.to_string(),
+                                    v => format!("{}x AF", v),
                                 };
                                 setting_row_with_control(
                                     ui,
-                                    "World anisotropic filtering",
-                                    "Lifts retail 2x terrain/static & 4x road/vehicle texture filtering caps.",
+                                    s.qol_graphics[0].title,
+                                    s.qol_graphics[0].desc,
                                     "anisotropy",
                                     RIGHT_CONTROL_W,
                                     |ui| {
@@ -2632,13 +2639,17 @@ impl ManagerApp {
                                             .selected_text(af_label)
                                             .show_ui(ui, |ui| {
                                                 for (val, label) in [
-                                                    (0, "Vanilla (2x/4x)"),
+                                                    (0, s.combo_vanilla_af),
                                                     (4, "4x AF"),
                                                     (8, "8x AF"),
-                                                    (16, "16x AF (Recommended)"),
+                                                    (16, s.combo_16x_rec),
                                                 ] {
                                                     changed |= ui
-                                                        .selectable_value(&mut self.qol_cfg.anisotropy, val, label)
+                                                        .selectable_value(
+                                                            &mut self.qol_cfg.anisotropy,
+                                                            val,
+                                                            label,
+                                                        )
                                                         .changed();
                                                 }
                                             });
@@ -2647,41 +2658,47 @@ impl ManagerApp {
                                 n += 1;
                             }
                             if s_lod {
-                                if n > 0 { row_spacer(ui); }
+                                if n > 0 {
+                                    row_spacer(ui);
+                                }
                                 changed |= setting_slider_f32(
                                     ui,
                                     &mut self.qol_cfg.aniso_lod_bias,
                                     -1.0..=0.0,
-                                    "Texture mipmap LOD bias",
-                                    "0.00 = stock mip selection; -0.25 to -0.50 yields crisper ground & road detail.",
+                                    s.qol_graphics[1].title,
+                                    s.qol_graphics[1].desc,
                                     "aniso_lod_bias",
                                 );
                                 n += 1;
                             }
                             if s_atoc {
-                                if n > 0 { row_spacer(ui); }
+                                if n > 0 {
+                                    row_spacer(ui);
+                                }
                                 changed |= setting_toggle(
                                     ui,
                                     &mut self.qol_cfg.msaa_atoc,
-                                    "MSAA Alpha-to-Coverage & AMD/Intel vendor fix",
-                                    "Smooths chain-link fences, wires, and foliage cutouts under MSAA on all GPUs.",
+                                    s.qol_graphics[2].title,
+                                    s.qol_graphics[2].desc,
                                     "msaa_atoc",
                                 );
                                 n += 1;
                             }
                             if s_sm {
-                                if n > 0 { row_spacer(ui); }
+                                if n > 0 {
+                                    row_spacer(ui);
+                                }
                                 let sm_label = match self.qol_cfg.shadow_map_size {
-                                    0 => "Stock (1024px)".to_string(),
+                                    0 => s.combo_stock_1024.to_string(),
                                     1024 => "1024px".to_string(),
-                                    2048 => "2048px (Recommended)".to_string(),
-                                    4096 => "4096px (Ultra)".to_string(),
+                                    2048 => s.combo_2048_rec.to_string(),
+                                    4096 => s.combo_4096_ultra.to_string(),
                                     v => format!("{}px", v),
                                 };
                                 setting_row_with_control(
                                     ui,
-                                    "Dynamic shadow map resolution",
-                                    "Raises dynamic sun shadow map resolution above stock PR's 1024px.",
+                                    s.qol_graphics[3].title,
+                                    s.qol_graphics[3].desc,
                                     "shadow_map_size",
                                     RIGHT_CONTROL_W,
                                     |ui| {
@@ -2690,12 +2707,16 @@ impl ManagerApp {
                                             .selected_text(sm_label)
                                             .show_ui(ui, |ui| {
                                                 for (val, label) in [
-                                                    (0, "Stock (1024px)"),
-                                                    (2048, "2048px (Recommended)"),
-                                                    (4096, "4096px (Ultra)"),
+                                                    (0, s.combo_stock_1024),
+                                                    (2048, s.combo_2048_rec),
+                                                    (4096, s.combo_4096_ultra),
                                                 ] {
                                                     changed |= ui
-                                                        .selectable_value(&mut self.qol_cfg.shadow_map_size, val, label)
+                                                        .selectable_value(
+                                                            &mut self.qol_cfg.shadow_map_size,
+                                                            val,
+                                                            label,
+                                                        )
                                                         .changed();
                                                 }
                                             });
@@ -2704,23 +2725,27 @@ impl ManagerApp {
                                 n += 1;
                             }
                             if s_ss {
-                                if n > 0 { row_spacer(ui); }
+                                if n > 0 {
+                                    row_spacer(ui);
+                                }
                                 changed |= setting_toggle(
                                     ui,
                                     &mut self.qol_cfg.shadow_stabilize,
-                                    "World-space texel-snapped sun shadows",
-                                    "Eliminates shimmering and edge-crawling on dynamic sun shadows while moving.",
+                                    s.qol_graphics[4].title,
+                                    s.qol_graphics[4].desc,
                                     "shadow_stabilize",
                                 );
                                 n += 1;
                             }
                             if s_uw {
-                                if n > 0 { row_spacer(ui); }
+                                if n > 0 {
+                                    row_spacer(ui);
+                                }
                                 changed |= setting_toggle(
                                     ui,
                                     &mut self.qol_cfg.ultrawide_fov,
-                                    "Ultrawide Hor+ FOV beyond 16:9",
-                                    "Expands horizontal FOV cleanly on 21:9 and 32:9 monitors without vertical crop.",
+                                    s.qol_graphics[5].title,
+                                    s.qol_graphics[5].desc,
                                     "ultrawide_fov",
                                 );
                             }
@@ -2729,21 +2754,33 @@ impl ManagerApp {
                     ui.add_space(10.0);
                 }
 
-                let s_fp = m("Hybrid WaitableTimer + QPC frame pacer", "Replaces coarse engine sleep with low-jitter pacing and polite GPU fence waits.", "frame_pacer");
-                let s_pm = m("Pacing mode", "Fixed = QPC cap; Reflex = trims GPU-bound queue bloat; Latent VSync = aligns wake to DWM VBlank.", "pacer_mode");
-                let s_fg = m("In-game FPS cap", "0 = use engine lockFPS; set to monitor refresh or preferred cap.", "fps_cap_game");
-                let s_fm = m("Menu FPS cap", "0 = uncapped; limits GPU power and coil whine in main/spawn menus.", "fps_cap_menu");
-                let s_fu = m("Unfocused / Alt-Tab FPS cap", "0 = default behavior; throttles framerate while game window is in background.", "fps_cap_unfocused");
-                let s_ra = m("GPU render-ahead limit", "Controls maximum queued frames; Strict reduces click-to-photon latency.", "render_ahead_limit");
-                let s_it = m("Double-precision frame-interpolation clock", "Prevents float32 clock precision stutter after 2+ hours of continuous play.", "fix_interp_time_precision");
-                let s_ig = m("3D frame-interp teleport guard & seated-soldier snapshot fix", "Keeps fast climbing/diving jets smooth, blocks horizontal teleport smears, and anchors seated soldiers.", "fix_frame_interp_guards");
+                let s_fp = matches_setting(&q, s.qol_pacing[0], EN.qol_pacing[0], "frame_pacer");
+                let s_pm = matches_setting(&q, s.qol_pacing[1], EN.qol_pacing[1], "pacer_mode");
+                let s_fg = matches_setting(&q, s.qol_pacing[2], EN.qol_pacing[2], "fps_cap_game");
+                let s_fm = matches_setting(&q, s.qol_pacing[3], EN.qol_pacing[3], "fps_cap_menu");
+                let s_fu =
+                    matches_setting(&q, s.qol_pacing[4], EN.qol_pacing[4], "fps_cap_unfocused");
+                let s_ra =
+                    matches_setting(&q, s.qol_pacing[5], EN.qol_pacing[5], "render_ahead_limit");
+                let s_it = matches_setting(
+                    &q,
+                    s.qol_pacing[6],
+                    EN.qol_pacing[6],
+                    "fix_interp_time_precision",
+                );
+                let s_ig = matches_setting(
+                    &q,
+                    s.qol_pacing[7],
+                    EN.qol_pacing[7],
+                    "fix_frame_interp_guards",
+                );
 
                 if s_fp || s_pm || s_fg || s_fm || s_fu || s_ra || s_it || s_ig {
                     any_shown = true;
                     section_box(
                         ui,
-                        "Display Latency & Frame Pacing",
-                        Some("Precision frame-time pacing, FPS limits & GPU queue control"),
+                        s.qol_sec_pacing,
+                        Some(s.qol_sec_pacing_sub),
                         |_| {},
                         |ui| {
                             let mut n = 0usize;
@@ -2751,23 +2788,25 @@ impl ManagerApp {
                                 changed |= setting_toggle(
                                     ui,
                                     &mut self.qol_cfg.frame_pacer,
-                                    "Hybrid WaitableTimer + QPC frame pacer",
-                                    "Replaces coarse engine sleep with low-jitter pacing and polite GPU fence waits.",
+                                    s.qol_pacing[0].title,
+                                    s.qol_pacing[0].desc,
                                     "frame_pacer",
                                 );
                                 n += 1;
                             }
                             if s_pm {
-                                if n > 0 { row_spacer(ui); }
+                                if n > 0 {
+                                    row_spacer(ui);
+                                }
                                 let pm_label = match self.qol_cfg.pacer_mode {
-                                    1 => "Reflex (GPU Anti-Bloat)",
-                                    2 => "Latent VSync (DWM VBlank)",
-                                    _ => "Fixed (Default)",
+                                    1 => s.combo_pacer_reflex,
+                                    2 => s.combo_pacer_latent,
+                                    _ => s.combo_pacer_fixed,
                                 };
                                 setting_row_with_control(
                                     ui,
-                                    "Pacing mode",
-                                    "Fixed = QPC cap; Reflex = trims GPU-bound queue bloat; Latent VSync = aligns wake to DWM VBlank.",
+                                    s.qol_pacing[1].title,
+                                    s.qol_pacing[1].desc,
                                     "pacer_mode",
                                     RIGHT_CONTROL_W,
                                     |ui| {
@@ -2775,39 +2814,89 @@ impl ManagerApp {
                                             .width(RIGHT_CONTROL_W)
                                             .selected_text(pm_label)
                                             .show_ui(ui, |ui| {
-                                                changed |= ui.selectable_value(&mut self.qol_cfg.pacer_mode, 0, "Fixed (Default)").changed();
-                                                changed |= ui.selectable_value(&mut self.qol_cfg.pacer_mode, 1, "Reflex (GPU Anti-Bloat)").changed();
-                                                changed |= ui.selectable_value(&mut self.qol_cfg.pacer_mode, 2, "Latent VSync (DWM VBlank)").changed();
+                                                changed |= ui
+                                                    .selectable_value(
+                                                        &mut self.qol_cfg.pacer_mode,
+                                                        0,
+                                                        s.combo_pacer_fixed,
+                                                    )
+                                                    .changed();
+                                                changed |= ui
+                                                    .selectable_value(
+                                                        &mut self.qol_cfg.pacer_mode,
+                                                        1,
+                                                        s.combo_pacer_reflex,
+                                                    )
+                                                    .changed();
+                                                changed |= ui
+                                                    .selectable_value(
+                                                        &mut self.qol_cfg.pacer_mode,
+                                                        2,
+                                                        s.combo_pacer_latent,
+                                                    )
+                                                    .changed();
                                             });
                                     },
                                 );
                                 n += 1;
                             }
                             if s_fg {
-                                if n > 0 { row_spacer(ui); }
-                                changed |= setting_slider_i32(ui, &mut self.qol_cfg.fps_cap_game, 0..=300, "In-game FPS cap", "0 = use engine lockFPS; set to monitor refresh or preferred cap.", "fps_cap_game", " FPS");
+                                if n > 0 {
+                                    row_spacer(ui);
+                                }
+                                changed |= setting_slider_i32(
+                                    ui,
+                                    &mut self.qol_cfg.fps_cap_game,
+                                    0..=300,
+                                    s.qol_pacing[2].title,
+                                    s.qol_pacing[2].desc,
+                                    "fps_cap_game",
+                                    " FPS",
+                                );
                                 n += 1;
                             }
                             if s_fm {
-                                if n > 0 { row_spacer(ui); }
-                                changed |= setting_slider_i32(ui, &mut self.qol_cfg.fps_cap_menu, 0..=240, "Menu FPS cap", "0 = uncapped; limits GPU power and coil whine in main/spawn menus.", "fps_cap_menu", " FPS");
+                                if n > 0 {
+                                    row_spacer(ui);
+                                }
+                                changed |= setting_slider_i32(
+                                    ui,
+                                    &mut self.qol_cfg.fps_cap_menu,
+                                    0..=240,
+                                    s.qol_pacing[3].title,
+                                    s.qol_pacing[3].desc,
+                                    "fps_cap_menu",
+                                    " FPS",
+                                );
                                 n += 1;
                             }
                             if s_fu {
-                                if n > 0 { row_spacer(ui); }
-                                changed |= setting_slider_i32(ui, &mut self.qol_cfg.fps_cap_unfocused, 0..=120, "Unfocused / Alt-Tab FPS cap", "0 = default behavior; throttles framerate while game window is in background.", "fps_cap_unfocused", " FPS");
+                                if n > 0 {
+                                    row_spacer(ui);
+                                }
+                                changed |= setting_slider_i32(
+                                    ui,
+                                    &mut self.qol_cfg.fps_cap_unfocused,
+                                    0..=120,
+                                    s.qol_pacing[4].title,
+                                    s.qol_pacing[4].desc,
+                                    "fps_cap_unfocused",
+                                    " FPS",
+                                );
                                 n += 1;
                             }
                             if s_ra {
-                                if n > 0 { row_spacer(ui); }
+                                if n > 0 {
+                                    row_spacer(ui);
+                                }
                                 let ra_label = match self.qol_cfg.render_ahead_limit {
-                                    1 => "Strict 0-Queue (Lowest Latency)",
-                                    _ => "Default (2, Best FPS)",
+                                    1 => s.combo_ra_strict,
+                                    _ => s.combo_ra_default,
                                 };
                                 setting_row_with_control(
                                     ui,
-                                    "GPU render-ahead limit",
-                                    "Controls maximum queued frames; Strict reduces click-to-photon latency.",
+                                    s.qol_pacing[5].title,
+                                    s.qol_pacing[5].desc,
                                     "render_ahead_limit",
                                     RIGHT_CONTROL_W,
                                     |ui| {
@@ -2815,21 +2904,49 @@ impl ManagerApp {
                                             .width(RIGHT_CONTROL_W)
                                             .selected_text(ra_label)
                                             .show_ui(ui, |ui| {
-                                                changed |= ui.selectable_value(&mut self.qol_cfg.render_ahead_limit, 0, "Default (2, Best FPS)").changed();
-                                                changed |= ui.selectable_value(&mut self.qol_cfg.render_ahead_limit, 1, "Strict 0-Queue (Lowest Latency)").changed();
+                                                changed |= ui
+                                                    .selectable_value(
+                                                        &mut self.qol_cfg.render_ahead_limit,
+                                                        0,
+                                                        s.combo_ra_default,
+                                                    )
+                                                    .changed();
+                                                changed |= ui
+                                                    .selectable_value(
+                                                        &mut self.qol_cfg.render_ahead_limit,
+                                                        1,
+                                                        s.combo_ra_strict,
+                                                    )
+                                                    .changed();
                                             });
                                     },
                                 );
                                 n += 1;
                             }
                             if s_it {
-                                if n > 0 { row_spacer(ui); }
-                                changed |= setting_toggle(ui, &mut self.qol_cfg.fix_interp_time_precision, "Double-precision frame-interpolation clock", "Prevents float32 clock precision stutter after 2+ hours of continuous play.", "fix_interp_time_precision");
+                                if n > 0 {
+                                    row_spacer(ui);
+                                }
+                                changed |= setting_toggle(
+                                    ui,
+                                    &mut self.qol_cfg.fix_interp_time_precision,
+                                    s.qol_pacing[6].title,
+                                    s.qol_pacing[6].desc,
+                                    "fix_interp_time_precision",
+                                );
                                 n += 1;
                             }
                             if s_ig {
-                                if n > 0 { row_spacer(ui); }
-                                changed |= setting_toggle(ui, &mut self.qol_cfg.fix_frame_interp_guards, "3D frame-interp teleport guard & seated-soldier snapshot fix", "Keeps fast climbing/diving jets smooth, blocks horizontal teleport smears, and anchors seated soldiers.", "fix_frame_interp_guards");
+                                if n > 0 {
+                                    row_spacer(ui);
+                                }
+                                changed |= setting_toggle(
+                                    ui,
+                                    &mut self.qol_cfg.fix_frame_interp_guards,
+                                    s.qol_pacing[7].title,
+                                    s.qol_pacing[7].desc,
+                                    "fix_frame_interp_guards",
+                                );
                             }
                         },
                     );
@@ -2841,21 +2958,25 @@ impl ManagerApp {
 
             // 2. AUDIO & OPENAL SOFT
             if show_all || self.qol_cat == QolCategory::Audio {
-                let s_hrtf = m("OpenAL Soft binaural HRTF", "3D directional headphone spatialization (requires OpenAL Soft BF2OpenAL.dll).", "audio_hrtf");
-                let s_hid = self.qol_cfg.audio_hrtf != 2 && m("HRTF profile ID", "-1 = default / alsoft.ini; 0–64 = specific OpenAL Soft ALC_HRTF_ID_SOFT index.", "audio_hrtf_id");
-                let s_mv = m("Simultaneous 3D audio voices", "Lifts retail High preset's 32-voice cap to prevent gunfire & explosions cutting out.", "audio_max_voices");
-                let s_rl = m("Render-rate 3D listener orientation", "Updates listener head rotation every render frame, eliminating 33ms HRTF stepping on 120-240Hz displays.", "audio_render_listener");
-                let s_lim = m("OpenAL Soft output peak limiter", "Prevents harsh digital clipping during dense artillery barrages and vehicle explosions.", "audio_limiter");
-                let s_hp = m("Audio output hot-plug monitor & auto-reopen", "Automatically switches OpenAL Soft to newly connected USB/Bluetooth headsets without restarting.", "audio_hotplug");
-                let s_dop = m("Doppler teleport & supersonic velocity clamp", "Fixes ear-piercing pitch spikes on spawn, vehicle exit, or fast camera cuts.", "fix_audio_doppler");
-                let s_ram = m("4 GB+ RAM audio detection wrap fix", "Fixes 32-bit RAM overflow that forced modern systems onto Low audio buffer settings.", "fix_audio_ram");
+                let s_hrtf = matches_setting(&q, s.qol_audio[0], EN.qol_audio[0], "audio_hrtf");
+                let s_hid = self.qol_cfg.audio_hrtf != 2
+                    && matches_setting(&q, s.qol_audio[1], EN.qol_audio[1], "audio_hrtf_id");
+                let s_mv =
+                    matches_setting(&q, s.qol_audio[2], EN.qol_audio[2], "audio_max_voices");
+                let s_rl =
+                    matches_setting(&q, s.qol_audio[3], EN.qol_audio[3], "audio_render_listener");
+                let s_lim = matches_setting(&q, s.qol_audio[4], EN.qol_audio[4], "audio_limiter");
+                let s_hp = matches_setting(&q, s.qol_audio[5], EN.qol_audio[5], "audio_hotplug");
+                let s_dop =
+                    matches_setting(&q, s.qol_audio[6], EN.qol_audio[6], "fix_audio_doppler");
+                let s_ram = matches_setting(&q, s.qol_audio[7], EN.qol_audio[7], "fix_audio_ram");
 
                 if s_hrtf || s_hid || s_mv || s_rl || s_lim || s_hp || s_dop || s_ram {
                     any_shown = true;
                     section_box(
                         ui,
-                        "Audio & OpenAL Soft 3D Engine",
-                        Some("Binaural HRTF, 128 voices, listener smoothing & hot-plug"),
+                        s.qol_sec_audio,
+                        Some(s.qol_sec_audio_sub),
                         |_| {},
                         |ui| {
                             if !has_q {
@@ -2867,7 +2988,7 @@ impl ManagerApp {
                                                 GREEN_BG,
                                                 GREEN_BD,
                                                 ACCENT_GREEN,
-                                                "OpenAL Soft BF2OpenAL.dll detected — HRTF, EAX 3.0/5.0, peak limiter & live hot-plug are active.",
+                                                s.oal_detected_banner,
                                             );
                                         } else {
                                             egui::Frame::NONE
@@ -2877,22 +2998,35 @@ impl ManagerApp {
                                                 .inner_margin(egui::Margin::symmetric(10, 7))
                                                 .show(ui, |ui| {
                                                     ui.set_width(ui.available_width());
+                                                    let bw =
+                                                        measure_btn_w(ui, s.btn_open_install, 98.0);
                                                     two_column_row(
                                                         ui,
-                                                        104.0,
+                                                        bw + 4.0,
                                                         12.0,
                                                         |ui| {
                                                             ui.add(
                                                                 egui::Label::new(
-                                                                    RichText::new("Stock Creative 2005 BF2OpenAL.dll detected — install OpenAL Soft on the Install tab to reduce audio frametime spikes and enable HRTF & peak limiter.")
-                                                                        .size(11.2)
-                                                                        .color(Color32::from_rgb(235, 208, 140)),
+                                                                    RichText::new(
+                                                                        s.oal_stock_banner,
+                                                                    )
+                                                                    .size(11.5)
+                                                                    .color(Color32::from_rgb(
+                                                                        235, 208, 140,
+                                                                    )),
                                                                 )
                                                                 .wrap(),
                                                             );
                                                         },
                                                         |ui| {
-                                                            if gold_cta_button(ui, "Open Install", Vec2::new(98.0, 24.0), true).clicked() {
+                                                            if gold_cta_button(
+                                                                ui,
+                                                                s.btn_open_install,
+                                                                Vec2::new(bw, 23.0),
+                                                                true,
+                                                            )
+                                                            .clicked()
+                                                            {
                                                                 switch_to_install = true;
                                                             }
                                                         },
@@ -2907,15 +3041,14 @@ impl ManagerApp {
                             let mut n = 0usize;
                             if s_hrtf {
                                 let hrtf_label = match self.qol_cfg.audio_hrtf {
-                                    0 => "Auto / alsoft.ini",
-                                    1 => "On — Headphones",
-                                    2 => "Off — Speakers",
-                                    _ => "Auto / alsoft.ini",
+                                    1 => s.combo_hrtf_on,
+                                    2 => s.combo_hrtf_off,
+                                    _ => s.combo_hrtf_auto,
                                 };
                                 setting_row_with_control(
                                     ui,
-                                    "OpenAL Soft binaural HRTF",
-                                    "3D directional headphone spatialization (requires OpenAL Soft BF2OpenAL.dll).",
+                                    s.qol_audio[0].title,
+                                    s.qol_audio[0].desc,
                                     "audio_hrtf",
                                     RIGHT_CONTROL_W,
                                     |ui| {
@@ -2924,11 +3057,17 @@ impl ManagerApp {
                                             .selected_text(hrtf_label)
                                             .show_ui(ui, |ui| {
                                                 for (val, label) in [
-                                                    (0, "Auto / alsoft.ini"),
-                                                    (1, "On — Headphones (Recommended)"),
-                                                    (2, "Off — Speakers"),
+                                                    (0, s.combo_hrtf_auto),
+                                                    (1, s.combo_hrtf_on_rec),
+                                                    (2, s.combo_hrtf_off),
                                                 ] {
-                                                    changed |= ui.selectable_value(&mut self.qol_cfg.audio_hrtf, val, label).changed();
+                                                    changed |= ui
+                                                        .selectable_value(
+                                                            &mut self.qol_cfg.audio_hrtf,
+                                                            val,
+                                                            label,
+                                                        )
+                                                        .changed();
                                                 }
                                             });
                                     },
@@ -2936,22 +3075,34 @@ impl ManagerApp {
                                 n += 1;
                             }
                             if s_hid {
-                                if n > 0 { row_spacer(ui); }
-                                changed |= setting_slider_i32(ui, &mut self.qol_cfg.audio_hrtf_id, -1..=64, "HRTF profile ID", "-1 = default / alsoft.ini; 0–64 = specific OpenAL Soft ALC_HRTF_ID_SOFT index.", "audio_hrtf_id", "");
+                                if n > 0 {
+                                    row_spacer(ui);
+                                }
+                                changed |= setting_slider_i32(
+                                    ui,
+                                    &mut self.qol_cfg.audio_hrtf_id,
+                                    -1..=64,
+                                    s.qol_audio[1].title,
+                                    s.qol_audio[1].desc,
+                                    "audio_hrtf_id",
+                                    "",
+                                );
                                 n += 1;
                             }
                             if s_mv {
-                                if n > 0 { row_spacer(ui); }
+                                if n > 0 {
+                                    row_spacer(ui);
+                                }
                                 let mv_label = match self.qol_cfg.audio_max_voices {
-                                    0 => "Stock (16/32/32/128)".to_string(),
-                                    64 => "64 voices".to_string(),
-                                    128 => "128 voices (Recommended)".to_string(),
-                                    v => format!("{} voices", v),
+                                    0 => s.combo_voices_stock.to_string(),
+                                    64 => s.combo_voices_64.to_string(),
+                                    128 => s.combo_voices_128_rec.to_string(),
+                                    v => format!("{} {}", v, s.voices_unit),
                                 };
                                 setting_row_with_control(
                                     ui,
-                                    "Simultaneous 3D audio voices",
-                                    "Lifts retail High preset's 32-voice cap to prevent gunfire & explosions cutting out.",
+                                    s.qol_audio[2].title,
+                                    s.qol_audio[2].desc,
                                     "audio_max_voices",
                                     RIGHT_CONTROL_W,
                                     |ui| {
@@ -2960,11 +3111,17 @@ impl ManagerApp {
                                             .selected_text(mv_label)
                                             .show_ui(ui, |ui| {
                                                 for (val, label) in [
-                                                    (0, "Stock (16/32/32/128)"),
-                                                    (64, "64 voices"),
-                                                    (128, "128 voices (Recommended)"),
+                                                    (0, s.combo_voices_stock),
+                                                    (64, s.combo_voices_64),
+                                                    (128, s.combo_voices_128_rec),
                                                 ] {
-                                                    changed |= ui.selectable_value(&mut self.qol_cfg.audio_max_voices, val, label).changed();
+                                                    changed |= ui
+                                                        .selectable_value(
+                                                            &mut self.qol_cfg.audio_max_voices,
+                                                            val,
+                                                            label,
+                                                        )
+                                                        .changed();
                                                 }
                                             });
                                     },
@@ -2972,61 +3129,121 @@ impl ManagerApp {
                                 n += 1;
                             }
                             if s_rl {
-                                if n > 0 { row_spacer(ui); }
-                                changed |= setting_toggle(ui, &mut self.qol_cfg.audio_render_listener, "Render-rate 3D listener orientation", "Updates listener head rotation every render frame, eliminating 33ms HRTF stepping on 120-240Hz displays.", "audio_render_listener");
+                                if n > 0 {
+                                    row_spacer(ui);
+                                }
+                                changed |= setting_toggle(
+                                    ui,
+                                    &mut self.qol_cfg.audio_render_listener,
+                                    s.qol_audio[3].title,
+                                    s.qol_audio[3].desc,
+                                    "audio_render_listener",
+                                );
                                 n += 1;
                             }
                             if s_lim {
-                                if n > 0 { row_spacer(ui); }
-                                changed |= setting_toggle(ui, &mut self.qol_cfg.audio_limiter, "OpenAL Soft output peak limiter", "Prevents harsh digital clipping during dense artillery barrages and vehicle explosions.", "audio_limiter");
+                                if n > 0 {
+                                    row_spacer(ui);
+                                }
+                                changed |= setting_toggle(
+                                    ui,
+                                    &mut self.qol_cfg.audio_limiter,
+                                    s.qol_audio[4].title,
+                                    s.qol_audio[4].desc,
+                                    "audio_limiter",
+                                );
                                 n += 1;
                             }
                             if s_hp {
-                                if n > 0 { row_spacer(ui); }
-                                changed |= setting_toggle(ui, &mut self.qol_cfg.audio_hotplug, "Audio output hot-plug monitor & auto-reopen", "Automatically switches OpenAL Soft to newly connected USB/Bluetooth headsets without restarting.", "audio_hotplug");
+                                if n > 0 {
+                                    row_spacer(ui);
+                                }
+                                changed |= setting_toggle(
+                                    ui,
+                                    &mut self.qol_cfg.audio_hotplug,
+                                    s.qol_audio[5].title,
+                                    s.qol_audio[5].desc,
+                                    "audio_hotplug",
+                                );
                                 n += 1;
                             }
                             if s_dop {
-                                if n > 0 { row_spacer(ui); }
-                                changed |= setting_toggle(ui, &mut self.qol_cfg.fix_audio_doppler, "Doppler teleport & supersonic velocity clamp", "Fixes ear-piercing pitch spikes on spawn, vehicle exit, or fast camera cuts.", "fix_audio_doppler");
+                                if n > 0 {
+                                    row_spacer(ui);
+                                }
+                                changed |= setting_toggle(
+                                    ui,
+                                    &mut self.qol_cfg.fix_audio_doppler,
+                                    s.qol_audio[6].title,
+                                    s.qol_audio[6].desc,
+                                    "fix_audio_doppler",
+                                );
                                 n += 1;
                             }
                             if s_ram {
-                                if n > 0 { row_spacer(ui); }
-                                changed |= setting_toggle(ui, &mut self.qol_cfg.fix_audio_ram, "4 GB+ RAM audio detection wrap fix", "Fixes 32-bit RAM overflow that forced modern systems onto Low audio buffer settings.", "fix_audio_ram");
+                                if n > 0 {
+                                    row_spacer(ui);
+                                }
+                                changed |= setting_toggle(
+                                    ui,
+                                    &mut self.qol_cfg.fix_audio_ram,
+                                    s.qol_audio[7].title,
+                                    s.qol_audio[7].desc,
+                                    "fix_audio_ram",
+                                );
                             }
                         },
                     );
                     ui.add_space(10.0);
                 }
 
-                let s_uv = m("Unfocused / Alt-Tab game volume", "1.00 = disabled; smoothly fades game audio while tabbed out.", "unfocused_volume");
-                let s_lv = m("Menu / loading-screen volume", "1.00 = disabled; lowers loud menu/loading audio while waiting for maps.", "loading_volume");
-                let s_ek = m("Earplugs toggle hotkey", "Instantly attenuates loud vehicles/choppers while keeping squad comms clear.", "earplugs_key");
-                let s_ev = self.qol_cfg.earplugs_key != 0 && m("Earplugs volume level", "Attenuated game volume while earplugs are toggled on (0.25 = 25%).", "earplugs_volume");
+                let s_uv =
+                    matches_setting(&q, s.qol_volume[0], EN.qol_volume[0], "unfocused_volume");
+                let s_lv = matches_setting(&q, s.qol_volume[1], EN.qol_volume[1], "loading_volume");
+                let s_ek = matches_setting(&q, s.qol_volume[2], EN.qol_volume[2], "earplugs_key");
+                let s_ev = self.qol_cfg.earplugs_key != 0
+                    && matches_setting(&q, s.qol_volume[3], EN.qol_volume[3], "earplugs_volume");
 
                 if s_uv || s_lv || s_ek || s_ev {
                     any_shown = true;
                     section_box(
                         ui,
-                        "Volume Ergonomics & Earplugs",
-                        Some("Game-only WASAPI attenuation · PRMumble stays untouched"),
+                        s.qol_sec_volume,
+                        Some(s.qol_sec_volume_sub),
                         |_| {},
                         |ui| {
                             let mut n = 0usize;
                             if s_uv {
-                                changed |= setting_slider_f32(ui, &mut self.qol_cfg.unfocused_volume, 0.0..=1.0, "Unfocused / Alt-Tab game volume", "1.00 = disabled; smoothly fades game audio while tabbed out.", "unfocused_volume");
+                                changed |= setting_slider_f32(
+                                    ui,
+                                    &mut self.qol_cfg.unfocused_volume,
+                                    0.0..=1.0,
+                                    s.qol_volume[0].title,
+                                    s.qol_volume[0].desc,
+                                    "unfocused_volume",
+                                );
                                 n += 1;
                             }
                             if s_lv {
-                                if n > 0 { row_spacer(ui); }
-                                changed |= setting_slider_f32(ui, &mut self.qol_cfg.loading_volume, 0.0..=1.0, "Menu / loading-screen volume", "1.00 = disabled; lowers loud menu/loading audio while waiting for maps.", "loading_volume");
+                                if n > 0 {
+                                    row_spacer(ui);
+                                }
+                                changed |= setting_slider_f32(
+                                    ui,
+                                    &mut self.qol_cfg.loading_volume,
+                                    0.0..=1.0,
+                                    s.qol_volume[1].title,
+                                    s.qol_volume[1].desc,
+                                    "loading_volume",
+                                );
                                 n += 1;
                             }
                             if s_ek {
-                                if n > 0 { row_spacer(ui); }
+                                if n > 0 {
+                                    row_spacer(ui);
+                                }
                                 let ep_label = match self.qol_cfg.earplugs_key {
-                                    0 => "Disabled".to_string(),
+                                    0 => s.combo_disabled.to_string(),
                                     0x77 => "F8".to_string(),
                                     0x78 => "F9".to_string(),
                                     0x79 => "F10".to_string(),
@@ -3038,8 +3255,8 @@ impl ManagerApp {
                                 };
                                 setting_row_with_control(
                                     ui,
-                                    "Earplugs toggle hotkey",
-                                    "Instantly attenuates loud vehicles/choppers while keeping squad comms clear.",
+                                    s.qol_volume[2].title,
+                                    s.qol_volume[2].desc,
                                     "earplugs_key",
                                     RIGHT_CONTROL_W,
                                     |ui| {
@@ -3048,7 +3265,7 @@ impl ManagerApp {
                                             .selected_text(ep_label)
                                             .show_ui(ui, |ui| {
                                                 for (vk, label) in [
-                                                    (0, "Disabled"),
+                                                    (0, s.combo_disabled),
                                                     (0x77, "F8"),
                                                     (0x78, "F9"),
                                                     (0x79, "F10"),
@@ -3057,7 +3274,13 @@ impl ManagerApp {
                                                     (0x91, "ScrollLock"),
                                                     (0x6D, "Numpad -"),
                                                 ] {
-                                                    changed |= ui.selectable_value(&mut self.qol_cfg.earplugs_key, vk, label).changed();
+                                                    changed |= ui
+                                                        .selectable_value(
+                                                            &mut self.qol_cfg.earplugs_key,
+                                                            vk,
+                                                            label,
+                                                        )
+                                                        .changed();
                                                 }
                                             });
                                     },
@@ -3065,8 +3288,17 @@ impl ManagerApp {
                                 n += 1;
                             }
                             if s_ev {
-                                if n > 0 { row_spacer(ui); }
-                                changed |= setting_slider_f32(ui, &mut self.qol_cfg.earplugs_volume, 0.0..=1.0, "Earplugs volume level", "Attenuated game volume while earplugs are toggled on (0.25 = 25%).", "earplugs_volume");
+                                if n > 0 {
+                                    row_spacer(ui);
+                                }
+                                changed |= setting_slider_f32(
+                                    ui,
+                                    &mut self.qol_cfg.earplugs_volume,
+                                    0.0..=1.0,
+                                    s.qol_volume[3].title,
+                                    s.qol_volume[3].desc,
+                                    "earplugs_volume",
+                                );
                             }
                         },
                     );
@@ -3078,37 +3310,34 @@ impl ManagerApp {
 
             // 3. INPUT & AIMING
             if show_all || self.qol_cat == QolCategory::Input {
-                let in_rows: [(&str, &str, &str); 6] = [
-                    ("Raw Input (WM_INPUT) mouse aiming", "Eliminates 1k-8kHz DirectInput buffer overflow and 15.6ms polling jitter.", "raw_input"),
-                    ("Keyboard DirectInput overflow fix", "Expands keyboard queue to 1024 events with non-destructive buffer draining.", "kbd_overflow_fix"),
-                    ("Remove 0.001 sim-tick look deadzone", "Fixes micro-aim snap-back on high-DPI mice and precision sniping.", "fix_look_deadzone"),
-                    ("Carry 1/2048 look quantization residual", "Preserves sub-quantum mouse movement across 30 Hz simulation ticks.", "fix_axis_quantization"),
-                    ("Preserve sub-33ms clicks & key taps", "Ensures rapid single-frame mouse clicks and key taps register at 30 Hz sim.", "fix_dropped_taps"),
-                    ("Fix joystick / HOTAS disconnect freeze", "Prevents infinite DirectInput Acquire() loops when peripherals disconnect.", "fix_joystick_freeze"),
+                const KEYS: [&str; 6] = [
+                    "raw_input",
+                    "kbd_overflow_fix",
+                    "fix_look_deadzone",
+                    "fix_axis_quantization",
+                    "fix_dropped_taps",
+                    "fix_joystick_freeze",
                 ];
-                let vis_in: Vec<usize> = in_rows
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, (t, d, k))| m(t, d, k))
-                    .map(|(i, _)| i)
+                let vis_in: Vec<usize> = (0..6)
+                    .filter(|&i| {
+                        matches_setting(&q, s.qol_input_bools[i], EN.qol_input_bools[i], KEYS[i])
+                    })
                     .collect();
-                let s_hc = m(
-                    "PR hardware OS cursor (rhooks.dll)",
-                    "Auto respects PRLauncher; Force ON/OFF executes pr.hardwaremouse 1/0 once in-game.",
-                    "hardware_cursor",
-                );
+                let s_hc = matches_setting(&q, s.qol_hw_cursor, EN.qol_hw_cursor, "hardware_cursor");
                 if !vis_in.is_empty() || s_hc {
                     any_shown = true;
                     section_box(
                         ui,
-                        "Input Modernization",
-                        Some("Eliminates high-polling DirectInput drops & deadzone snap-back"),
+                        s.qol_sec_input,
+                        Some(s.qol_sec_input_sub),
                         |_| {},
                         |ui| {
                             let mut n = 0usize;
-                            for idx in vis_in.iter() {
-                                if n > 0 { row_spacer(ui); }
-                                let (t, d, k) = in_rows[*idx];
+                            for &idx in &vis_in {
+                                if n > 0 {
+                                    row_spacer(ui);
+                                }
+                                let st = s.qol_input_bools[idx];
                                 let val = match idx {
                                     0 => &mut self.qol_cfg.raw_input,
                                     1 => &mut self.qol_cfg.kbd_overflow_fix,
@@ -3117,20 +3346,22 @@ impl ManagerApp {
                                     4 => &mut self.qol_cfg.fix_dropped_taps,
                                     _ => &mut self.qol_cfg.fix_joystick_freeze,
                                 };
-                                changed |= setting_toggle(ui, val, t, d, k);
+                                changed |= setting_toggle(ui, val, st.title, st.desc, KEYS[idx]);
                                 n += 1;
                             }
                             if s_hc {
-                                if n > 0 { row_spacer(ui); }
+                                if n > 0 {
+                                    row_spacer(ui);
+                                }
                                 let hc_label = match self.qol_cfg.hardware_cursor {
-                                    1 => "Force ON (pr.hardwaremouse 1)",
-                                    0 => "Force OFF (pr.hardwaremouse 0)",
-                                    _ => "Auto (PRLauncher)",
+                                    1 => s.combo_hc_on,
+                                    0 => s.combo_hc_off,
+                                    _ => s.combo_hc_auto,
                                 };
                                 setting_row_with_control(
                                     ui,
-                                    "PR hardware OS cursor (rhooks.dll)",
-                                    "Auto respects PRLauncher; Force ON/OFF executes pr.hardwaremouse 1/0 once in-game.",
+                                    s.qol_hw_cursor.title,
+                                    s.qol_hw_cursor.desc,
                                     "hardware_cursor",
                                     RIGHT_CONTROL_W,
                                     |ui| {
@@ -3138,9 +3369,27 @@ impl ManagerApp {
                                             .width(RIGHT_CONTROL_W)
                                             .selected_text(hc_label)
                                             .show_ui(ui, |ui| {
-                                                changed |= ui.selectable_value(&mut self.qol_cfg.hardware_cursor, -1, "Auto (PRLauncher)").changed();
-                                                changed |= ui.selectable_value(&mut self.qol_cfg.hardware_cursor, 1, "Force ON (pr.hardwaremouse 1)").changed();
-                                                changed |= ui.selectable_value(&mut self.qol_cfg.hardware_cursor, 0, "Force OFF (pr.hardwaremouse 0)").changed();
+                                                changed |= ui
+                                                    .selectable_value(
+                                                        &mut self.qol_cfg.hardware_cursor,
+                                                        -1,
+                                                        s.combo_hc_auto,
+                                                    )
+                                                    .changed();
+                                                changed |= ui
+                                                    .selectable_value(
+                                                        &mut self.qol_cfg.hardware_cursor,
+                                                        1,
+                                                        s.combo_hc_on,
+                                                    )
+                                                    .changed();
+                                                changed |= ui
+                                                    .selectable_value(
+                                                        &mut self.qol_cfg.hardware_cursor,
+                                                        0,
+                                                        s.combo_hc_off,
+                                                    )
+                                                    .changed();
                                             });
                                     },
                                 );
@@ -3150,31 +3399,56 @@ impl ManagerApp {
                     ui.add_space(10.0);
                 }
 
-                let s_zs = m("Uniform Soldier Aiming / focal-length optic scaling", "Matches mouse feel across magnification levels (clamped <= retail cap).", "zoom_sens_scale");
-                let s_zc = self.qol_cfg.zoom_sens_scale && m("USA monitor distance coefficient", "0.00 = focal-length (0% MD), 1.00 = linear FOV, 1.33 = BF4 USA default.", "zoom_sens_coeff");
-                let s_ads = m("ADS sensitivity multiplier", "1.00 = retail; scales iron-sight, RDS, and optic sensitivity (<= retail cap).", "ads_sens_scale");
+                let s_zs = matches_setting(&q, s.qol_aim[0], EN.qol_aim[0], "zoom_sens_scale");
+                let s_zc = self.qol_cfg.zoom_sens_scale
+                    && matches_setting(&q, s.qol_aim[1], EN.qol_aim[1], "zoom_sens_coeff");
+                let s_ads = matches_setting(&q, s.qol_aim[2], EN.qol_aim[2], "ads_sens_scale");
 
                 if s_zs || s_zc || s_ads {
                     any_shown = true;
                     section_box(
                         ui,
-                        "Aiming & Optic Scaling (Opt-In)",
-                        Some("Strictly clamped <= retail turn-rate caps"),
+                        s.qol_sec_aim,
+                        Some(s.qol_sec_aim_sub),
                         |_| {},
                         |ui| {
                             let mut n = 0usize;
                             if s_zs {
-                                changed |= setting_toggle(ui, &mut self.qol_cfg.zoom_sens_scale, "Uniform Soldier Aiming / focal-length optic scaling", "Matches mouse feel across magnification levels (clamped <= retail cap).", "zoom_sens_scale");
+                                changed |= setting_toggle(
+                                    ui,
+                                    &mut self.qol_cfg.zoom_sens_scale,
+                                    s.qol_aim[0].title,
+                                    s.qol_aim[0].desc,
+                                    "zoom_sens_scale",
+                                );
                                 n += 1;
                             }
                             if s_zc {
-                                if n > 0 { row_spacer(ui); }
-                                changed |= setting_slider_f32(ui, &mut self.qol_cfg.zoom_sens_coeff, 0.0..=2.0, "USA monitor distance coefficient", "0.00 = focal-length (0% MD), 1.00 = linear FOV, 1.33 = BF4 USA default.", "zoom_sens_coeff");
+                                if n > 0 {
+                                    row_spacer(ui);
+                                }
+                                changed |= setting_slider_f32(
+                                    ui,
+                                    &mut self.qol_cfg.zoom_sens_coeff,
+                                    0.0..=2.0,
+                                    s.qol_aim[1].title,
+                                    s.qol_aim[1].desc,
+                                    "zoom_sens_coeff",
+                                );
                                 n += 1;
                             }
                             if s_ads {
-                                if n > 0 { row_spacer(ui); }
-                                changed |= setting_slider_f32(ui, &mut self.qol_cfg.ads_sens_scale, 0.1..=1.0, "ADS sensitivity multiplier", "1.00 = retail; scales iron-sight, RDS, and optic sensitivity (<= retail cap).", "ads_sens_scale");
+                                if n > 0 {
+                                    row_spacer(ui);
+                                }
+                                changed |= setting_slider_f32(
+                                    ui,
+                                    &mut self.qol_cfg.ads_sens_scale,
+                                    0.1..=1.0,
+                                    s.qol_aim[2].title,
+                                    s.qol_aim[2].desc,
+                                    "ads_sens_scale",
+                                );
                             }
                         },
                     );
@@ -3186,73 +3460,135 @@ impl ManagerApp {
 
             // 4. NETWORK & INTERPOLATION
             if show_all || self.qol_cat == QolCategory::Network {
-                let s_ni = m("Protect GSInterpolationTime from setConnectionType", "Prevents server join scripts from clobbering your interpolation settings.", "net_interp_fix");
-                let s_fl = m("Promote connection tier to Tier 5 / LAN rates", "Uses highest client network update tier regardless of legacy connection preset.", "force_lan_rate");
-                let s_im = m("Interpolation time", "Client snapshot interpolation window (50-200 ms, default 100 ms).", "interp_ms");
-                let s_em = m("Extrapolation time", "Maximum dead-reckoning window on packet delay (0 = preserve retail, or 50-1200 ms, default 200 ms).", "extrap_ms");
-                let s_st = m("Raise UDP socket buffers & disable SIO_UDP_CONNRESET", "Increases recv/send buffers to 512 KB / 256 KB to prevent burst packet drops.", "net_socket_tuning");
-                let s_qp = m("Windows qWave QoS / WMM AudioVideo priority (opt-in)", "Tags game UDP traffic for router/Wi-Fi low-latency prioritization.", "net_qos_priority");
-                let s_rs = m("Smooth remote soldier yaw, floor-sink & warp-snap fix", "Fixes remote infantry turning seams, stationary floor-sinking, and ring-underflow warp snaps.", "fix_remote_soldier_interp");
-                let s_rt = m("Fix remote turret & emplacement extrapolation & wrap", "Fixes remote vehicle turret and fixed-weapon freeze-snaps under jitter and 360-degree seam jumps.", "fix_remote_turret_interp");
-                let s_rv = m("Smooth remote vehicle extrapolation & warp-snap fix", "Fixes vehicle ring-underflow forward warps, rotational extrapolation, velocity spikes, and overshoot settle.", "fix_remote_vehicle_interp");
-                let s_rp = m("Fix remote projectile warp snaps & bracket rejection", "Clamps projectile ring underflow, fixes lag-spike bracket rejection, and guards bunched-packet spikes.", "fix_remote_projectile_interp");
-
-                if s_ni || s_fl || s_im || s_em || s_st || s_qp || s_rs || s_rt || s_rv || s_rp {
+                const KEYS: [&str; 10] = [
+                    "net_interp_fix",
+                    "force_lan_rate",
+                    "interp_ms",
+                    "extrap_ms",
+                    "net_socket_tuning",
+                    "net_qos_priority",
+                    "fix_remote_soldier_interp",
+                    "fix_remote_turret_interp",
+                    "fix_remote_vehicle_interp",
+                    "fix_remote_projectile_interp",
+                ];
+                let vis: Vec<usize> = (0..10)
+                    .filter(|&i| {
+                        let visible_by_dep =
+                            (i != 2 && i != 3) || self.qol_cfg.net_interp_fix;
+                        visible_by_dep
+                            && matches_setting(&q, s.qol_net[i], EN.qol_net[i], KEYS[i])
+                    })
+                    .collect();
+                if !vis.is_empty() {
                     any_shown = true;
                     section_box(
                         ui,
-                        "Network Compensation, Socket & Remote Interpolation",
-                        Some("Remote soldier smoothing ON by default; remaining options opt-in"),
+                        s.qol_sec_net,
+                        Some(s.qol_sec_net_sub),
                         |_| {},
                         |ui| {
-                            let mut n = 0usize;
-                            if s_ni {
-                                changed |= setting_toggle(ui, &mut self.qol_cfg.net_interp_fix, "Protect GSInterpolationTime from setConnectionType", "Prevents server join scripts from clobbering your interpolation settings.", "net_interp_fix");
-                                n += 1;
-                            }
-                            if s_fl {
-                                if n > 0 { row_spacer(ui); }
-                                changed |= setting_toggle(ui, &mut self.qol_cfg.force_lan_rate, "Promote connection tier to Tier 5 / LAN rates", "Uses highest client network update tier regardless of legacy connection preset.", "force_lan_rate");
-                                n += 1;
-                            }
-                            if s_im {
-                                if n > 0 { row_spacer(ui); }
-                                changed |= setting_slider_i32(ui, &mut self.qol_cfg.interp_ms, 50..=200, "Interpolation time", "Client snapshot interpolation window (50-200 ms, default 100 ms).", "interp_ms", " ms");
-                                n += 1;
-                            }
-                            if s_em {
-                                if n > 0 { row_spacer(ui); }
-                                changed |= setting_slider_i32(ui, &mut self.qol_cfg.extrap_ms, 0..=1200, "Extrapolation time", "Maximum dead-reckoning window on packet delay (0 = preserve retail, or 50-1200 ms, default 200 ms).", "extrap_ms", " ms");
-                                n += 1;
-                            }
-                            if s_st {
-                                if n > 0 { row_spacer(ui); }
-                                changed |= setting_toggle(ui, &mut self.qol_cfg.net_socket_tuning, "Raise UDP socket buffers & disable SIO_UDP_CONNRESET", "Increases recv/send buffers to 512 KB / 256 KB to prevent burst packet drops.", "net_socket_tuning");
-                                n += 1;
-                            }
-                            if s_qp {
-                                if n > 0 { row_spacer(ui); }
-                                changed |= setting_toggle(ui, &mut self.qol_cfg.net_qos_priority, "Windows qWave QoS / WMM AudioVideo priority (opt-in)", "Tags game UDP traffic for router/Wi-Fi low-latency prioritization.", "net_qos_priority");
-                                n += 1;
-                            }
-                            if s_rs {
-                                if n > 0 { row_spacer(ui); }
-                                changed |= setting_toggle(ui, &mut self.qol_cfg.fix_remote_soldier_interp, "Smooth remote soldier yaw, floor-sink & warp-snap fix", "Fixes remote infantry turning seams, stationary floor-sinking, and ring-underflow warp snaps.", "fix_remote_soldier_interp");
-                                n += 1;
-                            }
-                            if s_rt {
-                                if n > 0 { row_spacer(ui); }
-                                changed |= setting_toggle(ui, &mut self.qol_cfg.fix_remote_turret_interp, "Fix remote turret & emplacement extrapolation & wrap", "Fixes remote vehicle turret and fixed-weapon freeze-snaps under jitter and 360-degree seam jumps.", "fix_remote_turret_interp");
-                                n += 1;
-                            }
-                            if s_rv {
-                                if n > 0 { row_spacer(ui); }
-                                changed |= setting_toggle(ui, &mut self.qol_cfg.fix_remote_vehicle_interp, "Smooth remote vehicle extrapolation & warp-snap fix", "Fixes vehicle ring-underflow forward warps, rotational extrapolation, velocity spikes, and overshoot settle.", "fix_remote_vehicle_interp");
-                                n += 1;
-                            }
-                            if s_rp {
-                                if n > 0 { row_spacer(ui); }
-                                changed |= setting_toggle(ui, &mut self.qol_cfg.fix_remote_projectile_interp, "Fix remote projectile warp snaps & bracket rejection", "Clamps projectile ring underflow, fixes lag-spike bracket rejection, and guards bunched-packet spikes.", "fix_remote_projectile_interp");
+                            for (pos, &idx) in vis.iter().enumerate() {
+                                if pos > 0 {
+                                    row_spacer(ui);
+                                }
+                                let st = s.qol_net[idx];
+                                match idx {
+                                    0 => {
+                                        changed |= setting_toggle(
+                                            ui,
+                                            &mut self.qol_cfg.net_interp_fix,
+                                            st.title,
+                                            st.desc,
+                                            KEYS[idx],
+                                        );
+                                    }
+                                    1 => {
+                                        changed |= setting_toggle(
+                                            ui,
+                                            &mut self.qol_cfg.force_lan_rate,
+                                            st.title,
+                                            st.desc,
+                                            KEYS[idx],
+                                        );
+                                    }
+                                    2 => {
+                                        changed |= setting_slider_i32(
+                                            ui,
+                                            &mut self.qol_cfg.interp_ms,
+                                            50..=200,
+                                            st.title,
+                                            st.desc,
+                                            KEYS[idx],
+                                            " ms",
+                                        );
+                                    }
+                                    3 => {
+                                        changed |= setting_slider_i32(
+                                            ui,
+                                            &mut self.qol_cfg.extrap_ms,
+                                            0..=1200,
+                                            st.title,
+                                            st.desc,
+                                            KEYS[idx],
+                                            " ms",
+                                        );
+                                    }
+                                    4 => {
+                                        changed |= setting_toggle(
+                                            ui,
+                                            &mut self.qol_cfg.net_socket_tuning,
+                                            st.title,
+                                            st.desc,
+                                            KEYS[idx],
+                                        );
+                                    }
+                                    5 => {
+                                        changed |= setting_toggle(
+                                            ui,
+                                            &mut self.qol_cfg.net_qos_priority,
+                                            st.title,
+                                            st.desc,
+                                            KEYS[idx],
+                                        );
+                                    }
+                                    6 => {
+                                        changed |= setting_toggle(
+                                            ui,
+                                            &mut self.qol_cfg.fix_remote_soldier_interp,
+                                            st.title,
+                                            st.desc,
+                                            KEYS[idx],
+                                        );
+                                    }
+                                    7 => {
+                                        changed |= setting_toggle(
+                                            ui,
+                                            &mut self.qol_cfg.fix_remote_turret_interp,
+                                            st.title,
+                                            st.desc,
+                                            KEYS[idx],
+                                        );
+                                    }
+                                    8 => {
+                                        changed |= setting_toggle(
+                                            ui,
+                                            &mut self.qol_cfg.fix_remote_vehicle_interp,
+                                            st.title,
+                                            st.desc,
+                                            KEYS[idx],
+                                        );
+                                    }
+                                    _ => {
+                                        changed |= setting_toggle(
+                                            ui,
+                                            &mut self.qol_cfg.fix_remote_projectile_interp,
+                                            st.title,
+                                            st.desc,
+                                            KEYS[idx],
+                                        );
+                                    }
+                                }
                             }
                         },
                     );
@@ -3264,35 +3600,34 @@ impl ManagerApp {
 
             // 5. RETAIL PR BUGFIXES & WINDOW
             if show_all || self.qol_cat == QolCategory::Bugfixes {
-                let bug_rows: [(&str, &str, &str); 10] = [
-                    ("8km map border visual wobble fix", "Uses double-precision camera-relative WVP transforms to stop distant vertex jitter.", "fix_large_map_jitter"),
-                    ("Minimap LAA (>2 GB) icon fix", "Fixes signed pointer comparisons that broke minimap icons above 2 GB address space.", "fix_minimap_laa"),
-                    ("3D water 25-30s animation snap fix", "Prevents periodic 3D water mesh phase jump every ~25-30 seconds.", "fix_water_snap"),
-                    ("Double-precision shader GlobalTime & per-map reset", "Prevents foliage, cloud, and water shader stutter in long sessions.", "fix_global_time_precision"),
-                    ("256-cell water ring buffer overflow guard", "Guards against crashes on large naval maps with >256 active water cells.", "fix_water_ring_guard"),
-                    ("GroundEffectBundle raycast hit-material fix", "Restores accurate surface material lookup for tire dust and rotor wash FX.", "fix_ground_fx_mat"),
-                    ("ServerLogoManager URL path-traversal filter", "Blocks unsafe relative path characters in server-supplied logo URLs.", "fix_logo_url"),
-                    ("First-spawn kit selection desync fix", "Fixes first-spawn UI desync where the wrong kit could appear selected.", "fix_first_spawn_kit"),
-                    ("Video mode fallback guard", "Prevents startup display-mode fallback failures on modern refresh rates.", "fix_video_fallback"),
-                    ("Flash taskbar icon when map load completes", "Alerts you when a map finishes loading while tabbed out.", "flash_on_load"),
+                const KEYS: [&str; 10] = [
+                    "fix_large_map_jitter",
+                    "fix_minimap_laa",
+                    "fix_water_snap",
+                    "fix_global_time_precision",
+                    "fix_water_ring_guard",
+                    "fix_ground_fx_mat",
+                    "fix_logo_url",
+                    "fix_first_spawn_kit",
+                    "fix_video_fallback",
+                    "flash_on_load",
                 ];
-                let vis_bug: Vec<usize> = bug_rows
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, (t, d, k))| m(t, d, k))
-                    .map(|(i, _)| i)
+                let vis_bug: Vec<usize> = (0..10)
+                    .filter(|&i| matches_setting(&q, s.qol_bugs[i], EN.qol_bugs[i], KEYS[i]))
                     .collect();
                 if !vis_bug.is_empty() {
                     any_shown = true;
                     section_box(
                         ui,
-                        "Verified Retail PR Bugfixes & Window",
-                        Some("Surgical fixes for confirmed retail PR:BF2 engine defects"),
+                        s.qol_sec_bugs,
+                        Some(s.qol_sec_bugs_sub),
                         |_| {},
                         |ui| {
-                            for (pos, idx) in vis_bug.iter().enumerate() {
-                                if pos > 0 { row_spacer(ui); }
-                                let (t, d, k) = bug_rows[*idx];
+                            for (pos, &idx) in vis_bug.iter().enumerate() {
+                                if pos > 0 {
+                                    row_spacer(ui);
+                                }
+                                let st = s.qol_bugs[idx];
                                 let val = match idx {
                                     0 => &mut self.qol_cfg.fix_large_map_jitter,
                                     1 => &mut self.qol_cfg.fix_minimap_laa,
@@ -3305,7 +3640,7 @@ impl ManagerApp {
                                     8 => &mut self.qol_cfg.fix_video_fallback,
                                     _ => &mut self.qol_cfg.flash_on_load,
                                 };
-                                changed |= setting_toggle(ui, val, t, d, k);
+                                changed |= setting_toggle(ui, val, st.title, st.desc, KEYS[idx]);
                             }
                         },
                     );
@@ -3316,10 +3651,14 @@ impl ManagerApp {
         if !any_shown {
             full_width_card(ui, BG_CARD, BORDER_SUBTLE, |ui| {
                 ui.label(
-                    RichText::new(format!("No pr_qol.ini settings match \"{}\".", q.trim()))
-                        .monospace()
-                        .size(12.0)
-                        .color(TEXT_MUTED),
+                    RichText::new(Strings::no_settings_match(
+                        self.lang(),
+                        "pr_qol.ini",
+                        q.trim(),
+                    ))
+                    .monospace()
+                    .size(12.0)
+                    .color(TEXT_MUTED),
                 );
             });
         }
@@ -3336,18 +3675,19 @@ impl ManagerApp {
     // Diagnostics Tab
     // -----------------------------------------------------------------------
     fn draw_diagnostics_tab(&mut self, ui: &mut egui::Ui) {
+        let s = self.tr();
         let valid_dir = self.valid_game_dir();
         let mut do_export_bundle = false;
         let mut do_clear_crash = false;
         section_box(
             ui,
-            "Issue Reporting & Support Bundle",
+            s.sec_support,
             None,
             |ui| {
                 if gold_cta_button(
                     ui,
-                    "Export Support Bundle (.zip)",
-                    Vec2::new(190.0, 22.0),
+                    s.btn_export_bundle,
+                    Vec2::new(150.0, 20.0),
                     valid_dir,
                 )
                 .clicked()
@@ -3357,47 +3697,40 @@ impl ManagerApp {
             },
             |ui| {
                 ui.add(
-                    egui::Label::new(
-                        RichText::new("Bundles all runtime logs (current & previous session), loader log, crash reports/minidumps, .ini configs, and SHA-256 verification into one ZIP archive for bug reports.")
-                            .size(12.0)
-                            .color(TEXT_MUTED),
-                    )
-                    .wrap(),
+                    egui::Label::new(RichText::new(s.support_desc).size(12.0).color(TEXT_MUTED))
+                        .wrap(),
                 );
                 if self.crash_log_present {
                     ui.add_space(7.0);
-                    callout_banner(
-                        ui,
-                        RED_BG,
-                        RED_BD,
-                        ACCENT_RED,
-                        "Crash report detected (pr_opti_crash.log). Export a Support Bundle above and attach it when reporting the issue.",
-                    );
+                    callout_banner(ui, RED_BG, RED_BD, ACCENT_RED, s.crash_detected_banner);
                     ui.add_space(5.0);
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new("Crash reports rotate automatically after one clean launch.")
+                            RichText::new(s.crash_rotate_note)
                                 .size(11.0)
                                 .color(TEXT_DIM),
                         );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if retro_button(
-                                ui,
-                                "Dismiss / Clear Crash Report",
-                                Vec2::new(172.0, 22.0),
-                                true,
-                                true,
-                            )
-                            .clicked()
-                            {
-                                do_clear_crash = true;
-                            }
-                        });
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                if retro_button(
+                                    ui,
+                                    s.btn_clear_crash,
+                                    Vec2::new(150.0, 22.0),
+                                    true,
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    do_clear_crash = true;
+                                }
+                            },
+                        );
                     });
                 } else {
                     ui.add_space(4.0);
                     ui.label(
-                        RichText::new("Logs rotate cleanly each launch (current + .prev.log) and fall back to %LOCALAPPDATA%\\PROpti\\logs if PR:BF2 is inside Program Files.")
+                        RichText::new(s.logs_rotate_note)
                             .size(11.0)
                             .color(TEXT_DIM),
                     );
@@ -3411,10 +3744,7 @@ impl ManagerApp {
             let dir = self.game_dir_path();
             let removed = clear_crash_reports(&dir);
             self.refresh_log_preview(&dir);
-            self.status_banner = Some((
-                ACCENT_GREEN,
-                format!("Cleared {} crash report file(s).", removed),
-            ));
+            self.status_banner = Some((ACCENT_GREEN, Strings::cleared_crash(self.lang(), removed)));
         }
         ui.add_space(10.0);
 
@@ -3427,33 +3757,49 @@ impl ManagerApp {
         let mut open_game_folder = false;
         section_box(
             ui,
-            "File Verification (SHA-256)",
-            Some("Hover any digest for full SHA-256"),
+            s.sec_verify,
+            Some(s.sec_verify_sub),
             |ui| {
-                if retro_button(ui, "Open Game Folder", Vec2::new(118.0, 21.0), valid_dir, false)
-                    .clicked()
+                if retro_button(
+                    ui,
+                    s.btn_open_game_folder,
+                    Vec2::new(110.0, 20.0),
+                    valid_dir,
+                    false,
+                )
+                .clicked()
                 {
                     open_game_folder = true;
                 }
             },
             |ui| {
                 if let Some(rep) = &self.report {
-                    let mut rows: Vec<(&str, Option<&str>, Option<(&str, Color32, Color32, Color32)>)> = vec![
+                    let mut rows: Vec<(
+                        &str,
+                        Option<&str>,
+                        Option<(&str, Color32, Color32, Color32)>,
+                    )> = vec![
                         (
                             "PRBF2.exe",
                             rep.check.prbf2_exe_sha256.as_deref(),
-                            rep.check.matched_version_label.as_deref().map(|_| ("PR VERIFIED", GREEN_BG, GREEN_BD, ACCENT_GREEN)),
+                            rep.check
+                                .matched_version_label
+                                .as_deref()
+                                .map(|_| (s.tag_pr_verified, GREEN_BG, GREEN_BD, ACCENT_GREEN)),
                         ),
                         (
                             "RendDX9.dll",
                             rep.check.renddx9_sha256.as_deref(),
-                            rep.check.matched_version_label.as_deref().map(|_| ("PR VERIFIED", GREEN_BG, GREEN_BD, ACCENT_GREEN)),
+                            rep.check
+                                .matched_version_label
+                                .as_deref()
+                                .map(|_| (s.tag_pr_verified, GREEN_BG, GREEN_BD, ACCENT_GREEN)),
                         ),
                         (
                             DLL_MEMORY,
                             rep.check.memory_dll_sha256.as_deref(),
                             if rep.check.is_stock_memory_dll {
-                                Some(("STOCK RETAIL", BG_INSET, BORDER_SUBTLE, TEXT_MUTED))
+                                Some((s.tag_stock_retail, BG_INSET, BORDER_SUBTLE, TEXT_MUTED))
                             } else {
                                 None
                             },
@@ -3462,9 +3808,9 @@ impl ManagerApp {
                             DLL_BF2_OPENAL,
                             rep.check.bf2openal_dll_sha256.as_deref(),
                             if rep.check.is_stock_bf2openal_dll {
-                                Some(("STOCK CREATIVE 2005", BG_INSET, BORDER_SUBTLE, TEXT_MUTED))
+                                Some((s.tag_stock_creative, BG_INSET, BORDER_SUBTLE, TEXT_MUTED))
                             } else if rep.check.bf2openal_is_openal_soft {
-                                Some(("OPENAL SOFT", GREEN_BG, GREEN_BD, ACCENT_GREEN))
+                                Some((s.tag_openal_soft, GREEN_BG, GREEN_BD, ACCENT_GREEN))
                             } else {
                                 None
                             },
@@ -3475,7 +3821,7 @@ impl ManagerApp {
                             DLL_D3D9,
                             rep.check.d3d9_dll_sha256.as_deref(),
                             if rep.check.d3d9_is_propti_loader {
-                                Some(("PR OPTI LOADER", GREEN_BG, GREEN_BD, ACCENT_GREEN))
+                                Some((s.tag_propti_loader, GREEN_BG, GREEN_BD, ACCENT_GREEN))
                             } else {
                                 None
                             },
@@ -3485,12 +3831,14 @@ impl ManagerApp {
                         rows.push((
                             DLL_D3D9_CHAIN,
                             Some("present"),
-                            Some(("CHAINED", BLUE_BG, BLUE_BD, ACCENT_BLUE)),
+                            Some((s.tag_chained, BLUE_BG, BLUE_BD, ACCENT_BLUE)),
                         ));
                     }
 
-                    // Table header strip
-                    let left_cell = |ui: &mut egui::Ui, w: f32, h: f32, add: &mut dyn FnMut(&mut egui::Ui)| {
+                    let left_cell = |ui: &mut egui::Ui,
+                                     w: f32,
+                                     h: f32,
+                                     add: &mut dyn FnMut(&mut egui::Ui)| {
                         ui.allocate_ui_with_layout(
                             Vec2::new(w, h),
                             egui::Layout::left_to_right(egui::Align::Center),
@@ -3503,17 +3851,32 @@ impl ManagerApp {
                     egui::Frame::NONE
                         .fill(BG_SUBCARD)
                         .stroke(Stroke::new(1.0_f32, BORDER_DIM))
-                        .inner_margin(egui::Margin::symmetric(8, 4))
+                        .inner_margin(egui::Margin::symmetric(8, 5))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
                                 left_cell(ui, 150.0, 14.0, &mut |ui| {
-                                    ui.label(RichText::new("FILE").family(mono_semibold_family()).size(10.0).color(TEXT_MUTED));
+                                    ui.label(
+                                        RichText::new(s.col_file)
+                                            .family(mono_semibold_family())
+                                            .size(10.0)
+                                            .color(TEXT_MUTED),
+                                    );
                                 });
                                 left_cell(ui, 160.0, 14.0, &mut |ui| {
-                                    ui.label(RichText::new("SHA-256 (SHORT)").family(mono_semibold_family()).size(10.0).color(TEXT_MUTED));
+                                    ui.label(
+                                        RichText::new(s.col_sha)
+                                            .family(mono_semibold_family())
+                                            .size(10.0)
+                                            .color(TEXT_MUTED),
+                                    );
                                 });
-                                ui.label(RichText::new("IDENTITY").family(mono_semibold_family()).size(10.0).color(TEXT_MUTED));
+                                ui.label(
+                                    RichText::new(s.col_identity)
+                                        .family(mono_semibold_family())
+                                        .size(10.0)
+                                        .color(TEXT_MUTED),
+                                );
                             });
                         });
 
@@ -3521,11 +3884,11 @@ impl ManagerApp {
                         let bg = if idx % 2 == 1 { BG_ROW_ALT } else { BG_CARD };
                         egui::Frame::NONE
                             .fill(bg)
-                            .inner_margin(egui::Margin::symmetric(8, 5))
+                            .inner_margin(egui::Margin::symmetric(8, 4))
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.horizontal(|ui| {
-                                    left_cell(ui, 150.0, 18.0, &mut |ui| {
+                                    left_cell(ui, 150.0, 20.0, &mut |ui| {
                                         ui.label(
                                             RichText::new(name)
                                                 .family(mono_semibold_family())
@@ -3533,10 +3896,10 @@ impl ManagerApp {
                                                 .color(TEXT_PRIMARY),
                                         );
                                     });
-                                    left_cell(ui, 160.0, 18.0, &mut |ui| match hash_opt {
+                                    left_cell(ui, 160.0, 20.0, &mut |ui| match hash_opt {
                                         Some("present") => {
                                             ui.label(
-                                                RichText::new("present")
+                                                RichText::new(s.hash_present)
                                                     .monospace()
                                                     .size(12.0)
                                                     .color(ACCENT_BLUE),
@@ -3553,7 +3916,7 @@ impl ManagerApp {
                                         }
                                         None => {
                                             ui.label(
-                                                RichText::new("(not present)")
+                                                RichText::new(s.hash_not_present)
                                                     .monospace()
                                                     .size(11.0)
                                                     .color(TEXT_DIM),
@@ -3567,17 +3930,14 @@ impl ManagerApp {
                             });
                     }
                 } else {
-                    ui.label(RichText::new("No game folder selected.").color(TEXT_MUTED));
+                    ui.label(RichText::new(s.no_game_folder).color(TEXT_MUTED));
                 }
 
                 ui.add_space(9.0);
                 subtle_divider(ui);
                 ui.add_space(7.0);
                 if ui
-                    .checkbox(
-                        &mut self.prefs.allow_unverified_game,
-                        "Allow installing on unverified PRBF2.exe / RendDX9.dll builds (advanced)",
-                    )
+                    .checkbox(&mut self.prefs.allow_unverified_game, s.chk_allow_unverified)
                     .changed()
                 {
                     self.prefs.save();
@@ -3593,7 +3953,7 @@ impl ManagerApp {
         // Log preview box
         section_box(
             ui,
-            "Runtime Log Preview",
+            s.sec_log,
             None,
             |_| {},
             |ui| {
@@ -3606,7 +3966,11 @@ impl ManagerApp {
                         .selectable_value(&mut self.log_view, LogView::Qol, QOL_LOG_FILE_NAME)
                         .changed();
                     switched |= ui
-                        .selectable_value(&mut self.log_view, LogView::Loader, LOADER_LOG_FILE_NAME)
+                        .selectable_value(
+                            &mut self.log_view,
+                            LogView::Loader,
+                            LOADER_LOG_FILE_NAME,
+                        )
                         .changed();
                     let crash_lbl = if self.crash_log_present {
                         "pr_opti_crash.log (!)"
@@ -3621,8 +3985,14 @@ impl ManagerApp {
                         self.refresh_log_preview(&dir);
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if retro_button(ui, "Copy Full Log", Vec2::new(92.0, 22.0), true, false)
-                            .clicked()
+                        if retro_button(
+                            ui,
+                            s.btn_copy_full_log,
+                            Vec2::new(92.0, 22.0),
+                            true,
+                            false,
+                        )
+                        .clicked()
                         {
                             let to_copy = if self.log_full.is_empty() {
                                 self.log_preview.clone()
@@ -3630,12 +4000,11 @@ impl ManagerApp {
                                 self.log_full.clone()
                             };
                             ui.ctx().copy_text(to_copy);
-                            self.status_banner = Some((
-                                ACCENT_GREEN,
-                                "Copied full log to clipboard.".to_string(),
-                            ));
+                            self.status_banner =
+                                Some((ACCENT_GREEN, s.copied_full_log.to_string()));
                         }
-                        if retro_button(ui, "Refresh", Vec2::new(62.0, 22.0), true, false).clicked()
+                        if retro_button(ui, s.btn_refresh, Vec2::new(62.0, 22.0), true, false)
+                            .clicked()
                         {
                             let dir = self.game_dir_path();
                             self.refresh_log_preview(&dir);
@@ -3677,10 +4046,11 @@ impl ManagerApp {
     }
 
     fn draw_wine_helper_card(&mut self, ui: &mut egui::Ui) {
+        let s = self.tr();
         section_box(
             ui,
-            "Linux / Wine / Proton DLL Override Helper",
-            Some("Set Steam/Proton launch option or patch user.reg"),
+            s.sec_wine,
+            Some(s.sec_wine_sub),
             |_| {},
             |ui| {
                 egui::Frame::NONE
@@ -3701,13 +4071,19 @@ impl ManagerApp {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if retro_button(ui, "Copy", Vec2::new(50.0, 21.0), true, false)
-                                        .clicked()
+                                    if retro_button(
+                                        ui,
+                                        s.btn_copy,
+                                        Vec2::new(50.0, 21.0),
+                                        true,
+                                        false,
+                                    )
+                                    .clicked()
                                     {
                                         ui.ctx().copy_text(snippet.to_string());
                                         self.status_banner = Some((
                                             ACCENT_GREEN,
-                                            "Copied Steam/Proton launch option.".to_string(),
+                                            s.copied_wine_launch.to_string(),
                                         ));
                                     }
                                 },
@@ -3717,32 +4093,36 @@ impl ManagerApp {
 
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().interact_size.y = 23.0;
                     ui.label(
                         RichText::new("WINEPREFIX ::")
                             .family(mono_semibold_family())
                             .size(11.0)
                             .color(ACCENT_GOLD),
                     );
+                    let browse_w = measure_btn_w(ui, s.browse, 72.0);
                     let reserve = if self.discovered_prefixes.is_empty() {
-                        90.0
+                        browse_w + 16.0
                     } else {
-                        182.0
+                        browse_w + 108.0
                     };
                     let w = (ui.available_width() - reserve).max(160.0);
                     if ui
-                        .add(
+                        .add_sized(
+                            [w, 23.0],
                             egui::TextEdit::singleline(&mut self.prefs.wine_prefix)
                                 .font(egui::TextStyle::Monospace)
-                                .desired_width(w)
-                                .hint_text("Folder containing user.reg"),
+                                .margin(egui::Margin::symmetric(7, 4))
+                                .hint_text(s.wine_hint),
                         )
                         .changed()
                     {
                         self.prefs.save();
                     }
-                    if retro_button(ui, "Browse...", Vec2::new(72.0, 23.0), true, false).clicked() {
+                    if retro_button(ui, s.browse, Vec2::new(browse_w, 23.0), true, false).clicked()
+                    {
                         if let Some(dir) = rfd::FileDialog::new()
-                            .set_title("Select Wine/Proton prefix folder (containing user.reg)")
+                            .set_title(s.wine_hint)
                             .pick_folder()
                         {
                             self.prefs.wine_prefix = dir.to_string_lossy().into_owned();
@@ -3751,7 +4131,8 @@ impl ManagerApp {
                     }
                     if !self.discovered_prefixes.is_empty() {
                         egui::ComboBox::from_id_salt("wine_pfx_combo")
-                            .selected_text("Detected")
+                            .selected_text(s.detected)
+                            .height(23.0)
                             .width(84.0)
                             .show_ui(ui, |ui| {
                                 for p in self.discovered_prefixes.clone() {
@@ -3774,26 +4155,14 @@ impl ManagerApp {
                     ui.add_space(6.0);
                     ui.horizontal(|ui| match &status {
                         WineOverrideStatus::Configured => {
-                            rect_tag(
-                                ui,
-                                "user.reg: d3d9=native,builtin OK",
-                                GREEN_BG,
-                                GREEN_BD,
-                                ACCENT_GREEN,
-                            );
+                            rect_tag(ui, s.wine_ok_tag, GREEN_BG, GREEN_BD, ACCENT_GREEN);
                         }
                         WineOverrideStatus::Missing => {
-                            rect_tag(
-                                ui,
-                                "user.reg: d3d9 override missing",
-                                AMBER_BG,
-                                AMBER_BD,
-                                ACCENT_GOLD,
-                            );
+                            rect_tag(ui, s.wine_missing_tag, AMBER_BG, AMBER_BD, ACCENT_GOLD);
                             if gold_cta_button(
                                 ui,
-                                "Add d3d9=native,builtin to user.reg",
-                                Vec2::new(210.0, 23.0),
+                                s.btn_add_wine_override,
+                                Vec2::new(200.0, 23.0),
                                 true,
                             )
                             .clicked()
@@ -3819,7 +4188,7 @@ impl ManagerApp {
                             );
                             if gold_cta_button(
                                 ui,
-                                "Set to native,builtin",
+                                s.btn_set_native_builtin,
                                 Vec2::new(146.0, 23.0),
                                 true,
                             )
@@ -3837,13 +4206,7 @@ impl ManagerApp {
                             }
                         }
                         WineOverrideStatus::UserRegNotFound => {
-                            rect_tag(
-                                ui,
-                                "user.reg not found in selected prefix",
-                                RED_BG,
-                                RED_BD,
-                                ACCENT_RED,
-                            );
+                            rect_tag(ui, s.wine_not_found_tag, RED_BG, RED_BD, ACCENT_RED);
                         }
                     });
                 }
@@ -3864,30 +4227,26 @@ fn configure_visuals(ctx: &egui::Context) {
     style.spacing.button_padding = Vec2::new(9.0, 4.0);
     style.spacing.interact_size.y = 22.0;
 
-    // Classic dark-olive solid scrollbar (fixes blinding white foreground_color thumb)
+    // Classic dark-olive solid scrollbar
     style.spacing.scroll = egui::style::ScrollStyle::solid();
-    style.spacing.scroll.bar_width = 9.0;
-    style.spacing.scroll.bar_inner_margin = 4.0;
+    style.spacing.scroll.bar_width = SCROLL_BAR_W;
+    style.spacing.scroll.bar_inner_margin = SCROLL_INNER_MARGIN;
     style.spacing.scroll.bar_outer_margin = 0.0;
     style.spacing.scroll.foreground_color = false;
 
-    // Crisp integer typography scale across TextEdit, ComboBox, Checkbox, RadioButton
-    style.text_styles.insert(
-        egui::TextStyle::Body,
-        egui::FontId::proportional(12.0),
-    );
-    style.text_styles.insert(
-        egui::TextStyle::Button,
-        egui::FontId::proportional(12.0),
-    );
-    style.text_styles.insert(
-        egui::TextStyle::Monospace,
-        egui::FontId::monospace(11.0),
-    );
-    style.text_styles.insert(
-        egui::TextStyle::Small,
-        egui::FontId::proportional(10.0),
-    );
+    // Crisp integer typography scale
+    style
+        .text_styles
+        .insert(egui::TextStyle::Body, egui::FontId::proportional(12.0));
+    style
+        .text_styles
+        .insert(egui::TextStyle::Button, egui::FontId::proportional(12.0));
+    style
+        .text_styles
+        .insert(egui::TextStyle::Monospace, egui::FontId::monospace(11.0));
+    style
+        .text_styles
+        .insert(egui::TextStyle::Small, egui::FontId::proportional(10.0));
     style.text_styles.insert(
         egui::TextStyle::Heading,
         egui::FontId::new(15.0, semibold_family()),
@@ -3896,8 +4255,6 @@ fn configure_visuals(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
     visuals.text_options.font_hinting = true;
     visuals.text_options.subpixel_binning = false;
-    // Linear coverage (gamma = 1.0, matching FreeType/Cairo/Firefox) instead of egui's
-    // dark-mode `2c - c^2` boost which bloats AA fringes by +50-75% on dark backgrounds.
     visuals.text_options.color_transfer_function =
         egui::epaint::FontColorTransferFunction::Off;
     visuals.slider_trailing_fill = true;
@@ -3919,7 +4276,6 @@ fn configure_visuals(ctx: &egui::Context) {
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_SECONDARY);
 
-    // Muted olive handle/widget fill so scrollbar thumb & buttons match site/index.html
     visuals.widgets.inactive.bg_fill = Color32::from_rgb(45, 53, 46);
     visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(35, 42, 36);
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(66, 76, 67));
@@ -3948,8 +4304,101 @@ fn configure_visuals(ctx: &egui::Context) {
     ctx.set_global_style(style);
 }
 
+/// Tactile 3-way hardware selector `[ EN | PT | RU ]` matching `.lang-switch` in Option 1 HTML.
+fn lang_switch(ui: &mut egui::Ui, current: &mut Language) -> bool {
+    let cell_w = 29.0;
+    let total_w = cell_w * 3.0;
+    let total_h = 24.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(total_w, total_h), egui::Sense::hover());
+    let mut changed = false;
+
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        p.rect_filled(rect, CornerRadius::ZERO, BG_INSET);
+
+        let font_id = egui::FontId::new(11.0, mono_semibold_family());
+        for (idx, lang) in Language::ALL.iter().enumerate() {
+            let x0 = (rect.left() + idx as f32 * cell_w).round();
+            let x1 = if idx == 2 {
+                rect.right()
+            } else {
+                (x0 + cell_w).round()
+            };
+            let cell = egui::Rect::from_min_max(
+                egui::pos2(x0, rect.top()),
+                egui::pos2(x1, rect.bottom()),
+            );
+            let id = ui.scope_id().with(("lang_btn", idx));
+            let resp = ui
+                .interact(cell, id, egui::Sense::click())
+                .on_hover_text(lang.native_name());
+            if resp.clicked() && *current != *lang {
+                *current = *lang;
+                changed = true;
+            }
+            let active = *current == *lang;
+            let inner = egui::Rect::from_min_max(
+                egui::pos2(cell.left() + if idx == 0 { 1.0 } else { 0.0 }, cell.top() + 1.0),
+                egui::pos2(cell.right() - if idx == 2 { 1.0 } else { 0.0 }, cell.bottom() - 1.0),
+            );
+            if active {
+                p.rect_filled(inner, CornerRadius::ZERO, Color32::from_rgb(40, 48, 40));
+                // 2px gold top bar matching active folder tabs & HTML .lang-btn.active
+                p.rect_filled(
+                    egui::Rect::from_min_max(
+                        egui::pos2(inner.left(), inner.top()),
+                        egui::pos2(inner.right(), inner.top() + 2.0),
+                    ),
+                    CornerRadius::ZERO,
+                    ACCENT_GOLD,
+                );
+            } else if resp.hovered() {
+                p.rect_filled(inner, CornerRadius::ZERO, Color32::from_rgb(31, 37, 32));
+            }
+            if idx > 0 {
+                p.line_segment(
+                    [
+                        egui::pos2(x0 + 0.5, rect.top() + 1.0),
+                        egui::pos2(x0 + 0.5, rect.bottom() - 1.0),
+                    ],
+                    Stroke::new(1.0_f32, Color32::from_rgb(43, 51, 44)),
+                );
+            }
+            let fg = if active {
+                ACCENT_GOLD
+            } else if resp.hovered() {
+                TEXT_PRIMARY
+            } else {
+                TEXT_MUTED
+            };
+            let galley = ui
+                .ctx()
+                .fonts_mut(|f| f.layout_no_wrap(lang.code().to_string(), font_id.clone(), fg));
+            let y_off = if active { 0.5 } else { 0.0 };
+            p.galley(
+                egui::pos2(
+                    (cell.center().x - galley.size().x * 0.5).round(),
+                    (cell.center().y - galley.size().y * 0.5 + y_off).round(),
+                ),
+                galley,
+                fg,
+            );
+        }
+
+        p.rect_stroke(
+            rect,
+            CornerRadius::ZERO,
+            Stroke::new(1.0_f32, Color32::from_rgb(52, 61, 53)),
+            StrokeKind::Inside,
+        );
+    }
+
+    changed
+}
+
 fn paint_banner_status_box(
     ui: &mut egui::Ui,
+    s: &Strings,
     target_val: &str,
     target_col: Color32,
     rel_val: &str,
@@ -3959,11 +4408,11 @@ fn paint_banner_status_box(
     let mono_b = egui::FontId::new(11.0, mono_semibold_family());
     let (g_t_lbl, g_t_val, g_r_lbl, g_r_val, g_r_tail) = ui.ctx().fonts_mut(|f| {
         (
-            f.layout_no_wrap("TARGET: ".to_string(), mono.clone(), TEXT_MUTED),
+            f.layout_no_wrap(s.target_lbl.to_string(), mono.clone(), TEXT_MUTED),
             f.layout_no_wrap(target_val.to_string(), mono_b.clone(), target_col),
-            f.layout_no_wrap("RELEASE: ".to_string(), mono.clone(), TEXT_MUTED),
+            f.layout_no_wrap(s.release_lbl.to_string(), mono.clone(), TEXT_MUTED),
             f.layout_no_wrap(rel_val.to_string(), mono_b, rel_col),
-            f.layout_no_wrap(" · 100% MP-SAFE".to_string(), mono, TEXT_MUTED),
+            f.layout_no_wrap(s.mp_safe_tail.to_string(), mono, TEXT_MUTED),
         )
     });
 
@@ -3988,7 +4437,6 @@ fn paint_banner_status_box(
             Stroke::new(1.0_f32, Color32::from_rgb(52, 61, 53)),
             StrokeKind::Inside,
         );
-        // Right-aligned lines inside the tight status readout box (matches site/index.html .status-box)
         let y1 = (rect.top() + pad_y).round();
         let x1 = (rect.right() - pad_x - line1_w).round();
         let w_tl = g_t_lbl.size().x;
@@ -4001,7 +4449,11 @@ fn paint_banner_status_box(
         let w_rv = g_r_val.size().x;
         p.galley(egui::pos2(x2, y2), g_r_lbl, TEXT_MUTED);
         p.galley(egui::pos2((x2 + w_rl).round(), y2), g_r_val, rel_col);
-        p.galley(egui::pos2((x2 + w_rl + w_rv).round(), y2), g_r_tail, TEXT_MUTED);
+        p.galley(
+            egui::pos2((x2 + w_rl + w_rv).round(), y2),
+            g_r_tail,
+            TEXT_MUTED,
+        );
     }
 }
 
@@ -4043,7 +4495,6 @@ fn paint_bevel(painter: &egui::Painter, rect: egui::Rect, hi: Color32, lo: Color
 }
 
 fn paint_scanlines(painter: &egui::Painter, rect: egui::Rect) {
-    // Ultra-subtle +3 RGB 1px horizontal stripes matching site/index.html rgba(255,255,255,0.016)
     let line_col = Color32::from_rgb(21, 25, 22);
     let mut y = rect.top().floor();
     let bottom = rect.bottom();
@@ -4072,6 +4523,24 @@ fn paint_dotted_rule(painter: &egui::Painter, left: f32, right: f32, y: f32, col
     }
 }
 
+fn measure_btn_w(ui: &egui::Ui, label: &str, min_w: f32) -> f32 {
+    let font_id = egui::FontId::new(12.0, egui::FontFamily::Proportional);
+    let w = ui
+        .ctx()
+        .fonts_mut(|f| f.layout_no_wrap(label.to_string(), font_id, TEXT_PRIMARY).size().x);
+    (w + 18.0).max(min_w).ceil()
+}
+
+fn button_pad_y(min_h: f32) -> f32 {
+    if min_h <= 20.5 {
+        4.0
+    } else if min_h <= 22.5 {
+        6.0
+    } else {
+        8.0
+    }
+}
+
 fn gold_cta_button(
     ui: &mut egui::Ui,
     label: &str,
@@ -4083,9 +4552,10 @@ fn gold_cta_button(
     let galley = ui
         .ctx()
         .fonts_mut(|f| f.layout_no_wrap(label.to_string(), font_id, text_col));
+    let pad_y = button_pad_y(min_size.y);
     let desired = Vec2::new(
-        (galley.size().x + 20.0).max(min_size.x).ceil(),
-        (galley.size().y + 10.0).max(min_size.y).ceil(),
+        (galley.size().x + 18.0).max(min_size.x).ceil(),
+        (galley.size().y + pad_y).max(min_size.y).ceil(),
     );
     let sense = if enabled {
         egui::Sense::click()
@@ -4145,9 +4615,10 @@ fn retro_button(
     let galley = ui
         .ctx()
         .fonts_mut(|f| f.layout_no_wrap(label.to_string(), font_id, text_col));
+    let pad_y = button_pad_y(min_size.y);
     let desired = Vec2::new(
         (galley.size().x + 16.0).max(min_size.x).ceil(),
-        (galley.size().y + 8.0).max(min_size.y).ceil(),
+        (galley.size().y + pad_y).max(min_size.y).ceil(),
     );
     let sense = if enabled {
         egui::Sense::click()
@@ -4230,19 +4701,34 @@ fn nav_tab_button(
         let r = rect.shrink(0.5);
         if now_selected {
             p.rect_filled(
-                egui::Rect::from_min_max(rect.left_top(), egui::pos2(rect.right(), rect.top() + 2.0)),
+                egui::Rect::from_min_max(
+                    rect.left_top(),
+                    egui::pos2(rect.right(), rect.top() + 2.0),
+                ),
                 CornerRadius::ZERO,
                 ACCENT_GOLD,
             );
-            p.line_segment([r.left_top(), r.left_bottom()], Stroke::new(1.0_f32, BORDER_STRONG));
+            p.line_segment(
+                [r.left_top(), r.left_bottom()],
+                Stroke::new(1.0_f32, BORDER_STRONG),
+            );
             p.line_segment(
                 [r.right_top(), r.right_bottom()],
                 Stroke::new(1.0_f32, Color32::from_rgb(58, 67, 59)),
             );
         } else {
-            p.line_segment([r.left_top(), r.right_top()], Stroke::new(1.0_f32, BORDER_SUBTLE));
-            p.line_segment([r.left_top(), r.left_bottom()], Stroke::new(1.0_f32, BORDER_SUBTLE));
-            p.line_segment([r.right_top(), r.right_bottom()], Stroke::new(1.0_f32, BORDER_SUBTLE));
+            p.line_segment(
+                [r.left_top(), r.right_top()],
+                Stroke::new(1.0_f32, BORDER_SUBTLE),
+            );
+            p.line_segment(
+                [r.left_top(), r.left_bottom()],
+                Stroke::new(1.0_f32, BORDER_SUBTLE),
+            );
+            p.line_segment(
+                [r.right_top(), r.right_bottom()],
+                Stroke::new(1.0_f32, BORDER_SUBTLE),
+            );
         }
 
         let fg = if now_selected {
@@ -4252,15 +4738,19 @@ fn nav_tab_button(
         } else {
             TEXT_MUTED
         };
+        let y_off = if now_selected { 0.5 } else { 0.0 };
         let text_pos = egui::pos2(
             (rect.left() + 11.0).round(),
-            (rect.center().y - galley.size().y * 0.5 + 1.0).round(),
+            (rect.center().y - galley.size().y * 0.5 + y_off).round(),
         );
         p.galley(text_pos, galley, fg);
 
         if let Some(dot_col) = badge_color {
             let dot_rect = egui::Rect::from_center_size(
-                egui::pos2((rect.right() - 10.0).round(), (rect.center().y + 1.0).round()),
+                egui::pos2(
+                    (rect.right() - 10.0).round(),
+                    (rect.center().y + y_off).round(),
+                ),
                 Vec2::splat(6.0),
             );
             p.rect_filled(dot_rect, CornerRadius::ZERO, dot_col);
@@ -4297,6 +4787,19 @@ fn section_box(
     add_header_action: impl FnOnce(&mut egui::Ui),
     add_body: impl FnOnce(&mut egui::Ui),
 ) {
+    section_box_with_footer(ui, title, subtitle, add_header_action, add_body, false, |_| {});
+}
+
+fn section_box_with_footer(
+    ui: &mut egui::Ui,
+    title: &str,
+    subtitle: Option<&str>,
+    add_header_action: impl FnOnce(&mut egui::Ui),
+    add_body: impl FnOnce(&mut egui::Ui),
+    show_footer: bool,
+    add_footer: impl FnOnce(&mut egui::Ui),
+) {
+    let saved_spacing_y = ui.spacing().item_spacing.y;
     let outer = egui::Frame::NONE
         .fill(BG_CARD)
         .corner_radius(CornerRadius::ZERO)
@@ -4304,28 +4807,68 @@ fn section_box(
         .inner_margin(egui::Margin::ZERO)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
+            // Zero vertical spacing between header bar, body frame, and footer bar so body
+            // top/bottom margins are pixel-identically balanced (no phantom +5px top margin!).
+            ui.spacing_mut().item_spacing.y = 0.0;
 
             let bg_shape = ui.painter().add(egui::Shape::Noop);
             let head_resp = egui::Frame::NONE
-                .inner_margin(egui::Margin::symmetric(10, 6))
+                .inner_margin(egui::Margin::symmetric(10, 4))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
+                    ui.spacing_mut().interact_size.y = 20.0;
                     ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(format!(":: {}", title.to_uppercase()))
-                                .size(11.0)
-                                .family(semibold_family())
-                                .color(ACCENT_GOLD),
+                        // Paint :: TITLE centered directly inside the 20px row height (exact pixel centering!)
+                        let title_text = format!(":: {}", title.to_uppercase());
+                        let font_id = egui::FontId::new(11.0, semibold_family());
+                        let galley = ui
+                            .ctx()
+                            .fonts_mut(|f| f.layout_no_wrap(title_text, font_id, ACCENT_GOLD));
+                        let (t_rect, _) = ui.allocate_exact_size(
+                            Vec2::new(galley.size().x.ceil(), 20.0),
+                            egui::Sense::hover(),
                         );
+                        if ui.is_rect_visible(t_rect) {
+                            ui.painter().galley(
+                                egui::pos2(
+                                    t_rect.left().round(),
+                                    (t_rect.center().y - galley.size().y * 0.5).round(),
+                                ),
+                                galley,
+                                ACCENT_GOLD,
+                            );
+                        }
+
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             add_header_action(ui);
                             if let Some(sub) = subtitle {
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(sub).size(11.0).color(TEXT_MUTED),
-                                    )
-                                    .truncate(),
+                                let sub_font = egui::FontId::proportional(11.0);
+                                let avail_sub = ui.available_width().max(40.0);
+                                let sub_galley = ui.ctx().fonts_mut(|f| {
+                                    let mut job = egui::text::LayoutJob::simple_singleline(
+                                        sub.to_string(),
+                                        sub_font,
+                                        TEXT_MUTED,
+                                    );
+                                    job.wrap.max_width = avail_sub;
+                                    job.wrap.max_rows = 1;
+                                    job.wrap.break_anywhere = true;
+                                    f.layout_job(job)
+                                });
+                                let (s_rect, _) = ui.allocate_exact_size(
+                                    Vec2::new(sub_galley.size().x.ceil(), 20.0),
+                                    egui::Sense::hover(),
                                 );
+                                if ui.is_rect_visible(s_rect) {
+                                    ui.painter().galley(
+                                        egui::pos2(
+                                            s_rect.left().round(),
+                                            (s_rect.center().y - sub_galley.size().y * 0.5).round(),
+                                        ),
+                                        sub_galley,
+                                        TEXT_MUTED,
+                                    );
+                                }
                             }
                         });
                     });
@@ -4333,23 +4876,64 @@ fn section_box(
             let hr = head_resp.response.rect;
             let mut mesh = egui::epaint::Mesh::default();
             let uv = egui::epaint::WHITE_UV;
-            mesh.vertices.push(egui::epaint::Vertex { pos: hr.left_top(), uv, color: BG_BOX_HEAD_TOP });
-            mesh.vertices.push(egui::epaint::Vertex { pos: hr.right_top(), uv, color: BG_BOX_HEAD_TOP });
-            mesh.vertices.push(egui::epaint::Vertex { pos: hr.right_bottom(), uv, color: BG_BOX_HEAD_BOT });
-            mesh.vertices.push(egui::epaint::Vertex { pos: hr.left_bottom(), uv, color: BG_BOX_HEAD_BOT });
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: hr.left_top(),
+                uv,
+                color: BG_BOX_HEAD_TOP,
+            });
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: hr.right_top(),
+                uv,
+                color: BG_BOX_HEAD_TOP,
+            });
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: hr.right_bottom(),
+                uv,
+                color: BG_BOX_HEAD_BOT,
+            });
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: hr.left_bottom(),
+                uv,
+                color: BG_BOX_HEAD_BOT,
+            });
             mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
             ui.painter().set(bg_shape, egui::Shape::mesh(mesh));
             ui.painter().line_segment(
-                [egui::pos2(hr.left(), hr.bottom() - 0.5), egui::pos2(hr.right(), hr.bottom() - 0.5)],
+                [
+                    egui::pos2(hr.left(), hr.bottom() - 0.5),
+                    egui::pos2(hr.right(), hr.bottom() - 0.5),
+                ],
                 Stroke::new(1.0_f32, BORDER_SUBTLE),
             );
 
+            // Body frame: exact 10px top & 10px bottom symmetric padding
             egui::Frame::NONE
                 .inner_margin(egui::Margin::symmetric(12, 10))
                 .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = saved_spacing_y;
                     ui.set_width(ui.available_width());
                     add_body(ui);
                 });
+
+            // Optional shaded footer bar (matches .bulk-bar in option1_tactical_2005.html)
+            if show_footer {
+                let foot_resp = egui::Frame::NONE
+                    .fill(BG_BULK_BAR)
+                    .inner_margin(egui::Margin::symmetric(12, 9))
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = saved_spacing_y;
+                        ui.set_width(ui.available_width());
+                        add_footer(ui);
+                    });
+                let fr = foot_resp.response.rect;
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(fr.left(), fr.top() + 0.5),
+                        egui::pos2(fr.right(), fr.top() + 0.5),
+                    ],
+                    Stroke::new(1.0_f32, BORDER_SUBTLE),
+                );
+            }
         });
     let r = outer.response.rect.expand(0.5);
     ui.painter().rect_stroke(
@@ -4385,12 +4969,21 @@ fn row_spacer(ui: &mut egui::Ui) {
     ui.add_space(5.0);
 }
 
-fn rect_tag(ui: &mut egui::Ui, text: &str, bg: Color32, border: Color32, fg: Color32) -> egui::Response {
+fn rect_tag(
+    ui: &mut egui::Ui,
+    text: &str,
+    bg: Color32,
+    border: Color32,
+    fg: Color32,
+) -> egui::Response {
     let font_id = egui::FontId::new(11.0, mono_semibold_family());
     let galley = ui
         .ctx()
         .fonts_mut(|f| f.layout_no_wrap(text.to_string(), font_id, fg));
-    let desired = Vec2::new((galley.size().x + 12.0).ceil(), (galley.size().y + 5.0).ceil());
+    let desired = Vec2::new(
+        (galley.size().x + 12.0).ceil(),
+        (galley.size().y + 5.0).ceil(),
+    );
     let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::hover());
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
@@ -4415,7 +5008,10 @@ fn ini_key_chip(ui: &mut egui::Ui, key: &str) {
     let galley = ui
         .ctx()
         .fonts_mut(|f| f.layout_no_wrap(key.to_string(), font_id, FILE_SAGE));
-    let desired = Vec2::new((galley.size().x + 10.0).ceil(), (galley.size().y + 3.0).ceil());
+    let desired = Vec2::new(
+        (galley.size().x + 10.0).ceil(),
+        (galley.size().y + 3.0).ceil(),
+    );
     let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
@@ -4447,24 +5043,25 @@ fn callout_banner(ui: &mut egui::Ui, bg: Color32, border: Color32, fg: Color32, 
 }
 
 fn format_comp_status(
+    s: &Strings,
     h: &ComponentHealth,
 ) -> (String, Color32, Color32, Color32, &'static str, bool, bool) {
     match h {
         ComponentHealth::NotInstalled => (
-            "NOT INSTALLED".to_string(),
+            s.st_not_installed.to_string(),
             BG_INSET,
             BORDER_SUBTLE,
             TEXT_MUTED,
-            "Install",
+            s.btn_install,
             false,
             true,
         ),
         ComponentHealth::UpToDate { version } => (
-            format!("UP TO DATE · v{}", version),
+            format!("{} · v{}", s.st_up_to_date, version),
             GREEN_BG,
             GREEN_BD,
             ACCENT_GREEN,
-            "Reinstall",
+            s.btn_reinstall,
             true,
             false,
         ),
@@ -4473,27 +5070,27 @@ fn format_comp_status(
             available,
         } => {
             let text = if installed == available {
-                format!("UPDATE · v{} (new build)", installed)
+                format!("{} · v{} ({})", s.st_update, installed, s.st_new_build)
             } else {
-                format!("UPDATE · v{} -> v{}", installed, available)
+                format!("{} · v{} -> v{}", s.st_update, installed, available)
             };
-            (text, BLUE_BG, BLUE_BD, ACCENT_BLUE, "Update", true, true)
+            (text, BLUE_BG, BLUE_BD, ACCENT_BLUE, s.btn_update, true, true)
         }
         ComponentHealth::ModifiedExternally { version, details } => (
-            format!("MODIFIED · v{} ({})", version, details),
+            format!("{} · v{} ({})", s.st_modified, version, details),
             AMBER_BG,
             AMBER_BD,
             ACCENT_GOLD,
-            "Repair",
+            s.btn_repair,
             true,
             true,
         ),
         ComponentHealth::Unmanaged { .. } => (
-            "MANUAL INSTALL".to_string(),
+            s.st_manual_install.to_string(),
             AMBER_BG,
             AMBER_BD,
             ACCENT_GOLD,
-            "Adopt",
+            s.btn_adopt,
             true,
             true,
         ),
@@ -4548,6 +5145,9 @@ fn two_column_row(
 fn component_row(
     ui: &mut egui::Ui,
     row_alt: bool,
+    buttons_w: f32,
+    pri_w: f32,
+    sec_w: f32,
     title: &str,
     dll_name: &str,
     desc: &str,
@@ -4571,7 +5171,6 @@ fn component_row(
         .inner_margin(egui::Margin::symmetric(11, 9))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            let buttons_w = 186.0;
 
             two_column_row(
                 ui,
@@ -4605,7 +5204,7 @@ fn component_row(
                     if retro_button(
                         ui,
                         secondary_label,
-                        Vec2::new(92.0, 25.0),
+                        Vec2::new(sec_w, 25.0),
                         secondary_enabled,
                         true,
                     )
@@ -4614,14 +5213,15 @@ fn component_row(
                         *out_secondary = true;
                     }
                     if primary_emphasized && primary_enabled {
-                        if gold_cta_button(ui, primary_label, Vec2::new(82.0, 25.0), true).clicked()
+                        if gold_cta_button(ui, primary_label, Vec2::new(pri_w, 25.0), true)
+                            .clicked()
                         {
                             *out_primary = true;
                         }
                     } else if retro_button(
                         ui,
                         primary_label,
-                        Vec2::new(82.0, 25.0),
+                        Vec2::new(pri_w, 25.0),
                         primary_enabled,
                         false,
                     )
@@ -4634,7 +5234,7 @@ fn component_row(
         });
 }
 
-/// Option 1 tactile [ ON | OFF ] hardware rocker switch (replaces rounded iOS toggle)
+/// Option 1 tactile `[ ON | OFF ]` hardware rocker switch
 fn toggle_switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
     let desired_size = Vec2::new(72.0, 22.0);
     let (rect, mut response) = ui.allocate_exact_size(desired_size, egui::Sense::click());
@@ -4669,9 +5269,17 @@ fn toggle_switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
 
         let (on_bg, on_fg, off_bg, off_fg, div_col) = if !enabled {
             (
-                if *on { Color32::from_rgb(26, 36, 28) } else { Color32::TRANSPARENT },
+                if *on {
+                    Color32::from_rgb(26, 36, 28)
+                } else {
+                    Color32::TRANSPARENT
+                },
                 TEXT_DIM,
-                if !*on { Color32::from_rgb(33, 29, 27) } else { Color32::TRANSPARENT },
+                if !*on {
+                    Color32::from_rgb(33, 29, 27)
+                } else {
+                    Color32::TRANSPARENT
+                },
                 TEXT_DIM,
                 BORDER_DIM,
             )
@@ -4700,7 +5308,10 @@ fn toggle_switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
             p.rect_filled(right_half, CornerRadius::ZERO, off_bg);
         }
         p.line_segment(
-            [egui::pos2(mid_x, rect.top() + 1.0), egui::pos2(mid_x, rect.bottom() - 1.0)],
+            [
+                egui::pos2(mid_x, rect.top() + 1.0),
+                egui::pos2(mid_x, rect.bottom() - 1.0),
+            ],
             Stroke::new(1.0_f32, div_col),
         );
         p.rect_stroke(
@@ -4737,15 +5348,17 @@ fn toggle_switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
     response
 }
 
-fn matches_filter(query: &str, title: &str, desc: &str, ini_key: &str) -> bool {
+fn matches_setting(query: &str, localized: SettingText, english: SettingText, ini_key: &str) -> bool {
     let q = query.trim();
     if q.is_empty() {
         return true;
     }
-    let ql = q.to_ascii_lowercase();
-    title.to_ascii_lowercase().contains(&ql)
-        || desc.to_ascii_lowercase().contains(&ql)
-        || ini_key.to_ascii_lowercase().contains(&ql)
+    let ql = q.to_lowercase();
+    localized.title.to_lowercase().contains(&ql)
+        || localized.desc.to_lowercase().contains(&ql)
+        || english.title.to_lowercase().contains(&ql)
+        || english.desc.to_lowercase().contains(&ql)
+        || ini_key.to_lowercase().contains(&ql)
 }
 
 fn setting_toggle(
@@ -4789,9 +5402,7 @@ fn setting_row_with_control(
             });
             if !desc.is_empty() {
                 ui.add_space(2.0);
-                ui.add(
-                    egui::Label::new(RichText::new(desc).size(12.0).color(TEXT_MUTED)).wrap(),
-                );
+                ui.add(egui::Label::new(RichText::new(desc).size(12.0).color(TEXT_MUTED)).wrap());
             }
         },
         add_control,

@@ -8,6 +8,7 @@ mod config_ini;
 mod constants;
 mod detect;
 mod hash;
+mod i18n;
 mod installer;
 mod manifest;
 mod qol_ini;
