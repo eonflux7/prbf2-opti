@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "enqueue_opt.h"
+#include "load_opt.h"
 #include "pr_engine_abi.h"
 #include "pr_math_sse.h"
 #include "pr_offsets.h"
@@ -380,6 +381,7 @@ struct alignas(64) WorkerScratch {
             return true;
         }
         if (allowDirect) {
+            propti::diagCheckSkinnedShaderLookup(key, "enqueue_direct");
             s = g_skinnedFindShaderBits(key);
             g_knownSkinnedShaders.insert(key, s);
             set[1] = set[0];

@@ -16,4 +16,8 @@ void flushLoadOptCaches();
 void resetLoadOptSessionCaches();
 void logLoadOptStats(LoadOptLogFn logFn);
 
+// Zero-overhead pre-miss diagnostic check for SkinnedMesh::findShaderForBits.
+// Only logs if `bits` is missing from g_skinnedMeshTechniques (imminent SkinnedMeshTemplate.cpp:918 assert).
+void diagCheckSkinnedShaderLookup(uint32_t bits, const char* caller);
+
 } // namespace propti

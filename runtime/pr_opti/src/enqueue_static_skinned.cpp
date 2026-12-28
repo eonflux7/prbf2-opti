@@ -650,6 +650,7 @@ bool dispatchStaticAndSkinnedBatch(FrameSnapshot& snap,
         for (uint32_t key : g_workerScratch[w].missingSkinnedKeys) {
             void* dummy = nullptr;
             if (!g_knownSkinnedShaders.find(key, dummy)) {
+                propti::diagCheckSkinnedShaderLookup(key, "enqueue_resolve");
                 g_knownSkinnedShaders.insert(key, g_skinnedFindShaderBits(key));
             }
         }
