@@ -415,8 +415,7 @@ void installBugfixQol(uintptr_t exeBase, uintptr_t rendBase, const QolConfig& cf
             applyGlobalTimePrecisionFix(rendBase, logFn);
         }
         if (cfg.fixWaterSnap) applyWaterSnapFix(rendBase, logFn);
-        // Always enable water ring guard if either fix_water_ring_guard or ultrawide_fov is active
-        if (cfg.fixWaterRingGuard || cfg.ultrawideFov) {
+        if (cfg.fixWaterRingGuard) {
             applyWaterRingGuardFix(rendBase, logFn);
         }
     }

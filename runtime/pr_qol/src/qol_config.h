@@ -71,7 +71,6 @@ struct QolConfig {
     float loadingVolume = 1.0f;    // [0.0, 1.0]; < 1.0 enables smooth WASAPI menu/loading-screen ducking
     int earplugsKey = 0;           // 0 = disabled; else Win32 VK code (e.g. VK_F8=0x77, VK_PAUSE=0x13)
     float earplugsVolume = 0.25f;  // [0.0, 1.0]; game-only WASAPI attenuation when earplugs toggled on (PRMumble untouched)
-    bool ultrawideFov = false;     // opt-in Hor+ FOV beyond 16:9
     bool zoomSensScale = false;    // opt-in USA/focal-length optics zoom sensitivity scaling (<= retail)
     float zoomSensCoeff = 0.0f;    // Monitor Distance Coefficient: 0.0 = focal-length (0%), 1.0 = linear FOV, 1.33 = BF4 USA
     float adsSensScale = 1.0f;     // opt-in ADS multiplier [0.1, 1.0] (applies to 1x irons/RDS too, clamped <= retail)

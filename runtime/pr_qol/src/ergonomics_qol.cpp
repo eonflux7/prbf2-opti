@@ -260,28 +260,11 @@ void checkLoadCompleteFlash() {
 
 // ---------------------------------------------------------------------------
 // RenderView::setAdjustedFov (RendDX9.dll 0x101C2B80)
-//   - Triggers load-complete taskbar flash when entering 3D world unfocused
-//   - Opt-in Ultrawide Hor+ FOV beyond 16:9 preserving vertical FOV
+//   - Triggers load-complete taskbar flash & loading-screen audio un-ducking
+//     when entering the 3D world (passes FOV untouched to retail)
 // ---------------------------------------------------------------------------
 void __fastcall hookSetAdjustedFov(void* thisPtr, void* /*edx*/, float fov) {
     checkLoadCompleteFlash();
-
-    if (g_cfg.ultrawideFov && thisPtr) {
-        float aspect = *reinterpret_cast<float*>(static_cast<uint8_t*>(thisPtr) + 0x30);
-        if (aspect > 1.78f && aspect <= 4.5f && fov > 0.05f && fov < 2.8f) {
-            // Compute true Hor+ FOV from 4:3 reference vertical FOV
-            const float vfov = 2.0f * std::atan(std::tan(fov * 0.5f) * 0.75f);
-            float hfov = 2.0f * std::atan(std::tan(vfov * 0.5f) * aspect);
-            hfov = std::clamp(hfov, fov, 2.65f); // cap ~152 deg to prevent projection distortion
-
-            // Tail-call virtual setFov (vtable slot +0x1C) identically to retail 0x101C2BC3
-            auto** vt = *reinterpret_cast<void***>(thisPtr);
-            using FnSetFov = void(__thiscall*)(void*, float);
-            reinterpret_cast<FnSetFov>(vt[0x1C / 4])(thisPtr, hfov);
-            return;
-        }
-    }
-
     g_origSetAdjustedFov(thisPtr, fov);
 }
 
@@ -321,7 +304,7 @@ void installErgonomicsQol(uintptr_t exeBase, uintptr_t rendBase, const QolConfig
         }
     }
 
-    if (rendBase && (cfg.ultrawideFov || cfg.flashOnLoad || cfg.loadingVolume < 0.999f)) {
+    if (rendBase && (cfg.flashOnLoad || cfg.loadingVolume < 0.999f)) {
         // 101c2b80: 55 8b ec d9 41 30 (push ebp; mov ebp,esp; fld dword ptr [ecx+0x30])
         static const uint8_t kExpected[6] = {0x55, 0x8B, 0xEC, 0xD9, 0x41, 0x30};
         void* target = reinterpret_cast<void*>(rendBase + proffsets::renddx9::kFn_RenderView_SetAdjustedFov);
@@ -330,8 +313,8 @@ void installErgonomicsQol(uintptr_t exeBase, uintptr_t rendBase, const QolConfig
                                     reinterpret_cast<void**>(&g_origSetAdjustedFov));
         if (tramp) {
             if (logFn) {
-                logFn("ergonomics: RenderView::setAdjustedFov hooked at %p (flash_on_load=%d ultrawide_fov=%d)",
-                      target, cfg.flashOnLoad ? 1 : 0, cfg.ultrawideFov ? 1 : 0);
+                logFn("ergonomics: RenderView::setAdjustedFov hooked at %p (flash_on_load=%d)",
+                      target, cfg.flashOnLoad ? 1 : 0);
             }
         } else {
             if (logFn) logFn("ergonomics: prologue mismatch at %p", target);

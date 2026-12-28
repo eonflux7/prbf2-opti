@@ -2610,10 +2610,8 @@ impl ManagerApp {
                     matches_setting(&q, s.qol_graphics[3], EN.qol_graphics[3], "shadow_map_size");
                 let s_ss =
                     matches_setting(&q, s.qol_graphics[4], EN.qol_graphics[4], "shadow_stabilize");
-                let s_uw =
-                    matches_setting(&q, s.qol_graphics[5], EN.qol_graphics[5], "ultrawide_fov");
 
-                if s_af || s_lod || s_atoc || s_sm || s_ss || s_uw {
+                if s_af || s_lod || s_atoc || s_sm || s_ss {
                     any_shown = true;
                     section_box(
                         ui,
@@ -2734,19 +2732,6 @@ impl ManagerApp {
                                     s.qol_graphics[4].title,
                                     s.qol_graphics[4].desc,
                                     "shadow_stabilize",
-                                );
-                                n += 1;
-                            }
-                            if s_uw {
-                                if n > 0 {
-                                    row_spacer(ui);
-                                }
-                                changed |= setting_toggle(
-                                    ui,
-                                    &mut self.qol_cfg.ultrawide_fov,
-                                    s.qol_graphics[5].title,
-                                    s.qol_graphics[5].desc,
-                                    "ultrawide_fov",
                                 );
                             }
                         },
@@ -4406,18 +4391,17 @@ fn paint_banner_status_box(
 ) {
     let mono = egui::FontId::monospace(11.0);
     let mono_b = egui::FontId::new(11.0, mono_semibold_family());
-    let (g_t_lbl, g_t_val, g_r_lbl, g_r_val, g_r_tail) = ui.ctx().fonts_mut(|f| {
+    let (g_t_lbl, g_t_val, g_r_lbl, g_r_val) = ui.ctx().fonts_mut(|f| {
         (
             f.layout_no_wrap(s.target_lbl.to_string(), mono.clone(), TEXT_MUTED),
             f.layout_no_wrap(target_val.to_string(), mono_b.clone(), target_col),
             f.layout_no_wrap(s.release_lbl.to_string(), mono.clone(), TEXT_MUTED),
             f.layout_no_wrap(rel_val.to_string(), mono_b, rel_col),
-            f.layout_no_wrap(s.mp_safe_tail.to_string(), mono, TEXT_MUTED),
         )
     });
 
     let line1_w = g_t_lbl.size().x + g_t_val.size().x;
-    let line2_w = g_r_lbl.size().x + g_r_val.size().x + g_r_tail.size().x;
+    let line2_w = g_r_lbl.size().x + g_r_val.size().x;
     let line_h = g_t_lbl.size().y.max(g_r_lbl.size().y).ceil();
     let pad_x = 9.0;
     let pad_y = 5.0;
@@ -4446,14 +4430,8 @@ fn paint_banner_status_box(
         let y2 = (y1 + line_h + gap_y).round();
         let x2 = (rect.right() - pad_x - line2_w).round();
         let w_rl = g_r_lbl.size().x;
-        let w_rv = g_r_val.size().x;
         p.galley(egui::pos2(x2, y2), g_r_lbl, TEXT_MUTED);
         p.galley(egui::pos2((x2 + w_rl).round(), y2), g_r_val, rel_col);
-        p.galley(
-            egui::pos2((x2 + w_rl + w_rv).round(), y2),
-            g_r_tail,
-            TEXT_MUTED,
-        );
     }
 }
 

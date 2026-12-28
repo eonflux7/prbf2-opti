@@ -70,7 +70,6 @@ pub struct PrQolConfig {
     pub loading_volume: f32,   // 0.0..=1.0
     pub earplugs_key: i32,     // 0 = disabled; else Win32 VK code
     pub earplugs_volume: f32,  // 0.0..=1.0
-    pub ultrawide_fov: bool,
     pub zoom_sens_scale: bool,
     pub zoom_sens_coeff: f32, // 0.0..=3.0 (0.0 = focal-length, 1.0 = linear FOV, 1.33 = BF4 USA)
     pub ads_sens_scale: f32,  // 0.1..=1.0 (opt-in ADS multiplier, clamped <= retail)
@@ -151,7 +150,6 @@ impl PrQolConfig {
             loading_volume: 1.0,
             earplugs_key: 0,
             earplugs_volume: 0.25,
-            ultrawide_fov: false,
             zoom_sens_scale: false,
             zoom_sens_coeff: 0.0,
             ads_sens_scale: 1.0,
@@ -188,7 +186,6 @@ impl PrQolConfig {
         c.audio_hrtf = 0;
         c.audio_hrtf_id = -1;
         c.audio_limiter = false;
-        c.ultrawide_fov = false;
         c.zoom_sens_scale = false;
         c.zoom_sens_coeff = 0.0;
         c.ads_sens_scale = 1.0;
@@ -369,7 +366,7 @@ impl PrQolConfig {
                         cfg.earplugs_volume = f.clamp(0.0, 1.0);
                     }
                 }
-                "ultrawide_fov" => cfg.ultrawide_fov = parse_bool(v),
+                "ultrawide_fov" => {} // removed legacy key; drop on save
                 "zoom_sens_scale" => cfg.zoom_sens_scale = parse_bool(v),
                 "zoom_sens_coeff" => {
                     if let Ok(f) = v.parse::<f32>() {
@@ -541,7 +538,6 @@ impl PrQolConfig {
             "earplugs_volume = {:.2}\n",
             self.earplugs_volume.clamp(0.0, 1.0)
         ));
-        out.push_str(&format!("ultrawide_fov = {}\n", b(self.ultrawide_fov)));
         out.push_str(&format!("zoom_sens_scale = {}\n", b(self.zoom_sens_scale)));
         out.push_str(&format!(
             "zoom_sens_coeff = {:.2}\n",
@@ -685,7 +681,6 @@ mod tests {
         cfg.loading_volume = 0.40;
         cfg.earplugs_key = 0x77;
         cfg.earplugs_volume = 0.20;
-        cfg.ultrawide_fov = true;
         cfg.zoom_sens_scale = true;
         cfg.zoom_sens_coeff = 1.33;
         cfg.ads_sens_scale = 0.75;
@@ -693,6 +688,10 @@ mod tests {
         let text = cfg.serialize();
         let parsed = PrQolConfig::parse(&text);
         assert_eq!(parsed, cfg);
+        // Legacy removed keys should be silently dropped rather than preserved in extra_lines.
+        let legacy = PrQolConfig::parse("ultrawide_fov = 1\ncustom_qol = 42\n");
+        assert_eq!(legacy.extra_lines, vec!["custom_qol = 42".to_string()]);
+        assert!(!legacy.serialize().contains("ultrawide_fov"));
     }
 
     #[test]

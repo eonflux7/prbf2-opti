@@ -117,10 +117,9 @@ Targeted binary fixes for verified defects in unmodified retail `PRBF2.exe` / `R
 
 - **Taskbar Flash on Load Complete (`flash_on_load = 1`):** Flashes the Windows taskbar (`FlashWindowEx`) when map loading finishes while tabbed out.
 - **WASAPI Audio Ducking & Opt-In Earplugs (`unfocused_volume = 1.0`, `loading_volume = 1.0`, `earplugs_key = 0`, `earplugs_volume = 0.25`):** Off-thread process-level WASAPI `ISimpleAudioVolume` controller with smooth ~150 ms fade ramps for Alt-Tab focus ducking, opt-in menu/loading-screen ducking, and an opt-in **Earplugs** toggle hotkey that attenuates loud vehicle/rotor noise in `PRBF2.exe` while leaving PRMumble voice comms untouched at 100%.
-- **Opt-In Ultrawide Hor+ FOV (`ultrawide_fov = 0`):** Hooks `RenderView::setAdjustedFov` (`RendDX9.dll + 0x1C2B80`) to apply Hor+ FOV scaling beyond 16:9 (`21:9` / `32:9`), automatically paired with `fix_water_ring_guard`.
 
 ---
 
 ## 3. Complete `pr_qol.ini` Reference
 
-See [`runtime/pr_qol/pr_qol.ini`](../../runtime/pr_qol/pr_qol.ini) for the shipped template with all **55 configurable keys** and default values.
+See [`runtime/pr_qol/pr_qol.ini`](../../runtime/pr_qol/pr_qol.ini) for the shipped template with all **54 configurable keys** and default values.

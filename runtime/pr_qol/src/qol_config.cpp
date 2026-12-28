@@ -200,7 +200,6 @@ void applyKeyValue(QolConfig& cfg, const std::string& rawKey, const std::string&
     else if (k == "earplugs_volume") {
         cfg.earplugsVolume = std::clamp(parseFloat(v, cfg.earplugsVolume), 0.0f, 1.0f);
     }
-    else if (k == "ultrawide_fov") cfg.ultrawideFov = parseBool(v);
     else if (k == "zoom_sens_scale") cfg.zoomSensScale = parseBool(v);
     else if (k == "zoom_sens_coeff") {
         cfg.zoomSensCoeff = std::clamp(parseFloat(v, cfg.zoomSensCoeff), 0.0f, 3.0f);

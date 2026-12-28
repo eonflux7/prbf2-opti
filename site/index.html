@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>PR:BF2 Opti :: Performance &amp; QoL Suite</title>
-  <meta name="description" content="100% multiplayer-safe client-side CPU/renderer optimizer, QoL & bugfix pack, and OpenAL Soft audio upgrade for Project Reality: BF2.">
+  <meta name="description" content="Client-side CPU/renderer optimizer, QoL & bugfix pack, and OpenAL Soft audio upgrade for Project Reality: BF2.">
   <link rel="icon" type="image/png" href="dogtags.png">
   <link rel="icon" type="image/x-icon" href="favicon.ico">
   <style>
@@ -263,7 +263,7 @@
       gap: 12px;
       flex-wrap: wrap;
       padding: 11px 13px;
-      margin-bottom: 16px;
+      margin-bottom: 8px;
       background: #1f2420;
       border: 1px solid #3f4840;
       border-top-color: #4d574e;
@@ -537,6 +537,11 @@
       border-left: 2px solid var(--gold-bar);
     }
 
+    .tip-note.dl-disclaimer {
+      margin-top: 0;
+      margin-bottom: 16px;
+    }
+
     .tip-note.tip-support {
       border-left: 2px solid var(--green);
       margin-top: 10px;
@@ -595,8 +600,8 @@
           <button type="button" class="lang-btn" data-lang="ru" title="Русский" aria-pressed="false">RU</button>
         </div>
         <div class="status-box">
-          <div><span data-i18n="statusLbl">STATUS:</span> <span class="status-ok" data-i18n="statusVal">100% MP-SAFE</span></div>
-          <div><span data-i18n="releaseLbl">RELEASE:</span> <span id="ver-tag" class="status-ver">v1.5.1</span> &middot; PR v1.9.0.1</div>
+          <div><span data-i18n="targetLbl">TARGET:</span> <span class="status-ok">PR v1.9.0.1</span></div>
+          <div><span data-i18n="releaseLbl">RELEASE:</span> <span id="ver-tag" class="status-ver">v1.5.1</span></div>
         </div>
       </div>
     </header>
@@ -633,6 +638,12 @@
           &middot;
           <a href="https://github.com/eonflux7/prbf2-opti/releases" data-i18n="dlAll">All Builds</a>
         </div>
+      </div>
+
+      <div class="tip-note tip-warn dl-disclaimer" data-i18n-html="disclaimerHtml">
+        <strong>Notice &mdash; Unofficial / Use at your own risk:</strong>
+        This tool is an independent community project and is <strong>not endorsed or verified by the Project Reality development team</strong>.
+        Use in multiplayer is at your own risk.
       </div>
 
       <section id="install" class="box">
@@ -810,10 +821,9 @@
       var i18n = {
         en: {
           pageTitle: "PR:BF2 Opti :: Performance & QoL Suite",
-          pageDesc: "100% multiplayer-safe client-side CPU/renderer optimizer, QoL & bugfix pack, and OpenAL Soft audio upgrade for Project Reality: BF2.",
+          pageDesc: "Client-side CPU/renderer optimizer, QoL & bugfix pack, and OpenAL Soft audio upgrade for Project Reality: BF2.",
           bannerSub: "Performance, QoL & Audio Suite for Project Reality: BF2",
-          statusLbl: "STATUS:",
-          statusVal: "100% MP-SAFE",
+          targetLbl: "TARGET:",
           releaseLbl: "RELEASE:",
           navInstall: "[ Quick Install ]",
           navTroubleshoot: "[ Troubleshooting ]",
@@ -824,6 +834,7 @@
           dlBtn: "DOWNLOAD PR OPTI MANAGER",
           dlNotes: "Release Notes",
           dlAll: "All Builds",
+          disclaimerHtml: '<strong>Notice &mdash; Unofficial / Use at your own risk:</strong> This tool is an independent community project and is <strong>not endorsed or verified by the Project Reality development team</strong>. Use in multiplayer is at your own risk.',
           secInstall: ":: Quick Install",
           secInstallSub: "Under 1 minute \u00b7 Clean uninstall",
           step1Html: 'Download and run <strong>PR Opti Manager</strong> using the button above.',
@@ -861,10 +872,9 @@
         },
         pt: {
           pageTitle: "PR:BF2 Opti :: Pacote de Desempenho e QoL",
-          pageDesc: "Otimizador de CPU/renderização 100% cliente e seguro para multiplayer, pacote QoL com correções verificadas e áudio OpenAL Soft para Project Reality: BF2.",
+          pageDesc: "Otimizador de CPU/renderização no cliente, pacote QoL com correções verificadas e áudio OpenAL Soft para Project Reality: BF2.",
           bannerSub: "Desempenho, QoL e Áudio para Project Reality: BF2",
-          statusLbl: "STATUS:",
-          statusVal: "100% MP-SAFE",
+          targetLbl: "ALVO:",
           releaseLbl: "VERSÃO:",
           navInstall: "[ Instalação Rápida ]",
           navTroubleshoot: "[ Solução de Problemas ]",
@@ -875,6 +885,7 @@
           dlBtn: "BAIXAR PR OPTI MANAGER",
           dlNotes: "Notas da Versão",
           dlAll: "Todas as Versões",
+          disclaimerHtml: '<strong>Aviso &mdash; Não oficial / Use por sua conta e risco:</strong> Esta ferramenta é um projeto independente da comunidade e <strong>não é endossada nem verificada pela equipe de desenvolvimento do Project Reality</strong>. O uso em multiplayer é por sua conta e risco.',
           secInstall: ":: Instalação Rápida",
           secInstallSub: "Menos de 1 minuto \u00b7 Desinstalação limpa",
           step1Html: 'Baixe e execute o <strong>PR Opti Manager</strong> usando o botão acima.',
@@ -912,10 +923,9 @@
         },
         ru: {
           pageTitle: "PR:BF2 Opti :: Пакет производительности и QoL",
-          pageDesc: "100% безопасный для мультиплеера клиентский оптимизатор CPU/рендера, набор QoL-улучшений и фиксов, а также звук OpenAL Soft для Project Reality: BF2.",
+          pageDesc: "Клиентский оптимизатор CPU/рендера, набор QoL-улучшений и фиксов, а также звук OpenAL Soft для Project Reality: BF2.",
           bannerSub: "Оптимизация, QoL и звук для Project Reality: BF2",
-          statusLbl: "СТАТУС:",
-          statusVal: "100% MP-SAFE",
+          targetLbl: "ЦЕЛЬ:",
           releaseLbl: "РЕЛИЗ:",
           navInstall: "[ Быстрая установка ]",
           navTroubleshoot: "[ Решение проблем ]",
@@ -926,6 +936,7 @@
           dlBtn: "СКАЧАТЬ PR OPTI MANAGER",
           dlNotes: "Список изменений",
           dlAll: "Все сборки",
+          disclaimerHtml: '<strong>Внимание &mdash; Неофициальный инструмент / На свой страх и риск:</strong> Этот проект разработан независимо и <strong>не одобрен и не проверен командой разработчиков Project Reality</strong>. Использование в мультиплеере осуществляется на ваш страх и риск.',
           secInstall: ":: Быстрая установка",
           secInstallSub: "Меньше минуты \u00b7 Чистое удаление",
           step1Html: 'Скачайте и запустите <strong>PR Opti Manager</strong> по кнопке выше.',
