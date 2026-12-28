@@ -3109,7 +3109,12 @@ impl ManagerApp {
                     .filter(|(_, (t, d, k))| m(t, d, k))
                     .map(|(i, _)| i)
                     .collect();
-                if !vis_in.is_empty() {
+                let s_hc = m(
+                    "PR hardware OS cursor (rhooks.dll)",
+                    "Auto respects PRLauncher; Force ON/OFF executes pr.hardwaremouse 1/0 once in-game.",
+                    "hardware_cursor",
+                );
+                if !vis_in.is_empty() || s_hc {
                     any_shown = true;
                     section_box(
                         ui,
@@ -3117,8 +3122,9 @@ impl ManagerApp {
                         Some("Eliminates high-polling DirectInput drops & deadzone snap-back"),
                         |_| {},
                         |ui| {
-                            for (pos, idx) in vis_in.iter().enumerate() {
-                                if pos > 0 { row_spacer(ui); }
+                            let mut n = 0usize;
+                            for idx in vis_in.iter() {
+                                if n > 0 { row_spacer(ui); }
                                 let (t, d, k) = in_rows[*idx];
                                 let val = match idx {
                                     0 => &mut self.qol_cfg.raw_input,
@@ -3129,6 +3135,32 @@ impl ManagerApp {
                                     _ => &mut self.qol_cfg.fix_joystick_freeze,
                                 };
                                 changed |= setting_toggle(ui, val, t, d, k);
+                                n += 1;
+                            }
+                            if s_hc {
+                                if n > 0 { row_spacer(ui); }
+                                let hc_label = match self.qol_cfg.hardware_cursor {
+                                    1 => "Force ON (pr.hardwaremouse 1)",
+                                    0 => "Force OFF (pr.hardwaremouse 0)",
+                                    _ => "Auto (PRLauncher)",
+                                };
+                                setting_row_with_control(
+                                    ui,
+                                    "PR hardware OS cursor (rhooks.dll)",
+                                    "Auto respects PRLauncher; Force ON/OFF executes pr.hardwaremouse 1/0 once in-game.",
+                                    "hardware_cursor",
+                                    RIGHT_CONTROL_W,
+                                    |ui| {
+                                        egui::ComboBox::from_id_salt("qol_hardware_cursor_combo")
+                                            .width(RIGHT_CONTROL_W)
+                                            .selected_text(hc_label)
+                                            .show_ui(ui, |ui| {
+                                                changed |= ui.selectable_value(&mut self.qol_cfg.hardware_cursor, -1, "Auto (PRLauncher)").changed();
+                                                changed |= ui.selectable_value(&mut self.qol_cfg.hardware_cursor, 1, "Force ON (pr.hardwaremouse 1)").changed();
+                                                changed |= ui.selectable_value(&mut self.qol_cfg.hardware_cursor, 0, "Force OFF (pr.hardwaremouse 0)").changed();
+                                            });
+                                    },
+                                );
                             }
                         },
                     );

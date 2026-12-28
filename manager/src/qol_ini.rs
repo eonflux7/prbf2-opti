@@ -11,6 +11,7 @@ pub struct PrQolConfig {
 
     // Phase 1: Input modernization
     pub raw_input: bool,
+    pub hardware_cursor: i32, // -1 = auto (PRLauncher), 0 = force off, 1 = force on
     pub kbd_overflow_fix: bool,
     pub fix_look_deadzone: bool,
     pub fix_axis_quantization: bool,
@@ -99,6 +100,7 @@ impl PrQolConfig {
             crash_dumps: true,
             allow_unverified: false,
             raw_input: true,
+            hardware_cursor: -1,
             kbd_overflow_fix: true,
             fix_look_deadzone: true,
             fix_axis_quantization: true,
@@ -160,6 +162,7 @@ impl PrQolConfig {
     pub fn bugfixes_only() -> Self {
         let mut c = Self::recommended();
         c.raw_input = false;
+        c.hardware_cursor = -1;
         c.net_interp_fix = false;
         c.force_lan_rate = false;
         c.net_socket_tuning = false;
@@ -237,6 +240,15 @@ impl PrQolConfig {
                 "crash_dumps" | "crash_dump" => cfg.crash_dumps = parse_bool(v),
                 "allow_unverified" => cfg.allow_unverified = parse_bool(v),
                 "raw_input" => cfg.raw_input = parse_bool(v),
+                "hardware_cursor" => {
+                    let l = v.to_ascii_lowercase();
+                    cfg.hardware_cursor = match l.as_str() {
+                        "-1" | "auto" | "launcher" | "default" => -1,
+                        "0" | "off" | "false" | "no" | "disabled" => 0,
+                        "1" | "on" | "true" | "yes" | "enabled" => 1,
+                        _ => v.parse::<i32>().unwrap_or(cfg.hardware_cursor).clamp(-1, 1),
+                    };
+                }
                 "kbd_overflow_fix" => cfg.kbd_overflow_fix = parse_bool(v),
                 "fix_look_deadzone" => cfg.fix_look_deadzone = parse_bool(v),
                 "fix_axis_quantization" => cfg.fix_axis_quantization = parse_bool(v),
@@ -400,6 +412,10 @@ impl PrQolConfig {
 
         out.push_str("; Phase 1: Input modernization\n");
         out.push_str(&format!("raw_input = {}\n", b(self.raw_input)));
+        out.push_str(&format!(
+            "hardware_cursor = {}\n",
+            self.hardware_cursor.clamp(-1, 1)
+        ));
         out.push_str(&format!("kbd_overflow_fix = {}\n", b(self.kbd_overflow_fix)));
         out.push_str(&format!("fix_look_deadzone = {}\n", b(self.fix_look_deadzone)));
         out.push_str(&format!(
@@ -653,6 +669,7 @@ mod tests {
         cfg.fix_interp_time_precision = false;
         cfg.fix_frame_interp_guards = false;
         cfg.fix_joystick_freeze = false;
+        cfg.hardware_cursor = 1;
         cfg.fix_global_time_precision = false;
         cfg.anisotropy = 8;
         cfg.aniso_lod_bias = -0.35;
@@ -684,10 +701,13 @@ mod tests {
         assert_eq!(parsed.interp_ms, 50);
         assert_eq!(parsed.extrap_ms, 1200);
         assert!((parsed.unfocused_volume - 1.0).abs() < 1e-6);
-        let preserve = PrQolConfig::parse("interp_ms = 0\nextrap_ms = 0\npacer_mode = latent_vsync\n");
+        let preserve = PrQolConfig::parse("interp_ms = 0\nextrap_ms = 0\npacer_mode = latent_vsync\nhardware_cursor = on\n");
         assert_eq!(preserve.interp_ms, 0);
         assert_eq!(preserve.extrap_ms, 0);
         assert_eq!(preserve.pacer_mode, 2);
+        assert_eq!(preserve.hardware_cursor, 1);
+        assert_eq!(PrQolConfig::parse("hardware_cursor = auto\n").hardware_cursor, -1);
+        assert_eq!(PrQolConfig::parse("hardware_cursor = off\n").hardware_cursor, 0);
     }
 
     #[test]

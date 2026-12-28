@@ -12,6 +12,7 @@ struct QolConfig {
 
     // Phase 1: Input
     bool rawInput = true;
+    int hardwareCursor = -1;         // -1 = auto (respect PRLauncher/Launcher.con), 0 = force off, 1 = force on
     bool kbdOverflowFix = true;
     bool fixLookDeadzone = true;     // remove 0.001 sim-tick look deadzone mismatch in Soldier::handlePlayerInput
     bool fixAxisQuantization = true; // carry fractional 1/2048 mouse-look residual across 30Hz PlayerAction::set ticks

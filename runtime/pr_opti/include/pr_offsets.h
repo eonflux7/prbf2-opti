@@ -73,6 +73,7 @@ constexpr uintptr_t kFn_GameClientUpdate        = 0x0D5740;
 
 // Global singleton pointer RVAs
 constexpr uintptr_t kGlobal_HudInfoLayer        = 0x58734C; // 0x0098734C (HudInformationLayer*)
+constexpr uintptr_t kGlobal_MenuLogic           = 0x587358; // 0x00987358 (IMenuLogic*; non-null in Swiff menus)
 constexpr uintptr_t kGlobal_GameClient          = 0x59E348; // 0x0099E348
 constexpr uintptr_t kGlobal_GameLogic           = 0x59EF80; // 0x0099EF80
 constexpr uintptr_t kGlobal_EventManager        = 0x5FF964; // 0x009FF964
@@ -92,7 +93,11 @@ constexpr int       kSlot_HudMgr_DisablePointer = 0x170 / 4;
 constexpr int       kSlot_HudMgr_ExecCommands   = 0x360 / 4;
 constexpr int       kSlot_HudInfoLayer_Update   = 0x54 / 4;
 constexpr int       kSlot_Player_FrameUpdate    = 0x30 / 4;
+constexpr uintptr_t kHudMgr_MenuLoadingOff      = 0x0BF;    // bool m_field0bf (isMenuLoading)
+constexpr uintptr_t kHudMgr_PointerWidthOff     = 0x154;    // float m_field154 (0.0f when rhooks HardwareMouseEnabled)
+constexpr uintptr_t kHudMgr_PointerHeightOff    = 0x158;    // float m_field158 (0.0f when rhooks HardwareMouseEnabled)
 constexpr uintptr_t kHudMgr_PointerEnabledOff   = 0x15C;    // bool m_field15c
+constexpr uintptr_t kHudMgr_ModeOff             = 0x250;    // int m_field250 (HudState)
 
 // BfSound, Soldier & ObjectManager vtables / helpers (verified in retail PRBF2.exe)
 constexpr uintptr_t kVtable_BF2Sound            = 0x53C028; // 0x0093C028

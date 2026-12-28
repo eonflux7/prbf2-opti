@@ -37,9 +37,12 @@ std::atomic<uint32_t> g_focusGainEpoch{0};
 std::atomic<uint64_t> g_legacyMouseActivity{0};
 std::atomic<uint64_t> g_suppressedSysMenu{0};
 std::atomic<uint64_t> g_drainedRawMsgs{0};
+std::atomic<uint64_t> g_hwSetCursorGuards{0};
 
 std::atomic<RawInputCallback> g_rawInputCb{nullptr};
 std::atomic<RawMouseDataCallback> g_rawMouseDataCb{nullptr};
+std::atomic<SetCursorGuardCallback> g_setCursorGuardCb{nullptr};
+std::atomic<MainThreadTickCallback> g_mainThreadTickCb{nullptr};
 constexpr int kMaxFocusCbs = 4;
 std::atomic<FocusCallback> g_focusCbs[kMaxFocusCbs] = {};
 std::atomic<int> g_focusCbCount{0};
@@ -188,6 +191,21 @@ LRESULT CALLBACK hookWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
     }
 
     const bool isGameWnd = (!cur || hwnd == cur);
+
+    if (isGameWnd &&
+        (msg == WM_MOUSEMOVE || msg == WM_ACTIVATEAPP || msg == WM_ACTIVATE ||
+         msg == WM_SETFOCUS || msg == WM_KEYDOWN)) {
+        MainThreadTickCallback tickCb = g_mainThreadTickCb.load(std::memory_order_acquire);
+        if (tickCb) tickCb();
+    }
+
+    if (msg == WM_SETCURSOR && isGameWnd && LOWORD(lParam) == HTCLIENT) {
+        SetCursorGuardCallback guardCb = g_setCursorGuardCb.load(std::memory_order_acquire);
+        if (guardCb && guardCb()) {
+            g_hwSetCursorGuards.fetch_add(1, std::memory_order_relaxed);
+            return TRUE;
+        }
+    }
 
     if (msg == WM_ACTIVATEAPP && isGameWnd) {
         const bool focused = (wParam != 0);
@@ -351,6 +369,14 @@ void registerKeyCallback(KeyCallback cb) {
     }
 }
 
+void registerSetCursorGuardCallback(SetCursorGuardCallback cb) {
+    g_setCursorGuardCb.store(cb, std::memory_order_release);
+}
+
+void registerMainThreadTickCallback(MainThreadTickCallback cb) {
+    g_mainThreadTickCb.store(cb, std::memory_order_release);
+}
+
 HWND getGameHwnd() {
     return g_gameHwnd.load(std::memory_order_acquire);
 }
@@ -430,6 +456,10 @@ uint64_t getDrainedRawMsgCount() {
 
 uint64_t getSuppressedSysMenuCount() {
     return g_suppressedSysMenu.load(std::memory_order_relaxed);
+}
+
+uint64_t getHwSetCursorGuardCount() {
+    return g_hwSetCursorGuards.load(std::memory_order_relaxed);
 }
 
 } // namespace prqol

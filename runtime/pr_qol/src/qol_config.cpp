@@ -89,6 +89,18 @@ void applyKeyValue(QolConfig& cfg, const std::string& rawKey, const std::string&
     else if (k == "crash_dumps" || k == "crash_dump") cfg.crashDumps = parseBool(v);
     else if (k == "allow_unverified") cfg.allowUnverified = parseBool(v);
     else if (k == "raw_input") cfg.rawInput = parseBool(v);
+    else if (k == "hardware_cursor") {
+        std::string l = toLower(trim(v));
+        if (l == "-1" || l == "auto" || l == "launcher" || l == "default") {
+            cfg.hardwareCursor = -1;
+        } else if (l == "0" || l == "off" || l == "false" || l == "no" || l == "disabled") {
+            cfg.hardwareCursor = 0;
+        } else if (l == "1" || l == "on" || l == "true" || l == "yes" || l == "enabled") {
+            cfg.hardwareCursor = 1;
+        } else {
+            cfg.hardwareCursor = std::clamp(parseInt(v, cfg.hardwareCursor), -1, 1);
+        }
+    }
     else if (k == "kbd_overflow_fix") cfg.kbdOverflowFix = parseBool(v);
     else if (k == "fix_look_deadzone") cfg.fixLookDeadzone = parseBool(v);
     else if (k == "fix_axis_quantization") cfg.fixAxisQuantization = parseBool(v);
@@ -268,6 +280,7 @@ QolConfig loadQolConfig(const char* iniPath) {
     if (cfg.extrapMs != 0) {
         cfg.extrapMs = std::clamp(cfg.extrapMs, 50, 1200);
     }
+    cfg.hardwareCursor = std::clamp(cfg.hardwareCursor, -1, 1);
     cfg.pacerMode = std::clamp(cfg.pacerMode, 0, 2);
     return cfg;
 }

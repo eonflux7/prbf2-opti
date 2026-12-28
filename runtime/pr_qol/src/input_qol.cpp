@@ -48,6 +48,7 @@ bool g_fixDroppedTaps = false;
 bool g_zoomSensScale = false;
 float g_zoomSensCoeff = 0.0f;
 float g_adsSensScale = 1.0f;
+int g_hardwareCursorMode = -1; // -1 = auto/PRLauncher, 0 = force off, 1 = force on
 LogFn g_logFn = nullptr;
 
 CRITICAL_SECTION g_rawCs;
@@ -69,6 +70,108 @@ std::atomic<bool> g_pendingMouseFocusReset{false};
 std::atomic<bool> g_mouseDeviceActive{false};
 std::atomic<bool> g_cursorClipped{false};
 std::atomic<uint64_t> g_cursorClipApplies{0};
+std::atomic<bool> g_rhooksCached{false};
+std::atomic<bool> g_hwCursorOverrideApplied{false};
+std::atomic<uint64_t> g_hwCursorClipYields{0};
+std::atomic<uint64_t> g_hwCursorMenuLoadUnclips{0};
+std::atomic<uint64_t> g_hwCursorOvershootSuppressed{0};
+
+bool isRhooksLoaded() {
+    if (g_rhooksCached.load(std::memory_order_acquire)) return true;
+    if (GetModuleHandleA("rhooks.dll") != nullptr) {
+        g_rhooksCached.store(true, std::memory_order_release);
+        return true;
+    }
+    return false;
+}
+
+// Exact HUD state set driven by rhooks.dll's hardware OS cursor jump table (0x10006AB4):
+// Spawn/Kit (1), Scoreboard cursor (12), Squad create/rename (13), Commander/Squad
+// screens (15..21), and Commander/map cursor screens (25..27).
+// Excludes 3D gameplay (0), Commorose (3..8, 30, 31), Spotted (6), Chat (14),
+// and Commander artillery/UAV/supply targeting (22..24).
+bool isRhooksOsCursorHudState(int hudState) {
+    return hudState == 1 || hudState == 12 || hudState == 13 ||
+           (hudState >= 15 && hudState <= 21) ||
+           (hudState >= 25 && hudState <= 27);
+}
+
+bool isSwiffMenuActive() {
+    if (!g_exeBase) return false;
+    return *reinterpret_cast<void* volatile*>(g_exeBase + proffsets::exe::kGlobal_MenuLogic) != nullptr;
+}
+
+bool isHudMenuLoading() {
+    if (!g_exeBase) return false;
+    const auto* hudMgr = *reinterpret_cast<const uint8_t* volatile*>(
+        g_exeBase + proffsets::exe::kGlobal_HudManager);
+    if (!hudMgr) return false;
+    return hudMgr[proffsets::exe::kHudMgr_MenuLoadingOff] != 0;
+}
+
+// Version-safe detection of active rhooks.dll hardware OS cursor:
+// rhooks zeroes BF2HudManager::m_pointerWidth/Height (+0x154/+0x158) exclusively when
+// HardwareMouseEnabled == 1 (vanilla PR sets 25.0f in generalhudsettings.con / 32.0f in ctor).
+bool isRhooksHardwareCursorActive() {
+    if (!g_exeBase || !isRhooksLoaded() || isSwiffMenuActive()) return false;
+    const auto* hudMgr = *reinterpret_cast<const uint8_t* volatile*>(
+        g_exeBase + proffsets::exe::kGlobal_HudManager);
+    if (!hudMgr) return false;
+    if (hudMgr[proffsets::exe::kHudMgr_MenuLoadingOff] != 0) return false;
+    const int hudState = *reinterpret_cast<const int*>(hudMgr + proffsets::exe::kHudMgr_ModeOff);
+    if (!isRhooksOsCursorHudState(hudState)) return false;
+    const float ptrW = *reinterpret_cast<const float*>(hudMgr + proffsets::exe::kHudMgr_PointerWidthOff);
+    const float ptrH = *reinterpret_cast<const float*>(hudMgr + proffsets::exe::kHudMgr_PointerHeightOff);
+    return ptrW == 0.0f && ptrH == 0.0f;
+}
+
+void applyHardwareCursorOverrideIfReady() {
+    if (g_hardwareCursorMode < 0) return;
+    if (g_hwCursorOverrideApplied.load(std::memory_order_acquire)) return;
+    if (!g_exeBase) return;
+
+    // Wait until GameClient, BF2HudManager, OldConsole, and rhooks.dll are live so
+    // mods/pr/init.con + settings/launcher.con have already executed.
+    void* gameClient = *reinterpret_cast<void* volatile*>(
+        g_exeBase + proffsets::exe::kGlobal_GameClient);
+    void* hudMgr = *reinterpret_cast<void* volatile*>(
+        g_exeBase + proffsets::exe::kGlobal_HudManager);
+    void* oldConsole = *reinterpret_cast<void* volatile*>(
+        g_exeBase + proffsets::exe::kGlobal_OldConsole);
+    if (!gameClient || !hudMgr || !oldConsole) return;
+    if (!isRhooksLoaded()) return;
+
+    if (g_hwCursorOverrideApplied.exchange(true, std::memory_order_acq_rel)) return;
+    registerMainThreadTickCallback(nullptr);
+
+    using FnVc71StrCtor = void(__thiscall*)(void*);
+    using FnVc71StrCtorCStr = void(__thiscall*)(void*, const char*);
+    using FnVc71StrDtor = void(__thiscall*)(void*);
+    using FnExecLine = void(__thiscall*)(void*, const void*, void*, bool, bool, bool, bool, bool);
+
+    auto ctorEmpty = *reinterpret_cast<FnVc71StrCtor*>(g_exeBase + proffsets::exe::kIat_Vc71Str_Ctor);
+    auto ctorCStr  = *reinterpret_cast<FnVc71StrCtorCStr*>(g_exeBase + proffsets::exe::kIat_Vc71Str_CtorCStr);
+    auto dtorStr   = *reinterpret_cast<FnVc71StrDtor*>(g_exeBase + proffsets::exe::kIat_Vc71Str_Dtor);
+    if (!ctorEmpty || !ctorCStr || !dtorStr) return;
+
+    void** conVt = *reinterpret_cast<void***>(oldConsole);
+    if (!conVt) return;
+    auto fnExec = reinterpret_cast<FnExecLine>(conVt[proffsets::exe::kSlot_OldConsole_ExecLine]);
+    if (!fnExec) return;
+
+    const char* cmd = (g_hardwareCursorMode == 1) ? "pr.hardwaremouse 1" : "pr.hardwaremouse 0";
+    alignas(4) uint8_t cmdBuf[0x1C] = {};
+    alignas(4) uint8_t outBuf[0x1C] = {};
+    ctorCStr(cmdBuf, cmd);
+    ctorEmpty(outBuf);
+    fnExec(oldConsole, cmdBuf, outBuf, false, false, false, true, true);
+    dtorStr(outBuf);
+    dtorStr(cmdBuf);
+
+    if (g_logFn) {
+        g_logFn("hardware_cursor: executed '%s' via OldConsole", cmd);
+    }
+}
 
 void releaseCursorClip() {
     if (g_cursorClipped.exchange(false, std::memory_order_acq_rel)) {
@@ -83,6 +186,15 @@ void updateCursorClip(bool mouseActive, uint32_t coopMode) {
     // on multi-monitor setups and unfocus the game on LMB click. Re-apply Win32 ClipCursor to
     // the game window's client rect whenever Raw Input owns an active exclusive MouseDevice.
     if (!mouseActive || coopMode != 0u || !isRawMouseRegistered() || !isAppFocused()) {
+        releaseCursorClip();
+        return;
+    }
+    // During the Esc "Menu is loading" transition (BF2HudManager+0xBF), rhooks.dll unclips
+    // the cursor every 30Hz tick; yield cleanly instead of fighting over ClipCursor.
+    if (isHudMenuLoading()) {
+        if (g_cursorClipped.load(std::memory_order_acquire)) {
+            g_hwCursorMenuLoadUnclips.fetch_add(1, std::memory_order_relaxed);
+        }
         releaseCursorClip();
         return;
     }
@@ -104,10 +216,13 @@ void updateCursorClip(bool mouseActive, uint32_t coopMode) {
         return;
     }
 
+    const bool hwCursorActive = isRhooksHardwareCursorActive();
     RECT clip{tl.x, tl.y, br.x, br.y};
-    // Keep a 2px safety margin inside the client area so edge clicks never hit window borders,
-    // auto-hide taskbars, or the 1px seam into an adjacent monitor.
-    if ((clip.right - clip.left) > 16 && (clip.bottom - clip.top) > 16) {
+    // When rhooks.dll's hardware OS cursor owns a 2D HUD screen (Spawn/Squad/Commander), match
+    // rhooks's exact full client rect (0px inset) so the cursor reaches screen edges and never
+    // fights rhooks over ClipCursor. During 3D look and Commorose, keep a 2px safety margin so
+    // edge clicks never hit window borders, auto-hide taskbars, or adjacent monitors.
+    if (!hwCursorActive && (clip.right - clip.left) > 16 && (clip.bottom - clip.top) > 16) {
         clip.left += 2;
         clip.top += 2;
         clip.right -= 2;
@@ -116,9 +231,17 @@ void updateCursorClip(bool mouseActive, uint32_t coopMode) {
 
     RECT curClip{};
     const bool alreadyClipped = g_cursorClipped.load(std::memory_order_acquire);
-    if (!alreadyClipped || !GetClipCursor(&curClip) ||
-        curClip.left != clip.left || curClip.top != clip.top ||
-        curClip.right != clip.right || curClip.bottom != clip.bottom) {
+    const bool curMatches = GetClipCursor(&curClip) &&
+                            curClip.left == clip.left && curClip.top == clip.top &&
+                            curClip.right == clip.right && curClip.bottom == clip.bottom;
+    if (hwCursorActive && curMatches) {
+        if (!alreadyClipped) {
+            g_cursorClipped.store(true, std::memory_order_release);
+        }
+        g_hwCursorClipYields.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    if (!alreadyClipped || !curMatches) {
         if (ClipCursor(&clip)) {
             g_cursorClipped.store(true, std::memory_order_release);
             g_cursorClipApplies.fetch_add(1, std::memory_order_relaxed);
@@ -746,8 +869,21 @@ void __fastcall hookMouseUpdate(void* thisPtr, void* /*edx*/, float dt) {
             axes[2] = controlMapGetAxisScale(map, 2) * axes[2];
             axes[3] = controlMapGetAxisScale(map, 3) * axes[3];
         }
+        // While rhooks.dll's hardware OS cursor owns the 2D HUD pointer, BF2HudManager::handleGameInput
+        // still adds MouseDevice X/Y deltas (x40) onto ref2System->m_pointerX/Y right before rhooks
+        // overwrites them from GetCursorPos(), causing a 1-tick hover overshoot on fast sweeps.
+        // Zero X/Y axes here while preserving scroll wheel (axes[2]) and all mouse buttons.
+        if (isRhooksHardwareCursorActive()) {
+            if (axes[0] != 0.0f || axes[1] != 0.0f) {
+                axes[0] = 0.0f;
+                axes[1] = 0.0f;
+                g_hwCursorOvershootSuppressed.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
         return;
     }
+
+    applyHardwareCursorOverrideIfReady();
 
     // Poll phase (dt <= 0.0f): drain any WM_INPUT packets that arrived during frame_pacer sleep
     // (BF2::handleInGameWinMessages pumps PeekMessage BEFORE mainLoop's frame pacer wait!),
@@ -981,6 +1117,7 @@ void installInputQol(uintptr_t exeBase, uintptr_t rendBase, const QolConfig& cfg
     g_zoomSensScale = cfg.zoomSensScale;
     g_zoomSensCoeff = std::clamp(cfg.zoomSensCoeff, 0.0f, 3.0f);
     g_adsSensScale = std::clamp(cfg.adsSensScale, 0.1f, 1.0f);
+    g_hardwareCursorMode = std::clamp(cfg.hardwareCursor, -1, 1);
     g_logFn = logFn;
 
     LARGE_INTEGER freq{};
@@ -1027,18 +1164,29 @@ void installInputQol(uintptr_t exeBase, uintptr_t rendBase, const QolConfig& cfg
             if (mouseUpdTramp && mousePeakTramp) {
                 registerRawInputCallback(&onRawInput);
                 registerRawMouseDataCallback(&processRawMouseData);
+                registerSetCursorGuardCallback(&isRhooksHardwareCursorActive);
                 registerFocusCallback(&onFocusChanged);
                 focusRegistered = true;
                 requestRawMouseRegistration();
                 if (logFn) {
-                    logFn("raw_input: hooks installed (update=%p peakXY=%p zoom_sens=%d dropped_taps=%d)",
-                          mouseUpdTarget, mousePeakTarget, cfg.zoomSensScale ? 1 : 0, cfg.fixDroppedTaps ? 1 : 0);
+                    logFn("raw_input: hooks installed (update=%p peakXY=%p zoom_sens=%d dropped_taps=%d hw_cursor=%d)",
+                          mouseUpdTarget, mousePeakTarget, cfg.zoomSensScale ? 1 : 0,
+                          cfg.fixDroppedTaps ? 1 : 0, g_hardwareCursorMode);
                 }
             } else {
                 if (logFn) logFn("raw_input: failed to install MouseDevice detours");
             }
         } else {
             if (logFn) logFn("raw_input: prologue mismatch on MouseDevice hooks");
+        }
+    }
+
+    if (g_hardwareCursorMode >= 0) {
+        registerSetCursorGuardCallback(&isRhooksHardwareCursorActive);
+        registerMainThreadTickCallback(&applyHardwareCursorOverrideIfReady);
+        if (logFn) {
+            logFn("hardware_cursor: override armed (mode=%d -> pr.hardwaremouse %d once in-game)",
+                  g_hardwareCursorMode, g_hardwareCursorMode);
         }
     }
 
@@ -1149,7 +1297,7 @@ void shutdownInputQol() {
 
 void logInputQolStats(LogFn logFn) {
     if (!logFn) return;
-    logFn("input_stats: raw_registered=%d raw_packets=%llu raw_drained=%llu post_pacer_drains=%llu pre_render_drains=%llu sysmenu_suppressed=%llu kbd_overflow_drains=%llu axis_quant_adjusted=%llu zoom_scaled_calls=%llu preserved_mouse_taps=%llu preserved_key_taps=%llu cursor_clips=%llu",
+    logFn("input_stats: raw_registered=%d raw_packets=%llu raw_drained=%llu post_pacer_drains=%llu pre_render_drains=%llu sysmenu_suppressed=%llu kbd_overflow_drains=%llu axis_quant_adjusted=%llu zoom_scaled_calls=%llu preserved_mouse_taps=%llu preserved_key_taps=%llu cursor_clips=%llu hw_cursor_mode=%d hw_cursor_applied=%d hw_clip_yields=%llu hw_menuload_unclips=%llu hw_setcursor_guards=%llu hw_overshoot_suppressed=%llu",
           isRawMouseRegistered() ? 1 : 0,
           static_cast<unsigned long long>(g_rawPacketCount.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(getDrainedRawMsgCount()),
@@ -1161,7 +1309,13 @@ void logInputQolStats(LogFn logFn) {
           static_cast<unsigned long long>(g_zoomSensScaledCalls.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(g_preservedMouseTaps.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(g_preservedKeyTaps.load(std::memory_order_relaxed)),
-          static_cast<unsigned long long>(g_cursorClipApplies.load(std::memory_order_relaxed)));
+          static_cast<unsigned long long>(g_cursorClipApplies.load(std::memory_order_relaxed)),
+          g_hardwareCursorMode,
+          g_hwCursorOverrideApplied.load(std::memory_order_relaxed) ? 1 : 0,
+          static_cast<unsigned long long>(g_hwCursorClipYields.load(std::memory_order_relaxed)),
+          static_cast<unsigned long long>(g_hwCursorMenuLoadUnclips.load(std::memory_order_relaxed)),
+          static_cast<unsigned long long>(getHwSetCursorGuardCount()),
+          static_cast<unsigned long long>(g_hwCursorOvershootSuppressed.load(std::memory_order_relaxed)));
 }
 
 } // namespace prqol

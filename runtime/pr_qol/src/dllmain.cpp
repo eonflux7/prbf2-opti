@@ -59,13 +59,14 @@ void initOnce() {
 #define PR_OPTI_GIT_SHA_STR "unknown"
 #endif
 
-    logLine("loaded: version=%s git=%s enabled=%d crash_dumps=%d allow_unverified=%d raw_input=%d kbd_fix=%d deadzone_fix=%d axis_quant=%d dropped_taps=%d joy_fix=%d net_interp=%d(lan=%d,interp=%d,extrap=%d) sock_tune=%d qos=%d rem_soldier=%d rem_turret=%d rem_veh=%d rem_proj=%d pacer=%d(mode=%d,%d/%d/%d) render_ahead=%d interp_prec=%d interp_guards=%d gtime=%d af=%dx(lod=%.2f) atoc=%d shadow_res=%d shadow_stab=%d doppler=%d hotplug=%d render_listener=%d max_voices=%d hrtf=%d(id=%d) limiter=%d flash=%d duck=%.2f load_vol=%.2f earplugs=0x%02X(%.2f) uw_fov=%d zoom_sens=%d(coeff=%.2f) ads_sens=%.2f",
+    logLine("loaded: version=%s git=%s enabled=%d crash_dumps=%d allow_unverified=%d raw_input=%d hw_cursor=%d kbd_fix=%d deadzone_fix=%d axis_quant=%d dropped_taps=%d joy_fix=%d net_interp=%d(lan=%d,interp=%d,extrap=%d) sock_tune=%d qos=%d rem_soldier=%d rem_turret=%d rem_veh=%d rem_proj=%d pacer=%d(mode=%d,%d/%d/%d) render_ahead=%d interp_prec=%d interp_guards=%d gtime=%d af=%dx(lod=%.2f) atoc=%d shadow_res=%d shadow_stab=%d doppler=%d hotplug=%d render_listener=%d max_voices=%d hrtf=%d(id=%d) limiter=%d flash=%d duck=%.2f load_vol=%.2f earplugs=0x%02X(%.2f) uw_fov=%d zoom_sens=%d(coeff=%.2f) ads_sens=%.2f",
             PR_QOL_VERSION_STR,
             PR_OPTI_GIT_SHA_STR,
             g_cfg.enabled ? 1 : 0,
             g_cfg.crashDumps ? 1 : 0,
             g_cfg.allowUnverified ? 1 : 0,
             g_cfg.rawInput ? 1 : 0,
+            g_cfg.hardwareCursor,
             g_cfg.kbdOverflowFix ? 1 : 0,
             g_cfg.fixLookDeadzone ? 1 : 0,
             g_cfg.fixAxisQuantization ? 1 : 0,
@@ -134,8 +135,8 @@ void initOnce() {
     uintptr_t exeBase = reinterpret_cast<uintptr_t>(exeMod);
     uintptr_t rendBase = reinterpret_cast<uintptr_t>(rendMod);
 
-    // Phase 0: Shared Window::wndProc hook (needed by raw_input, axis_quant, dropped_taps, frame_pacer, focus ducking, earplugs hotkey, taskbar flash)
-    if (exeBase && (g_cfg.rawInput || g_cfg.fixAxisQuantization || g_cfg.fixDroppedTaps || g_cfg.framePacer || g_cfg.flashOnLoad || g_cfg.unfocusedVolume < 0.999f || g_cfg.earplugsKey != 0)) {
+    // Phase 0: Shared Window::wndProc hook (needed by raw_input, hardware_cursor, axis_quant, dropped_taps, frame_pacer, focus ducking, earplugs hotkey, taskbar flash)
+    if (exeBase && (g_cfg.rawInput || g_cfg.hardwareCursor >= 0 || g_cfg.fixAxisQuantization || g_cfg.fixDroppedTaps || g_cfg.framePacer || g_cfg.flashOnLoad || g_cfg.unfocusedVolume < 0.999f || g_cfg.earplugsKey != 0)) {
         prqol::installWindowHook(exeBase, &logLine);
     }
 
