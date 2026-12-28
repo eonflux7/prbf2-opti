@@ -106,6 +106,13 @@ public:
           m_pos(0u),
           m_trackedBytes(m_data.size()) {}
 
+    PrefetchMemStream(RawBuffer&& buf, size_t initialPos, size_t trackedBytes) noexcept
+        : m_vptr(kVtable),
+          m_refCount(1),
+          m_data(std::move(buf)),
+          m_pos(initialPos),
+          m_trackedBytes(trackedBytes) {}
+
     PR_HOOK_ALIGN static void __fastcall vAddRef(PrefetchMemStream* s, void*);
     PR_HOOK_ALIGN static int __fastcall vGetRef(PrefetchMemStream* s, void*);
     PR_HOOK_ALIGN static int __fastcall vRelease(PrefetchMemStream* s, void*);

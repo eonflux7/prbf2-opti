@@ -262,19 +262,39 @@ void cullSliceWorker(uint32_t begin, uint32_t end, uint32_t /*workerIdx*/, void*
 
     for (uint32_t i = begin; i < end; ++i) {
         void* obj = objs[i];
+        if (!obj) {
+            flags[i] = 0u;
+            continue;
+        }
         const uint32_t oFlags = objectFlags(obj);
-        // Defer objects with dirty pos/visRad/transform bits to the main thread so workers
-        // never trigger lazy virtual cache mutations concurrently.
-        if ((oFlags & 0x00080000u) != 0u || (oFlags & 0x00040001u) != 0u) {
+        // Defer dirty or vtable-overridden objects to the main thread so workers never trigger
+        // lazy virtual cache mutations on shared GeometryTemplate or parent transform chains.
+        if (!objSafeForParallelPosRad(obj, oFlags)) {
             flags[i] = kFlagNeedsMain;
             continue;
         }
-        bool hasGeom = false;
-        bool isCand = false;
-        const bool hidden = testObjectHidden(obj, precise, planesSoA, ranges, numOcc, hasGeom, isCand);
-        flags[i] = hidden
-            ? static_cast<uint8_t>(kFlagHidden | (hasGeom ? kFlagHasGeom : 0u) | (isCand ? kFlagVisDistCand : 0u))
-            : 0u;
+        const Vec3& centre = fastObjectAbsolutePosition(obj, oFlags);
+        const float radius = fastObjectVisualBoundingRadius(obj, oFlags);
+        bool needMain = false;
+        const bool hidden = isObbOccludedByArena(
+            centre.x, centre.y, centre.z, radius, precise, planesSoA, ranges, numOcc,
+            [&needMain](const LocalBoundingBoxRaw*&, const float*&) -> bool {
+                // Straddling precise OBB test would call virtual geomLocalBounds/getAbsTransform;
+                // defer to the main thread instead of mutating shared bounds on a worker.
+                needMain = true;
+                return false;
+            });
+        if (needMain) {
+            flags[i] = kFlagNeedsMain;
+            continue;
+        }
+        if (hidden) {
+            const bool hasGeom = (objectGeometry(obj) != nullptr);
+            const bool isCand = (oFlags & 0x00001000u) != 0;
+            flags[i] = static_cast<uint8_t>(kFlagHidden | (hasGeom ? kFlagHasGeom : 0u) | (isCand ? kFlagVisDistCand : 0u));
+        } else {
+            flags[i] = 0u;
+        }
     }
 }
 
@@ -505,6 +525,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookCullObjects(ObjectDrawerRaw* se
     } else {
         for (size_t i = 0; i < count; ++i) {
             void* obj = first[i];
+            if (!obj) continue;
             bool hasGeom = false;
             bool isCand = false;
             if (testObjectHidden(obj, precise, planesSoA, ranges, numOcc, hasGeom, isCand)) {

@@ -122,6 +122,7 @@ uint64_t g_lastCommittedSeq   = 0;
 // Guards OpenAL Soft watcher/reopen & listener commits against BfSound::open teardown/recreation
 std::atomic<bool> g_bfSoundOpening{false};
 std::atomic<bool> g_audioMonitorStop{false};
+std::atomic<bool> g_hotplugReopenPending{false};
 
 struct ScopedAtomicFlag {
     std::atomic<bool>& flag;
@@ -534,7 +535,7 @@ int buildOpenAlSoftAttribs(const OpenAlDeviceHandle& h, int* attribs, int maxAtt
 //    via alcResetDeviceSOFT whenever a new OpenAL Soft device/context appears
 //    (startup or provider switch in Options). Degrades cleanly on stock Creative.
 // ---------------------------------------------------------------------------
-void syncOpenAlSoftDevice(bool forceReset) {
+void syncOpenAlSoftDevice(bool forceReset, bool fromMainThread = false) {
     if (!g_openalCsInit || g_bfSoundOpening.load(std::memory_order_acquire)) return;
 
     EnterCriticalSection(&g_openalCs);
@@ -631,12 +632,14 @@ void syncOpenAlSoftDevice(bool forceReset) {
         }
     }
 
-    // Read effective BF2Audio.dll SoundEngine voice cap if already open
-    int effVoices = -1;
-    if (g_exeBase) {
+    // Read effective BF2Audio.dll SoundEngine voice cap only on the main thread
+    // (never invoke engine virtual methods from background monitor threads).
+    int effVoices = g_lastEffectiveVoices.load(std::memory_order_relaxed);
+    if (fromMainThread && g_exeBase) {
         void* bfSound = *reinterpret_cast<void**>(g_exeBase + proffsets::exe::kGlobal_BF2Sound);
-        effVoices = readEffectiveSoundEngineVoices(bfSound);
-        if (effVoices >= 0) {
+        int v = readEffectiveSoundEngineVoices(bfSound);
+        if (v >= 0) {
+            effVoices = v;
             g_lastEffectiveVoices.store(effVoices, std::memory_order_relaxed);
         }
     }
@@ -741,6 +744,9 @@ int __fastcall hookBfSoundOpen(void* thisPtr, void* /*edx*/,
     int rc = 0;
     {
         ScopedAtomicFlag openingGuard(g_bfSoundOpening);
+        // Serialize against audioMonitorThread / hotplug reopen so no background thread can
+        // dereference an ALCdevice* while BF2Audio closes and recreates the OpenAL provider.
+        if (g_openalCsInit) EnterCriticalSection(&g_openalCs);
         // Drain any in-flight alListenerfv commit before BF2Audio closes/recreates the OpenAL provider
         AcquireSRWLockExclusive(&g_listenerCommitLock);
         ReleaseSRWLockExclusive(&g_listenerCommitLock);
@@ -748,9 +754,11 @@ int __fastcall hookBfSoundOpen(void* thisPtr, void* /*edx*/,
         // Invalidate cached listener dispatch before BF2Audio closes/recreates the OpenAL provider
         setCachedListenerDispatch(nullptr, nullptr);
         g_configuredDevice.store(nullptr, std::memory_order_release);
+        g_hotplugReopenPending.store(false, std::memory_order_release);
         g_bootVoiceLiftChecked.store(false, std::memory_order_release);
 
         rc = g_origBfSoundOpen(thisPtr, quality, providerStr, useVoices);
+        if (g_openalCsInit) LeaveCriticalSection(&g_openalCs);
     }
 
     int effVoices = readEffectiveSoundEngineVoices(thisPtr);
@@ -763,7 +771,7 @@ int __fastcall hookBfSoundOpen(void* thisPtr, void* /*edx*/,
     }
 
     // Immediately configure OpenAL Soft HRTF, limiter & render-rate listener pointers
-    syncOpenAlSoftDevice(false);
+    syncOpenAlSoftDevice(false, true);
     return rc;
 }
 
@@ -791,8 +799,11 @@ bool applyBfSoundOpenHook(uintptr_t exeBase, LogFn logFn) {
 void __fastcall hookBfSoundUpdate4(void* thisPtr, void* /*edx*/, int steps,
                                    const Mat4f* listener, const Vec3f* velocity,
                                    uint32_t windActive) {
+    if (g_hotplugReopenPending.exchange(false, std::memory_order_acq_rel)) {
+        tryReopenOpenAlSoftDevice();
+    }
     if (g_configuredDevice.load(std::memory_order_acquire) == nullptr) {
-        syncOpenAlSoftDevice(false);
+        syncOpenAlSoftDevice(false, true);
     }
     maybeLiftBootVoiceCap(thisPtr);
 
@@ -993,7 +1004,9 @@ public:
             g_logFn("audio_hotplug: default render endpoint changed");
         }
         if (!g_audioMonitorStop.load(std::memory_order_acquire)) {
-            tryReopenOpenAlSoftDevice();
+            // Defer alcReopenDeviceSOFT to the main thread's next BfSound::update tick so
+            // OpenAL device reopen never races with BF2Audio.dll or main-thread alListenerfv.
+            g_hotplugReopenPending.store(true, std::memory_order_release);
             notifyAudioEndpointChanged();
         }
         return S_OK;
@@ -1031,10 +1044,13 @@ DWORD WINAPI audioMonitorThread(LPVOID) {
         }
     }
 
-    // Watch for OpenAL device initialization (main menu / startup / in-game provider changes)
+    // Watch for initial OpenAL device creation during startup/menu before BfSound::update runs.
+    // Once configured, hookBfSoundOpen / hookBfSoundUpdate4 manage sync & hotplug on the main thread
+    // so this background thread never calls OpenAL concurrently with active gameplay audio.
     while (!g_audioMonitorStop.load(std::memory_order_acquire) && g_audioMonitorStopEvent) {
-        if (!g_bfSoundOpening.load(std::memory_order_acquire)) {
-            syncOpenAlSoftDevice(false);
+        if (!g_bfSoundOpening.load(std::memory_order_acquire) &&
+            g_configuredDevice.load(std::memory_order_acquire) == nullptr) {
+            syncOpenAlSoftDevice(false, false);
         }
         const DWORD waitMs = (g_configuredDevice.load(std::memory_order_acquire) == nullptr) ? 250u : 2000u;
         if (WaitForSingleObject(g_audioMonitorStopEvent, waitMs) != WAIT_TIMEOUT) {

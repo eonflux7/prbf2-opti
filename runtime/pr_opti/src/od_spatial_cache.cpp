@@ -338,6 +338,11 @@ PR_HOOK_ALIGN void* __attribute__((thiscall)) hookBinTreeUpdateObject(void* self
                 } else {
                     void* obj = node->object;
                     if (!obj) obj = oldObj;
+                    // Tombstone any prior leaf sharing `ret` so it can never become an orphaned UAF leaf.
+                    uint32_t prevEnc = 0;
+                    if (cache->cullerObjToLeaf.erase(ret, &prevEnc)) {
+                        markLeafTombstone(*cache, prevEnc);
+                    }
                     const uint32_t eIdx = static_cast<uint32_t>(cache->extraLeaves.size());
                     cache->extraLeaves.push_back(makeFlatBinLeaf(obj));
                     cache->cullerObjToLeaf.insertOrAssign(ret, kExtraLeafBit | eIdx);

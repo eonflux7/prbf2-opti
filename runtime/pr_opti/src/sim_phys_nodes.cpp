@@ -431,7 +431,7 @@ inline void erasePendingMidAdd(uint32_t id) {
 PR_HOOK_ALIGN void __attribute__((thiscall)) hookRemoveObjectFromUpdate(void* objMgr, void* obj) {
     const bool inLoop = (static_cast<const uint8_t*>(objMgr)[0x30] != 0);
     g_origRemFromUpdate(objMgr, obj);
-    if (!obj || objMgr != g_trackedObjMgr || g_flatDirty) return;
+    if (!obj || objMgr != g_trackedObjMgr || g_flatUpdate.empty()) return;
     const uint32_t id = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(obj) + 0x10);
     erasePendingMidAdd(id);
     if (inLoop) return;
@@ -439,7 +439,9 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookRemoveObjectFromUpdate(void* ob
 }
 
 PR_HOOK_ALIGN void __attribute__((thiscall)) hookUnregisterObject(void* objMgr, void* obj) {
-    if (obj && objMgr == g_trackedObjMgr && !g_flatDirty) {
+    // Always tombstone even if g_flatDirty became true mid-hookUpdateObjects so remaining
+    // iterations of the active tick can never dereference a freed object!
+    if (obj && objMgr == g_trackedObjMgr && !g_flatUpdate.empty()) {
         const uint32_t id = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(obj) + 0x10);
         erasePendingMidAdd(id);
         tombstoneById(id);
@@ -506,12 +508,10 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookUpdateObjects(void* objMgr, flo
     uint64_t localFlag1Skip = 0;
 
     auto processNonEb = [&](const HotUpdateEntry& e, void* obj, uint32_t objFlags) {
-        const uint8_t freqType = e.freqType;
         const uint8_t isExemptFar = e.isExemptFar;
         void** oVt = vtblOf(obj);
-        if (freqType != 0xFFu) {
-            if (static_cast<uint32_t>(freqType) != type) return;
-        } else if (reinterpret_cast<FnGetU32>(oVt[0xBC / 4])(obj) != type) {
+        // Always query live getUpdateFrequencyType() because vehicles/items mutate it at runtime.
+        if (reinterpret_cast<FnGetU32>(oVt[0xBC / 4])(obj) != type) {
             return;
         }
 
@@ -726,6 +726,10 @@ void rebuildFlatPhysNodes(void* mgr) {
     g_flatPhysNodes.clear();
     const uint8_t* m = static_cast<const uint8_t*>(mgr);
     ListNode* head = *reinterpret_cast<ListNode* const*>(m + 0x0C);
+    if (!head) {
+        g_physDirty = true;
+        return;
+    }
     const uint32_t sz = *reinterpret_cast<const uint32_t*>(m + 0x10);
     if (g_flatPhysNodes.capacity() < sz + 64u) {
         g_flatPhysNodes.reserve(sz + 128u);
@@ -771,22 +775,27 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookPhysAdd(void* mgr, void* node) 
 PR_HOOK_ALIGN void __attribute__((thiscall)) hookPhysRem(void* mgr, void* node) {
     const uint32_t before = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(mgr) + 0x10);
     g_origPhysRem(mgr, node);
-    if (mgr != g_trackedPhysMgr || g_physDirty) return;
-    const uint32_t after = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(mgr) + 0x10);
-    if (after + 1u == before) {
-        if (!node && g_physTombstones > 0) {
-            g_physDirty = true;
-            return;
-        }
+    if (mgr != g_trackedPhysMgr || g_flatPhysNodes.empty()) return;
+    // Always null out the removed node even if g_physDirty is already true so an active
+    // hookPhysUpdate reverse loop can never dereference a freed IPhysicsNode*.
+    bool found = false;
+    if (node) {
         for (size_t i = g_flatPhysNodes.size(); i-- > 0; ) {
             if (g_flatPhysNodes[i] == node) {
                 g_flatPhysNodes[i] = nullptr;
                 if (g_physLiveCount > 0) --g_physLiveCount;
                 ++g_physTombstones;
-                return;
+                found = true;
+                break;
             }
         }
-        g_physDirty = true;
+    }
+    if (g_physDirty) return;
+    const uint32_t after = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(mgr) + 0x10);
+    if (after + 1u == before) {
+        if (!found) {
+            g_physDirty = true;
+        }
     } else if (after != before) {
         g_physDirty = true;
     }
@@ -965,6 +974,7 @@ void resetSimPhysNodeCaches() {
     g_physTombstones = 0;
     g_physDirty = true;
     g_trackedPhysMgr = nullptr;
+    g_trackedObjMgr = nullptr;
 }
 
 bool hasSimPhysNodeStats() noexcept {

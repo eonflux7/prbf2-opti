@@ -476,6 +476,9 @@ void runPrefetchScope(ArchiveSnapshot* snap, const std::vector<uint32_t>& pendin
 
     EnterCriticalSection(&g_cs);
     g_batchActive = false;
+    // Bump g_batchSeq BEFORE clearing g_slots so any waiter waking from SleepConditionVariableCS
+    // sees a sequence mismatch and never dereferences a cleared/dangling PrefetchSlot.
+    g_batchSeq.fetch_add(1u, std::memory_order_release);
     wakeSpaceWaitersLocked();
     wakeReadyWaitersLocked();
     WakeAllConditionVariable(&g_cvWork);
@@ -870,24 +873,28 @@ void* tryTakePrefetchedTextureStream(std::string_view normPath, uint64_t normHas
     RawBuffer buf;
     EnterCriticalSection(&g_cs);
     if (!g_prefetchActive.load(std::memory_order_acquire) ||
-        g_batchSeq.load(std::memory_order_relaxed) != probedBatchSeq ||
+        g_batchSeq.load(std::memory_order_acquire) != probedBatchSeq ||
         jobIdx >= g_slots.size()) {
         LeaveCriticalSection(&g_cs);
         return nullptr;
     }
 
-    PrefetchSlot& slot = g_slots[jobIdx];
-    if (slot.state == JobState::InProgress) {
+    if (g_slots[jobIdx].state == JobState::InProgress) {
         g_streamWaits.fetch_add(1, std::memory_order_relaxed);
         g_readyWaiters.fetch_add(1u, std::memory_order_relaxed);
-        while (slot.state == JobState::InProgress &&
-               g_batchSeq.load(std::memory_order_relaxed) == probedBatchSeq &&
-               !g_cancel.load(std::memory_order_relaxed)) {
+        // Re-check g_batchSeq, g_cancel, and jobIdx < g_slots.size() BEFORE touching g_slots[jobIdx]
+        // because SleepConditionVariableCS releases g_cs and teardown may clear/reallocate g_slots.
+        while (g_batchSeq.load(std::memory_order_acquire) == probedBatchSeq &&
+               !g_cancel.load(std::memory_order_acquire) &&
+               jobIdx < g_slots.size() &&
+               g_slots[jobIdx].state == JobState::InProgress) {
             SleepConditionVariableCS(&g_cvReady, &g_cs, 20);
         }
         g_readyWaiters.fetch_sub(1u, std::memory_order_relaxed);
     }
-    if (g_batchSeq.load(std::memory_order_relaxed) == probedBatchSeq) {
+    if (g_batchSeq.load(std::memory_order_acquire) == probedBatchSeq &&
+        jobIdx < g_slots.size()) {
+        PrefetchSlot& slot = g_slots[jobIdx];
         if (slot.state == JobState::Ready) {
             buf = std::move(slot.data);
             slot.trackedBytes = 0u; // ownership transferred to PrefetchMemStream

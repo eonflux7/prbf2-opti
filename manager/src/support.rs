@@ -298,6 +298,85 @@ pub fn export_support_bundle(
         }
     }
 
+    // 1d. Collect up to 2 most-recent native PRBF2 minidumps from Documents/ProjectReality/dmp
+    // (PRBF2.exe WinMain __except writes bf2_v*.dmp here even if older DLLs missed the exception).
+    {
+        let mut dmp_dirs: Vec<PathBuf> = Vec::new();
+        if let Some(doc_dir) = dirs::document_dir() {
+            let d = doc_dir.join("ProjectReality").join("dmp");
+            if d.is_dir() {
+                dmp_dirs.push(d);
+            }
+        }
+        if let Some(pfx) = wine_prefix {
+            let users_dir = pfx.join("drive_c").join("users");
+            if let Ok(entries) = fs::read_dir(&users_dir) {
+                for ent in entries.flatten() {
+                    let d = ent.path().join("Documents").join("ProjectReality").join("dmp");
+                    if d.is_dir() && !dmp_dirs.contains(&d) {
+                        dmp_dirs.push(d);
+                    }
+                }
+            }
+        }
+
+        let now = SystemTime::now();
+        let seven_days = std::time::Duration::from_secs(7 * 24 * 3600);
+        let mut candidates: Vec<(SystemTime, u64, PathBuf, String)> = Vec::new();
+        for dir in dmp_dirs {
+            if let Ok(entries) = fs::read_dir(&dir) {
+                for ent in entries.flatten() {
+                    let p = ent.path();
+                    if !p.is_file() {
+                        continue;
+                    }
+                    let Some(fname) = p.file_name().and_then(|s| s.to_str()).map(|s| s.to_string()) else {
+                        continue;
+                    };
+                    if !fname.to_ascii_lowercase().ends_with(".dmp") {
+                        continue;
+                    }
+                    if let Ok(meta) = ent.metadata() {
+                        let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+                        let is_recent = now
+                            .duration_since(mtime)
+                            .map(|age| age <= seven_days)
+                            .unwrap_or(true);
+                        if is_recent {
+                            candidates.push((mtime, meta.len(), p, fname));
+                        }
+                    }
+                }
+            }
+        }
+        candidates.sort_by(|a, b| b.0.cmp(&a.0));
+        for (_mtime, len, path, fname) in candidates.into_iter().take(2) {
+            if len > MAX_DUMP_BYTES {
+                log_locations.push(format!(
+                    "pr_dmp/{}: skipped (size {} bytes exceeds {} MiB bundle cap)",
+                    fname,
+                    len,
+                    MAX_DUMP_BYTES / (1024 * 1024)
+                ));
+                continue;
+            }
+            if let Ok(bytes) = fs::read(&path) {
+                let arc_name = format!("logs/pr_dmp/{}", fname);
+                zip.start_file(&arc_name, opts)
+                    .map_err(|e| format!("ZIP error adding {}: {}", arc_name, e))?;
+                zip.write_all(&bytes)
+                    .map_err(|e| format!("ZIP write error on {}: {}", arc_name, e))?;
+                has_crash_report = true;
+                log_locations.push(format!(
+                    "pr_dmp/{}: included ({} bytes, source=Documents/ProjectReality/dmp)",
+                    fname,
+                    bytes.len()
+                ));
+                included.push(arc_name);
+            }
+        }
+    }
+
     // 2. Collect config files and manager state from game_dir
     for name in [INI_FILE_NAME, QOL_INI_FILE_NAME, STATE_FILE_NAME] {
         if let Some(p) = find_file_ci(game_dir, name) {

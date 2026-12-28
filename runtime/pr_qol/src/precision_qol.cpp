@@ -754,10 +754,10 @@ void __stdcall capture1pWeaponBones(void* skeleton, const Mat4f* soldierTransfor
     if (!skeleton || !soldierTransform || !weaponGeometry) return;
     auto* skelBytes = static_cast<uint8_t*>(skeleton);
     const auto* transforms = *reinterpret_cast<const Mat4f* const*>(skelBytes + 0x10);
-    const uint32_t totalBones = *reinterpret_cast<const uint32_t*>(skelBytes + 0x14);
-    if (!transforms || totalBones <= 54u) return;
+    const int32_t totalBones = *reinterpret_cast<const int32_t*>(skelBytes + 0x14);
+    if (!transforms || totalBones <= 54 || totalBones > 256) return;
 
-    uint32_t count = totalBones - 54u;
+    uint32_t count = static_cast<uint32_t>(totalBones - 54);
     if (count > kMax1pWeaponBones) count = kMax1pWeaponBones;
 
     uint32_t s = g_1pWeaponCache.seq.load(std::memory_order_relaxed);
@@ -779,42 +779,73 @@ bool install1pWeaponBoneCaptureHook(uintptr_t exeBase) {
     }
 
     uint8_t* stub = static_cast<uint8_t*>(
-        VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+        VirtualAlloc(nullptr, 256, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
     if (!stub) return false;
 
-    uint8_t code[31];
-    // 0x00: mov eax, [esi+0x2B8]
-    std::memcpy(code + 0x00, kExpected, 6);
-    // 0x06: test eax, eax
-    code[0x06] = 0x85;
-    code[0x07] = 0xC0;
-    // 0x08: jnz +16 (to 0x1A)
-    code[0x08] = 0x75;
-    code[0x09] = 0x10;
-    // 0x0A: pushad; pushfd; push ebx; push [ebp-8]; push [ebp-4]
-    code[0x0A] = 0x60;
-    code[0x0B] = 0x9C;
-    code[0x0C] = 0x53;
-    code[0x0D] = 0xFF; code[0x0E] = 0x75; code[0x0F] = 0xF8;
-    code[0x10] = 0xFF; code[0x11] = 0x75; code[0x12] = 0xFC;
-    // 0x13: call capture1pWeaponBones (__stdcall)
-    code[0x13] = 0xE8;
-    int32_t callRel = static_cast<int32_t>(
+    // Emit stub saving GPRs, EFLAGS, AND XMM0..XMM7 so GCC SSE2 codegen in capture1pWeaponBones
+    // can never clobber live XMM registers across this mid-function hook.
+    uint8_t code[160];
+    size_t p = 0;
+    // mov eax, [esi+0x2B8]
+    std::memcpy(code + p, kExpected, 6); p += 6;
+    // test eax, eax
+    code[p++] = 0x85; code[p++] = 0xC0;
+    // jnz rel8 (patched below)
+    code[p++] = 0x75;
+    const size_t jnzDispPos = p++;
+    // pushad; pushfd
+    code[p++] = 0x60;
+    code[p++] = 0x9C;
+    // sub esp, 0x80 (128 bytes for XMM0..XMM7)
+    code[p++] = 0x81; code[p++] = 0xEC; code[p++] = 0x80; code[p++] = 0x00; code[p++] = 0x00; code[p++] = 0x00;
+    // movdqu [esp + i*16], xmm{i}
+    for (uint8_t i = 0; i < 8; ++i) {
+        code[p++] = 0xF3; code[p++] = 0x0F; code[p++] = 0x7F;
+        if (i == 0) {
+            code[p++] = 0x04; code[p++] = 0x24;
+        } else {
+            code[p++] = static_cast<uint8_t>(0x44u | (i << 3));
+            code[p++] = 0x24;
+            code[p++] = static_cast<uint8_t>(i * 16u);
+        }
+    }
+    // push ebx; push [ebp-8]; push [ebp-4]
+    code[p++] = 0x53;
+    code[p++] = 0xFF; code[p++] = 0x75; code[p++] = 0xF8;
+    code[p++] = 0xFF; code[p++] = 0x75; code[p++] = 0xFC;
+    // call capture1pWeaponBones (__stdcall)
+    code[p++] = 0xE8;
+    const int32_t callRel = static_cast<int32_t>(
         reinterpret_cast<uintptr_t>(&capture1pWeaponBones) -
-        (reinterpret_cast<uintptr_t>(stub) + 0x18));
-    std::memcpy(code + 0x14, &callRel, 4);
-    // 0x18: popfd; popad
-    code[0x18] = 0x9D;
-    code[0x19] = 0x61;
-    // 0x1A: jmp site + 6
-    code[0x1A] = 0xE9;
-    int32_t jmpRel = static_cast<int32_t>(
+        (reinterpret_cast<uintptr_t>(stub) + p + 4));
+    std::memcpy(code + p, &callRel, 4); p += 4;
+    // movdqu xmm{i}, [esp + i*16]
+    for (uint8_t i = 0; i < 8; ++i) {
+        code[p++] = 0xF3; code[p++] = 0x0F; code[p++] = 0x6F;
+        if (i == 0) {
+            code[p++] = 0x04; code[p++] = 0x24;
+        } else {
+            code[p++] = static_cast<uint8_t>(0x44u | (i << 3));
+            code[p++] = 0x24;
+            code[p++] = static_cast<uint8_t>(i * 16u);
+        }
+    }
+    // add esp, 0x80
+    code[p++] = 0x81; code[p++] = 0xC4; code[p++] = 0x80; code[p++] = 0x00; code[p++] = 0x00; code[p++] = 0x00;
+    // popfd; popad
+    code[p++] = 0x9D;
+    code[p++] = 0x61;
+    // Patch jnz target to jump right here (jmp site + 6)
+    code[jnzDispPos] = static_cast<uint8_t>(p - (jnzDispPos + 1));
+    // jmp site + 6
+    code[p++] = 0xE9;
+    const int32_t jmpRel = static_cast<int32_t>(
         (reinterpret_cast<uintptr_t>(site) + 6) -
-        (reinterpret_cast<uintptr_t>(stub) + 0x1F));
-    std::memcpy(code + 0x1B, &jmpRel, 4);
+        (reinterpret_cast<uintptr_t>(stub) + p + 4));
+    std::memcpy(code + p, &jmpRel, 4); p += 4;
 
-    std::memcpy(stub, code, sizeof(code));
-    FlushInstructionCache(GetCurrentProcess(), stub, sizeof(code));
+    std::memcpy(stub, code, p);
+    FlushInstructionCache(GetCurrentProcess(), stub, p);
 
     if (!patchJump(site, stub, 6)) {
         VirtualFree(stub, 0, MEM_RELEASE);

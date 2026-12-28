@@ -213,6 +213,8 @@ std::atomic<uint32_t> g_levelResets{0};
 std::atomic<uint32_t> g_deviceResets{0};
 DWORD g_startTickMs = 0;
 
+using FnBf2WriteMiniDump = void(__fastcall*)(EXCEPTION_POINTERS* ep, const wchar_t* dmpPath);
+
 struct CrashConfig {
     char component[32]{};
     char version[32]{};
@@ -222,6 +224,8 @@ struct CrashConfig {
     LogSink* sink = nullptr;
     bool writeMinidump = true;
     LPTOP_LEVEL_EXCEPTION_FILTER prevFilter = nullptr;
+    FnBf2WriteMiniDump origBf2WriteMiniDump = nullptr;
+    HANDLE winMainSehHookEvent = nullptr;
     std::atomic<bool> installed{false};
     std::atomic<bool> handled{false};
 };
@@ -263,6 +267,7 @@ const char* exceptionCodeName(DWORD code) noexcept {
     switch (code) {
         case EXCEPTION_ACCESS_VIOLATION:         return "ACCESS_VIOLATION";
         case EXCEPTION_ARRAY_BOUNDS_EXCEEDED:    return "ARRAY_BOUNDS_EXCEEDED";
+        case EXCEPTION_BREAKPOINT:               return "BREAKPOINT";
         case EXCEPTION_DATATYPE_MISALIGNMENT:    return "DATATYPE_MISALIGNMENT";
         case EXCEPTION_FLT_DIVIDE_BY_ZERO:       return "FLT_DIVIDE_BY_ZERO";
         case EXCEPTION_FLT_INVALID_OPERATION:    return "FLT_INVALID_OPERATION";
@@ -360,172 +365,239 @@ void writeCrashFileW(const wchar_t* pathW, const char* data, size_t len) noexcep
     CloseHandle(h);
 }
 
-PR_HOOK_ALIGN LONG WINAPI unhandledExceptionFilter(EXCEPTION_POINTERS* ep) {
-    if (!g_crash.handled.exchange(true, std::memory_order_acq_rel)) {
-        // Cross-DLL dedup so if both pr_opti.dll and pr_qol.dll are loaded, only one writes the report.
-        char evName[64];
-        std::snprintf(evName, sizeof(evName), "Local\\PROptiCrashWritten_%lu",
-                      static_cast<unsigned long>(GetCurrentProcessId()));
-        HANDLE hEv = CreateEventA(nullptr, TRUE, FALSE, evName);
-        g_crashWrittenEvent = hEv;
-        bool alreadyWritten = (hEv != nullptr && GetLastError() == ERROR_ALREADY_EXISTS);
+void captureCrashReport(EXCEPTION_POINTERS* ep, const char* sourceTag) noexcept {
+    if (g_crash.handled.exchange(true, std::memory_order_acq_rel)) return;
 
-        if (!alreadyWritten && ep && ep->ExceptionRecord && g_crash.logDirW[0] != L'\0') {
-            SYSTEMTIME st{};
-            GetLocalTime(&st);
+    // Cross-DLL dedup so if both pr_opti.dll and pr_qol.dll are loaded, only one writes the report.
+    char evName[64];
+    std::snprintf(evName, sizeof(evName), "Local\\PROptiCrashWritten_%lu",
+                  static_cast<unsigned long>(GetCurrentProcessId()));
+    HANDLE hEv = CreateEventA(nullptr, TRUE, FALSE, evName);
+    g_crashWrittenEvent = hEv;
+    const bool alreadyWritten = (hEv != nullptr && GetLastError() == ERROR_ALREADY_EXISTS);
+    if (alreadyWritten || !ep || !ep->ExceptionRecord || g_crash.logDirW[0] == L'\0') {
+        return;
+    }
 
-            const DWORD code = ep->ExceptionRecord->ExceptionCode;
-            const uintptr_t addr = reinterpret_cast<uintptr_t>(ep->ExceptionRecord->ExceptionAddress);
-            char faultSym[160] = {};
-            formatAddrModule(addr, faultSym, sizeof(faultSym));
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
 
-            const DWORD uptimeMs = g_startTickMs ? (GetTickCount() - g_startTickMs) : 0;
+    const DWORD code = ep->ExceptionRecord->ExceptionCode;
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(ep->ExceptionRecord->ExceptionAddress);
+    char faultSym[160] = {};
+    formatAddrModule(addr, faultSym, sizeof(faultSym));
 
-            static wchar_t crashLogPathW[MAX_PATH * 2 + 32]{};
-            static char crashLogPathUtf8[MAX_PATH * 2 + 32]{};
-            std::swprintf(crashLogPathW, sizeof(crashLogPathW) / sizeof(crashLogPathW[0]),
-                          L"%ls\\pr_opti_crash.log", g_crash.logDirW);
-            std::snprintf(crashLogPathUtf8, sizeof(crashLogPathUtf8),
-                          "%s\\pr_opti_crash.log", g_crash.logDirUtf8);
+    const DWORD uptimeMs = g_startTickMs ? (GetTickCount() - g_startTickMs) : 0;
 
-            g_crashReportLen = 0;
-            crashAppendFmt("=== PR Opti / PR QoL Crash Report ===\n");
-            crashAppendFmt("Timestamp:  %04u-%02u-%02u %02u:%02u:%02u.%03u\n",
-                           st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
-            crashAppendFmt("Handler:    %s v%s (git=%s)\n",
-                           g_crash.component, g_crash.version, g_crash.gitSha);
-            crashAppendFmt("Process:    PID=%lu TID=%lu uptime=%.1fs levelResets=%u deviceResets=%u\n",
-                           static_cast<unsigned long>(GetCurrentProcessId()),
-                           static_cast<unsigned long>(GetCurrentThreadId()),
-                           static_cast<double>(uptimeMs) / 1000.0,
-                           static_cast<unsigned>(g_levelResets.load(std::memory_order_relaxed)),
-                           static_cast<unsigned>(g_deviceResets.load(std::memory_order_relaxed)));
-            crashAppendFmt("Exception:  0x%08lX (%s) at 0x%08lX [%s]\n",
-                           static_cast<unsigned long>(code),
-                           exceptionCodeName(code),
-                           static_cast<unsigned long>(addr),
-                           faultSym);
-            if (code == EXCEPTION_ACCESS_VIOLATION && ep->ExceptionRecord->NumberParameters >= 2) {
-                const ULONG_PTR op = ep->ExceptionRecord->ExceptionInformation[0];
-                const ULONG_PTR target = ep->ExceptionRecord->ExceptionInformation[1];
-                const char* opStr = (op == 0) ? "READ" : (op == 1) ? "WRITE" : (op == 8) ? "DEP_EXEC" : "OTHER";
-                crashAppendFmt("AV Detail:  %s address 0x%08lX\n",
-                               opStr, static_cast<unsigned long>(target));
-            }
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof(ms);
+    const bool haveMem = (GlobalMemoryStatusEx(&ms) != FALSE);
 
-            if (ep->ContextRecord) {
-                const CONTEXT* c = ep->ContextRecord;
-                crashAppendFmt("\nRegisters (x86):\n");
-                crashAppendFmt("  EIP=0x%08lX  ESP=0x%08lX  EBP=0x%08lX  EFLAGS=0x%08lX\n",
-                               static_cast<unsigned long>(c->Eip),
-                               static_cast<unsigned long>(c->Esp),
-                               static_cast<unsigned long>(c->Ebp),
-                               static_cast<unsigned long>(c->EFlags));
-                crashAppendFmt("  EAX=0x%08lX  EBX=0x%08lX  ECX=0x%08lX  EDX=0x%08lX\n",
-                               static_cast<unsigned long>(c->Eax),
-                               static_cast<unsigned long>(c->Ebx),
-                               static_cast<unsigned long>(c->Ecx),
-                               static_cast<unsigned long>(c->Edx));
-                crashAppendFmt("  ESI=0x%08lX  EDI=0x%08lX\n",
-                               static_cast<unsigned long>(c->Esi),
-                               static_cast<unsigned long>(c->Edi));
+    static wchar_t crashLogPathW[MAX_PATH * 2 + 32]{};
+    static char crashLogPathUtf8[MAX_PATH * 2 + 32]{};
+    std::swprintf(crashLogPathW, sizeof(crashLogPathW) / sizeof(crashLogPathW[0]),
+                  L"%ls\\pr_opti_crash.log", g_crash.logDirW);
+    std::snprintf(crashLogPathUtf8, sizeof(crashLogPathUtf8),
+                  "%s\\pr_opti_crash.log", g_crash.logDirUtf8);
 
-                // Frame-pointer walk (safe via VirtualQuery)
-                crashAppendFmt("\nCall Stack (EBP walk):\n");
-                crashAppendFmt("  #00 0x%08lX  %s\n", static_cast<unsigned long>(c->Eip), faultSym);
-                uintptr_t ebp = static_cast<uintptr_t>(c->Ebp);
-                for (int frame = 1; frame < 24 && ebp != 0 && (ebp & 3u) == 0; ++frame) {
-                    if (!isMemReadable(reinterpret_cast<const void*>(ebp), 8)) break;
-                    const uintptr_t nextEbp = *reinterpret_cast<const uintptr_t*>(ebp);
-                    const uintptr_t retAddr = *reinterpret_cast<const uintptr_t*>(ebp + 4);
-                    if (retAddr < 0x10000u) break;
-                    char sym[160] = {};
-                    formatAddrModule(retAddr, sym, sizeof(sym));
-                    crashAppendFmt("  #%02d 0x%08lX  %s\n", frame, static_cast<unsigned long>(retAddr), sym);
-                    if (nextEbp <= ebp) break;
-                    ebp = nextEbp;
-                }
+    g_crashReportLen = 0;
+    crashAppendFmt("=== PR Opti / PR QoL Crash Report ===\n");
+    crashAppendFmt("Timestamp:  %04u-%02u-%02u %02u:%02u:%02u.%03u\n",
+                   st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+    crashAppendFmt("Handler:    %s v%s (git=%s) via %s\n",
+                   g_crash.component, g_crash.version, g_crash.gitSha,
+                   sourceTag ? sourceTag : "unknown");
+    crashAppendFmt("Process:    PID=%lu TID=%lu uptime=%.1fs levelResets=%u deviceResets=%u\n",
+                   static_cast<unsigned long>(GetCurrentProcessId()),
+                   static_cast<unsigned long>(GetCurrentThreadId()),
+                   static_cast<double>(uptimeMs) / 1000.0,
+                   static_cast<unsigned>(g_levelResets.load(std::memory_order_relaxed)),
+                   static_cast<unsigned>(g_deviceResets.load(std::memory_order_relaxed)));
+    if (haveMem) {
+        crashAppendFmt("Memory:     VA_avail=%luMB/%luMB phys_avail=%luMB/%luMB\n",
+                       static_cast<unsigned long>(ms.ullAvailVirtual / (1024ull * 1024ull)),
+                       static_cast<unsigned long>(ms.ullTotalVirtual / (1024ull * 1024ull)),
+                       static_cast<unsigned long>(ms.ullAvailPhys / (1024ull * 1024ull)),
+                       static_cast<unsigned long>(ms.ullTotalPhys / (1024ull * 1024ull)));
+    }
+    crashAppendFmt("Exception:  0x%08lX (%s) at 0x%08lX [%s]\n",
+                   static_cast<unsigned long>(code),
+                   exceptionCodeName(code),
+                   static_cast<unsigned long>(addr),
+                   faultSym);
+    if (code == EXCEPTION_ACCESS_VIOLATION && ep->ExceptionRecord->NumberParameters >= 2) {
+        const ULONG_PTR op = ep->ExceptionRecord->ExceptionInformation[0];
+        const ULONG_PTR target = ep->ExceptionRecord->ExceptionInformation[1];
+        const char* opStr = (op == 0) ? "READ" : (op == 1) ? "WRITE" : (op == 8) ? "DEP_EXEC" : "OTHER";
+        crashAppendFmt("AV Detail:  %s address 0x%08lX\n",
+                       opStr, static_cast<unsigned long>(target));
+    }
 
-                // Raw stack scan for return-address hints (helps when FPO/O2 omits frame pointers)
-                crashAppendFmt("\nStack Code Pointers (ESP scan):\n");
-                uintptr_t esp = static_cast<uintptr_t>(c->Esp) & ~static_cast<uintptr_t>(3u);
-                int shown = 0;
-                for (int i = 0; i < 64 && shown < 16; ++i) {
-                    const uintptr_t slot = esp + static_cast<uintptr_t>(i) * 4u;
-                    if (!isMemReadable(reinterpret_cast<const void*>(slot), 4)) break;
-                    const uintptr_t val = *reinterpret_cast<const uintptr_t*>(slot);
-                    if (val < 0x10000u) continue;
-                    MEMORY_BASIC_INFORMATION mbi{};
-                    if (VirtualQuery(reinterpret_cast<const void*>(val), &mbi, sizeof(mbi)) == 0) continue;
-                    const DWORD execMask = PAGE_EXECUTE | PAGE_EXECUTE_READ |
-                                           PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
-                    if (mbi.State == MEM_COMMIT && (mbi.Protect & execMask) != 0) {
-                        char sym[160] = {};
-                        formatAddrModule(val, sym, sizeof(sym));
-                        crashAppendFmt("  [ESP+0x%02X] 0x%08lX  %s\n",
-                                       i * 4, static_cast<unsigned long>(val), sym);
-                        ++shown;
-                    }
-                }
-            }
+    if (ep->ContextRecord) {
+        const CONTEXT* c = ep->ContextRecord;
+        crashAppendFmt("\nRegisters (x86):\n");
+        crashAppendFmt("  EIP=0x%08lX  ESP=0x%08lX  EBP=0x%08lX  EFLAGS=0x%08lX\n",
+                       static_cast<unsigned long>(c->Eip),
+                       static_cast<unsigned long>(c->Esp),
+                       static_cast<unsigned long>(c->Ebp),
+                       static_cast<unsigned long>(c->EFlags));
+        crashAppendFmt("  EAX=0x%08lX  EBX=0x%08lX  ECX=0x%08lX  EDX=0x%08lX\n",
+                       static_cast<unsigned long>(c->Eax),
+                       static_cast<unsigned long>(c->Ebx),
+                       static_cast<unsigned long>(c->Ecx),
+                       static_cast<unsigned long>(c->Edx));
+        crashAppendFmt("  ESI=0x%08lX  EDI=0x%08lX\n",
+                       static_cast<unsigned long>(c->Esi),
+                       static_cast<unsigned long>(c->Edi));
 
-            // Loaded module map (critical for resolving any address to RVA)
-            HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
-            if (snap != INVALID_HANDLE_VALUE) {
-                crashAppendFmt("\nLoaded Modules:\n");
-                static MODULEENTRY32W me{};
-                me.dwSize = sizeof(me);
-                if (Module32FirstW(snap, &me)) {
-                    do {
-                        char modUtf8[260] = {};
-                        if (WideCharToMultiByte(CP_UTF8, 0, me.szModule, -1, modUtf8, sizeof(modUtf8), nullptr, nullptr) <= 0) {
-                            std::snprintf(modUtf8, sizeof(modUtf8), "<unknown>");
-                        }
-                        const uint32_t ts = readPeTimestampNoAlloc(me.hModule);
-                        crashAppendFmt("  0x%08lX - 0x%08lX  ts=0x%08lX  %s\n",
-                                       static_cast<unsigned long>(reinterpret_cast<uintptr_t>(me.modBaseAddr)),
-                                       static_cast<unsigned long>(reinterpret_cast<uintptr_t>(me.modBaseAddr) + me.modBaseSize),
-                                       static_cast<unsigned long>(ts),
-                                       modUtf8);
-                    } while (Module32NextW(snap, &me));
-                }
-                CloseHandle(snap);
-            }
+        // Frame-pointer walk (safe via VirtualQuery)
+        crashAppendFmt("\nCall Stack (EBP walk):\n");
+        crashAppendFmt("  #00 0x%08lX  %s\n", static_cast<unsigned long>(c->Eip), faultSym);
+        uintptr_t ebp = static_cast<uintptr_t>(c->Ebp);
+        for (int frame = 1; frame < 24 && ebp != 0 && (ebp & 3u) == 0; ++frame) {
+            if (!isMemReadable(reinterpret_cast<const void*>(ebp), 8)) break;
+            const uintptr_t nextEbp = *reinterpret_cast<const uintptr_t*>(ebp);
+            const uintptr_t retAddr = *reinterpret_cast<const uintptr_t*>(ebp + 4);
+            if (retAddr < 0x10000u) break;
+            char sym[160] = {};
+            formatAddrModule(retAddr, sym, sizeof(sym));
+            crashAppendFmt("  #%02d 0x%08lX  %s\n", frame, static_cast<unsigned long>(retAddr), sym);
+            if (nextEbp <= ebp) break;
+            ebp = nextEbp;
+        }
 
-            bool dmpOk = false;
-            static wchar_t dmpPathW[MAX_PATH * 2 + 32]{};
-            static char dmpPathUtf8[MAX_PATH * 2 + 32]{};
-            if (g_crash.writeMinidump) {
-                std::swprintf(dmpPathW, sizeof(dmpPathW) / sizeof(dmpPathW[0]),
-                              L"%ls\\pr_opti_crash.dmp", g_crash.logDirW);
-                std::snprintf(dmpPathUtf8, sizeof(dmpPathUtf8),
-                              "%s\\pr_opti_crash.dmp", g_crash.logDirUtf8);
-                dmpOk = tryWriteMinidump(dmpPathW, ep);
-                crashAppendFmt("\nMinidump:   %s (%s)\n", dmpOk ? dmpPathUtf8 : "failed/unavailable",
-                               dmpOk ? "ok" : "skipped");
-            }
-
-            writeCrashFileW(crashLogPathW, g_crashReportBuf, g_crashReportLen);
-
-            if (g_crash.sink) {
-                g_crash.sink->writeForceNoBlock(
-                    "FATAL CRASH: code=0x%08lX (%s) at 0x%08lX [%s] tid=%lu uptime=%.1fs -> wrote %s (dmp=%d)",
-                    static_cast<unsigned long>(code),
-                    exceptionCodeName(code),
-                    static_cast<unsigned long>(addr),
-                    faultSym,
-                    static_cast<unsigned long>(GetCurrentThreadId()),
-                    static_cast<double>(uptimeMs) / 1000.0,
-                    crashLogPathUtf8,
-                    dmpOk ? 1 : 0);
+        // Raw stack scan for return-address hints (helps when FPO/O2 omits frame pointers)
+        crashAppendFmt("\nStack Code Pointers (ESP scan):\n");
+        uintptr_t esp = static_cast<uintptr_t>(c->Esp) & ~static_cast<uintptr_t>(3u);
+        int shown = 0;
+        for (int i = 0; i < 64 && shown < 16; ++i) {
+            const uintptr_t slot = esp + static_cast<uintptr_t>(i) * 4u;
+            if (!isMemReadable(reinterpret_cast<const void*>(slot), 4)) break;
+            const uintptr_t val = *reinterpret_cast<const uintptr_t*>(slot);
+            if (val < 0x10000u) continue;
+            MEMORY_BASIC_INFORMATION mbi{};
+            if (VirtualQuery(reinterpret_cast<const void*>(val), &mbi, sizeof(mbi)) == 0) continue;
+            const DWORD execMask = PAGE_EXECUTE | PAGE_EXECUTE_READ |
+                                   PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+            if (mbi.State == MEM_COMMIT && (mbi.Protect & execMask) != 0) {
+                char sym[160] = {};
+                formatAddrModule(val, sym, sizeof(sym));
+                crashAppendFmt("  [ESP+0x%02X] 0x%08lX  %s\n",
+                               i * 4, static_cast<unsigned long>(val), sym);
+                ++shown;
             }
         }
     }
 
+    // Loaded module map (critical for resolving any address to RVA)
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
+    if (snap != INVALID_HANDLE_VALUE) {
+        crashAppendFmt("\nLoaded Modules:\n");
+        static MODULEENTRY32W me{};
+        me.dwSize = sizeof(me);
+        if (Module32FirstW(snap, &me)) {
+            do {
+                char modUtf8[260] = {};
+                if (WideCharToMultiByte(CP_UTF8, 0, me.szModule, -1, modUtf8, sizeof(modUtf8), nullptr, nullptr) <= 0) {
+                    std::snprintf(modUtf8, sizeof(modUtf8), "<unknown>");
+                }
+                const uint32_t ts = readPeTimestampNoAlloc(me.hModule);
+                crashAppendFmt("  0x%08lX - 0x%08lX  ts=0x%08lX  %s\n",
+                               static_cast<unsigned long>(reinterpret_cast<uintptr_t>(me.modBaseAddr)),
+                               static_cast<unsigned long>(reinterpret_cast<uintptr_t>(me.modBaseAddr) + me.modBaseSize),
+                               static_cast<unsigned long>(ts),
+                               modUtf8);
+            } while (Module32NextW(snap, &me));
+        }
+        CloseHandle(snap);
+    }
+
+    bool dmpOk = false;
+    static wchar_t dmpPathW[MAX_PATH * 2 + 32]{};
+    static char dmpPathUtf8[MAX_PATH * 2 + 32]{};
+    if (g_crash.writeMinidump) {
+        std::swprintf(dmpPathW, sizeof(dmpPathW) / sizeof(dmpPathW[0]),
+                      L"%ls\\pr_opti_crash.dmp", g_crash.logDirW);
+        std::snprintf(dmpPathUtf8, sizeof(dmpPathUtf8),
+                      "%s\\pr_opti_crash.dmp", g_crash.logDirUtf8);
+        dmpOk = tryWriteMinidump(dmpPathW, ep);
+        crashAppendFmt("\nMinidump:   %s (%s)\n", dmpOk ? dmpPathUtf8 : "failed/unavailable",
+                       dmpOk ? "ok" : "skipped");
+    }
+
+    writeCrashFileW(crashLogPathW, g_crashReportBuf, g_crashReportLen);
+
+    if (g_crash.sink) {
+        g_crash.sink->writeForceNoBlock(
+            "FATAL CRASH (%s): code=0x%08lX (%s) at 0x%08lX [%s] tid=%lu uptime=%.1fs -> wrote %s (dmp=%d)",
+            sourceTag ? sourceTag : "unknown",
+            static_cast<unsigned long>(code),
+            exceptionCodeName(code),
+            static_cast<unsigned long>(addr),
+            faultSym,
+            static_cast<unsigned long>(GetCurrentThreadId()),
+            static_cast<double>(uptimeMs) / 1000.0,
+            crashLogPathUtf8,
+            dmpOk ? 1 : 0);
+    }
+}
+
+PR_HOOK_ALIGN LONG WINAPI unhandledExceptionFilter(EXCEPTION_POINTERS* ep) {
+    captureCrashReport(ep, "UnhandledExceptionFilter");
     if (g_crash.prevFilter) {
         return g_crash.prevFilter(ep);
     }
     return EXCEPTION_CONTINUE_SEARCH;
+}
+
+// Retail PRBF2.exe WinMain wraps the entire game loop in __try/__except that calls
+// 0x00433CD0(__fastcall, ecx=EXCEPTION_POINTERS*, edx=dmpPath) from 0x00402BB8,
+// returns EXCEPTION_EXECUTE_HANDLER, and exits WinMain with code 42 -> ExitProcess(42).
+// Without hooking this call site, SetUnhandledExceptionFilter is never reached on main-thread crashes.
+PR_HOOK_ALIGN void __fastcall hookWinMainExceptMiniDump(EXCEPTION_POINTERS* ep, const wchar_t* dmpPath) {
+    captureCrashReport(ep, "WinMain __except");
+    if (g_crash.origBf2WriteMiniDump) {
+        g_crash.origBf2WriteMiniDump(ep, dmpPath);
+    }
+}
+
+void installWinMainExceptCrashHook() noexcept {
+    char evName[64];
+    std::snprintf(evName, sizeof(evName), "Local\\PROptiWinMainSehHooked_%lu",
+                  static_cast<unsigned long>(GetCurrentProcessId()));
+    HANDLE hEv = CreateEventA(nullptr, TRUE, FALSE, evName);
+    if (hEv && GetLastError() == ERROR_ALREADY_EXISTS) {
+        CloseHandle(hEv);
+        return;
+    }
+    g_crash.winMainSehHookEvent = hEv;
+
+    HMODULE exeMod = GetModuleHandleA(nullptr);
+    if (!exeMod) return;
+    const uintptr_t exeBase = reinterpret_cast<uintptr_t>(exeMod);
+    auto* callSite = reinterpret_cast<uint8_t*>(exeBase + 0x002BB8u);
+    auto* targetFn = reinterpret_cast<uint8_t*>(exeBase + 0x033CD0u);
+    static constexpr uint8_t kExpectedCall[5] = { 0xE8, 0x13, 0x11, 0x03, 0x00 };
+    static constexpr uint8_t kExpectedPrologue[6] = { 0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x14 };
+    if (!isMemReadable(callSite, sizeof(kExpectedCall)) ||
+        !isMemReadable(targetFn, sizeof(kExpectedPrologue))) {
+        return;
+    }
+    if (std::memcmp(callSite, kExpectedCall, sizeof(kExpectedCall)) != 0 ||
+        std::memcmp(targetFn, kExpectedPrologue, sizeof(kExpectedPrologue)) != 0) {
+        return;
+    }
+
+    g_crash.origBf2WriteMiniDump = reinterpret_cast<FnBf2WriteMiniDump>(targetFn);
+    DWORD oldProt = 0;
+    if (!VirtualProtect(callSite, 5, PAGE_EXECUTE_READWRITE, &oldProt)) return;
+    const int32_t rel = static_cast<int32_t>(
+        reinterpret_cast<uintptr_t>(&hookWinMainExceptMiniDump) - (reinterpret_cast<uintptr_t>(callSite) + 5u));
+    callSite[0] = 0xE8u;
+    std::memcpy(callSite + 1, &rel, 4);
+    DWORD dummy = 0;
+    VirtualProtect(callSite, 5, oldProt, &dummy);
+    FlushInstructionCache(GetCurrentProcess(), callSite, 5);
 }
 
 void rotatePriorCrashArtifactsOnce(const wchar_t* logDirW) {
@@ -1204,6 +1276,7 @@ void installCrashHandler(const char* componentName,
     g_crash.sink = activeLogSink;
     g_crash.writeMinidump = writeMinidump;
     g_crash.prevFilter = SetUnhandledExceptionFilter(&unhandledExceptionFilter);
+    installWinMainExceptCrashHook();
 }
 
 } // namespace prdiag

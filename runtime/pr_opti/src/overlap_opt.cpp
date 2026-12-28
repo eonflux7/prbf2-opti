@@ -43,7 +43,7 @@ public:
         stopFlag_.store(false, std::memory_order_relaxed);
         busy_.store(false, std::memory_order_relaxed);
         workerSleeping_.store(false, std::memory_order_relaxed);
-        mainWaiting_.store(false, std::memory_order_relaxed);
+        waiters_.store(0u, std::memory_order_relaxed);
         thread_ = CreateThread(nullptr, 0, &AsyncLane::threadEntry, this, 0, &tid_);
         if (thread_ && threadPriority != THREAD_PRIORITY_NORMAL) {
             SetThreadPriority(thread_, threadPriority);
@@ -58,10 +58,11 @@ public:
         ReleaseSRWLockExclusive(&lock_);
         WakeConditionVariable(&cvWork_);
 
-        WaitForSingleObject(thread_, 5000);
-        CloseHandle(thread_);
-        thread_ = nullptr;
-        tid_ = 0;
+        if (WaitForSingleObject(thread_, 5000) == WAIT_OBJECT_0) {
+            CloseHandle(thread_);
+            thread_ = nullptr;
+            tid_ = 0;
+        }
     }
 
     bool active() const { return thread_ != nullptr; }
@@ -98,11 +99,11 @@ public:
         }
 
         AcquireSRWLockExclusive(&lock_);
-        mainWaiting_.store(true, std::memory_order_seq_cst);
+        waiters_.fetch_add(1u, std::memory_order_seq_cst);
         while (busy_.load(std::memory_order_seq_cst)) {
             SleepConditionVariableSRW(&cvDone_, &lock_, INFINITE, 0);
         }
-        mainWaiting_.store(false, std::memory_order_release);
+        waiters_.fetch_sub(1u, std::memory_order_release);
         ReleaseSRWLockExclusive(&lock_);
         return 1;
     }
@@ -136,10 +137,10 @@ private:
             if (fn) fn(ctx);
 
             busy_.store(false, std::memory_order_seq_cst);
-            if (mainWaiting_.load(std::memory_order_seq_cst)) {
+            if (waiters_.load(std::memory_order_seq_cst) != 0u) {
                 AcquireSRWLockExclusive(&lock_);
                 ReleaseSRWLockExclusive(&lock_);
-                WakeConditionVariable(&cvDone_);
+                WakeAllConditionVariable(&cvDone_);
             }
         }
     }
@@ -164,7 +165,7 @@ private:
     CONDITION_VARIABLE cvDone_ = CONDITION_VARIABLE_INIT;
     std::atomic<bool> stopFlag_{false};
     std::atomic<bool> workerSleeping_{false};
-    std::atomic<bool> mainWaiting_{false};
+    std::atomic<uint32_t> waiters_{0};
 };
 
 // ---------------------------------------------------------------------------
@@ -536,10 +537,10 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookPsmUpdate(void* self, float dt)
     g_stage2LaunchedThisFrame = false;
 
     joinPsmIfNeeded();
-    // Only run PSM::update asynchronously when ObjectDrawer::enqueue guarantees a pre-enqueue
-    // join barrier (PSM::update shares ObjectManager+0x60 raycasts, WindManager, and LightManager
-    // with ObjectDrawer::enqueue's height probes and snapshot capture).
-    if (g_psmLane.active() && g_enqueueBarrierActive) {
+    // Only run PSM::update asynchronously when both ObjectDrawer::enqueue (pre-enqueue) AND
+    // GeomStreamTick (end-of-renderFrame, covering beginScene failure / Alt-Tab early exits)
+    // guarantee join barriers.
+    if (g_psmLane.active() && g_enqueueBarrierActive && g_renderEndBarrierActive) {
         g_psmJob.self = self;
         g_psmJob.dt = dt;
         g_psmInFlight.store(true, std::memory_order_release);
@@ -751,7 +752,10 @@ bool installOverlapHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Log
                 g_origCalcRoomRatio = reinterpret_cast<FnCalcRoomRatio>(origRoom);
                 g_roomRatioHooked = true;
             }
-            g_soundLane.start(THREAD_PRIORITY_NORMAL, 150u);
+            // Keep BfSound::update synchronous on the main thread: with calcRoomRatio cached,
+            // BfSound::update costs ~0.004ms/frame, whereas running it off-thread races with
+            // non-atomic WeakPtr refcounts (BfSound::updateLive), FileManager::open (ISoundFileIO),
+            // HUD/UI BfSound::playSound (BfSoundEngine::m_newSamples), and pr_qol OpenAL calls.
         }
     }
 
@@ -824,11 +828,19 @@ void setRenderEndBarrierActive(bool active) {
 
 bool onRenderFrameEndOverlapHook() {
     if (!g_enabled) return false;
+    // Always join PSM here too: if beginScene() failed (Alt-Tab / D3DERR_DEVICELOST),
+    // ObjectDrawer::enqueue and ParticleMgr::onPathDraw were skipped for this frame.
+    const int64_t psmWait = joinPsmIfNeeded();
     if (g_pendingSound.valid) {
         flushPendingSoundSync();
     }
-    const int64_t waitTicks = joinSoundIfNeeded();
-    return waitTicks > (qpcFreq() / 2000); // > 500 us
+    const int64_t sndWait = joinSoundIfNeeded();
+    return (psmWait + sndWait) > (qpcFreq() / 2000); // > 500 us
+}
+
+void joinOverlapPsm() {
+    if (!g_enabled) return;
+    joinPsmIfNeeded();
 }
 
 void resetOverlapCaches() {

@@ -227,6 +227,37 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookObjectDrawerEnqueue(ObjectDrawe
     g_skinnedBatch.clear();
     g_mainFallback.clear();
 
+    // Generation-stamped pointer set prevents the same StaticMesh*/SkinnedMesh* from being
+    // pushed twice across visibleSet + drawSet (which would let two workers mutate it concurrently).
+    struct SeenBatchSlot {
+        void* ptr = nullptr;
+        uint32_t gen = 0;
+    };
+    static std::vector<SeenBatchSlot> s_seenBatch(16384u);
+    static uint32_t s_seenBatchGen = 0u;
+    if (++s_seenBatchGen == 0u) {
+        std::fill(s_seenBatch.begin(), s_seenBatch.end(), SeenBatchSlot{});
+        s_seenBatchGen = 1u;
+    }
+    const uint32_t seenGen = s_seenBatchGen;
+    auto markBatchGeomUnique = [&](void* g) -> bool {
+        if (g_staticBatch.size() + g_skinnedBatch.size() + 1u >= (s_seenBatch.size() >> 1)) {
+            return false; // table nearly full -> send to main-thread fallback safely
+        }
+        const size_t mask = s_seenBatch.size() - 1u;
+        size_t h = (reinterpret_cast<uintptr_t>(g) * 2654435761u >> 4) & mask;
+        for (;;) {
+            SeenBatchSlot& sl = s_seenBatch[h];
+            if (sl.gen != seenGen) {
+                sl.ptr = g;
+                sl.gen = seenGen;
+                return true;
+            }
+            if (sl.ptr == g) return false;
+            h = (h + 1u) & mask;
+        }
+    };
+
     uint32_t maxPooledEntries = 0;
     uint32_t probesThisFrame = 0;
 
@@ -259,7 +290,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookObjectDrawerEnqueue(ObjectDrawe
                 if (vptr == g_vtableStaticMesh) {
                     uint8_t* sm = static_cast<uint8_t*>(geom);
                     uint32_t matCount = 0;
-                    if (isStaticMeshEligibleForFastPath(sm, snap, matCount)) {
+                    if (isStaticMeshEligibleForFastPath(sm, snap, matCount) && markBatchGeomUnique(sm)) {
                         maxPooledEntries += matCount;
                         g_staticBatch.push_back(sm);
                     } else {
@@ -268,7 +299,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookObjectDrawerEnqueue(ObjectDrawe
                 } else if (vptr == g_vtableSkinnedMesh) {
                     uint8_t* skm = static_cast<uint8_t*>(geom);
                     bool queuedFastSkinned = false;
-                    if (allowSkinnedFast) {
+                    if (allowSkinnedFast && markBatchGeomUnique(skm)) {
                         const Mat4* xform = cfieldAt<const Mat4*>(skm, 0x5C);
                         const auto* skMatVec = cfieldAt<const VC71Vector<uint8_t>*>(skm, 0x38);
                         if (cfieldAt<float>(skm, 0x510) >= 0.0000099999997f &&
@@ -290,12 +321,18 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookObjectDrawerEnqueue(ObjectDrawe
                                 }
                                 if (!hitDynLight) {
                                     uint8_t* skTmpl = cfieldAt<uint8_t*>(skm, 0x58);
-                                    if (skTmpl) {
-                                        uint32_t gIdx = cfieldAt<uint32_t>(skm, 0x3C);
+                                    if (skTmpl && g_meshBoundsFinalize) {
+                                        const uint32_t gIdx = cfieldAt<uint32_t>(skm, 0x3C);
                                         uint8_t* geomsBase = cfieldAt<uint8_t*>(skTmpl, 0xE0);
-                                        if (geomsBase) {
-                                            uint8_t* lod0 = cfieldAt<uint8_t*>(geomsBase + (gIdx << 5), 0x04);
-                                            if (lod0 && cfieldAt<uint8_t>(lod0, 0x20) != 0 && g_meshBoundsFinalize) {
+                                        uint8_t* geomsLast = cfieldAt<uint8_t*>(skTmpl, 0xE4);
+                                        const size_t geomCount = (geomsBase && geomsLast > geomsBase)
+                                            ? static_cast<size_t>(geomsLast - geomsBase) / 32u : 0u;
+                                        if (gIdx < geomCount) {
+                                            uint8_t* gEntry = geomsBase + (gIdx << 5);
+                                            uint8_t* lod0 = cfieldAt<uint8_t*>(gEntry, 0x04);
+                                            uint8_t* lodsEnd = cfieldAt<uint8_t*>(gEntry, 0x08);
+                                            // Guard empty LOD vectors before dereferencing lod0 (matches RendDX9 0x101A76C4).
+                                            if (lod0 && lodsEnd > lod0 && cfieldAt<uint8_t>(lod0, 0x20) != 0) {
                                                 g_meshBoundsFinalize(reinterpret_cast<LocalBoundingBoxRaw*>(lod0));
                                             }
                                         }
@@ -629,6 +666,8 @@ bool enqueueStaticMeshBatchImpl(void* const* geometries, uint32_t count, void* r
 
 void resetEnqueueCachesImpl() {
     resetBundledMeshShaderCache();
+    g_knownStaticShaders.clear();
+    g_knownSkinnedShaders.clear();
     for (uint32_t w = 0; w < kMaxWorkers; ++w) {
         for (auto& set : g_workerScratch[w].staticShaderCache) {
             set[0] = ShaderLookupEntry{};

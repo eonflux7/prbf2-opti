@@ -294,6 +294,8 @@ void notifyLevelReset() {
     if (n <= 32) {
         logLine("event: level_reset #%u", static_cast<unsigned>(n));
     }
+    // Always join async overlap lanes FIRST before clearing any engine/hook caches.
+    resetOverlapCaches();
     resetRaShaderCaches();
     resetTerrainCaches();
     resetEnqueueCaches();
@@ -302,7 +304,6 @@ void notifyLevelReset() {
     resetOverGrowthCaches();
     resetSimCaches();
     resetFrameCaches();
-    resetOverlapCaches();
     resetLightManagerCaches();
     resetLoadOptSessionCaches();
     invalidateConsoleCache();
@@ -316,9 +317,11 @@ void notifyDeviceLost() {
     if (n <= 32) {
         logLine("event: device_lost #%u", static_cast<unsigned>(n));
     }
+    resetOverlapCaches();
     resetRaShaderCaches();
     resetTerrainCaches();
     resetEnqueueCaches();
+    resetOverGrowthCaches();
     resetHudOptCaches();
     resetLightManagerCaches();
 }
@@ -329,9 +332,11 @@ void notifyDeviceReset() {
     if (n <= 32) {
         logLine("event: device_reset #%u", static_cast<unsigned>(n));
     }
+    resetOverlapCaches();
     resetRaShaderCaches();
     resetTerrainCaches();
     resetEnqueueCaches();
+    resetOverGrowthCaches();
     resetHudOptCaches();
     resetLightManagerCaches();
 }

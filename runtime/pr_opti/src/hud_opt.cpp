@@ -770,28 +770,42 @@ PR_HOOK_ALIGN uint8_t __cdecl fastGetHudBool() {
 
 // ---------------------------------------------------------------------------
 // H4: Iterative SplitNode/Bf2SplitNode walker + inline CullNode/ShowCond fast skip
+//     Tagged stack bit 0x1 = reload SplitNode::m_next (+0x04) AFTER m_child (+0x08) finishes,
+//     matching retail SplitNode::paint / SplitNode::update if m_child mutates m_next.
 // ---------------------------------------------------------------------------
 PR_HOOK_ALIGN void __fastcall hookSplitNodeRender(void* self, void* /*edx*/,
                                     void* a0, void* a1, void* a2, void* a3, void* ctx) {
-    void* stack[128];
+    uintptr_t stack[128];
     int top = 0;
     uint32_t rndCullSkip = 0;
-    if (self) stack[top++] = self;
+    if (self) stack[top++] = reinterpret_cast<uintptr_t>(self);
 
     while (top > 0) {
-        void* node = stack[--top];
+        const uintptr_t raw = stack[--top];
+        void* node = reinterpret_cast<void*>(raw & ~static_cast<uintptr_t>(1u));
+        if (raw & 1u) {
+            void* c1 = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(node) + 0x04);
+            if (c1) {
+                if (top < 128) {
+                    stack[top++] = reinterpret_cast<uintptr_t>(c1);
+                } else {
+                    void** c1Vt = *reinterpret_cast<void***>(c1);
+                    reinterpret_cast<FnSplitRender>(c1Vt[0x54 / 4])(c1, a0, a1, a2, a3, ctx);
+                }
+            }
+            continue;
+        }
         void** vptr = *reinterpret_cast<void***>(node);
 
         if (vptr == g_vtBf2Split || vptr == g_vtSplit) {
-            void* c1 = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(node) + 0x04);
             void* c2 = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(node) + 0x08);
             if (top + 2 > 128) {
                 g_origSplitRender(node, a0, a1, a2, a3, ctx);
                 continue;
             }
-            // Push c1 first, then c2 so c2 pops and visits first (matches SplitNode::render 0x008358F0).
-            if (c1) stack[top++] = c1;
-            if (c2) stack[top++] = c2;
+            // Push tagged parent so m_next (+0x04) is reloaded AFTER c2 (+0x08) completes.
+            stack[top++] = reinterpret_cast<uintptr_t>(node) | 1u;
+            if (c2) stack[top++] = reinterpret_cast<uintptr_t>(c2);
         } else if (vptr == g_vtBf2Cull || vptr == g_vtCull) {
             const auto* nb = reinterpret_cast<const uint8_t*>(node);
             void* ch = *reinterpret_cast<void* const*>(nb + 0x04);
@@ -801,7 +815,7 @@ PR_HOOK_ALIGN void __fastcall hookSplitNodeRender(void* self, void* /*edx*/,
                 continue;
             }
             if (alpha >= 1.0f && top < 128) {
-                stack[top++] = ch;
+                stack[top++] = reinterpret_cast<uintptr_t>(ch);
                 continue;
             }
             reinterpret_cast<FnSplitRender>(vptr[0x54 / 4])(node, a0, a1, a2, a3, ctx);
@@ -814,17 +828,32 @@ PR_HOOK_ALIGN void __fastcall hookSplitNodeRender(void* self, void* /*edx*/,
 
 PR_HOOK_ALIGN uint8_t __fastcall hookSplitNodeUpdate(void* self, void* /*edx*/,
                                        void* a0, void* a1, void* a2, float dt) {
-    void* stack[128];
+    uintptr_t stack[128];
     int top = 0;
     uint32_t updCullSkip = 0;
-    if (self) stack[top++] = self;
+    if (self) stack[top++] = reinterpret_cast<uintptr_t>(self);
 
     while (top > 0) {
-        void* node = stack[--top];
+        const uintptr_t raw = stack[--top];
+        void* node = reinterpret_cast<void*>(raw & ~static_cast<uintptr_t>(1u));
+        if (raw & 1u) {
+            void* c1 = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(node) + 0x04);
+            if (c1) {
+                if (top < 128) {
+                    stack[top++] = reinterpret_cast<uintptr_t>(c1);
+                } else {
+                    void** c1Vt = *reinterpret_cast<void***>(c1);
+                    if (!reinterpret_cast<FnSplitUpdate>(c1Vt[0x58 / 4])(c1, a0, a1, a2, dt)) {
+                        g_hudUpdCullSkip += updCullSkip;
+                        return 0u;
+                    }
+                }
+            }
+            continue;
+        }
         void** vptr = *reinterpret_cast<void***>(node);
 
         if (vptr == g_vtBf2Split || vptr == g_vtSplit) {
-            void* c1 = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(node) + 0x04);
             void* c2 = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(node) + 0x08);
             if (top + 2 > 128) {
                 if (!g_origSplitUpdate(node, a0, a1, a2, dt)) {
@@ -833,9 +862,9 @@ PR_HOOK_ALIGN uint8_t __fastcall hookSplitNodeUpdate(void* self, void* /*edx*/,
                 }
                 continue;
             }
-            // Push c1 first, then c2 so c2 pops and visits first (matches SplitNode::update 0x00835940).
-            if (c1) stack[top++] = c1;
-            if (c2) stack[top++] = c2;
+            // Push tagged parent so m_next (+0x04) is reloaded AFTER c2 (+0x08) completes.
+            stack[top++] = reinterpret_cast<uintptr_t>(node) | 1u;
+            if (c2) stack[top++] = reinterpret_cast<uintptr_t>(c2);
         } else if (vptr == g_vtBf2Cull || vptr == g_vtCull) {
             const auto* nb = reinterpret_cast<const uint8_t*>(node);
             void* ch = *reinterpret_cast<void* const*>(nb + 0x04);
@@ -1042,6 +1071,7 @@ bool installHudOptHooks(HMODULE exeMod, const Config& cfg, HudOptLogFn logFn) {
 
 void resetHudOptCaches() {
     g_cachedQuadDrawer = nullptr;
+    g_containers.clear();
 }
 
 void logHudOptStats(HudOptLogFn logFn) {

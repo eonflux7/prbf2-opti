@@ -112,6 +112,9 @@ bool g_installed = false;
 bool g_logEnabled = false;
 void* g_indexedMgr = nullptr;
 void* g_indexedMapHead = nullptr;
+void* g_indexedMapRoot = nullptr;
+void* g_indexedMapLeft = nullptr;
+void* g_indexedMapRight = nullptr;
 uint32_t g_indexedMapSize = 0xFFFFFFFFu;
 uint32_t g_indexRebuilds = 0;
 FlatCoIndex g_coIndex;
@@ -235,7 +238,17 @@ bool ensureConsoleObjIndex() {
     auto* mb = reinterpret_cast<uint8_t*>(mgr);
     void* head = *reinterpret_cast<void**>(mb + proffsets::exe::kConsoleObjects_MapHeadOff);
     uint32_t mapSize = *reinterpret_cast<uint32_t*>(mb + proffsets::exe::kConsoleObjects_MapSizeOff);
-    if (mgr == g_indexedMgr && head == g_indexedMapHead && mapSize == g_indexedMapSize) {
+    void* curLeft = nullptr;
+    void* curRoot = nullptr;
+    void* curRight = nullptr;
+    if (head && isReadable(head, 12)) {
+        auto* hLinks = reinterpret_cast<void* const*>(head);
+        curLeft = hLinks[0];
+        curRoot = hLinks[1];
+        curRight = hLinks[2];
+    }
+    if (mgr == g_indexedMgr && head == g_indexedMapHead && mapSize == g_indexedMapSize &&
+        curLeft == g_indexedMapLeft && curRoot == g_indexedMapRoot && curRight == g_indexedMapRight) {
         return true;
     }
     if (!head || mapSize > 200000u) return false;
@@ -247,6 +260,9 @@ bool ensureConsoleObjIndex() {
     if (mapSize == 0) {
         g_indexedMgr = mgr;
         g_indexedMapHead = head;
+        g_indexedMapLeft = curLeft;
+        g_indexedMapRoot = curRoot;
+        g_indexedMapRight = curRight;
         g_indexedMapSize = mapSize;
         ++g_indexRebuilds;
         return true;
@@ -334,6 +350,9 @@ bool ensureConsoleObjIndex() {
 
     g_indexedMgr = mgr;
     g_indexedMapHead = head;
+    g_indexedMapLeft = curLeft;
+    g_indexedMapRoot = curRoot;
+    g_indexedMapRight = curRight;
     g_indexedMapSize = mapSize;
     ++g_indexRebuilds;
     return true;
@@ -1068,6 +1087,9 @@ void invalidateConsoleCache() {
     g_coIndex.clear();
     g_indexedMgr = nullptr;
     g_indexedMapHead = nullptr;
+    g_indexedMapLeft = nullptr;
+    g_indexedMapRoot = nullptr;
+    g_indexedMapRight = nullptr;
     g_indexedMapSize = 0xFFFFFFFFu;
 }
 

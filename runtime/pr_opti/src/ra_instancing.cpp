@@ -369,6 +369,51 @@ bool buildInstancedVs(IDirect3DDevice9* dev,
     return true;
 }
 
+void InstDeclCache::rebuildHash(size_t newCap) {
+    if (newCap < 512u) newCap = 512u;
+    // Ensure power of two
+    size_t cap = 512u;
+    while (cap < newCap) cap <<= 1;
+    hashIdx.assign(cap, 0u);
+    const size_t mask = cap - 1u;
+    for (size_t i = 0; i < entries.size(); ++i) {
+        const auto& e = entries[i];
+        size_t h = static_cast<size_t>(
+            ((reinterpret_cast<uintptr_t>(e.origDecl) ^ (reinterpret_cast<uintptr_t>(e.instVs) * 2654435761u)) >> 4)) & mask;
+        while (hashIdx[h] != 0u) {
+            h = (h + 1u) & mask;
+        }
+        hashIdx[h] = static_cast<uint32_t>(i + 1u);
+    }
+}
+
+void InstDeclCache::invalidateForVs(IDirect3DVertexShader9* deadVs) {
+    if (!deadVs) return;
+    if (lastInstVs == deadVs) {
+        lastOrigDecl = nullptr;
+        lastInstVs = nullptr;
+        lastInstDecl = nullptr;
+        lastInstStream = 0;
+    }
+    bool removedAny = false;
+    size_t writeIdx = 0;
+    for (size_t i = 0; i < entries.size(); ++i) {
+        if (entries[i].instVs == deadVs) {
+            if (entries[i].instDecl) entries[i].instDecl->Release();
+            removedAny = true;
+        } else {
+            if (writeIdx != i) entries[writeIdx] = entries[i];
+            ++writeIdx;
+        }
+    }
+    if (removedAny) {
+        entries.resize(writeIdx);
+        if (!hashIdx.empty()) {
+            rebuildHash(hashIdx.size());
+        }
+    }
+}
+
 IDirect3DVertexDeclaration9* InstDeclCache::getOrCreate(IDirect3DDevice9* dev,
                                                         IDirect3DVertexDeclaration9* origDecl,
                                                         const InstancedVsProgram& prog,
@@ -381,19 +426,22 @@ IDirect3DVertexDeclaration9* InstDeclCache::getOrCreate(IDirect3DDevice9* dev,
         return lastInstDecl;
     }
 
-    const uint32_t hSlot = static_cast<uint32_t>(
-        ((reinterpret_cast<uintptr_t>(origDecl) ^ (reinterpret_cast<uintptr_t>(prog.instVs) * 2654435761u)) >> 4)) & (kHashSize - 1u);
-    for (uint32_t probe = 0u; probe < kHashSize; ++probe) {
-        const uint32_t idx1 = hashIdx[(hSlot + probe) & (kHashSize - 1u)];
-        if (idx1 == 0u) break;
-        const auto& e = entries[idx1 - 1u];
-        if (e.origDecl == origDecl && e.instVs == prog.instVs) {
-            lastOrigDecl = e.origDecl;
-            lastInstVs = e.instVs;
-            lastInstDecl = e.instDecl;
-            lastInstStream = e.instStream;
-            outInstStream = e.instStream;
-            return e.instDecl;
+    if (!hashIdx.empty()) {
+        const size_t mask = hashIdx.size() - 1u;
+        const size_t hSlot = static_cast<size_t>(
+            ((reinterpret_cast<uintptr_t>(origDecl) ^ (reinterpret_cast<uintptr_t>(prog.instVs) * 2654435761u)) >> 4)) & mask;
+        for (size_t probe = 0u; probe < hashIdx.size(); ++probe) {
+            const uint32_t idx1 = hashIdx[(hSlot + probe) & mask];
+            if (idx1 == 0u) break;
+            const auto& e = entries[idx1 - 1u];
+            if (e.origDecl == origDecl && e.instVs == prog.instVs) {
+                lastOrigDecl = e.origDecl;
+                lastInstVs = e.instVs;
+                lastInstDecl = e.instDecl;
+                lastInstStream = e.instStream;
+                outInstStream = e.instStream;
+                return e.instDecl;
+            }
         }
     }
 
@@ -457,13 +505,16 @@ IDirect3DVertexDeclaration9* InstDeclCache::getOrCreate(IDirect3DDevice9* dev,
     }
 
     entries.push_back(Entry{origDecl, prog.instVs, created, instStream});
-    const uint32_t newIdx1 = static_cast<uint32_t>(entries.size());
-    for (uint32_t probe = 0u; probe < kHashSize; ++probe) {
-        uint32_t& slot = hashIdx[(hSlot + probe) & (kHashSize - 1u)];
-        if (slot == 0u) {
-            slot = newIdx1;
-            break;
+    if (hashIdx.empty() || (entries.size() * 10u) >= (hashIdx.size() * 6u)) {
+        rebuildHash(hashIdx.empty() ? 512u : hashIdx.size() * 2u);
+    } else {
+        const size_t mask = hashIdx.size() - 1u;
+        size_t h = static_cast<size_t>(
+            ((reinterpret_cast<uintptr_t>(origDecl) ^ (reinterpret_cast<uintptr_t>(prog.instVs) * 2654435761u)) >> 4)) & mask;
+        while (hashIdx[h] != 0u) {
+            h = (h + 1u) & mask;
         }
+        hashIdx[h] = static_cast<uint32_t>(entries.size());
     }
     lastOrigDecl = origDecl;
     lastInstVs = prog.instVs;
@@ -478,7 +529,7 @@ void InstDeclCache::releaseAll() {
         if (e.instDecl) e.instDecl->Release();
     }
     entries.clear();
-    std::memset(hashIdx, 0, sizeof(hashIdx));
+    hashIdx.clear();
     lastOrigDecl = nullptr;
     lastInstVs = nullptr;
     lastInstDecl = nullptr;
@@ -1095,27 +1146,22 @@ uint32_t executeInstancedWalkNear(RaShaderRaw* shader,
     bool stmLightsPsUploaded = false;
     uint32_t lastLightKey[9] = {};
 
-    // Restore stream s to match StateManager's exact mirror so subsequent draws that hit
-    // StateManager's streamVB[] cache can never observe a NULL vertex stream on native D3D9.
+    // Unbind our transient instancing stream and invalidate StateManager's non-refcounted
+    // streamVB[s] mirror so we never pass a stale/freed VB pointer back to D3D9, while ensuring
+    // any subsequent StateManager::SetStreamSource(s, liveVB) always sees a mismatch and rebinds.
     auto releaseInstStream = [&](uint8_t s) {
         dev->SetStreamSourceFreq(s, 1u);
+        dev->SetStreamSource(s, nullptr, 0, 0);
         if (s < 16u) {
             auto* smVBs     = reinterpret_cast<IDirect3DVertexBuffer9**>(smBase + kStateMgr_StreamVBBaseOff);
             auto* smOffsets = reinterpret_cast<uint32_t*>(smBase + kStateMgr_StreamOffsetBaseOff);
             auto* smStrides = reinterpret_cast<uint32_t*>(smBase + kStateMgr_StreamStrideBaseOff);
             auto* smDirty   = reinterpret_cast<uint32_t*>(smBase + kStateMgr_StreamDirtyBaseOff);
-            if (smDirty[s] == 0u && smVBs[s] != nullptr) {
-                dev->SetStreamSource(s, smVBs[s], smOffsets[s], smStrides[s]);
-            } else {
-                dev->SetStreamSource(s, nullptr, 0, 0);
-                if (smDirty[s] == 0u) {
-                    smVBs[s] = nullptr;
-                    smOffsets[s] = ~0u;
-                    smStrides[s] = ~0u;
-                }
+            if (smDirty[s] == 0u) {
+                smVBs[s] = nullptr;
+                smOffsets[s] = ~0u;
+                smStrides[s] = ~0u;
             }
-        } else {
-            dev->SetStreamSource(s, nullptr, 0, 0);
         }
     };
 
@@ -1135,6 +1181,8 @@ uint32_t executeInstancedWalkNear(RaShaderRaw* shader,
             if (smDeclDirty == 0u && smDecl) {
                 dev->SetVertexDeclaration(smDecl);
             } else {
+                // Never leave instDecl bound on dev while instStream is unbound.
+                dev->SetVertexDeclaration(nullptr);
                 smDeclDirty = 1u;
             }
             auto* smVs = *reinterpret_cast<IDirect3DVertexShader9**>(smBase + kStateMgr_CurVsOff);
@@ -1154,6 +1202,7 @@ uint32_t executeInstancedWalkNear(RaShaderRaw* shader,
     for (uint32_t b = 0; b < numBuckets; ++b) {
         const MatBucket& bucket = g_walkNearBuckets[b];
         void* mat = bucket.material;
+        if (!mat) continue;
         void** matVtbl = *reinterpret_cast<void***>(mat);
         RenderQueueEntryRaw* firstEntry = items[bucket.head];
 

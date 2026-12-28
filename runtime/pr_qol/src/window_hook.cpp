@@ -259,6 +259,7 @@ int drainViaGetRawInputBuffer(RawMouseDataCallback cb) {
             break;
         }
         if (n == 0) break;
+        if (cbSize > sizeof(s_ribBuf)) cbSize = sizeof(s_ribBuf);
 
         uint8_t* ptr = s_ribBuf;
         const uint8_t* end = s_ribBuf + cbSize;
@@ -289,7 +290,8 @@ int drainViaGetRawInputBuffer(RawMouseDataCallback cb) {
                     ++totalMouse;
                 }
             }
-            const size_t step = (static_cast<size_t>(dwSize) + 7u) & ~size_t(7u);
+            const size_t alignMask = isWow64 ? size_t(7u) : size_t(3u);
+            const size_t step = (static_cast<size_t>(dwSize) + alignMask) & ~alignMask;
             if (step == 0 || step > static_cast<size_t>(end - ptr)) break;
             ptr += step;
         }

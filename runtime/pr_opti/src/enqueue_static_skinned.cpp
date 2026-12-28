@@ -4,6 +4,9 @@
 
 namespace propti::enq {
 
+KnownShaderMap g_knownStaticShaders;
+KnownShaderMap g_knownSkinnedShaders;
+
 namespace {
 
 struct EnqueueWorkCtx {
@@ -15,6 +18,7 @@ struct EnqueueWorkCtx {
     uint32_t skGrain;
     uint32_t skChunks;
     uint32_t stGrain;
+    bool allowDirectShaderLookup;
     std::atomic<uint32_t> nextPoolSlot{0};
 };
 
@@ -30,7 +34,7 @@ inline void swapD3DTextureMainThread(void*& slot, void* incoming) {
 }
 
 void processStaticMeshOnWorker(uint8_t* sm, const FrameSnapshot& snap, WorkerScratch& scratch,
-                               std::atomic<uint32_t>& nextPoolSlot) {
+                               std::atomic<uint32_t>& nextPoolSlot, bool allowDirectShaderLookup) {
     const float transparency = cfieldAt<float>(sm, 0x1E8);
     if (transparency < 0.0000099999997f) return;
 
@@ -55,15 +59,26 @@ void processStaticMeshOnWorker(uint8_t* sm, const FrameSnapshot& snap, WorkerScr
 
     if (!lodExplicit) {
         const float* radii = cfieldAt<const float*>(sm, 0x360);
+        const uint32_t* lodCounts = cfieldAt<const uint32_t*>(sm, 0x370);
+        const StaticMeshGeomRaw* geoms = cfieldAt<const StaticMeshGeomRaw*>(tmpl, 0xE0);
+        const StaticMeshGeomRaw* geomsEnd = cfieldAt<const StaticMeshGeomRaw*>(tmpl, 0xE4);
+        if (!radii || !lodCounts || !geoms || geomsEnd <= geoms ||
+            geomIdx >= static_cast<uint32_t>(geomsEnd - geoms)) {
+            scratch.fallbackStatic.push_back(sm);
+            return;
+        }
         const float radius = radii[geomIdx];
         const float lodDistance = snap.invZoom * distance - radius;
 
         int selected = 0;
-        const uint32_t* lodCounts = cfieldAt<const uint32_t*>(sm, 0x370);
         int i = static_cast<int>(lodCounts[geomIdx]) - 1;
         if (i >= 0) {
-            const StaticMeshGeomRaw* geoms = cfieldAt<const StaticMeshGeomRaw*>(tmpl, 0xE0);
             const float* switchDistances = geoms[geomIdx].lodDistances.first;
+            const float* switchEnd = geoms[geomIdx].lodDistances.last;
+            if (!switchDistances || static_cast<int>(switchEnd - switchDistances) <= i) {
+                scratch.fallbackStatic.push_back(sm);
+                return;
+            }
             const float scale = snap.lodScale;
             for (; i >= 0; --i) {
                 if (scale * switchDistances[i] < lodDistance) {
@@ -188,6 +203,7 @@ void processStaticMeshOnWorker(uint8_t* sm, const FrameSnapshot& snap, WorkerScr
         }
     }
 
+    const size_t itemsMark = scratch.items.size();
     for (uint32_t i = 0; i < matCount; ++i) {
         uint8_t* mat = matVec->first + i * kStaticMeshMaterialSize;
 
@@ -236,7 +252,17 @@ void processStaticMeshOnWorker(uint8_t* sm, const FrameSnapshot& snap, WorkerScr
         sun->direction[2] = sunDir[2];
 
         const uint8_t* shaderMat = cfieldAt<const uint8_t*>(mat, 0x28);
+        if (!shaderMat) {
+            scratch.items.resize(itemsMark);
+            scratch.fallbackStatic.push_back(sm);
+            return;
+        }
         const uint32_t combo = cfieldAt<uint32_t>(shaderMat, 0x24);
+        if (combo >= 64u) {
+            scratch.items.resize(itemsMark);
+            scratch.fallbackStatic.push_back(sm);
+            return;
+        }
         uint32_t bits = g_shaderComboFlags[combo];
         if (clearBit8) bits &= ~8u;
         if (canUseLightmap) bits |= 1u;
@@ -245,13 +271,22 @@ void processStaticMeshOnWorker(uint8_t* sm, const FrameSnapshot& snap, WorkerScr
 
         void* shader = nullptr;
         if (!isVegetation) {
-            shader = scratch.lookupStaticShader(qualityMask & bits);
+            if (!scratch.tryLookupStaticShader(qualityMask & bits, allowDirectShaderLookup, shader)) {
+                scratch.items.resize(itemsMark);
+                scratch.fallbackStatic.push_back(sm);
+                return;
+            }
         } else if (cfieldAt<uint8_t>(mat, 0x1EC) != 0) {
             const float f = cfieldAt<float>(sm, 0x25C);
             sun->color[0] = (f * snap.treeSunColor.x) * f;
             sun->color[1] = (f * snap.treeSunColor.y) * f;
             sun->color[2] = (f * snap.treeSunColor.z) * f;
-            shader = scratch.lookupStaticShader(qualityMask & (casterThisFrame ? 0xF0000200u : 0xF0000000u));
+            if (!scratch.tryLookupStaticShader(qualityMask & (casterThisFrame ? 0xF0000200u : 0xF0000000u),
+                                               allowDirectShaderLookup, shader)) {
+                scratch.items.resize(itemsMark);
+                scratch.fallbackStatic.push_back(sm);
+                return;
+            }
 
             float* ogAmb = reinterpret_cast<float*>(entry + 0x58);
             ogAmb[0] = f * snap.treeAmbientColor.x;
@@ -263,7 +298,11 @@ void processStaticMeshOnWorker(uint8_t* sm, const FrameSnapshot& snap, WorkerScr
         } else {
             uint32_t key = casterThisFrame ? 0x200u : 0u;
             key |= (bits & 4u) ? 0xF9000000u : 0xFA000000u;
-            shader = scratch.lookupStaticShader(qualityMask & key);
+            if (!scratch.tryLookupStaticShader(qualityMask & key, allowDirectShaderLookup, shader)) {
+                scratch.items.resize(itemsMark);
+                scratch.fallbackStatic.push_back(sm);
+                return;
+            }
 
             const float f = cfieldAt<float>(sm, 0x25C);
             const float f2 = f * f;
@@ -300,7 +339,8 @@ void processStaticMeshOnWorker(uint8_t* sm, const FrameSnapshot& snap, WorkerScr
 }
 
 void processSkinnedMeshFullOnWorker(const SkinnedWorkItem& job, const FrameSnapshot& snap,
-                                    WorkerScratch& scratch, std::atomic<uint32_t>& nextPoolSlot) {
+                                    WorkerScratch& scratch, std::atomic<uint32_t>& nextPoolSlot,
+                                    bool allowDirectShaderLookup) {
     uint8_t* skm = job.skm;
     const float transparency = cfieldAt<float>(skm, 0x510);
     if (transparency < 0.0000099999997f) return;
@@ -416,6 +456,7 @@ void processSkinnedMeshFullOnWorker(const SkinnedWorkItem& job, const FrameSnaps
         : 0u;
 
     // 10. Emit one RenderQueueEntry per material (do NOT write shared material->shaderSlot +0x184!)
+    const size_t itemsMark = scratch.items.size();
     for (uint32_t i = 0; i < matCount; ++i) {
         uint8_t* mat = matVec->first + i * kSkinnedMeshMaterialSize;
 
@@ -432,7 +473,12 @@ void processSkinnedMeshFullOnWorker(const SkinnedWorkItem& job, const FrameSnaps
         uint32_t bits = qualityMask & mask;
         if ((bits & 0x1Bu) == 0u) bits |= 1u;
 
-        void* shader = scratch.lookupSkinnedShader(bits);
+        void* shader = nullptr;
+        if (!scratch.tryLookupSkinnedShader(bits, allowDirectShaderLookup, shader)) {
+            scratch.items.resize(itemsMark);
+            scratch.fallbackStatic.push_back(skm);
+            return;
+        }
         if (!shader) continue;
 
         const uint32_t slot = scratch.claimPoolSlot(nextPoolSlot);
@@ -450,6 +496,7 @@ void processSkinnedMeshFullOnWorker(const SkinnedWorkItem& job, const FrameSnaps
         sun->color[0] = sunR;
         sun->color[1] = sunG;
         sun->color[2] = sunB;
+        sun->scaled24 = 0.0f;
         sun->specularColor[0] = specR;
         sun->specularColor[1] = specG;
         sun->specularColor[2] = specB;
@@ -457,6 +504,10 @@ void processSkinnedMeshFullOnWorker(const SkinnedWorkItem& job, const FrameSnaps
             sun->direction[0] = skyDir[0];
             sun->direction[1] = skyDir[1];
             sun->direction[2] = skyDir[2];
+        } else {
+            sun->direction[0] = 0.0f;
+            sun->direction[1] = 0.0f;
+            sun->direction[2] = 0.0f;
         }
 
         void* queue = translucent ? snap.transparencyQueue : cfieldAt<void*>(shader, 0x04);
@@ -477,19 +528,20 @@ void enqueueWorkerSlice(uint32_t begin, uint32_t end, uint32_t workerIdx, void* 
     // Process SkinnedMesh chunks first (smaller grain 2-4) so heavier skeletal jobs
     // are spread evenly across all workers before workers steal StaticMesh chunks.
     const uint32_t skChunks = ctx->skChunks;
+    const bool allowDirect = ctx->allowDirectShaderLookup;
     for (uint32_t c = begin; c < end; ++c) {
         if (c < skChunks) {
             const uint32_t sBegin = c * ctx->skGrain;
             const uint32_t sEnd = std::min<uint32_t>(sBegin + ctx->skGrain, ctx->skinnedCount);
             for (uint32_t i = sBegin; i < sEnd; ++i) {
-                processSkinnedMeshFullOnWorker(ctx->skinnedMeshes[i], snap, scratch, ctx->nextPoolSlot);
+                processSkinnedMeshFullOnWorker(ctx->skinnedMeshes[i], snap, scratch, ctx->nextPoolSlot, allowDirect);
             }
         } else {
             const uint32_t sc = c - skChunks;
             const uint32_t tBegin = sc * ctx->stGrain;
             const uint32_t tEnd = std::min<uint32_t>(tBegin + ctx->stGrain, ctx->staticCount);
             for (uint32_t i = tBegin; i < tEnd; ++i) {
-                processStaticMeshOnWorker(ctx->staticMeshes[i], snap, scratch, ctx->nextPoolSlot);
+                processStaticMeshOnWorker(ctx->staticMeshes[i], snap, scratch, ctx->nextPoolSlot, allowDirect);
             }
         }
     }
@@ -546,6 +598,8 @@ bool dispatchStaticAndSkinnedBatch(FrameSnapshot& snap,
     for (uint32_t w = 0; w < numSlots; ++w) {
         g_workerScratch[w].items.clear();
         g_workerScratch[w].fallbackStatic.clear();
+        g_workerScratch[w].missingStaticKeys.clear();
+        g_workerScratch[w].missingSkinnedKeys.clear();
         g_workerScratch[w].culledMaterials = 0;
         g_workerScratch[w].poolCur = 0;
         g_workerScratch[w].poolEnd = 0;
@@ -561,6 +615,8 @@ bool dispatchStaticAndSkinnedBatch(FrameSnapshot& snap,
     const uint32_t skChunks = (skinnedCount > 0u) ? ((skinnedCount + skGrain - 1u) / skGrain) : 0u;
     const uint32_t stChunks = (staticCount > 0u) ? ((staticCount + stGrain - 1u) / stGrain) : 0u;
     const uint32_t totalChunks = skChunks + stChunks;
+    const bool runParallel = (totalChunks > 0u) && g_mtEnqueue && g_pool && g_pool->active() &&
+                             totalChunks >= 2u && (totalJobs >= minParallelJobs || skinnedCount >= 8u);
 
     EnqueueWorkCtx workCtx{};
     workCtx.snap = &snap;
@@ -571,14 +627,31 @@ bool dispatchStaticAndSkinnedBatch(FrameSnapshot& snap,
     workCtx.skGrain = skGrain;
     workCtx.skChunks = skChunks;
     workCtx.stGrain = stGrain;
+    workCtx.allowDirectShaderLookup = !runParallel;
     workCtx.nextPoolSlot.store(savedPoolNext, std::memory_order_relaxed);
 
     if (totalChunks > 0u) {
-        if (g_mtEnqueue && g_pool && g_pool->active() && totalChunks >= 2u &&
-            (totalJobs >= minParallelJobs || skinnedCount >= 8u)) {
+        if (runParallel) {
             g_pool->parallelFor(totalChunks, 1u, &enqueueWorkerSlice, &workCtx);
         } else {
             enqueueWorkerSlice(0u, totalChunks, 0u, &workCtx);
+        }
+    }
+
+    // Resolve any newly-seen shader bitmask keys strictly on the main thread (D3D9 / D3DX safe)
+    // so subsequent frames hit g_knownStaticShaders / g_knownSkinnedShaders lock-free.
+    for (uint32_t w = 0; w < numSlots; ++w) {
+        for (uint32_t key : g_workerScratch[w].missingStaticKeys) {
+            void* dummy = nullptr;
+            if (!g_knownStaticShaders.find(key, dummy)) {
+                g_knownStaticShaders.insert(key, g_findShaderBits(key));
+            }
+        }
+        for (uint32_t key : g_workerScratch[w].missingSkinnedKeys) {
+            void* dummy = nullptr;
+            if (!g_knownSkinnedShaders.find(key, dummy)) {
+                g_knownSkinnedShaders.insert(key, g_skinnedFindShaderBits(key));
+            }
         }
     }
 
@@ -592,8 +665,11 @@ bool dispatchStaticAndSkinnedBatch(FrameSnapshot& snap,
         const auto& items = g_workerScratch[w].items;
         mergedEntries += items.size();
         for (const PendingQueueItem& it : items) {
+            void*& entryLmSlot = fieldAt<void*>(it.entry, 0x30);
             if (it.desiredLightMap) {
-                swapD3DTextureMainThread(fieldAt<void*>(it.entry, 0x30), it.desiredLightMap);
+                swapD3DTextureMainThread(entryLmSlot, it.desiredLightMap);
+            } else if (entryLmSlot != nullptr) {
+                swapD3DTextureMainThread(entryLmSlot, nullptr);
             }
             if (it.queue) {
                 g_renderQueueAdd(it.queue, it.entry);

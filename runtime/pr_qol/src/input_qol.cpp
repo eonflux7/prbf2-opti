@@ -953,6 +953,7 @@ void __fastcall hookKeyboardUpdate(void* thisPtr, void* /*edx*/, float dt) {
             continue;
         }
         if (hr == kDI_OK || hr == kDI_BUFFEROVERFLOW) {
+            if (count > 256u) count = 256u;
             for (DWORD i = 0; i < count; ++i) {
                 if (buf[i].dwOfs < 255) {
                     fnListPushBack(self + 0x0C, &buf[i]);

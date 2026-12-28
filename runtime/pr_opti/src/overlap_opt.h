@@ -35,6 +35,10 @@ void setRenderEndBarrierActive(bool active);
 // Returns true if waiting on an async lane exceeded 500 us (anti-stacking signal for geomStreamTick).
 bool onRenderFrameEndOverlapHook();
 
+// Ensures any in-flight Stage 1 ParticleSystemManager::update() job has completed before
+// main-thread code accesses ObjectManager spatial grids or ParticleSystemManager::getInstances().
+void joinOverlapPsm();
+
 // Reset per-level overlap caches/session state on level transitions.
 void resetOverlapCaches();
 

@@ -472,7 +472,8 @@ struct PassPlanCache {
         mruSlotIdx = kInvalidSlot;
     }
 
-    PassPlan* upsert(uint64_t key, PassPlan&& plan) {
+    PassPlan* upsert(uint64_t key, PassPlan&& plan, IDirect3DVertexShader9** outReleasedVs = nullptr) {
+        if (outReleasedVs) *outReleasedVs = nullptr;
         if (slots.empty()) {
             grow(64u);
         }
@@ -482,6 +483,7 @@ struct PassPlanCache {
             Slot& s = slots[idx];
             if (!s.plan) break;
             if (s.key == key) {
+                if (outReleasedVs) *outReleasedVs = s.plan->instProg.instVs;
                 s.plan->instProg.release();
                 *s.plan = std::move(plan);
                 mruKey = key;
@@ -510,10 +512,12 @@ struct PassPlanCache {
         return ptr;
     }
 
-    PassPlan* insertAtHint(size_t slotIdx, uint64_t key, PassPlan&& plan) {
+    PassPlan* insertAtHint(size_t slotIdx, uint64_t key, PassPlan&& plan, IDirect3DVertexShader9** outReleasedVs = nullptr) {
+        if (outReleasedVs) *outReleasedVs = nullptr;
         if (!slots.empty() && slotIdx < slots.size()) {
             Slot& s = slots[slotIdx];
             if (s.plan && s.key == key) {
+                if (outReleasedVs) *outReleasedVs = s.plan->instProg.instVs;
                 s.plan->instProg.release();
                 *s.plan = std::move(plan);
                 mruKey = key;
@@ -533,7 +537,7 @@ struct PassPlanCache {
                 return ptr;
             }
         }
-        return upsert(key, std::move(plan));
+        return upsert(key, std::move(plan), outReleasedVs);
     }
 
     void clear() noexcept {

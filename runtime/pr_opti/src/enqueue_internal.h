@@ -254,9 +254,71 @@ struct ShaderLookupEntry {
     void* shader = nullptr;
 };
 
+// Read-only during parallelFor; mutated strictly on the main thread outside parallelFor.
+struct KnownShaderMap {
+    struct Entry {
+        uint32_t key = 0xFFFFFFFFu;
+        void* shader = nullptr;
+        bool used = false;
+    };
+    std::vector<Entry> slots;
+    size_t count = 0;
+
+    void clear() {
+        slots.clear();
+        count = 0;
+    }
+
+    inline bool find(uint32_t key, void*& outShader) const noexcept {
+        if (slots.empty()) return false;
+        const size_t mask = slots.size() - 1u;
+        size_t h = static_cast<size_t>((key ^ (key >> 16)) * 2654435761u) & mask;
+        for (size_t probe = 0; probe < slots.size(); ++probe) {
+            const Entry& e = slots[(h + probe) & mask];
+            if (!e.used) return false;
+            if (e.key == key) {
+                outShader = e.shader;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void insert(uint32_t key, void* shader) {
+        if (slots.empty() || (count + 1u) * 10u >= slots.size() * 6u) {
+            const size_t newCap = slots.empty() ? 256u : (slots.size() * 2u);
+            std::vector<Entry> next(newCap);
+            const size_t mask = newCap - 1u;
+            for (const Entry& old : slots) {
+                if (!old.used) continue;
+                size_t h = static_cast<size_t>((old.key ^ (old.key >> 16)) * 2654435761u) & mask;
+                while (next[h].used) h = (h + 1u) & mask;
+                next[h] = old;
+            }
+            slots.swap(next);
+        }
+        const size_t mask = slots.size() - 1u;
+        size_t h = static_cast<size_t>((key ^ (key >> 16)) * 2654435761u) & mask;
+        while (slots[h].used) {
+            if (slots[h].key == key) {
+                slots[h].shader = shader;
+                return;
+            }
+            h = (h + 1u) & mask;
+        }
+        slots[h] = Entry{key, shader, true};
+        ++count;
+    }
+};
+
+extern KnownShaderMap g_knownStaticShaders;
+extern KnownShaderMap g_knownSkinnedShaders;
+
 struct alignas(64) WorkerScratch {
     std::vector<PendingQueueItem> items;
     std::vector<uint8_t*> fallbackStatic;
+    std::vector<uint32_t> missingStaticKeys;
+    std::vector<uint32_t> missingSkinnedKeys;
     uint32_t culledMaterials = 0;
     uint32_t poolCur = 0;
     uint32_t poolEnd = 0;
@@ -272,38 +334,61 @@ struct alignas(64) WorkerScratch {
         return poolCur++;
     }
 
-    inline void* lookupStaticShader(uint32_t key) {
+    // Never invokes g_findShaderBits on a worker thread (avoids off-main-thread D3DXCreateEffect / D3D9).
+    // On a cache miss during parallel execution, records the missing key and returns false so the mesh
+    // falls back to main-thread draw while main thread populates g_knownStaticShaders for all future frames.
+    inline bool tryLookupStaticShader(uint32_t key, bool allowDirect, void*& outShader) {
         ShaderLookupEntry* set = staticShaderCache[((key ^ (key >> 16) ^ (key >> 7)) * 2654435761u >> 24) & kShaderCacheMask];
-        if (set[0].key == key) return set[0].shader;
+        if (set[0].key == key) { outShader = set[0].shader; return true; }
         if (set[1].key == key) {
             std::swap(set[0], set[1]);
-            return set[0].shader;
+            outShader = set[0].shader;
+            return true;
         }
         void* s = nullptr;
-        {
-            SrwExclusiveGuard lk(g_shaderLookupLock);
-            s = g_findShaderBits(key);
+        if (g_knownStaticShaders.find(key, s)) {
+            set[1] = set[0];
+            set[0] = ShaderLookupEntry{key, s};
+            outShader = s;
+            return true;
         }
-        set[1] = set[0];
-        set[0] = ShaderLookupEntry{key, s};
-        return s;
+        if (allowDirect) {
+            s = g_findShaderBits(key);
+            g_knownStaticShaders.insert(key, s);
+            set[1] = set[0];
+            set[0] = ShaderLookupEntry{key, s};
+            outShader = s;
+            return true;
+        }
+        missingStaticKeys.push_back(key);
+        return false;
     }
 
-    inline void* lookupSkinnedShader(uint32_t key) {
+    inline bool tryLookupSkinnedShader(uint32_t key, bool allowDirect, void*& outShader) {
         ShaderLookupEntry* set = skinnedShaderCache[(key * 2654435761u >> 24) & kShaderCacheMask];
-        if (set[0].key == key) return set[0].shader;
+        if (set[0].key == key) { outShader = set[0].shader; return true; }
         if (set[1].key == key) {
             std::swap(set[0], set[1]);
-            return set[0].shader;
+            outShader = set[0].shader;
+            return true;
         }
         void* s = nullptr;
-        {
-            SrwExclusiveGuard lk(g_shaderLookupLock);
-            s = g_skinnedFindShaderBits(key);
+        if (g_knownSkinnedShaders.find(key, s)) {
+            set[1] = set[0];
+            set[0] = ShaderLookupEntry{key, s};
+            outShader = s;
+            return true;
         }
-        set[1] = set[0];
-        set[0] = ShaderLookupEntry{key, s};
-        return s;
+        if (allowDirect) {
+            s = g_skinnedFindShaderBits(key);
+            g_knownSkinnedShaders.insert(key, s);
+            set[1] = set[0];
+            set[0] = ShaderLookupEntry{key, s};
+            outShader = s;
+            return true;
+        }
+        missingSkinnedKeys.push_back(key);
+        return false;
     }
 };
 

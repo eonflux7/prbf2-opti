@@ -23,8 +23,17 @@ PR_HOOK_ALIGN int __fastcall PrefetchMemStream::vRelease(PrefetchMemStream* s, v
     return static_cast<int>(r);
 }
 
-PR_HOOK_ALIGN void* __fastcall PrefetchMemStream::vQueryInterface(PrefetchMemStream* s, void*, uint32_t /*iid*/) {
-    return s;
+PR_HOOK_ALIGN void* __fastcall PrefetchMemStream::vQueryInterface(PrefetchMemStream* s, void*, uint32_t iid) {
+    // Verified against OpenBF2 Code/BF2/Core/Ids.h:
+    // Only return `this` for IBase, IStream, and INonlinearStream; returning `this` for unknown
+    // interfaces (e.g. IID_IAsyncStream / IID_IBufferedStream) causes OOB vtable calls!
+    constexpr uint32_t kIidBase            = 1u;
+    constexpr uint32_t kIidStream          = 1662503166u;
+    constexpr uint32_t kIidNonlinearStream = 2125069821u;
+    if (iid == kIidBase || iid == kIidStream || iid == kIidNonlinearStream) {
+        return s;
+    }
+    return nullptr;
 }
 
 PR_HOOK_ALIGN uint32_t __fastcall PrefetchMemStream::vRead(PrefetchMemStream* s, void*, void* dst, uint32_t n) {
@@ -52,8 +61,15 @@ PR_HOOK_ALIGN int __fastcall PrefetchMemStream::vGetAvailableBytes(PrefetchMemSt
     return static_cast<int>(s->m_data.size() - s->m_pos);
 }
 
-PR_HOOK_ALIGN void* __fastcall PrefetchMemStream::vClone(PrefetchMemStream*, void*) {
-    return nullptr;
+PR_HOOK_ALIGN void* __fastcall PrefetchMemStream::vClone(PrefetchMemStream* s, void*) {
+    if (!s) return nullptr;
+    RawBuffer copy;
+    if (!s->m_data.empty()) {
+        if (!copy.allocExact(s->m_data.size())) return nullptr;
+        std::memcpy(copy.data(), s->m_data.data(), s->m_data.size());
+    }
+    // trackedBytes = 0 so releasing the clone does not double-subtract g_inflightBytes.
+    return new PrefetchMemStream(std::move(copy), s->m_pos, 0u);
 }
 
 PR_HOOK_ALIGN bool __fastcall PrefetchMemStream::vCanRead(PrefetchMemStream*, void*) {

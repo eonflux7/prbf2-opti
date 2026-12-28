@@ -332,11 +332,14 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookSpriteParticlePrep(
             __builtin_prefetch(emits[i + 4u], 0, 1);
         }
         auto* emit = static_cast<uint8_t*>(emits[i]);
+        if (!emit) continue;
+        // Verify getType() == 0 (SpriteParticleSystem) BEFORE reading SpriteParticleSystem-only
+        // fields such as emit[0x14C] (non-sprite emitters can be smaller than 0x14D bytes).
+        if (reinterpret_cast<FnGetType>(vtblOf(emit)[0x04 / 4])(emit) != 0u) continue;
         if ((emit[0x08] != 0u) != wantFlag) continue;
 
         const uint32_t pCount = *reinterpret_cast<const uint32_t*>(emit + 0x28);
         if (emit[0x14C] == 0u && pCount == 0u) continue;
-        if (reinterpret_cast<FnGetType>(vtblOf(emit)[0x04 / 4])(emit) != 0u) continue;
 
         if (!matricesReady) {
             matricesReady = true;

@@ -591,6 +591,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookSkeletonExecuteAnimations(Skele
     skel->pending.last = skel->pending.first;
 
     SkeletonBoneRaw* bones = skel->bones;
+    if (!bones) return;
     const float baseWeight = skel->baseWeight;
 
     const bool logStats = g_logEnabled;

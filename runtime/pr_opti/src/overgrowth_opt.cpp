@@ -946,7 +946,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookOverGrowthRender(OverGrowthRaw*
     const int64_t tUpd = g_logEnabled ? qpcNow() : 0;
     if (g_logEnabled) g_ticksUpdateCells += (tUpd - t0);
 
-    if (!self->enabled || !self->patches || !self->drawNear || self->gridSize <= 0) {
+    if (!self->enabled || !self->patches || !self->drawNear || self->gridSize <= 0 || !view) {
         if (g_logEnabled) g_ticksTotal += (tUpd - t0);
         return;
     }
@@ -1213,6 +1213,7 @@ bool installOverGrowthHooks(HMODULE rendMod, const Config& cfg, ThreadPool* pool
 void resetOverGrowthCaches() {
     og::g_ogCellCache.valid = false;
     og::g_cellMinD2Valid = false;
+    og::g_lowLodMargins.clear();
     og::resetLowLodCaches();
 }
 

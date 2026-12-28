@@ -531,7 +531,7 @@ static PR_HOOK_ALIGN void __attribute__((thiscall)) hookRenderQueueDrawWalkNear(
             __builtin_prefetch(items[i + 4u], 0, 1);
         }
         RenderQueueEntryRaw* e = items[i];
-        if (!e) continue;
+        if (!e || !e->material) continue;
         void* mat = e->material;
         uint32_t slot = walkNearMatSlot(mat, hashShift, hashMask);
         for (;;) {
@@ -792,6 +792,7 @@ static PR_HOOK_ALIGN void __attribute__((thiscall)) hookRenderQueueDrawWalkDefau
         bool shaderChanged = false;
 
         auto* entryShader = *reinterpret_cast<RaShaderRaw**>(reinterpret_cast<uint8_t*>(e) + kRqEntry_ShaderOff);
+        if (!entryShader || !e->material) continue;
         uint32_t& entryKey = *reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(e) + kRqEntry_KeyOff);
         if (sharedKey) entryKey = sharedKey;
 

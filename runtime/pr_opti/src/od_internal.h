@@ -268,6 +268,13 @@ inline float fastObjectVisualBoundingRadius(void* obj, uint32_t flags) {
     return objectVisualBoundingRadius(obj);
 }
 
+inline bool objSafeForParallelPosRad(void* obj, uint32_t flags) noexcept {
+    if ((flags & 0x00080000u) != 0u || (flags & 0x00040001u) != 0u) return false;
+    void** vt = vtblOf(obj);
+    return (g_fnObjGetAbsPos && vt[0x68 / 4] == g_fnObjGetAbsPos) &&
+           (g_fnObjGetVisRad && vt[0x90 / 4] == g_fnObjGetVisRad);
+}
+
 inline void* fastObjectChild(void* obj) {
     if (g_fnObjGetChild && vtblOf(obj)[0xEC / 4] == g_fnObjGetChild) {
         return *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(obj) + 0x30);

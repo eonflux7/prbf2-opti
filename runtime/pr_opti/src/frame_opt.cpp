@@ -72,6 +72,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookPlayerHandleGasClouds(void* pla
     g_fnHandleBlurryVision(player, dt);
 
     // 2. Refresh the compact list of active gas-cloud instances once per frame.
+    propti::joinOverlapPsm();
     using FnGetInstances = const VC71Vector<void*>* (__attribute__((thiscall)) *)(void*);
     const VC71Vector<void*>* systems = reinterpret_cast<FnGetInstances>(vtblOf(psm)[0x38 / 4])(psm);
     if (!systems) {

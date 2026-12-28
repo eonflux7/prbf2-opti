@@ -1028,7 +1028,12 @@ const PassPlan* getOrCompilePlan(RaShaderRaw* self, RenderQueueEntryRaw* entry) 
         g_compiledPlanSummary.emplace_back(buf);
     }
 
-    return g_planCache.insertAtHint(slotHint, key, std::move(plan));
+    IDirect3DVertexShader9* releasedVs = nullptr;
+    PassPlan* inserted = g_planCache.insertAtHint(slotHint, key, std::move(plan), &releasedVs);
+    if (releasedVs) {
+        g_instDeclCache.invalidateForVs(releasedVs);
+    }
+    return inserted;
 }
 
 } // namespace propti::ra

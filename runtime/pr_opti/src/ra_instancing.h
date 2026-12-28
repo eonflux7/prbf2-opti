@@ -60,10 +60,12 @@ struct InstDeclCache {
     IDirect3DVertexShader9* lastInstVs = nullptr;
     IDirect3DVertexDeclaration9* lastInstDecl = nullptr;
     uint8_t lastInstStream = 0;
-    // Open-addressed index table (index + 1, 0 = empty) into entries[] for O(1) miss lookup.
-    static constexpr uint32_t kHashSize = 256u;
-    uint32_t hashIdx[kHashSize] = {};
+    // Dynamically grown open-addressed index table (index + 1, 0 = empty) into entries[] for O(1) lookup.
+    // Must grow dynamically because 50+ instanced VS * 6+ decls easily exceeds 256 pairs!
+    std::vector<uint32_t> hashIdx;
 
+    void rebuildHash(size_t newCap);
+    void invalidateForVs(IDirect3DVertexShader9* deadVs);
     IDirect3DVertexDeclaration9* getOrCreate(IDirect3DDevice9* dev,
                                              IDirect3DVertexDeclaration9* origDecl,
                                              const InstancedVsProgram& prog,

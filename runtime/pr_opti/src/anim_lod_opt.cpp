@@ -1,6 +1,7 @@
 #include "frame_internal.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <iterator>
 #include <vector>
@@ -321,9 +322,12 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookRagDollUpdateInstances(
                 const float rx = *reinterpret_cast<const float*>(rag + 0x20) - vx;
                 const float ry = *reinterpret_cast<const float*>(rag + 0x24) - vy;
                 const float rz = *reinterpret_cast<const float*>(rag + 0x28) - vz;
-                const float distSq = rx * rx + ry * ry + rz * rz;
-                const float dotRaw = rx * dxDir + ry * dyDir + rz * dzDir;
-                const float key = (dotRaw < 0.0f) ? (9.0f * distSq) : distSq;
+                float distSq = rx * rx + ry * ry + rz * rz;
+                float dotRaw = rx * dxDir + ry * dyDir + rz * dzDir;
+                if (!std::isfinite(distSq)) distSq = 1e30f;
+                if (!std::isfinite(dotRaw)) dotRaw = 1.0f;
+                float key = (dotRaw < 0.0f) ? (9.0f * distSq) : distSq;
+                if (!std::isfinite(key)) key = 1e30f;
                 g_ragSortBuf.push_back(RagSortEntry{key, distSq, dotRaw, rag});
             } else {
                 g_ragSortBuf.push_back(RagSortEntry{static_cast<float>(guard), 0.0f, 1.0f, rag});
