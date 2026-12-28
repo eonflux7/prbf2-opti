@@ -112,15 +112,15 @@ fn mono_semibold_family() -> egui::FontFamily {
 fn configure_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
 
-    // FreeType-equivalent slight hinting (vertical stem snapping via skrifa) + whole-pixel
-    // horizontal placement for crisp, non-muddy small UI typography on 1x DPI desktop displays.
-    let slight_hint = egui::epaint::text::FontTweak {
+    // Match FreeType crispness: full vertical+horizontal grid-fitting (normal hinting) with
+    // integer-fitted advance metrics + whole-pixel placement (no subpixel blur).
+    let crisp_hint = egui::epaint::text::FontTweak {
         hinting: Some(true),
         hinting_target: egui::epaint::text::HintingTarget::Smooth(
             egui::epaint::text::SmoothHinting {
-                light: true,
+                light: false,
                 symmetric_rendering: false,
-                preserve_linear_metrics: true,
+                preserve_linear_metrics: false,
             },
         ),
         subpixel_binning: Some(false),
@@ -131,28 +131,28 @@ fn configure_fonts(ctx: &egui::Context) {
         FONT_INTER_REGULAR.to_owned(),
         Arc::new(
             egui::FontData::from_static(include_bytes!("../assets/fonts/Inter-Regular.ttf"))
-                .tweak(slight_hint.clone()),
+                .tweak(crisp_hint.clone()),
         ),
     );
     fonts.font_data.insert(
         FONT_INTER_SEMIBOLD.to_owned(),
         Arc::new(
             egui::FontData::from_static(include_bytes!("../assets/fonts/Inter-SemiBold.ttf"))
-                .tweak(slight_hint.clone()),
+                .tweak(crisp_hint.clone()),
         ),
     );
     fonts.font_data.insert(
         FONT_PLEX_MONO_REGULAR.to_owned(),
         Arc::new(
             egui::FontData::from_static(include_bytes!("../assets/fonts/IBMPlexMono-Regular.ttf"))
-                .tweak(slight_hint.clone()),
+                .tweak(crisp_hint.clone()),
         ),
     );
     fonts.font_data.insert(
         FONT_PLEX_MONO_SEMIBOLD.to_owned(),
         Arc::new(
             egui::FontData::from_static(include_bytes!("../assets/fonts/IBMPlexMono-SemiBold.ttf"))
-                .tweak(slight_hint),
+                .tweak(crisp_hint),
         ),
     );
 
@@ -1242,7 +1242,7 @@ impl eframe::App for ManagerApp {
                         ui.label(
                             RichText::new(hint)
                                 .monospace()
-                                .size(10.5)
+                                .size(11.0)
                                 .color(TEXT_DIM),
                         );
                     });
@@ -1680,7 +1680,7 @@ impl ManagerApp {
                         } else {
                             ui.label(
                                 RichText::new(format!("Active source: {}", source_summary))
-                                    .size(11.5)
+                                    .size(12.0)
                                     .color(TEXT_MUTED),
                             );
                         }
@@ -1882,7 +1882,7 @@ impl ManagerApp {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
                             RichText::new("AVAILABLE:")
-                                .size(10.5)
+                                .size(11.0)
                                 .family(mono_semibold_family())
                                 .color(TEXT_MUTED),
                         );
@@ -1915,7 +1915,7 @@ impl ManagerApp {
                             ui.label(
                                 RichText::new(&m.released_at)
                                     .monospace()
-                                    .size(10.5)
+                                    .size(11.0)
                                     .color(TEXT_DIM),
                             );
                         }
@@ -2397,7 +2397,7 @@ impl ManagerApp {
                 ui.label(
                     RichText::new(format!("No pr_opti.ini settings match \"{}\".", q.trim()))
                         .monospace()
-                        .size(11.5)
+                        .size(12.0)
                         .color(TEXT_MUTED),
                 );
             });
@@ -2475,7 +2475,7 @@ impl ManagerApp {
                     };
                     let btn = egui::Button::new(
                         RichText::new(cat.label())
-                            .size(10.5)
+                            .size(11.0)
                             .family(mono_semibold_family())
                             .color(text_col),
                     )
@@ -3318,7 +3318,7 @@ impl ManagerApp {
                 ui.label(
                     RichText::new(format!("No pr_qol.ini settings match \"{}\".", q.trim()))
                         .monospace()
-                        .size(11.5)
+                        .size(12.0)
                         .color(TEXT_MUTED),
                 );
             });
@@ -3359,7 +3359,7 @@ impl ManagerApp {
                 ui.add(
                     egui::Label::new(
                         RichText::new("Bundles all runtime logs (current & previous session), loader log, crash reports/minidumps, .ini configs, and SHA-256 verification into one ZIP archive for bug reports.")
-                            .size(11.5)
+                            .size(12.0)
                             .color(TEXT_MUTED),
                     )
                     .wrap(),
@@ -3529,7 +3529,7 @@ impl ManagerApp {
                                         ui.label(
                                             RichText::new(name)
                                                 .family(mono_semibold_family())
-                                                .size(11.5)
+                                                .size(12.0)
                                                 .color(TEXT_PRIMARY),
                                         );
                                     });
@@ -3538,7 +3538,7 @@ impl ManagerApp {
                                             ui.label(
                                                 RichText::new("present")
                                                     .monospace()
-                                                    .size(11.5)
+                                                    .size(12.0)
                                                     .color(ACCENT_BLUE),
                                             );
                                         }
@@ -3546,7 +3546,7 @@ impl ManagerApp {
                                             ui.label(
                                                 RichText::new(short_hash(hash))
                                                     .monospace()
-                                                    .size(11.5)
+                                                    .size(12.0)
                                                     .color(ACCENT_BLUE),
                                             )
                                             .on_hover_text(hash);
@@ -3647,7 +3647,7 @@ impl ManagerApp {
                     ui.label(
                         RichText::new(&self.log_source_note)
                             .monospace()
-                            .size(10.5)
+                            .size(11.0)
                             .color(TEXT_DIM),
                     );
                 }
@@ -3695,7 +3695,7 @@ impl ManagerApp {
                             ui.label(
                                 RichText::new(snippet)
                                     .monospace()
-                                    .size(11.5)
+                                    .size(12.0)
                                     .color(ACCENT_BLUE),
                             );
                             ui.with_layout(
@@ -3720,7 +3720,7 @@ impl ManagerApp {
                     ui.label(
                         RichText::new("WINEPREFIX ::")
                             .family(mono_semibold_family())
-                            .size(10.5)
+                            .size(11.0)
                             .color(ACCENT_GOLD),
                     );
                     let reserve = if self.discovered_prefixes.is_empty() {
@@ -3896,6 +3896,10 @@ fn configure_visuals(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
     visuals.text_options.font_hinting = true;
     visuals.text_options.subpixel_binning = false;
+    // Linear coverage (gamma = 1.0, matching FreeType/Cairo/Firefox) instead of egui's
+    // dark-mode `2c - c^2` boost which bloats AA fringes by +50-75% on dark backgrounds.
+    visuals.text_options.color_transfer_function =
+        egui::epaint::FontColorTransferFunction::Off;
     visuals.slider_trailing_fill = true;
 
     visuals.window_corner_radius = CornerRadius::ZERO;
@@ -3951,8 +3955,8 @@ fn paint_banner_status_box(
     rel_val: &str,
     rel_col: Color32,
 ) {
-    let mono = egui::FontId::monospace(10.5);
-    let mono_b = egui::FontId::new(10.5, mono_semibold_family());
+    let mono = egui::FontId::monospace(11.0);
+    let mono_b = egui::FontId::new(11.0, mono_semibold_family());
     let (g_t_lbl, g_t_val, g_r_lbl, g_r_val, g_r_tail) = ui.ctx().fonts_mut(|f| {
         (
             f.layout_no_wrap("TARGET: ".to_string(), mono.clone(), TEXT_MUTED),
@@ -4130,7 +4134,7 @@ fn retro_button(
     enabled: bool,
     danger: bool,
 ) -> egui::Response {
-    let font_id = egui::FontId::new(11.5, egui::FontFamily::Proportional);
+    let font_id = egui::FontId::new(12.0, egui::FontFamily::Proportional);
     let text_col = if !enabled {
         TEXT_DIM
     } else if danger {
@@ -4202,7 +4206,7 @@ fn nav_tab_button(
 ) -> Option<egui::Rect> {
     let selected = *current == target;
     let text_color = if selected { ACCENT_GOLD } else { TEXT_MUTED };
-    let font_id = egui::FontId::new(11.5, semibold_family());
+    let font_id = egui::FontId::new(12.0, semibold_family());
     let galley = ui
         .ctx()
         .fonts_mut(|f| f.layout_no_wrap(label.to_string(), font_id, text_color));
@@ -4318,7 +4322,7 @@ fn section_box(
                             if let Some(sub) = subtitle {
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new(sub).size(10.5).color(TEXT_MUTED),
+                                        RichText::new(sub).size(11.0).color(TEXT_MUTED),
                                     )
                                     .truncate(),
                                 );
@@ -4382,7 +4386,7 @@ fn row_spacer(ui: &mut egui::Ui) {
 }
 
 fn rect_tag(ui: &mut egui::Ui, text: &str, bg: Color32, border: Color32, fg: Color32) -> egui::Response {
-    let font_id = egui::FontId::new(10.5, mono_semibold_family());
+    let font_id = egui::FontId::new(11.0, mono_semibold_family());
     let galley = ui
         .ctx()
         .fonts_mut(|f| f.layout_no_wrap(text.to_string(), font_id, fg));
@@ -4407,7 +4411,7 @@ fn rect_tag(ui: &mut egui::Ui, text: &str, bg: Color32, border: Color32, fg: Col
 }
 
 fn ini_key_chip(ui: &mut egui::Ui, key: &str) {
-    let font_id = egui::FontId::monospace(10.5);
+    let font_id = egui::FontId::monospace(11.0);
     let galley = ui
         .ctx()
         .fonts_mut(|f| f.layout_no_wrap(key.to_string(), font_id, FILE_SAGE));
@@ -4438,7 +4442,7 @@ fn callout_banner(ui: &mut egui::Ui, bg: Color32, border: Color32, fg: Color32, 
         .inner_margin(egui::Margin::symmetric(10, 6))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.add(egui::Label::new(RichText::new(text).size(11.5).color(fg)).wrap());
+            ui.add(egui::Label::new(RichText::new(text).size(12.0).color(fg)).wrap());
         });
 }
 
@@ -4579,7 +4583,7 @@ fn component_row(
                         ui.horizontal_wrapped(|ui| {
                             ui.label(
                                 RichText::new(title)
-                                    .size(12.5)
+                                    .size(13.0)
                                     .family(semibold_family())
                                     .color(TEXT_PRIMARY),
                             );
@@ -4594,7 +4598,7 @@ fn component_row(
                     });
                     ui.add_space(3.0);
                     ui.add(
-                        egui::Label::new(RichText::new(desc).size(11.0).color(TEXT_MUTED)).wrap(),
+                        egui::Label::new(RichText::new(desc).size(12.0).color(TEXT_MUTED)).wrap(),
                     );
                 },
                 |ui| {
@@ -4706,7 +4710,7 @@ fn toggle_switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
             StrokeKind::Inside,
         );
 
-        let font_id = egui::FontId::new(10.5, mono_semibold_family());
+        let font_id = egui::FontId::new(11.0, mono_semibold_family());
         let (g_on, g_off) = ui.ctx().fonts_mut(|f| {
             (
                 f.layout_no_wrap("ON".to_string(), font_id.clone(), on_fg),
@@ -4776,7 +4780,7 @@ fn setting_row_with_control(
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
                         RichText::new(title)
-                            .size(12.5)
+                            .size(13.0)
                             .family(semibold_family())
                             .color(TEXT_PRIMARY),
                     );
@@ -4786,7 +4790,7 @@ fn setting_row_with_control(
             if !desc.is_empty() {
                 ui.add_space(2.0);
                 ui.add(
-                    egui::Label::new(RichText::new(desc).size(11.0).color(TEXT_MUTED)).wrap(),
+                    egui::Label::new(RichText::new(desc).size(12.0).color(TEXT_MUTED)).wrap(),
                 );
             }
         },
