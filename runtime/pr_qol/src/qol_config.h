@@ -18,7 +18,7 @@ struct QolConfig {
     bool fixDroppedTaps = true;      // preserve sub-33ms mouse clicks and key taps at 30Hz sim ticks
     bool fixJoystickFreeze = true;   // prevent infinite DIERR_INPUTLOST Acquire loop in GameControllerDevice::update
 
-    // Phase 2: Network compensation & socket/interpolation polish (fix_remote_soldier_interp on by default; others opt-in pending live MP testing)
+    // Phase 2: Network compensation & socket/interpolation polish (soldier & turret interp on by default; others opt-in pending live MP testing)
     bool netInterpFix = false;
     bool forceLanRate = false;
     int interpMs = 100;              // 0 = preserve Usersettings.con GSInterpolationTime; else clamped [50, 200]
@@ -26,7 +26,7 @@ struct QolConfig {
     bool netSocketTuning = false;    // SO_RCVBUF=512KB, SO_SNDBUF=256KB, SIO_UDP_CONNRESET=FALSE
     bool netQosPriority = false;     // opt-in Windows qWave QoS / WMM AudioVideo flow prioritization on UDP socket
     bool fixRemoteSoldierInterp = true;     // shortest-arc yaw, look smoothing, floor-sink fix & ring-underflow tail clamp
-    bool fixRemoteTurretInterp = false;     // fix RotationalBundleNetworkable::predict off-by-one extrap + 360-deg wrap
+    bool fixRemoteTurretInterp = true;      // fix RotationalBundleNetworkable::predict off-by-one extrap + 360-deg wrap
     bool fixRemoteVehicleInterp = false;    // SimpleObjectNetworkable::predict ring-underflow clamp, rot extrap, vel guard & settle
     bool fixRemoteProjectileInterp = false; // GenericProjectileNetworkable::predict ring-underflow clamp, bracket & vel guard
 

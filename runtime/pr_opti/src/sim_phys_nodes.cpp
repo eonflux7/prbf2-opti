@@ -46,6 +46,7 @@ FnGetTickCount        g_fnGetTickCount = nullptr;
 
 void* g_effectBundleVtbl = nullptr;
 void* g_fnObjGetAbsPos = nullptr;
+void* g_fnObjGetUpdateFreqType = nullptr;
 void** g_exeTerrainPtr = nullptr;
 float** g_cullUpdateFactorPtr = nullptr;
 uint32_t g_cidEngine = 0;
@@ -55,13 +56,13 @@ uint32_t g_cidAirDraftEff = 0;
 uint32_t g_cidWheelEff = 0;
 
 struct HotUpdateEntry {
-    void* obj;              // +0x00 (nullptr indicates tombstone)
-    uint32_t id;            // +0x04
-    uint32_t metaIdx;       // +0x08 (index into g_ebMeta, or 0xFFFFFFFFu for non-EBs)
-    uint8_t isEb;           // +0x0C
-    uint8_t freqType;       // +0x0D (cached getUpdateFrequencyType(); 0xFF = dynamic/vcall fallback)
-    uint8_t isExemptFar;    // +0x0E
-    uint8_t ebCanBeDormant; // +0x0F (mirrored from EbMeta for prefetch without cold load)
+    void* obj;                  // +0x00 (nullptr indicates tombstone)
+    uint32_t id;                // +0x04
+    uint32_t metaIdx;           // +0x08 (index into g_ebMeta, or 0xFFFFFFFFu for non-EBs)
+    uint8_t isEb;               // +0x0C
+    uint8_t usesBaseFreqGetter; // +0x0D (1 if vtable[+0xBC] == Object::getUpdateFrequencyType -> [obj+0x128])
+    uint8_t isExemptFar;        // +0x0E
+    uint8_t ebCanBeDormant;     // +0x0F (mirrored from EbMeta for prefetch without cold load)
 };
 static_assert(sizeof(HotUpdateEntry) == 16, "HotUpdateEntry must be 16 bytes");
 
@@ -120,11 +121,12 @@ HotUpdateEntry buildFlatEntry(uint32_t id, void* obj, uint32_t reuseMetaIdx = 0x
     e.id = id;
     e.metaIdx = 0xFFFFFFFFu;
     e.isEb = 0u;
-    e.freqType = 0u;
+    e.usesBaseFreqGetter = 0u;
     e.isExemptFar = 0u;
     e.ebCanBeDormant = 0u;
 
     void** oVt = vtblOf(obj);
+    e.usesBaseFreqGetter = (g_fnObjGetUpdateFreqType && oVt[0xBC / 4] == g_fnObjGetUpdateFreqType) ? 1u : 0u;
     void* tmpl = *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(obj) + 0x14);
     uint32_t cid = 0;
     if (tmpl) {
@@ -137,7 +139,6 @@ HotUpdateEntry buildFlatEntry(uint32_t id, void* obj, uint32_t reuseMetaIdx = 0x
 
     if (oVt == g_effectBundleVtbl && tmpl) {
         e.isEb = 1u;
-        e.freqType = 0u;
         EbMeta meta{};
         // Water-depth trigger: tmpl->m_field2D8 (+0x388) < 0.0f disables water check;
         // when >= 0.0f and tmpl[0x3F0] == 0, dormant dry-land bundles can be skipped safely
@@ -171,10 +172,6 @@ HotUpdateEntry buildFlatEntry(uint32_t id, void* obj, uint32_t reuseMetaIdx = 0x
             e.metaIdx = static_cast<uint32_t>(g_ebMeta.size());
             g_ebMeta.push_back(meta);
         }
-    } else {
-        using FnGetU32 = uint32_t (__attribute__((thiscall)) *)(void*);
-        const uint32_t ft = reinterpret_cast<FnGetU32>(oVt[0xBC / 4])(obj);
-        e.freqType = (ft < 255u) ? static_cast<uint8_t>(ft) : 0xFFu;
     }
     return e;
 }
@@ -507,11 +504,19 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookUpdateObjects(void* objMgr, flo
     uint64_t localDistSkip = 0;
     uint64_t localFlag1Skip = 0;
 
+    auto getLiveFreqType = [](void* obj, uint8_t usesBase) -> uint32_t {
+        if (usesBase) {
+            return *reinterpret_cast<const uint32_t*>(
+                static_cast<const uint8_t*>(obj) + proffsets::exe::kObj_UpdateFreqTypeOff);
+        }
+        return reinterpret_cast<FnGetU32>(vtblOf(obj)[0xBC / 4])(obj);
+    };
+
     auto processNonEb = [&](const HotUpdateEntry& e, void* obj, uint32_t objFlags) {
         const uint8_t isExemptFar = e.isExemptFar;
-        void** oVt = vtblOf(obj);
-        // Always query live getUpdateFrequencyType() because vehicles/items mutate it at runtime.
-        if (reinterpret_cast<FnGetU32>(oVt[0xBC / 4])(obj) != type) {
+        // Always read live m_updateFrequencyType because GameClient::enterVehicle / disablePhysics
+        // mutates it in place (0 <-> 10) without removing the vehicle or its children from m_updateObjects.
+        if (getLiveFreqType(obj, e.usesBaseFreqGetter) != type) {
             return;
         }
 
@@ -526,7 +531,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookUpdateObjects(void* objMgr, flo
         }
 
         if (shouldCall) {
-            reinterpret_cast<FnHandleUpd>(oVt[0xAC / 4])(obj, dt, flags);
+            reinterpret_cast<FnHandleUpd>(vtblOf(obj)[0xAC / 4])(obj, dt, flags);
             ++localOtherCall;
         } else {
             ++localDistSkip;
@@ -534,7 +539,8 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookUpdateObjects(void* objMgr, flo
     };
 
     // Index loop tolerates O(1) push_back reallocation if handleUpdate spawns a new object.
-    // For type != 0, iterate only g_nonEbIndices (~17% non-EB objects) since EffectBundles always have freqType == 0.
+    // For type != 0, iterate only g_nonEbIndices (~17% non-EB objects) since EffectBundles only transition 0 <-> 10
+    // (ObjectManager::updateObjects is only called for type 0/1/2; occupied vehicles run via performHandleUpdate).
     if (type == 0u) {
         for (size_t i = 0; i < g_flatUpdate.size(); ++i) {
             if (i + 4 < g_flatUpdate.size()) {
@@ -560,8 +566,13 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookUpdateObjects(void* objMgr, flo
                 continue;
             }
 
-            // Fast zero-vcall dormant EffectBundle skip (EffectBundle::getUpdateFrequencyType() is always 0)
+            // Fast zero-vcall EffectBundle path: still check live m_updateFrequencyType (+0x128)
+            // because disablePhysics(localVehicle, false) sets it to 10 on vehicle child EffectBundles
+            // (afterburner exhaust, smoke, wheel dust) so performHandleUpdate ticks them once.
             if (e.isEb) {
+                if (getLiveFreqType(obj, e.usesBaseFreqGetter) != 0u) {
+                    continue;
+                }
                 const uint32_t metaIdx = e.metaIdx;
                 if (metaIdx < g_ebMeta.size() && isEffectBundleDormant(obj, g_ebMeta[metaIdx], objFlags)) {
                     ++localEbSkip;
@@ -887,9 +898,10 @@ void initSimPhysNodes(uint8_t* exeBase) {
     using namespace proffsets::exe;
     g_fnGetTickCount      = reinterpret_cast<FnGetTickCount>(exeBase + kFn_WorldPref_GetTickCount);
     g_fnCheckMessages     = reinterpret_cast<FnObjMgrCheckMsgs>(exeBase + kFn_ObjMgr_CheckMessages);
-    g_effectBundleVtbl    = exeBase + kVtable_EffectBundle;
-    g_fnObjGetAbsPos      = exeBase + kFn_Obj_GetAbsPos;
-    g_exeTerrainPtr       = reinterpret_cast<void**>(exeBase + kGlobal_ExeTerrain);
+    g_effectBundleVtbl       = exeBase + kVtable_EffectBundle;
+    g_fnObjGetAbsPos         = exeBase + kFn_Obj_GetAbsPos;
+    g_fnObjGetUpdateFreqType = exeBase + kFn_Obj_GetUpdateFreqType;
+    g_exeTerrainPtr          = reinterpret_cast<void**>(exeBase + kGlobal_ExeTerrain);
     g_cullUpdateFactorPtr = reinterpret_cast<float**>(exeBase + kGlobal_CullUpdateFactor);
     g_cidEngine           = *reinterpret_cast<const uint32_t*>(exeBase + kGlobal_CID_EngineTmpl);
     g_cidFireArm          = *reinterpret_cast<const uint32_t*>(exeBase + kGlobal_CID_GenericFireArmTmpl);
@@ -1004,10 +1016,11 @@ void logSimPhysNodeStats(SimOptLogFn logFn, double toMs) {
 void logSimPhysNodeAndFiStats(SimOptLogFn logFn, double toMs,
                               uint64_t fiUpdates, int64_t fiTicks,
                               uint64_t fiNodes, uint64_t fiSnapshots,
-                              uint64_t fiParentSoldiers) {
+                              uint64_t fiParentSoldiers,
+                              uint64_t fiStationaryPcos) {
     const double physMsPerTick = g_statPhysTicks ? (g_ticksPhysTotal * toMs / g_statPhysTicks) : 0.0;
     const double fiMsPerTick = fiUpdates ? (fiTicks * toMs / fiUpdates) : 0.0;
-    logFn("sim_opt physNode: ticks=%llu avg=%.3fms/t rebuilds=%llu updated=%.1f/t skipped=%.1f/t | frameInterpUpd: ticks=%llu avg=%.3fms/t nodes=%.1f/t snaps=%.1f/t parentSoldiers=%llu",
+    logFn("sim_opt physNode: ticks=%llu avg=%.3fms/t rebuilds=%llu updated=%.1f/t skipped=%.1f/t | frameInterpUpd: ticks=%llu avg=%.3fms/t nodes=%.1f/t snaps=%.1f/t parentSoldiers=%llu stationaryPcos=%llu",
           static_cast<unsigned long long>(g_statPhysTicks), physMsPerTick,
           static_cast<unsigned long long>(g_statPhysRebuilds),
           g_statPhysTicks ? (static_cast<double>(g_statPhysUpdated) / g_statPhysTicks) : 0.0,
@@ -1015,7 +1028,8 @@ void logSimPhysNodeAndFiStats(SimOptLogFn logFn, double toMs,
           static_cast<unsigned long long>(fiUpdates), fiMsPerTick,
           fiUpdates ? (static_cast<double>(fiNodes) / fiUpdates) : 0.0,
           fiUpdates ? (static_cast<double>(fiSnapshots) / fiUpdates) : 0.0,
-          static_cast<unsigned long long>(fiParentSoldiers));
+          static_cast<unsigned long long>(fiParentSoldiers),
+          static_cast<unsigned long long>(fiStationaryPcos));
 }
 
 } // namespace propti::sim

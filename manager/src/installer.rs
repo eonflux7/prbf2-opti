@@ -45,7 +45,7 @@ pub enum ComponentHealth {
 }
 
 const LATEST_OPTI_CONFIG_VERSION: u32 = 0;
-const LATEST_QOL_CONFIG_VERSION: u32 = 1;
+const LATEST_QOL_CONFIG_VERSION: u32 = 2;
 
 /// Applies one-time default migrations for `pr_opti.ini` flags whose defaults changed across releases.
 /// Returns `true` if any flag value was modified.
@@ -63,6 +63,14 @@ fn migrate_qol_config(cfg: &mut PrQolConfig, from_version: u32, log: &mut Vec<St
         changed = true;
         log.push(format!(
             "Migrated {} (v1): enabled fix_remote_soldier_interp",
+            QOL_INI_FILE_NAME
+        ));
+    }
+    if from_version < 2 && !cfg.fix_remote_turret_interp {
+        cfg.fix_remote_turret_interp = true;
+        changed = true;
+        log.push(format!(
+            "Migrated {} (v2): enabled fix_remote_turret_interp",
             QOL_INI_FILE_NAME
         ));
     }
@@ -1372,52 +1380,56 @@ mod tests {
     }
 
     #[test]
-    fn qol_config_migration_v1_flips_flag_once_and_preserves_other_settings() {
-        let dir = make_temp_dir("qol_migrate_v1");
+    fn qol_config_migration_flips_flags_once_and_preserves_other_settings() {
+        let dir = make_temp_dir("qol_migrate_v2");
         fs::write(dir.join("PRBF2.exe"), b"fake-exe").unwrap();
         fs::write(dir.join("RendDX9.dll"), b"fake-rend").unwrap();
         fs::write(
             dir.join(QOL_INI_FILE_NAME),
-            "fix_remote_soldier_interp = 0\nraw_input = 0\nanisotropy = 4\nextra_flag = 7\n",
+            "fix_remote_soldier_interp = 0\nfix_remote_turret_interp = 0\nraw_input = 0\nanisotropy = 4\nextra_flag = 7\n",
         )
         .unwrap();
 
         let mut dll_bytes = BTreeMap::new();
         let mut dll_hashes = BTreeMap::new();
         for (name, content) in [
-            (DLL_PR_QOL, b"qol-v051".as_slice()),
+            (DLL_PR_QOL, b"qol-v052".as_slice()),
             (DLL_D3D9, b"loader-d3d9-PR_OPTI_REAL_D3D9".as_slice()),
         ] {
             dll_bytes.insert(name.to_string(), content.to_vec());
             dll_hashes.insert(name.to_string(), sha256_bytes(content));
         }
         let payload = StagedPayload {
-            version: "1.4.3".to_string(),
-            qol_version: Some("0.5.1".to_string()),
+            version: "1.4.4".to_string(),
+            qol_version: Some("0.5.2".to_string()),
             source_desc: "test".to_string(),
             dll_bytes,
             dll_hashes,
         };
 
-        // Pre-v1 install: migration v1 enables fix_remote_soldier_interp and keeps all other settings
+        // Pre-v1 install: migrations v1 + v2 enable both soldier & turret interp and keep all other settings
         let log1 = install_components(&dir, &payload, InstallComponents::QOL_ONLY, &[], true).unwrap();
         assert!(log1.iter().any(|l| l.contains("Migrated pr_qol.ini (v1)")));
+        assert!(log1.iter().any(|l| l.contains("Migrated pr_qol.ini (v2)")));
         let cfg1 = PrQolConfig::load_from_file(&dir.join(QOL_INI_FILE_NAME)).unwrap();
         assert!(cfg1.fix_remote_soldier_interp);
+        assert!(cfg1.fix_remote_turret_interp);
         assert!(!cfg1.raw_input);
         assert_eq!(cfg1.anisotropy, 4);
         assert_eq!(cfg1.extra_lines, vec!["extra_flag = 7".to_string()]);
-        assert_eq!(load_state(&dir).unwrap().qol_config_version, 1);
+        assert_eq!(load_state(&dir).unwrap().qol_config_version, LATEST_QOL_CONFIG_VERSION);
 
-        // User turns it back off manually; subsequent update at v1 must respect the choice
+        // User turns both back off manually; subsequent update at latest version must respect the choice
         let mut user_cfg = cfg1;
         user_cfg.fix_remote_soldier_interp = false;
+        user_cfg.fix_remote_turret_interp = false;
         user_cfg.save_to_file(&dir.join(QOL_INI_FILE_NAME)).unwrap();
 
         let log2 = install_components(&dir, &payload, InstallComponents::QOL_ONLY, &[], true).unwrap();
         assert!(!log2.iter().any(|l| l.contains("Migrated pr_qol.ini")));
         let cfg2 = PrQolConfig::load_from_file(&dir.join(QOL_INI_FILE_NAME)).unwrap();
         assert!(!cfg2.fix_remote_soldier_interp);
+        assert!(!cfg2.fix_remote_turret_interp);
         assert!(!cfg2.raw_input);
         assert_eq!(cfg2.anisotropy, 4);
 

@@ -158,7 +158,13 @@ constexpr uintptr_t kFn_Skel_ExecuteAnimations  = 0x3F4E10; // 0x007F4E10
 constexpr uintptr_t kIat_Msvcr71_Rand           = 0x47F5D8; // 0x0087F5D8 (MSVCR71!rand)
 constexpr uintptr_t kFn_Obj_GetAbsPos           = 0x31DB10; // 0x0071DB10 Object::getAbsolutePosition (+0x68)
 constexpr uintptr_t kFn_Obj_GetVisRad           = 0x31EBB0; // 0x0071EBB0 Object::getVisualBoundingRadius (+0x90)
+constexpr uintptr_t kFn_Obj_GetUpdateFreqType   = 0x1C1670; // 0x005C1670 Object::getUpdateFrequencyType (+0xBC: [ecx+0x128])
 constexpr uintptr_t kFn_Obj_GetChild            = 0x2CFB80; // 0x006CFB80 Object::getChild (+0xEC)
+constexpr uintptr_t kObj_UpdateFreqTypeOff      = 0x128;    // Object::m_updateFrequencyType (0=Normal, 10=OccupiedVehicle)
+constexpr uintptr_t kPlayerMgr_PlayersHeadOff   = 0x10;     // PlayerManager::m_players._Myhead (VC7.1 std::list<IPlayer*>)
+constexpr uintptr_t kPlayerMgr_PlayersSizeOff   = 0x14;     // PlayerManager::m_players._Mysize
+constexpr uintptr_t kSoldier_IkObjectOff        = 0x298;    // Soldier::m_ikObject (verified PRBF2.exe 0x0061E6C4)
+constexpr uintptr_t kSoldier_IkTmplCompOff      = 0x29C;    // Soldier::m_ikTemplateComponent (verified PRBF2.exe 0x0061E6D2)
 constexpr uintptr_t kFn_ObjTmpl_GetCullScale    = 0x136EFA; // 0x00536EFA ObjectTemplate::getCullRadiusScale (+0x70)
 constexpr uintptr_t kCallSite_Soldier_UpdAnim   = 0x1A65B6; // 0x005A65B6 inside Soldier::handleFrameUpdate
 constexpr uintptr_t kFn_Soldier_UpdAnimSystems  = 0x21E1A0; // 0x0061E1A0 Soldier::updateAnimationSystems

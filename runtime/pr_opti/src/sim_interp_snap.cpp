@@ -44,6 +44,7 @@ uint64_t g_statFiUpdates = 0;
 uint64_t g_statFiNodes = 0;
 uint64_t g_statFiSnapshots = 0;
 uint64_t g_statFiParentSoldiers = 0;
+uint64_t g_statFiStationaryPcos = 0;
 int64_t  g_ticksFiTotal = 0;
 // Default false: pr_opti stays 100% vanilla retail unless pr_qol explicitly opts in
 // via PrOpti_SetFrameInterpGuards(1) when fix_frame_interp_guards = 1.
@@ -146,6 +147,51 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookFrameInterpUpdate(FrameInterpRa
         }
     }
 
+    // Retail BF2FrameInterpolator queries ObjectFlagPredicator(0x0100000A), which requires
+    // OFHasMobilePhysics (0x8) and therefore excludes 134/135 PR fixed weapons / emplacements
+    // (root PCO hasMobilePhysics 0). When fix_frame_interp_guards is active, snapshot remote
+    // occupied stationary roots (root + visible + !disabled + !OFHasMobilePhysics) so their
+    // child RotationalBundles and seated soldiers interpolate smoothly at render framerate.
+    if (useInterpGuards && pm) {
+        struct PlayerListNode {
+            PlayerListNode* next;
+            PlayerListNode* prev;
+            void* player;
+        };
+        const auto* pmBytes = static_cast<const uint8_t*>(pm);
+        const PlayerListNode* head = *reinterpret_cast<PlayerListNode* const*>(
+            pmBytes + proffsets::exe::kPlayerMgr_PlayersHeadOff);
+        const uint32_t listSize = *reinterpret_cast<const uint32_t*>(
+            pmBytes + proffsets::exe::kPlayerMgr_PlayersSizeOff);
+        if (head && listSize > 0u && listSize <= 256u) {
+            void* seenRoots[32];
+            uint32_t seenCount = 0u;
+            uint32_t guard = 0u;
+            for (const PlayerListNode* cur = head->next;
+                 cur && cur != head && guard < listSize;
+                 cur = cur->next, ++guard) {
+                void* p = cur->player;
+                if (!p || p == localPlayer) continue;
+                void* veh = reinterpret_cast<FnGetPtr>(vtblOf(p)[0x44 / 4])(p);
+                if (!veh) continue;
+                void* root = getRootParentInline(veh);
+                if (!root || root == localVehicleRoot) continue;
+                const uint32_t rFlags = *reinterpret_cast<const uint32_t*>(
+                    static_cast<const uint8_t*>(root) + 0x04);
+                // Strictly stationary (!0x8) visible (0x2) live (!0x1) root (0x01000000) -> disjoint from self->objects
+                if ((rFlags & 0x0100000Bu) != 0x01000002u) continue;
+                bool dup = false;
+                for (uint32_t s = 0u; s < seenCount; ++s) {
+                    if (seenRoots[s] == root) { dup = true; break; }
+                }
+                if (dup) continue;
+                if (seenCount < 32u) seenRoots[seenCount++] = root;
+                snapshotObjectFast(root, cidCam, cidFreeCam, cidRotBundle, cidSoldier);
+                ++g_statFiStationaryPcos;
+            }
+        }
+    }
+
     if (localPlayer) {
         bool isFreeCam = false;
         if (localVeh) {
@@ -237,7 +283,8 @@ void logSimOptStats(SimOptLogFn logFn) {
     sim::logSimPhysNodeAndFiStats(logFn, toMs,
                                   sim::g_statFiUpdates, sim::g_ticksFiTotal,
                                   sim::g_statFiNodes, sim::g_statFiSnapshots,
-                                  sim::g_statFiParentSoldiers);
+                                  sim::g_statFiParentSoldiers,
+                                  sim::g_statFiStationaryPcos);
 }
 
 } // namespace propti

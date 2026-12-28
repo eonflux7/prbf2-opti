@@ -48,7 +48,8 @@ void logSimPhysNodeStats(SimOptLogFn logFn, double toMs);
 void logSimPhysNodeAndFiStats(SimOptLogFn logFn, double toMs,
                               uint64_t fiUpdates, int64_t fiTicks,
                               uint64_t fiNodes, uint64_t fiSnapshots,
-                              uint64_t fiParentSoldiers);
+                              uint64_t fiParentSoldiers,
+                              uint64_t fiStationaryPcos);
 bool hasSimPhysNodeStats() noexcept;
 
 } // namespace propti::sim

@@ -3043,8 +3043,8 @@ impl ManagerApp {
                         changed |= setting_toggle(
                             ui,
                             &mut self.qol_cfg.fix_remote_turret_interp,
-                            "Fix remote turret extrapolation ring-index & wrap",
-                            "Fixes remote vehicle turret snapping across the 360-degree seam.",
+                            "Fix remote turret & emplacement extrapolation & wrap",
+                            "Fixes remote vehicle turret and fixed-weapon freeze-snaps under jitter and 360-degree seam jumps.",
                             "fix_remote_turret_interp",
                         );
                         row_spacer(ui);

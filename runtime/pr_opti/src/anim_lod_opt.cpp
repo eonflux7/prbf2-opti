@@ -235,12 +235,22 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookSoldierUpdateAnimSystems(void* 
     const float distSq = dx * dx + dy * dy + dz * dz;
 
     const bool vis = objectDrawerWasSoldierVisibleRecently(soldier);
+    const bool hasActiveIk =
+        (*reinterpret_cast<void* const*>(sb + proffsets::exe::kSoldier_IkObjectOff) != nullptr) &&
+        (*reinterpret_cast<void* const*>(sb + proffsets::exe::kSoldier_IkTmplCompOff) != nullptr);
     uint32_t stride;
     if (vis) {
-        if (distSq < (45.0f * 45.0f)) stride = 1u;
-        else if (distSq < (90.0f * 90.0f)) stride = 2u;
-        else if (distSq < (150.0f * 150.0f)) stride = 3u;
-        else stride = 4u;
+        if (hasActiveIk) {
+            stride = (distSq < (150.0f * 150.0f)) ? 1u : 2u;
+        } else if (distSq < (45.0f * 45.0f)) {
+            stride = 1u;
+        } else if (distSq < (90.0f * 90.0f)) {
+            stride = 2u;
+        } else if (distSq < (150.0f * 150.0f)) {
+            stride = 3u;
+        } else {
+            stride = 4u;
+        }
     } else {
         stride = (distSq < (25.0f * 25.0f)) ? 2u : 6u;
     }

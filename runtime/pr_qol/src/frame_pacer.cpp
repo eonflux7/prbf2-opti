@@ -132,6 +132,7 @@ bool g_dwmFailed = false;
 
 using FnDemoGetFrameTime = double(__thiscall*)(void* demoPtr, double engineFrameTime);
 using FnDemoShouldLockFps = uint8_t(__thiscall*)(void* demoPtr);
+using FnFrameInterpUpdate = void(__thiscall*)(void* thisPtr, int ticks);
 using FnFrameInterpolate = void(__thiscall*)(void* thisPtr, float exactTime, float prevTickTime);
 using FnFrameSnapshotObj = void(__thiscall*)(void* thisPtr, void* object);
 using FnFrameInterpObj = void(__thiscall*)(void* thisPtr, void* object, float fraction);
@@ -145,6 +146,7 @@ using FnQueryWaitDone = void(__thiscall*)(void* query);
 
 FnDemoGetFrameTime g_origDemoGetFrameTime = nullptr;
 FnDemoShouldLockFps g_origDemoShouldLockFps = nullptr;
+FnFrameInterpUpdate g_origFrameInterpUpdate = nullptr;
 FnFrameInterpolate g_origFrameInterpolate = nullptr;
 FnFrameSnapshotObj g_origSnapshotObj = nullptr;
 FnFrameInterpObj g_origInterpObj = nullptr;
@@ -153,6 +155,7 @@ FnFiPushEntry g_fnFiPushEntry = nullptr;
 FnFiQuatFromMat g_fnFiQuatFromMat = nullptr;
 FnFiQuatToMat g_fnFiQuatToMat = nullptr;
 FnFiQuatSlerp g_fnFiQuatSlerp = nullptr;
+void** g_playerMgrPtr = nullptr;
 const uint32_t* g_cidCamPtr = nullptr;
 const uint32_t* g_cidFreeCamPtr = nullptr;
 const uint32_t* g_cidSoldierPtr = nullptr;
@@ -167,6 +170,7 @@ std::atomic<uint64_t> g_fenceYields{0};
 std::atomic<uint64_t> g_fenceSleeps{0};
 std::atomic<uint64_t> g_interpPrecisionFrames{0};
 std::atomic<uint64_t> g_interpParentSoldierSnaps{0};
+std::atomic<uint64_t> g_interpStationaryPcos{0};
 std::atomic<uint64_t> g_interpTeleportsBlocked{0};
 std::atomic<uint64_t> g_interpFastVertKept{0};
 std::atomic<uint64_t> g_reflexSleeps{0};
@@ -552,11 +556,102 @@ void __fastcall hookQueryWaitDone(void* query, void* /*edx*/) {
     q[0x19] = 0;
 }
 
-// BF2FrameInterpolator::interpolate (0x0045C190): retail mainLoop narrows double exactTime and
-// double prevTickTime to float32 BEFORE subtracting, causing progressive quantization stutter
-// after 2-5+ hours of play. Subtract in double and forward (float(diff), 0.0f).
+void __fastcall hookQolSnapshotObject(void* thisPtr, void* /*edx*/, void* object);
+void __fastcall hookQolInterpolateObject(void* thisPtr, void* /*edx*/, void* object, float fraction);
+
+inline void* getRootParentFi(void* obj) {
+    if (!obj) return nullptr;
+    void* cur = obj;
+    for (int depth = 0; depth < 32; ++depth) {
+        void* parent = *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(cur) + 0x28);
+        if (!parent) return cur;
+        cur = parent;
+    }
+    return cur;
+}
+
+// Walks PlayerManager::m_players (+0x10 head, +0x14 size) and invokes fn(root) for every unique
+// remote occupied stationary root (OFIsRootParent | OFIsVisible, !OFIsDisabled, !OFHasMobilePhysics).
+// Retail BF2FrameInterpolator's ObjectFlagPredicator(0x0100000A) skips all 134/135 PR fixed weapons
+// because their root PCOs set hasMobilePhysics 0; this strictly disjoint pass covers them.
+template <typename Fn>
+void forEachRemoteStationaryVehicleRoot(Fn&& fn) {
+    if (!g_playerMgrPtr) return;
+    void* pm = *g_playerMgrPtr;
+    if (!pm) return;
+
+    using FnGetPtr = void*(__thiscall*)(void*);
+    auto** pmVt = *reinterpret_cast<void***>(pm);
+    void* localPlayer = reinterpret_cast<FnGetPtr>(pmVt[0x30 / 4])(pm);
+    void* localVeh = nullptr;
+    if (localPlayer) {
+        auto** lpVt = *reinterpret_cast<void***>(localPlayer);
+        localVeh = reinterpret_cast<FnGetPtr>(lpVt[0x44 / 4])(localPlayer);
+    }
+    void* localVehicleRoot = getRootParentFi(localVeh);
+
+    struct PlayerListNode {
+        PlayerListNode* next;
+        PlayerListNode* prev;
+        void* player;
+    };
+    const auto* pmBytes = static_cast<const uint8_t*>(pm);
+    const PlayerListNode* head = *reinterpret_cast<PlayerListNode* const*>(
+        pmBytes + proffsets::exe::kPlayerMgr_PlayersHeadOff);
+    const uint32_t listSize = *reinterpret_cast<const uint32_t*>(
+        pmBytes + proffsets::exe::kPlayerMgr_PlayersSizeOff);
+    if (!head || listSize == 0u || listSize > 256u) return;
+
+    void* seenRoots[32];
+    uint32_t seenCount = 0u;
+    uint32_t guard = 0u;
+    for (const PlayerListNode* cur = head->next;
+         cur && cur != head && guard < listSize;
+         cur = cur->next, ++guard) {
+        void* p = cur->player;
+        if (!p || p == localPlayer) continue;
+        auto** pVt = *reinterpret_cast<void***>(p);
+        void* veh = reinterpret_cast<FnGetPtr>(pVt[0x44 / 4])(p);
+        if (!veh) continue;
+        void* root = getRootParentFi(veh);
+        if (!root || root == localVehicleRoot) continue;
+        const uint32_t rFlags = *reinterpret_cast<const uint32_t*>(
+            static_cast<const uint8_t*>(root) + 0x04);
+        if ((rFlags & 0x0100000Bu) != 0x01000002u) continue;
+        bool dup = false;
+        for (uint32_t s = 0u; s < seenCount; ++s) {
+            if (seenRoots[s] == root) { dup = true; break; }
+        }
+        if (dup) continue;
+        if (seenCount < 32u) seenRoots[seenCount++] = root;
+        fn(root);
+    }
+}
+
+// Standalone-pr_qol BF2FrameInterpolator::update (0x0045BBB0) wrapper: snapshots remote occupied
+// stationary emplacements after retail update (pr_opti.dll handles this inside hookFrameInterpUpdate
+// when both DLLs are active).
+void __fastcall hookQolFrameInterpUpdate(void* thisPtr, void* /*edx*/, int ticks) {
+    if (g_origFrameInterpUpdate) {
+        g_origFrameInterpUpdate(thisPtr, ticks);
+    }
+    if (!thisPtr || *static_cast<const uint8_t*>(thisPtr) == 0 || !g_cfg.fixFrameInterpGuards) {
+        return;
+    }
+    forEachRemoteStationaryVehicleRoot([&](void* root) {
+        hookQolSnapshotObject(thisPtr, nullptr, root);
+    });
+}
+
+// BF2FrameInterpolator::interpolate (0x0045C190):
+//   1. When fix_interp_time_precision = 1, subtracts double exactTime - prevTickTime before
+//      float32 narrowing to prevent long-session quantization stutter.
+//   2. When fix_frame_interp_guards = 1, also interpolates remote occupied stationary emplacements
+//      (root PCO hasMobilePhysics 0) excluded by retail's 0x0100000A predicator; retail postRender()
+//      automatically restores their pushed m_entries.
 void __fastcall hookFrameInterpolate(void* thisPtr, void* /*edx*/, float exactF, float prevF) {
-    if (g_exeBase) {
+    bool called = false;
+    if (g_cfg.fixInterpTimePrecision && g_exeBase) {
         void* sys = *reinterpret_cast<void**>(g_exeBase + proffsets::exe::kGlobal_MainTimer);
         void* eng = *reinterpret_cast<void**>(g_exeBase + proffsets::exe::kGlobal_BF2Engine);
         if (sys && eng) {
@@ -580,13 +675,30 @@ void __fastcall hookFrameInterpolate(void* thisPtr, void* /*edx*/, float exactF,
                     if (std::isfinite(diff) && std::fabs(diff) < 10.0) {
                         g_interpPrecisionFrames.fetch_add(1, std::memory_order_relaxed);
                         g_origFrameInterpolate(thisPtr, static_cast<float>(diff), 0.0f);
-                        return;
+                        called = true;
                     }
                 }
             }
         }
     }
-    g_origFrameInterpolate(thisPtr, exactF, prevF);
+    if (!called) {
+        g_origFrameInterpolate(thisPtr, exactF, prevF);
+    }
+
+    if (g_cfg.fixFrameInterpGuards && thisPtr && *static_cast<const uint8_t*>(thisPtr) != 0) {
+        const float fraction = *reinterpret_cast<const float*>(
+            static_cast<const uint8_t*>(thisPtr) + 0x08);
+        if (std::isfinite(fraction)) {
+            uint64_t count = 0;
+            forEachRemoteStationaryVehicleRoot([&](void* root) {
+                hookQolInterpolateObject(thisPtr, nullptr, root, fraction);
+                ++count;
+            });
+            if (count > 0) {
+                g_interpStationaryPcos.fetch_add(count, std::memory_order_relaxed);
+            }
+        }
+    }
 }
 
 struct FiMat4 {
@@ -928,20 +1040,6 @@ void installFramePacer(uintptr_t exeBase, uintptr_t rendBase, const QolConfig& c
         }
     }
 
-    if (exeBase && cfg.fixInterpTimePrecision) {
-        // BF2FrameInterpolator::interpolate (0x0045C190): 55 8B EC 83 EC 70
-        static const uint8_t kInterpExpected[6] = {0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x70};
-        void* target = reinterpret_cast<void*>(exeBase + proffsets::exe::kFn_FrameInterpApply);
-        void* tramp = installDetour(target, reinterpret_cast<const void*>(&hookFrameInterpolate),
-                                    kInterpExpected, sizeof(kInterpExpected),
-                                    reinterpret_cast<void**>(&g_origFrameInterpolate));
-        if (tramp) {
-            if (logFn) logFn("fix_interp_time_precision: installed at %p", target);
-        } else {
-            if (logFn) logFn("fix_interp_time_precision: prologue mismatch at %p", target);
-        }
-    }
-
     // Sync opt-in frame-interpolator guard toggle into pr_opti.dll if loaded, so pr_opti stays
     // 100% vanilla retail when pr_qol is absent or fix_frame_interp_guards = 0.
     bool optiBridgeSynced = false;
@@ -956,12 +1054,13 @@ void installFramePacer(uintptr_t exeBase, uintptr_t rendBase, const QolConfig& c
     }
 
     if (exeBase && cfg.fixFrameInterpGuards) {
-        // Assign helper pointers BEFORE activating detours
+        // Assign helper pointers BEFORE activating detours (including hookFrameInterpolate below)
         g_fnExeOpNew      = reinterpret_cast<FnExeOpNew>(exeBase + proffsets::exe::kFn_Exe_OpNew);
         g_fnFiPushEntry   = reinterpret_cast<FnFiPushEntry>(exeBase + proffsets::exe::kFn_FrameInterp_PushEntry);
         g_fnFiQuatFromMat = reinterpret_cast<FnFiQuatFromMat>(exeBase + proffsets::exe::kFn_Quat_FromMat);
         g_fnFiQuatToMat   = reinterpret_cast<FnFiQuatToMat>(exeBase + proffsets::exe::kFn_Quat_ToMat);
         g_fnFiQuatSlerp   = reinterpret_cast<FnFiQuatSlerp>(exeBase + proffsets::exe::kFn_Quat_Slerp);
+        g_playerMgrPtr    = reinterpret_cast<void**>(exeBase + proffsets::exe::kGlobal_PlayerManager);
         g_cidCamPtr       = reinterpret_cast<const uint32_t*>(exeBase + proffsets::exe::kGlobal_CID_CameraTemplate);
         g_cidFreeCamPtr   = reinterpret_cast<const uint32_t*>(exeBase + proffsets::exe::kGlobal_CID_FreeCamTemplate);
         g_cidSoldierPtr   = reinterpret_cast<const uint32_t*>(exeBase + proffsets::exe::kGlobal_CID_SoldierTemplate);
@@ -981,9 +1080,35 @@ void installFramePacer(uintptr_t exeBase, uintptr_t rendBase, const QolConfig& c
                                        kObjExpected, sizeof(kObjExpected),
                                        reinterpret_cast<void**>(&g_origInterpObj));
 
+        // BF2FrameInterpolator::update (0x0045BBB0): 55 8B EC 81 EC 04 01 00 00
+        // Only detour when pr_opti.dll hasn't already detoured it (standalone pr_qol or opt_sim_opt=0).
+        static const uint8_t kUpdExpected[9] = {0x55, 0x8B, 0xEC, 0x81, 0xEC, 0x04, 0x01, 0x00, 0x00};
+        void* updTarget = reinterpret_cast<void*>(exeBase + proffsets::exe::kFn_FrameInterpUpdate);
+        void* updTramp = installDetour(updTarget, reinterpret_cast<const void*>(&hookQolFrameInterpUpdate),
+                                       kUpdExpected, sizeof(kUpdExpected),
+                                       reinterpret_cast<void**>(&g_origFrameInterpUpdate));
+
         if (logFn) {
-            logFn("fix_frame_interp_guards: snapshotObject=%d(%p) interpolateObject=%d(%p) pr_opti_bridge=%d",
-                  snapTramp ? 1 : 0, snapTarget, objTramp ? 1 : 0, objTarget, optiBridgeSynced ? 1 : 0);
+            logFn("fix_frame_interp_guards: snapshotObject=%d(%p) interpolateObject=%d(%p) update=%d(%p) pr_opti_bridge=%d",
+                  snapTramp ? 1 : 0, snapTarget, objTramp ? 1 : 0, objTarget,
+                  updTramp ? 1 : 0, updTarget, optiBridgeSynced ? 1 : 0);
+        }
+    }
+
+    if (exeBase && (cfg.fixInterpTimePrecision || cfg.fixFrameInterpGuards)) {
+        // BF2FrameInterpolator::interpolate (0x0045C190): 55 8B EC 83 EC 70
+        static const uint8_t kInterpExpected[6] = {0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x70};
+        void* target = reinterpret_cast<void*>(exeBase + proffsets::exe::kFn_FrameInterpApply);
+        void* tramp = installDetour(target, reinterpret_cast<const void*>(&hookFrameInterpolate),
+                                    kInterpExpected, sizeof(kInterpExpected),
+                                    reinterpret_cast<void**>(&g_origFrameInterpolate));
+        if (tramp) {
+            if (logFn) {
+                logFn("fix_interp_time_precision: installed at %p (time_prec=%d stationary_pcos=%d)",
+                      target, cfg.fixInterpTimePrecision ? 1 : 0, cfg.fixFrameInterpGuards ? 1 : 0);
+            }
+        } else {
+            if (logFn) logFn("fix_interp_time_precision: prologue mismatch at %p", target);
         }
     }
 }
@@ -1004,7 +1129,7 @@ void shutdownFramePacer(bool underLoaderLock) {
 
 void logFramePacerStats(LogFn logFn) {
     if (!logFn) return;
-    logFn("frame_pacer_stats: paced_frames=%llu timer_waits=%llu reflex_sleeps=%llu latent_vsync_frames=%llu fence_waits=%llu fence_yields=%llu fence_sleeps=%llu interp_precision_frames=%llu interp_parent_soldier_snaps=%llu interp_3d_teleports=%llu interp_fast_vert_kept=%llu",
+    logFn("frame_pacer_stats: paced_frames=%llu timer_waits=%llu reflex_sleeps=%llu latent_vsync_frames=%llu fence_waits=%llu fence_yields=%llu fence_sleeps=%llu interp_precision_frames=%llu interp_parent_soldier_snaps=%llu interp_stationary_pcos=%llu interp_3d_teleports=%llu interp_fast_vert_kept=%llu",
           static_cast<unsigned long long>(g_pacedFrames.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(g_timerWaits.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(g_reflexSleeps.load(std::memory_order_relaxed)),
@@ -1014,6 +1139,7 @@ void logFramePacerStats(LogFn logFn) {
           static_cast<unsigned long long>(g_fenceSleeps.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(g_interpPrecisionFrames.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(g_interpParentSoldierSnaps.load(std::memory_order_relaxed)),
+          static_cast<unsigned long long>(g_interpStationaryPcos.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(g_interpTeleportsBlocked.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(g_interpFastVertKept.load(std::memory_order_relaxed)));
 }

@@ -111,7 +111,7 @@ impl PrQolConfig {
             net_socket_tuning: false,
             net_qos_priority: false,
             fix_remote_soldier_interp: true,
-            fix_remote_turret_interp: false,
+            fix_remote_turret_interp: true,
             fix_remote_vehicle_interp: false,
             fix_remote_projectile_interp: false,
             frame_pacer: true,
@@ -693,13 +693,14 @@ mod tests {
     #[test]
     fn qol_network_options_default_off() {
         assert!(PrQolConfig::recommended().fix_remote_soldier_interp);
+        assert!(PrQolConfig::recommended().fix_remote_turret_interp);
         assert!(!PrQolConfig::bugfixes_only().fix_remote_soldier_interp);
+        assert!(!PrQolConfig::bugfixes_only().fix_remote_turret_interp);
         for cfg in [PrQolConfig::recommended(), PrQolConfig::bugfixes_only()] {
             assert!(!cfg.net_interp_fix);
             assert!(!cfg.force_lan_rate);
             assert!(!cfg.net_socket_tuning);
             assert!(!cfg.net_qos_priority);
-            assert!(!cfg.fix_remote_turret_interp);
             assert!(!cfg.fix_remote_vehicle_interp);
             assert!(!cfg.fix_remote_projectile_interp);
             assert!(!cfg.msaa_atoc);
