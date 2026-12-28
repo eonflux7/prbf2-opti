@@ -91,7 +91,7 @@
       align-items: center;
       justify-content: space-between;
       gap: 12px;
-      flex-wrap: wrap;
+      flex-wrap: nowrap;
       padding: 13px 16px;
       background: linear-gradient(180deg, #2b322b 0%, #1d221e 60%, #161a17 100%);
       border-bottom: 2px solid var(--gold-bar);
@@ -101,6 +101,11 @@
       display: flex;
       align-items: center;
       gap: 11px;
+      flex: 1 1 auto;
+      min-width: 0;
+    }
+
+    .banner-text {
       min-width: 0;
     }
 
@@ -137,7 +142,7 @@
       display: flex;
       align-items: center;
       gap: 8px;
-      flex-wrap: wrap;
+      flex-shrink: 0;
     }
 
     /* Tactile 3-way hardware selector [ EN | PT | RU ] matching PR Opti Manager */
@@ -194,6 +199,8 @@
       padding: 4px 8px;
       line-height: 1.4;
       color: var(--text-muted);
+      min-width: 196px;
+      white-space: nowrap;
     }
 
     .status-ok {
@@ -553,13 +560,17 @@
       color: var(--text-dim);
     }
 
-    @media (max-width: 600px) {
+    @media (max-width: 640px) {
+      .banner {
+        flex-wrap: wrap;
+      }
       .banner-right {
         width: 100%;
         justify-content: space-between;
       }
       .status-box {
         text-align: left;
+        min-width: 0;
       }
       .dl-panel {
         align-items: flex-start;
@@ -572,9 +583,9 @@
     <header class="banner">
       <div class="banner-left">
         <img class="logo" src="dogtags.png" width="34" height="34" alt="PR:BF2 Opti">
-        <div>
+        <div class="banner-text">
           <h1>PR:BF2 OPTI</h1>
-          <div class="banner-sub" data-i18n="bannerSub">Runtime Performance, QoL &amp; Audio Suite for Project Reality: BF2</div>
+          <div class="banner-sub" data-i18n="bannerSub">Performance, QoL &amp; Audio Suite for Project Reality: BF2</div>
         </div>
       </div>
       <div class="banner-right">
@@ -665,18 +676,6 @@
               <span class="ts-title">"Access denied" when installing or saving <code>.ini</code></span> &mdash;
               If PR:BF2 is inside <code>C:\Program Files (x86)\...</code>, close <code>PRBF2.exe</code> / <code>PRLauncher.exe</code>,
               right-click <strong>PR Opti Manager</strong>, and choose <strong>Run as administrator</strong>.
-            </li>
-            <li data-i18n-html="ts3Html">
-              <span class="ts-title">Launch / Alt-Tab crashes, overlays, or ReShade / DXVK</span> &mdash;
-              Pre-existing <code>d3d9.dll</code> (ReShade/DXVK) is chained automatically as <code>d3d9_chain.dll</code>.
-              If crashes happen, temporarily disable RTSS, MSI Afterburner, Discord, or GPU overlays, or test the
-              <strong>Safe (1T)</strong> (Opti) / <strong>Bugfixes Only</strong> (QoL) presets to isolate the cause.
-            </li>
-            <li data-i18n-html="ts4Html">
-              <span class="ts-title">PRLauncher file check or PR:BF2 update</span> &mdash;
-              Stock <code>Memory.dll</code> is never modified on disk, so PRLauncher hash checks pass cleanly.
-              If PRLauncher restores stock <code>BF2OpenAL.dll</code>, Manager flags it for 1-click reinstall.
-              On new PR patches, DLLs stand down safely until updated.
             </li>
           </ul>
           <div class="tip-note tip-support">
@@ -812,7 +811,7 @@
         en: {
           pageTitle: "PR:BF2 Opti :: Performance & QoL Suite",
           pageDesc: "100% multiplayer-safe client-side CPU/renderer optimizer, QoL & bugfix pack, and OpenAL Soft audio upgrade for Project Reality: BF2.",
-          bannerSub: "Runtime Performance, QoL & Audio Suite for Project Reality: BF2",
+          bannerSub: "Performance, QoL & Audio Suite for Project Reality: BF2",
           statusLbl: "STATUS:",
           statusVal: "100% MP-SAFE",
           releaseLbl: "RELEASE:",
@@ -836,8 +835,6 @@
           secTroubleshootSub: "Common fixes & support bundle",
           ts1Html: '<span class="ts-title">Not loading / no <code>.log</code> files appear</span> &mdash; Check <code>d3d9_loader.log</code> in your PR:BF2 folder (or <code>%LOCALAPPDATA%\\PROpti\\logs\\</code>). Verify <strong>Windows Security &rarr; Protection history</strong> did not quarantine a DLL and add a folder exclusion. On Linux/Wine/Proton, confirm <code>WINEDLLOVERRIDES="d3d9=n,b"</code> (or patch <code>user.reg</code> in Manager &rarr; <strong>Diagnostics &amp; Linux</strong>).',
           ts2Html: '<span class="ts-title">"Access denied" when installing or saving <code>.ini</code></span> &mdash; If PR:BF2 is inside <code>C:\\Program Files (x86)\\...</code>, close <code>PRBF2.exe</code> / <code>PRLauncher.exe</code>, right-click <strong>PR Opti Manager</strong>, and choose <strong>Run as administrator</strong>.',
-          ts3Html: '<span class="ts-title">Launch / Alt-Tab crashes, overlays, or ReShade / DXVK</span> &mdash; Pre-existing <code>d3d9.dll</code> (ReShade/DXVK) is chained automatically as <code>d3d9_chain.dll</code>. If crashes happen, temporarily disable RTSS, MSI Afterburner, Discord, or GPU overlays, or test the <strong>Safe (1T)</strong> (Opti) / <strong>Bugfixes Only</strong> (QoL) presets to isolate the cause.',
-          ts4Html: '<span class="ts-title">PRLauncher file check or PR:BF2 update</span> &mdash; Stock <code>Memory.dll</code> is never modified on disk, so PRLauncher hash checks pass cleanly. If PRLauncher restores stock <code>BF2OpenAL.dll</code>, Manager flags it for 1-click reinstall. On new PR patches, DLLs stand down safely until updated.',
           tsSupportHtml: '<strong>Need help? Export a Support Bundle:</strong> Open <strong>PR Opti Manager &rarr; Diagnostics &rarr; Export Support Bundle (.zip)</strong> and attach <code>pr-opti-support-bundle.zip</code> to a GitHub Issue or Discord report.',
           tsFullGuide: "[ Full Troubleshooting Guide \u00bb ]",
           secFeatures: ":: Main Features",
@@ -865,7 +862,7 @@
         pt: {
           pageTitle: "PR:BF2 Opti :: Pacote de Desempenho e QoL",
           pageDesc: "Otimizador de CPU/renderização 100% cliente e seguro para multiplayer, pacote QoL com correções verificadas e áudio OpenAL Soft para Project Reality: BF2.",
-          bannerSub: "Pacote de Desempenho, QoL e Áudio em Runtime para Project Reality: BF2",
+          bannerSub: "Desempenho, QoL e Áudio para Project Reality: BF2",
           statusLbl: "STATUS:",
           statusVal: "100% MP-SAFE",
           releaseLbl: "VERSÃO:",
@@ -889,8 +886,6 @@
           secTroubleshootSub: "Correções rápidas e pacote de suporte",
           ts1Html: '<span class="ts-title">Não carrega / nenhum arquivo <code>.log</code> aparece</span> &mdash; Verifique <code>d3d9_loader.log</code> na pasta do PR:BF2 (ou em <code>%LOCALAPPDATA%\\PROpti\\logs\\</code>). Confira no <strong>Windows Security &rarr; Histórico de proteção</strong> se alguma DLL foi colocada em quarentena e adicione uma exclusão. No Linux/Wine/Proton, confirme <code>WINEDLLOVERRIDES="d3d9=n,b"</code> (ou aplique em <strong>Diagnóstico e Linux</strong> no Manager).',
           ts2Html: '<span class="ts-title">Erro "Acesso negado" ao instalar ou salvar <code>.ini</code></span> &mdash; Se o PR:BF2 estiver em <code>C:\\Program Files (x86)\\...</code>, feche o <code>PRBF2.exe</code> / <code>PRLauncher.exe</code>, clique com o botão direito no <strong>PR Opti Manager</strong> e escolha <strong>Executar como administrador</strong>.',
-          ts3Html: '<span class="ts-title">Crashes ao abrir / Alt-Tab, overlays ou ReShade / DXVK</span> &mdash; Qualquer <code>d3d9.dll</code> existente (ReShade/DXVK) é encadeada automaticamente como <code>d3d9_chain.dll</code>. Se ocorrer crash, desative temporariamente overlays (RTSS, MSI Afterburner, Discord, NVIDIA/AMD) ou teste os perfis <strong>Seguro (1T)</strong> (Opti) / <strong>Só Correções</strong> (QoL) para isolar a causa.',
-          ts4Html: '<span class="ts-title">Verificação do PRLauncher ou atualização do PR:BF2</span> &mdash; A <code>Memory.dll</code> original nunca é modificada em disco, passando na verificação do PRLauncher. Se o PRLauncher restaurar a <code>BF2OpenAL.dll</code> original, o Manager permite reinstalar em 1 clique. Em novos patches do PR, as DLLs se desativam com segurança até serem atualizadas.',
           tsSupportHtml: '<strong>Precisa de ajuda? Exporte um Pacote de Suporte:</strong> Abra <strong>PR Opti Manager &rarr; Diagnóstico &rarr; Exportar Pacote (.zip)</strong> e anexe o <code>pr-opti-support-bundle.zip</code> ao reportar no GitHub ou Discord.',
           tsFullGuide: "[ Guia Completo de Solução de Problemas \u00bb ]",
           secFeatures: ":: Recursos Principais",
@@ -918,7 +913,7 @@
         ru: {
           pageTitle: "PR:BF2 Opti :: Пакет производительности и QoL",
           pageDesc: "100% безопасный для мультиплеера клиентский оптимизатор CPU/рендера, набор QoL-улучшений и фиксов, а также звук OpenAL Soft для Project Reality: BF2.",
-          bannerSub: "Клиентский пакет производительности, QoL и звука для Project Reality: BF2",
+          bannerSub: "Оптимизация, QoL и звук для Project Reality: BF2",
           statusLbl: "СТАТУС:",
           statusVal: "100% MP-SAFE",
           releaseLbl: "РЕЛИЗ:",
@@ -942,8 +937,6 @@
           secTroubleshootSub: "Частые ошибки и пакет поддержки",
           ts1Html: '<span class="ts-title">Мод не загружается / не появляются файлы <code>.log</code></span> &mdash; Проверьте <code>d3d9_loader.log</code> в папке PR:BF2 (или в <code>%LOCALAPPDATA%\\PROpti\\logs\\</code>). Убедитесь в <strong>Безопасности Windows &rarr; Журнал защиты</strong>, что DLL не попали в карантин, и добавьте папку в исключения. На Linux/Wine/Proton проверьте <code>WINEDLLOVERRIDES="d3d9=n,b"</code> (или пропатчите <code>user.reg</code> во вкладке <strong>Диагностика и Linux</strong>).',
           ts2Html: '<span class="ts-title">Ошибка «Отказано в доступе» при установке или сохранении <code>.ini</code></span> &mdash; Если PR:BF2 установлен в <code>C:\\Program Files (x86)\\...</code>, закройте <code>PRBF2.exe</code> / <code>PRLauncher.exe</code>, нажмите ПКМ по <strong>PR Opti Manager</strong> и выберите <strong>Запуск от имени администратора</strong>.',
-          ts3Html: '<span class="ts-title">Вылеты при запуске / Alt-Tab, оверлеи или ReShade / DXVK</span> &mdash; Сторонний <code>d3d9.dll</code> (ReShade/DXVK) автоматически подключается цепочкой как <code>d3d9_chain.dll</code>. При вылетах временно отключите оверлеи (RTSS, MSI Afterburner, Discord, NVIDIA/AMD) или проверьте пресеты <strong>Безопасный (1T)</strong> (Opti) / <strong>Только фиксы</strong> (QoL), чтобы локализовать причину.',
-          ts4Html: '<span class="ts-title">Проверка файлов PRLauncher или обновление PR:BF2</span> &mdash; Оригинальный <code>Memory.dll</code> не изменяется на диске, поэтому проверки PRLauncher проходят чисто. Если PRLauncher восстановит штатный <code>BF2OpenAL.dll</code>, менеджер позволит переустановить его в 1 клик. При новых патчах PR библиотеки безопасно отключаются до обновления.',
           tsSupportHtml: '<strong>Нужна помощь? Экспортируйте пакет поддержки:</strong> Откройте <strong>PR Opti Manager &rarr; Диагностика &rarr; Экспорт пакета (.zip)</strong> и приложите <code>pr-opti-support-bundle.zip</code> к отчёту на GitHub или в Discord.',
           tsFullGuide: "[ Полное руководство по решению проблем \u00bb ]",
           secFeatures: ":: Основные возможности",
