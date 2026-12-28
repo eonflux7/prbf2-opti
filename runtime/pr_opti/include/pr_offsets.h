@@ -724,6 +724,11 @@ constexpr uintptr_t kThunk_D3DXCreateBuffer           = 0x074412;
 constexpr uintptr_t kCallSite_Swiff_CreateTexFromMem  = 0x1BA720; // call 0x101C5194 D3DXCreateTextureFromFileInMemory (L11)
 constexpr uintptr_t kThunk_D3DXCreateTexFromMem       = 0x1C5194;
 
+// Retail RendDX9 d3dx9_24.dll wrapper (RaShaderPermutator .mfx + fallback .fx compiler)
+constexpr uintptr_t kFn_D3DX24_CreateEffectCompiler   = 0x03D410; // 0x1003D410 (__fastcall 7 args, ret 0x14)
+constexpr uintptr_t kCallSite_EffectMgr_D3DX24Comp    = 0x03532C; // call 0x1003D410 in EffectManager::compileEffect
+constexpr uintptr_t kCallSite_Permutator_D3DX24Comp   = 0x03F1EB; // call 0x1003D410 in RaShaderPermutator::generateEffects
+
 // PR QoL RVAs (verified in retail RendDX9.dll)
 constexpr uintptr_t kFn_GpuInfo_IsNvidia           = 0x0011C0; // 0x100011C0 (cmp dword ptr [ecx+0x558], 0x10de)
 constexpr uintptr_t kCallSite_AtocVendorCheck1     = 0x023D29; // 0x10023D29 (call 0x100011C0 for Alpha2Mask macro table)
