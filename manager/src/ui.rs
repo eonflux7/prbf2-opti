@@ -1,6 +1,7 @@
-use eframe::egui::{self, Color32, RichText, Rounding, Stroke, Vec2};
+use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke, StrokeKind, Vec2};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 
 use crate::config_ini::{ConfigPreset, PrOptiConfig};
 use crate::constants::{
@@ -111,21 +112,48 @@ fn mono_semibold_family() -> egui::FontFamily {
 fn configure_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
 
+    // FreeType-equivalent slight hinting (vertical stem snapping via skrifa) + whole-pixel
+    // horizontal placement for crisp, non-muddy small UI typography on 1x DPI desktop displays.
+    let slight_hint = egui::epaint::text::FontTweak {
+        hinting: Some(true),
+        hinting_target: egui::epaint::text::HintingTarget::Smooth(
+            egui::epaint::text::SmoothHinting {
+                light: true,
+                symmetric_rendering: false,
+                preserve_linear_metrics: true,
+            },
+        ),
+        subpixel_binning: Some(false),
+        ..Default::default()
+    };
+
     fonts.font_data.insert(
         FONT_INTER_REGULAR.to_owned(),
-        egui::FontData::from_static(include_bytes!("../assets/fonts/Inter-Regular.ttf")),
+        Arc::new(
+            egui::FontData::from_static(include_bytes!("../assets/fonts/Inter-Regular.ttf"))
+                .tweak(slight_hint.clone()),
+        ),
     );
     fonts.font_data.insert(
         FONT_INTER_SEMIBOLD.to_owned(),
-        egui::FontData::from_static(include_bytes!("../assets/fonts/Inter-SemiBold.ttf")),
+        Arc::new(
+            egui::FontData::from_static(include_bytes!("../assets/fonts/Inter-SemiBold.ttf"))
+                .tweak(slight_hint.clone()),
+        ),
     );
     fonts.font_data.insert(
         FONT_PLEX_MONO_REGULAR.to_owned(),
-        egui::FontData::from_static(include_bytes!("../assets/fonts/IBMPlexMono-Regular.ttf")),
+        Arc::new(
+            egui::FontData::from_static(include_bytes!("../assets/fonts/IBMPlexMono-Regular.ttf"))
+                .tweak(slight_hint.clone()),
+        ),
     );
     fonts.font_data.insert(
         FONT_PLEX_MONO_SEMIBOLD.to_owned(),
-        egui::FontData::from_static(include_bytes!("../assets/fonts/IBMPlexMono-SemiBold.ttf")),
+        Arc::new(
+            egui::FontData::from_static(include_bytes!("../assets/fonts/IBMPlexMono-SemiBold.ttf"))
+                .tweak(slight_hint),
+        ),
     );
 
     let fallback_proportional = fonts
@@ -866,8 +894,9 @@ impl ManagerApp {
 }
 
 impl eframe::App for ManagerApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.poll_worker(ctx);
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.poll_worker(&ctx);
         if self.busy.is_some() {
             ctx.request_repaint();
         }
@@ -889,20 +918,20 @@ impl eframe::App for ManagerApp {
         }
 
         // Classic 2005 top banner (mirrors site/index.html .banner with 2px gold bottom rule)
-        egui::TopBottomPanel::top("banner_panel")
+        egui::Panel::top("banner_panel")
             .frame(
-                egui::Frame::none()
+                egui::Frame::NONE
                     .fill(BG_BANNER_BOT)
                     .inner_margin(egui::Margin::ZERO),
             )
-            .show(ctx, |ui| {
+            .show(ui, |ui| {
                 let bg_slot = ui.painter().add(egui::Shape::Noop);
-                let inner = egui::Frame::none()
+                let inner = egui::Frame::NONE
                     .inner_margin(egui::Margin {
-                        left: 14.0,
-                        right: 14.0,
-                        top: 9.0,
-                        bottom: 10.0,
+                        left: 14,
+                        right: 14,
+                        top: 9,
+                        bottom: 10,
                     })
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
@@ -912,7 +941,7 @@ impl eframe::App for ManagerApp {
                                 Vec2::splat(34.0),
                                 egui::Sense::hover(),
                             );
-                            ui.painter().rect_filled(logo_rect, Rounding::ZERO, BG_INSET);
+                            ui.painter().rect_filled(logo_rect, CornerRadius::ZERO, BG_INSET);
                             paint_bevel(ui.painter(), logo_rect, BORDER_STRONG, BEVEL_LO);
                             let img_rect = logo_rect.shrink(2.0);
                             egui::Image::new(&self.logo_tex).paint_at(ui, img_rect);
@@ -923,7 +952,7 @@ impl eframe::App for ManagerApp {
                                 ui.horizontal(|ui| {
                                     ui.label(
                                         RichText::new("PR OPTI MANAGER")
-                                            .size(15.5)
+                                            .size(16.0)
                                             .family(semibold_family())
                                             .color(TEXT_PRIMARY),
                                     );
@@ -944,90 +973,31 @@ impl eframe::App for ManagerApp {
                                 );
                             });
 
-                            // Right-aligned inset monospace status readout box
+                            // Right-aligned compact inset monospace status readout box (hug-content width)
+                            let (t_lbl, t_col) = match &self.report {
+                                Some(rep) => {
+                                    if let Some(lbl) = &rep.check.matched_version_label {
+                                        (lbl.to_uppercase(), ACCENT_GREEN)
+                                    } else if rep.check.valid_dir {
+                                        ("UNVERIFIED BUILD".to_string(), ACCENT_GOLD)
+                                    } else {
+                                        ("INVALID FOLDER".to_string(), ACCENT_RED)
+                                    }
+                                }
+                                None => ("NO FOLDER".to_string(), TEXT_DIM),
+                            };
+                            let (r_lbl, r_col) = if let Some(m) = &self.manifest {
+                                (format!("v{}", m.version), ACCENT_GOLD)
+                            } else if self.busy.is_some() {
+                                ("CHECKING...".to_string(), ACCENT_BLUE)
+                            } else {
+                                ("OFFLINE".to_string(), TEXT_DIM)
+                            };
+
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    egui::Frame::none()
-                                        .fill(BG_INSET)
-                                        .rounding(Rounding::ZERO)
-                                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(52, 61, 53)))
-                                        .inner_margin(egui::Margin::symmetric(9.0, 4.0))
-                                        .show(ui, |ui| {
-                                            ui.vertical(|ui| {
-                                                ui.spacing_mut().item_spacing.y = 1.0;
-                                                ui.horizontal(|ui| {
-                                                    ui.spacing_mut().item_spacing.x = 4.0;
-                                                    ui.label(
-                                                        RichText::new("TARGET:")
-                                                            .monospace()
-                                                            .size(10.5)
-                                                            .color(TEXT_MUTED),
-                                                    );
-                                                    let (t_lbl, t_col) = match &self.report {
-                                                        Some(rep) => {
-                                                            if let Some(lbl) =
-                                                                &rep.check.matched_version_label
-                                                            {
-                                                                (lbl.to_uppercase(), ACCENT_GREEN)
-                                                            } else if rep.check.valid_dir {
-                                                                (
-                                                                    "UNVERIFIED BUILD".to_string(),
-                                                                    ACCENT_GOLD,
-                                                                )
-                                                            } else {
-                                                                (
-                                                                    "INVALID FOLDER".to_string(),
-                                                                    ACCENT_RED,
-                                                                )
-                                                            }
-                                                        }
-                                                        None => (
-                                                            "NO FOLDER".to_string(),
-                                                            TEXT_DIM,
-                                                        ),
-                                                    };
-                                                    ui.label(
-                                                        RichText::new(t_lbl)
-                                                            .family(mono_semibold_family())
-                                                            .size(10.5)
-                                                            .color(t_col),
-                                                    );
-                                                });
-                                                ui.horizontal(|ui| {
-                                                    ui.spacing_mut().item_spacing.x = 4.0;
-                                                    ui.label(
-                                                        RichText::new("RELEASE:")
-                                                            .monospace()
-                                                            .size(10.5)
-                                                            .color(TEXT_MUTED),
-                                                    );
-                                                    let (r_lbl, r_col) =
-                                                        if let Some(m) = &self.manifest {
-                                                            (
-                                                                format!("v{}", m.version),
-                                                                ACCENT_GOLD,
-                                                            )
-                                                        } else if self.busy.is_some() {
-                                                            ("CHECKING...".to_string(), ACCENT_BLUE)
-                                                        } else {
-                                                            ("OFFLINE".to_string(), TEXT_DIM)
-                                                        };
-                                                    ui.label(
-                                                        RichText::new(r_lbl)
-                                                            .family(mono_semibold_family())
-                                                            .size(10.5)
-                                                            .color(r_col),
-                                                    );
-                                                    ui.label(
-                                                        RichText::new("· 100% MP-SAFE")
-                                                            .monospace()
-                                                            .size(10.5)
-                                                            .color(TEXT_MUTED),
-                                                    );
-                                                });
-                                            });
-                                        });
+                                    paint_banner_status_box(ui, &t_lbl, t_col, &r_lbl, r_col);
                                 },
                             );
                         });
@@ -1048,25 +1018,24 @@ impl eframe::App for ManagerApp {
                         egui::pos2(br.left(), br.bottom() - 2.0),
                         br.right_bottom(),
                     ),
-                    Rounding::ZERO,
+                    CornerRadius::ZERO,
                     ACCENT_GOLD_BAR,
                 );
             });
 
-        // Subchrome: compact PR:BF2 path bar + attached 2005 folder tabs
-        egui::TopBottomPanel::top("subchrome_panel")
+        // Subchrome: compact PR:BF2 path bar + attached 2005 folder tabs (custom bottom border so active tab connects seamlessly!)
+        egui::Panel::top("subchrome_panel")
             .frame(
-                egui::Frame::none()
+                egui::Frame::NONE
                     .fill(BG_CHROME)
-                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                     .inner_margin(egui::Margin {
-                        left: 14.0,
-                        right: 14.0,
-                        top: 7.0,
-                        bottom: 0.0,
+                        left: 14,
+                        right: 14,
+                        top: 7,
+                        bottom: 0,
                     }),
             )
-            .show(ctx, |ui| {
+            .show(ui, |ui| {
                 let checking = self.busy.is_some();
                 // Row 1: PR:BF2 directory picker
                 ui.horizontal(|ui| {
@@ -1133,9 +1102,10 @@ impl eframe::App for ManagerApp {
                 // Row 2: Classic attached 2005 folder tabs + Check Updates on right
                 let has_any_update = self.has_runtime_update_available()
                     || self.available_manager_update().is_some();
-                ui.horizontal(|ui| {
+                let mut active_tab_rect: Option<egui::Rect> = None;
+                let row_resp = ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 3.0;
-                    nav_tab_button(
+                    if let Some(r) = nav_tab_button(
                         ui,
                         &mut self.tab,
                         Tab::Install,
@@ -1145,8 +1115,10 @@ impl eframe::App for ManagerApp {
                         } else {
                             None
                         },
-                    );
-                    nav_tab_button(
+                    ) {
+                        active_tab_rect = Some(r);
+                    }
+                    if let Some(r) = nav_tab_button(
                         ui,
                         &mut self.tab,
                         Tab::Settings,
@@ -1156,8 +1128,10 @@ impl eframe::App for ManagerApp {
                         } else {
                             None
                         },
-                    );
-                    nav_tab_button(
+                    ) {
+                        active_tab_rect = Some(r);
+                    }
+                    if let Some(r) = nav_tab_button(
                         ui,
                         &mut self.tab,
                         Tab::Qol,
@@ -1167,13 +1141,15 @@ impl eframe::App for ManagerApp {
                         } else {
                             None
                         },
-                    );
+                    ) {
+                        active_tab_rect = Some(r);
+                    }
                     let diag_label = if cfg!(target_os = "linux") {
                         "Diagnostics & Linux"
                     } else {
                         "Diagnostics"
                     };
-                    nav_tab_button(
+                    if let Some(r) = nav_tab_button(
                         ui,
                         &mut self.tab,
                         Tab::Diagnostics,
@@ -1183,7 +1159,9 @@ impl eframe::App for ManagerApp {
                         } else {
                             None
                         },
-                    );
+                    ) {
+                        active_tab_rect = Some(r);
+                    }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if retro_button(
@@ -1199,17 +1177,38 @@ impl eframe::App for ManagerApp {
                         }
                     });
                 });
+
+                // Paint crisp 1px bottom border across subchrome EXCEPT under the active tab
+                let full_left = ui.max_rect().left() - 14.0;
+                let full_right = ui.max_rect().right() + 14.0;
+                let y = row_resp.response.rect.bottom() - 0.5;
+                let p = ui.painter();
+                if let Some(ar) = active_tab_rect {
+                    p.line_segment(
+                        [egui::pos2(full_left, y), egui::pos2(ar.left() + 0.5, y)],
+                        Stroke::new(1.0_f32, BORDER_SUBTLE),
+                    );
+                    p.line_segment(
+                        [egui::pos2(ar.right() - 0.5, y), egui::pos2(full_right, y)],
+                        Stroke::new(1.0_f32, BORDER_SUBTLE),
+                    );
+                } else {
+                    p.line_segment(
+                        [egui::pos2(full_left, y), egui::pos2(full_right, y)],
+                        Stroke::new(1.0_f32, BORDER_SUBTLE),
+                    );
+                }
             });
 
         // Bottom monospace status bar
-        egui::TopBottomPanel::bottom("footer_panel")
+        egui::Panel::bottom("footer_panel")
             .frame(
-                egui::Frame::none()
+                egui::Frame::NONE
                     .fill(BG_INSET)
                     .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                    .inner_margin(egui::Margin::symmetric(14.0, 5.0)),
+                    .inner_margin(egui::Margin::symmetric(14, 5)),
             )
-            .show(ctx, |ui| {
+            .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     if let Some(busy_msg) = &self.busy {
                         ui.spinner();
@@ -1250,19 +1249,19 @@ impl eframe::App for ManagerApp {
                 });
             });
 
-        // Main content area with subtle retro scanlines
+        // Main content area with ultra-subtle retro scanlines strictly on canvas background
         egui::CentralPanel::default()
             .frame(
-                egui::Frame::none()
+                egui::Frame::NONE
                     .fill(BG_CANVAS)
                     .inner_margin(egui::Margin {
-                        left: 14.0,
-                        right: 14.0,
-                        top: 10.0,
-                        bottom: 10.0,
+                        left: 14,
+                        right: 12,
+                        top: 10,
+                        bottom: 10,
                     }),
             )
-            .show(ctx, |ui| {
+            .show(ui, |ui| {
                 let panel_rect = ui.max_rect().expand2(Vec2::new(14.0, 10.0));
                 paint_scanlines(ui.painter(), panel_rect);
 
@@ -1299,35 +1298,35 @@ impl eframe::App for ManagerApp {
                     ui.add_space(9.0);
                 }
 
-                // Sticky action/filter bar for Opti & QoL tabs so Save & category switches never scroll off
+                // Sticky action/filter bar for Opti & QoL tabs
                 match self.tab {
                     Tab::Settings => {
-                        egui::Frame::none()
+                        egui::Frame::NONE
                             .inner_margin(egui::Margin {
-                                left: 0.0,
-                                right: 10.0,
-                                top: 0.0,
-                                bottom: 0.0,
+                                left: 0,
+                                right: 12,
+                                top: 0,
+                                bottom: 0,
                             })
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 self.draw_opti_sticky_bar(ui);
                             });
-                        ui.add_space(10.0);
+                        ui.add_space(9.0);
                     }
                     Tab::Qol => {
-                        egui::Frame::none()
+                        egui::Frame::NONE
                             .inner_margin(egui::Margin {
-                                left: 0.0,
-                                right: 10.0,
-                                top: 0.0,
-                                bottom: 0.0,
+                                left: 0,
+                                right: 12,
+                                top: 0,
+                                bottom: 0,
                             })
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 self.draw_qol_sticky_bar(ui);
                             });
-                        ui.add_space(10.0);
+                        ui.add_space(9.0);
                     }
                     _ => {}
                 }
@@ -1341,13 +1340,12 @@ impl eframe::App for ManagerApp {
                     .id_salt(scroll_salt)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        // Reserve right margin so scrollbar never touches card borders
-                        egui::Frame::none()
+                        egui::Frame::NONE
                             .inner_margin(egui::Margin {
-                                left: 0.0,
-                                right: 10.0,
-                                top: 0.0,
-                                bottom: 6.0,
+                                left: 0,
+                                right: 8,
+                                top: 0,
+                                bottom: 4,
                             })
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
@@ -1957,11 +1955,11 @@ impl ManagerApp {
                     }
                 },
                 |ui| {
-                    egui::Frame::none()
+                    egui::Frame::NONE
                         .fill(BG_CODE)
-                        .rounding(Rounding::ZERO)
+                        .corner_radius(CornerRadius::ZERO)
                         .stroke(Stroke::new(1.0_f32, BORDER_DIM))
-                        .inner_margin(egui::Margin::symmetric(9.0, 7.0))
+                        .inner_margin(egui::Margin::symmetric(9, 7))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             for line in self.activity_log.iter().rev().take(8).rev() {
@@ -1991,6 +1989,7 @@ impl ManagerApp {
         let valid_dir = self.valid_game_dir();
         full_width_card(ui, BG_SUBCARD, BORDER_SUBTLE, |ui| {
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
                 ui.label(
                     RichText::new("PRESETS:")
                         .size(10.5)
@@ -2009,18 +2008,22 @@ impl ManagerApp {
                     self.ini_cfg.apply_preset(ConfigPreset::LoadTimeOnly);
                     self.ini_dirty = true;
                 }
-                if retro_button(ui, "Disable All", Vec2::new(0.0, 23.0), true, false).clicked() {
+                if retro_button(ui, "Off", Vec2::new(0.0, 23.0), true, false)
+                    .on_hover_text("Disable PR Opti master switch")
+                    .clicked()
+                {
                     self.ini_cfg.apply_preset(ConfigPreset::Disabled);
                     self.ini_dirty = true;
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if gold_cta_button(ui, "Save pr_opti.ini", Vec2::new(116.0, 24.0), valid_dir)
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    if gold_cta_button(ui, "Save pr_opti.ini", Vec2::new(112.0, 23.0), valid_dir)
                         .clicked()
                     {
                         self.save_opti_ini();
                     }
-                    if retro_button(ui, "Reload", Vec2::new(58.0, 24.0), valid_dir, false).clicked()
+                    if retro_button(ui, "Reload", Vec2::new(54.0, 23.0), valid_dir, false).clicked()
                     {
                         self.ini_dirty = false;
                         let dir = self.game_dir_path();
@@ -2029,37 +2032,17 @@ impl ManagerApp {
                     if self.ini_dirty {
                         rect_tag(ui, "UNSAVED", AMBER_BG, AMBER_BD, ACCENT_GOLD);
                     }
-                });
-            });
-
-            ui.add_space(6.0);
-            subtle_divider(ui);
-            ui.add_space(6.0);
-
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("FILTER:")
-                        .size(10.5)
-                        .family(mono_semibold_family())
-                        .color(TEXT_MUTED),
-                );
-                let filter_w = (ui.available_width() - 180.0).clamp(160.0, 320.0);
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.opti_filter)
-                        .font(egui::TextStyle::Monospace)
-                        .desired_width(filter_w)
-                        .hint_text("Filter setting name or ini key (e.g. instancing, mt_, cache)..."),
-                );
-                if !self.opti_filter.is_empty()
-                    && retro_button(ui, "Clear", Vec2::new(48.0, 22.0), true, false).clicked()
-                {
-                    self.opti_filter.clear();
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        RichText::new("Changes apply on next game launch")
-                            .size(10.5)
-                            .color(TEXT_DIM),
+                    if !self.opti_filter.is_empty()
+                        && retro_button(ui, "×", Vec2::new(22.0, 23.0), true, false).clicked()
+                    {
+                        self.opti_filter.clear();
+                    }
+                    let fw = ui.available_width().clamp(115.0, 190.0);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.opti_filter)
+                            .font(egui::TextStyle::Monospace)
+                            .desired_width(fw)
+                            .hint_text("Filter name or key..."),
                     );
                 });
             });
@@ -2498,7 +2481,7 @@ impl ManagerApp {
                     )
                     .fill(fill)
                     .stroke(stroke)
-                    .rounding(Rounding::ZERO)
+                    .corner_radius(CornerRadius::ZERO)
                     .min_size(Vec2::new(0.0, 22.0));
                     if ui.add(btn).clicked() {
                         self.qol_cat = cat;
@@ -2887,11 +2870,11 @@ impl ManagerApp {
                                                 "OpenAL Soft BF2OpenAL.dll detected — HRTF, EAX 3.0/5.0, peak limiter & live hot-plug are active.",
                                             );
                                         } else {
-                                            egui::Frame::none()
+                                            egui::Frame::NONE
                                                 .fill(AMBER_BG)
-                                                .rounding(Rounding::ZERO)
+                                                .corner_radius(CornerRadius::ZERO)
                                                 .stroke(Stroke::new(1.0_f32, AMBER_BD))
-                                                .inner_margin(egui::Margin::symmetric(10.0, 7.0))
+                                                .inner_margin(egui::Margin::symmetric(10, 7))
                                                 .show(ui, |ui| {
                                                     ui.set_width(ui.available_width());
                                                     two_column_row(
@@ -3455,83 +3438,134 @@ impl ManagerApp {
             },
             |ui| {
                 if let Some(rep) = &self.report {
-                    egui::Grid::new("hash_grid")
-                        .num_columns(3)
-                        .striped(true)
-                        .spacing([20.0, 6.0])
-                        .show(ui, |ui| {
-                            let rows: [(&str, Option<&str>); 7] = [
-                                ("PRBF2.exe", rep.check.prbf2_exe_sha256.as_deref()),
-                                ("RendDX9.dll", rep.check.renddx9_sha256.as_deref()),
-                                (DLL_MEMORY, rep.check.memory_dll_sha256.as_deref()),
-                                (DLL_BF2_OPENAL, rep.check.bf2openal_dll_sha256.as_deref()),
-                                (DLL_PR_OPTI, rep.check.pr_opti_dll_sha256.as_deref()),
-                                (DLL_PR_QOL, rep.check.pr_qol_dll_sha256.as_deref()),
-                                (DLL_D3D9, rep.check.d3d9_dll_sha256.as_deref()),
-                            ];
-                            for (name, h) in rows {
-                                ui.label(
-                                    RichText::new(name)
-                                        .family(mono_semibold_family())
-                                        .size(11.5)
-                                        .color(TEXT_PRIMARY),
-                                );
-                                match h {
-                                    Some(hash) => {
-                                        ui.label(
-                                            RichText::new(short_hash(hash))
-                                                .monospace()
-                                                .size(11.5)
-                                                .color(ACCENT_BLUE),
-                                        )
-                                        .on_hover_text(hash);
+                    let mut rows: Vec<(&str, Option<&str>, Option<(&str, Color32, Color32, Color32)>)> = vec![
+                        (
+                            "PRBF2.exe",
+                            rep.check.prbf2_exe_sha256.as_deref(),
+                            rep.check.matched_version_label.as_deref().map(|_| ("PR VERIFIED", GREEN_BG, GREEN_BD, ACCENT_GREEN)),
+                        ),
+                        (
+                            "RendDX9.dll",
+                            rep.check.renddx9_sha256.as_deref(),
+                            rep.check.matched_version_label.as_deref().map(|_| ("PR VERIFIED", GREEN_BG, GREEN_BD, ACCENT_GREEN)),
+                        ),
+                        (
+                            DLL_MEMORY,
+                            rep.check.memory_dll_sha256.as_deref(),
+                            if rep.check.is_stock_memory_dll {
+                                Some(("STOCK RETAIL", BG_INSET, BORDER_SUBTLE, TEXT_MUTED))
+                            } else {
+                                None
+                            },
+                        ),
+                        (
+                            DLL_BF2_OPENAL,
+                            rep.check.bf2openal_dll_sha256.as_deref(),
+                            if rep.check.is_stock_bf2openal_dll {
+                                Some(("STOCK CREATIVE 2005", BG_INSET, BORDER_SUBTLE, TEXT_MUTED))
+                            } else if rep.check.bf2openal_is_openal_soft {
+                                Some(("OPENAL SOFT", GREEN_BG, GREEN_BD, ACCENT_GREEN))
+                            } else {
+                                None
+                            },
+                        ),
+                        (DLL_PR_OPTI, rep.check.pr_opti_dll_sha256.as_deref(), None),
+                        (DLL_PR_QOL, rep.check.pr_qol_dll_sha256.as_deref(), None),
+                        (
+                            DLL_D3D9,
+                            rep.check.d3d9_dll_sha256.as_deref(),
+                            if rep.check.d3d9_is_propti_loader {
+                                Some(("PR OPTI LOADER", GREEN_BG, GREEN_BD, ACCENT_GREEN))
+                            } else {
+                                None
+                            },
+                        ),
+                    ];
+                    if rep.check.d3d9_chain_present {
+                        rows.push((
+                            DLL_D3D9_CHAIN,
+                            Some("present"),
+                            Some(("CHAINED", BLUE_BG, BLUE_BD, ACCENT_BLUE)),
+                        ));
+                    }
 
-                                        if name == DLL_MEMORY && rep.check.is_stock_memory_dll {
-                                            rect_tag(ui, "STOCK RETAIL", BG_INSET, BORDER_SUBTLE, TEXT_MUTED);
-                                        } else if name == DLL_BF2_OPENAL
-                                            && rep.check.is_stock_bf2openal_dll
-                                        {
-                                            rect_tag(ui, "STOCK CREATIVE 2005", BG_INSET, BORDER_SUBTLE, TEXT_MUTED);
-                                        } else if name == DLL_BF2_OPENAL
-                                            && rep.check.bf2openal_is_openal_soft
-                                        {
-                                            rect_tag(ui, "OPENAL SOFT", GREEN_BG, GREEN_BD, ACCENT_GREEN);
-                                        } else if name == DLL_D3D9 && rep.check.d3d9_is_propti_loader
-                                        {
-                                            rect_tag(ui, "PR OPTI LOADER", GREEN_BG, GREEN_BD, ACCENT_GREEN);
-                                        } else {
-                                            ui.label("");
-                                        }
-                                    }
-                                    None => {
-                                        ui.label(
-                                            RichText::new("(not present)")
-                                                .monospace()
-                                                .size(11.0)
-                                                .color(TEXT_DIM),
-                                        );
-                                        ui.label("");
-                                    }
-                                }
-                                ui.end_row();
-                            }
-                            if rep.check.d3d9_chain_present {
-                                ui.label(
-                                    RichText::new(DLL_D3D9_CHAIN)
-                                        .family(mono_semibold_family())
-                                        .size(11.5)
-                                        .color(TEXT_PRIMARY),
-                                );
-                                ui.label(
-                                    RichText::new("present")
-                                        .monospace()
-                                        .size(11.5)
-                                        .color(ACCENT_BLUE),
-                                );
-                                rect_tag(ui, "CHAINED", BLUE_BG, BLUE_BD, ACCENT_BLUE);
-                                ui.end_row();
-                            }
+                    // Table header strip
+                    let left_cell = |ui: &mut egui::Ui, w: f32, h: f32, add: &mut dyn FnMut(&mut egui::Ui)| {
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(w, h),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.set_min_width(w);
+                                add(ui);
+                            },
+                        );
+                    };
+                    egui::Frame::NONE
+                        .fill(BG_SUBCARD)
+                        .stroke(Stroke::new(1.0_f32, BORDER_DIM))
+                        .inner_margin(egui::Margin::symmetric(8, 4))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                left_cell(ui, 150.0, 14.0, &mut |ui| {
+                                    ui.label(RichText::new("FILE").family(mono_semibold_family()).size(10.0).color(TEXT_MUTED));
+                                });
+                                left_cell(ui, 160.0, 14.0, &mut |ui| {
+                                    ui.label(RichText::new("SHA-256 (SHORT)").family(mono_semibold_family()).size(10.0).color(TEXT_MUTED));
+                                });
+                                ui.label(RichText::new("IDENTITY").family(mono_semibold_family()).size(10.0).color(TEXT_MUTED));
+                            });
                         });
+
+                    for (idx, (name, hash_opt, tag_opt)) in rows.into_iter().enumerate() {
+                        let bg = if idx % 2 == 1 { BG_ROW_ALT } else { BG_CARD };
+                        egui::Frame::NONE
+                            .fill(bg)
+                            .inner_margin(egui::Margin::symmetric(8, 5))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    left_cell(ui, 150.0, 18.0, &mut |ui| {
+                                        ui.label(
+                                            RichText::new(name)
+                                                .family(mono_semibold_family())
+                                                .size(11.5)
+                                                .color(TEXT_PRIMARY),
+                                        );
+                                    });
+                                    left_cell(ui, 160.0, 18.0, &mut |ui| match hash_opt {
+                                        Some("present") => {
+                                            ui.label(
+                                                RichText::new("present")
+                                                    .monospace()
+                                                    .size(11.5)
+                                                    .color(ACCENT_BLUE),
+                                            );
+                                        }
+                                        Some(hash) => {
+                                            ui.label(
+                                                RichText::new(short_hash(hash))
+                                                    .monospace()
+                                                    .size(11.5)
+                                                    .color(ACCENT_BLUE),
+                                            )
+                                            .on_hover_text(hash);
+                                        }
+                                        None => {
+                                            ui.label(
+                                                RichText::new("(not present)")
+                                                    .monospace()
+                                                    .size(11.0)
+                                                    .color(TEXT_DIM),
+                                            );
+                                        }
+                                    });
+                                    if let Some((lbl, bg_t, bd_t, fg_t)) = tag_opt {
+                                        rect_tag(ui, lbl, bg_t, bd_t, fg_t);
+                                    }
+                                });
+                            });
+                    }
                 } else {
                     ui.label(RichText::new("No game folder selected.").color(TEXT_MUTED));
                 }
@@ -3618,11 +3652,11 @@ impl ManagerApp {
                     );
                 }
                 ui.add_space(6.0);
-                egui::Frame::none()
+                egui::Frame::NONE
                     .fill(BG_CODE)
-                    .rounding(Rounding::ZERO)
+                    .corner_radius(CornerRadius::ZERO)
                     .stroke(Stroke::new(1.0_f32, BORDER_DIM))
-                    .inner_margin(egui::Margin::same(8.0))
+                    .inner_margin(egui::Margin::same(8))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         egui::ScrollArea::vertical()
@@ -3633,7 +3667,7 @@ impl ManagerApp {
                                     egui::TextEdit::multiline(&mut self.log_preview.as_str())
                                         .font(egui::TextStyle::Monospace)
                                         .text_color(Color32::from_rgb(183, 198, 184))
-                                        .frame(false)
+                                        .frame(egui::Frame::NONE)
                                         .desired_width(f32::INFINITY),
                                 );
                             });
@@ -3649,11 +3683,11 @@ impl ManagerApp {
             Some("Set Steam/Proton launch option or patch user.reg"),
             |_| {},
             |ui| {
-                egui::Frame::none()
+                egui::Frame::NONE
                     .fill(BG_CODE)
-                    .rounding(Rounding::ZERO)
+                    .corner_radius(CornerRadius::ZERO)
                     .stroke(Stroke::new(1.0_f32, BORDER_DIM))
-                    .inner_margin(egui::Margin::symmetric(9.0, 6.0))
+                    .inner_margin(egui::Margin::symmetric(9, 6))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
@@ -3825,21 +3859,52 @@ impl ManagerApp {
 fn configure_visuals(ctx: &egui::Context) {
     configure_fonts(ctx);
 
-    let mut style = (*ctx.style()).clone();
+    let mut style = (*ctx.global_style()).clone();
     style.spacing.item_spacing = Vec2::new(7.0, 5.0);
     style.spacing.button_padding = Vec2::new(9.0, 4.0);
-    style.spacing.interact_size.y = 23.0;
+    style.spacing.interact_size.y = 22.0;
+
+    // Classic dark-olive solid scrollbar (fixes blinding white foreground_color thumb)
+    style.spacing.scroll = egui::style::ScrollStyle::solid();
     style.spacing.scroll.bar_width = 9.0;
-    style.spacing.scroll.floating = false;
+    style.spacing.scroll.bar_inner_margin = 4.0;
+    style.spacing.scroll.bar_outer_margin = 0.0;
+    style.spacing.scroll.foreground_color = false;
+
+    // Crisp integer typography scale across TextEdit, ComboBox, Checkbox, RadioButton
+    style.text_styles.insert(
+        egui::TextStyle::Body,
+        egui::FontId::proportional(12.0),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Button,
+        egui::FontId::proportional(12.0),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Monospace,
+        egui::FontId::monospace(11.0),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Small,
+        egui::FontId::proportional(10.0),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Heading,
+        egui::FontId::new(15.0, semibold_family()),
+    );
 
     let mut visuals = egui::Visuals::dark();
-    visuals.window_rounding = Rounding::same(0.0);
-    visuals.menu_rounding = Rounding::same(0.0);
-    visuals.widgets.noninteractive.rounding = Rounding::same(0.0);
-    visuals.widgets.inactive.rounding = Rounding::same(0.0);
-    visuals.widgets.hovered.rounding = Rounding::same(0.0);
-    visuals.widgets.active.rounding = Rounding::same(0.0);
-    visuals.widgets.open.rounding = Rounding::same(0.0);
+    visuals.text_options.font_hinting = true;
+    visuals.text_options.subpixel_binning = false;
+    visuals.slider_trailing_fill = true;
+
+    visuals.window_corner_radius = CornerRadius::ZERO;
+    visuals.menu_corner_radius = CornerRadius::ZERO;
+    visuals.widgets.noninteractive.corner_radius = CornerRadius::ZERO;
+    visuals.widgets.inactive.corner_radius = CornerRadius::ZERO;
+    visuals.widgets.hovered.corner_radius = CornerRadius::ZERO;
+    visuals.widgets.active.corner_radius = CornerRadius::ZERO;
+    visuals.widgets.open.corner_radius = CornerRadius::ZERO;
 
     visuals.panel_fill = BG_CANVAS;
     visuals.window_fill = BG_SUBCARD;
@@ -3850,17 +3915,18 @@ fn configure_visuals(ctx: &egui::Context) {
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_SECONDARY);
 
-    visuals.widgets.inactive.bg_fill = Color32::from_rgb(38, 45, 39);
+    // Muted olive handle/widget fill so scrollbar thumb & buttons match site/index.html
+    visuals.widgets.inactive.bg_fill = Color32::from_rgb(45, 53, 46);
     visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(35, 42, 36);
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(66, 76, 67));
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
 
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(50, 59, 51);
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(59, 70, 60);
     visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(47, 56, 48);
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(94, 107, 96));
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
 
-    visuals.widgets.active.bg_fill = Color32::from_rgb(56, 66, 57);
+    visuals.widgets.active.bg_fill = Color32::from_rgb(72, 85, 73);
     visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, ACCENT_GOLD);
     visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, ACCENT_GOLD);
 
@@ -3870,12 +3936,69 @@ fn configure_visuals(ctx: &egui::Context) {
 
     visuals.extreme_bg_color = BG_INSET;
     visuals.faint_bg_color = BG_ROW_ALT;
-    visuals.selection.bg_fill = Color32::from_rgb(62, 52, 26);
+    visuals.selection.bg_fill = Color32::from_rgb(92, 74, 30);
     visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT_GOLD);
     visuals.hyperlink_color = ACCENT_GOLD;
 
     style.visuals = visuals;
-    ctx.set_style(style);
+    ctx.set_global_style(style);
+}
+
+fn paint_banner_status_box(
+    ui: &mut egui::Ui,
+    target_val: &str,
+    target_col: Color32,
+    rel_val: &str,
+    rel_col: Color32,
+) {
+    let mono = egui::FontId::monospace(10.5);
+    let mono_b = egui::FontId::new(10.5, mono_semibold_family());
+    let (g_t_lbl, g_t_val, g_r_lbl, g_r_val, g_r_tail) = ui.ctx().fonts_mut(|f| {
+        (
+            f.layout_no_wrap("TARGET: ".to_string(), mono.clone(), TEXT_MUTED),
+            f.layout_no_wrap(target_val.to_string(), mono_b.clone(), target_col),
+            f.layout_no_wrap("RELEASE: ".to_string(), mono.clone(), TEXT_MUTED),
+            f.layout_no_wrap(rel_val.to_string(), mono_b, rel_col),
+            f.layout_no_wrap(" · 100% MP-SAFE".to_string(), mono, TEXT_MUTED),
+        )
+    });
+
+    let line1_w = g_t_lbl.size().x + g_t_val.size().x;
+    let line2_w = g_r_lbl.size().x + g_r_val.size().x + g_r_tail.size().x;
+    let line_h = g_t_lbl.size().y.max(g_r_lbl.size().y).ceil();
+    let pad_x = 9.0;
+    let pad_y = 5.0;
+    let gap_y = 2.0;
+    let desired = Vec2::new(
+        (line1_w.max(line2_w) + pad_x * 2.0).ceil(),
+        (line_h * 2.0 + gap_y + pad_y * 2.0).ceil(),
+    );
+
+    let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        p.rect(
+            rect,
+            CornerRadius::ZERO,
+            BG_INSET,
+            Stroke::new(1.0_f32, Color32::from_rgb(52, 61, 53)),
+            StrokeKind::Inside,
+        );
+        // Right-aligned lines inside the tight status readout box (matches site/index.html .status-box)
+        let y1 = (rect.top() + pad_y).round();
+        let x1 = (rect.right() - pad_x - line1_w).round();
+        let w_tl = g_t_lbl.size().x;
+        p.galley(egui::pos2(x1, y1), g_t_lbl, TEXT_MUTED);
+        p.galley(egui::pos2((x1 + w_tl).round(), y1), g_t_val, target_col);
+
+        let y2 = (y1 + line_h + gap_y).round();
+        let x2 = (rect.right() - pad_x - line2_w).round();
+        let w_rl = g_r_lbl.size().x;
+        let w_rv = g_r_val.size().x;
+        p.galley(egui::pos2(x2, y2), g_r_lbl, TEXT_MUTED);
+        p.galley(egui::pos2((x2 + w_rl).round(), y2), g_r_val, rel_col);
+        p.galley(egui::pos2((x2 + w_rl + w_rv).round(), y2), g_r_tail, TEXT_MUTED);
+    }
 }
 
 fn paint_vgrad(painter: &egui::Painter, rect: egui::Rect, top: Color32, bottom: Color32) {
@@ -3916,13 +4039,18 @@ fn paint_bevel(painter: &egui::Painter, rect: egui::Rect, hi: Color32, lo: Color
 }
 
 fn paint_scanlines(painter: &egui::Painter, rect: egui::Rect) {
-    let line_col = Color32::from_rgba_unmultiplied(255, 255, 255, 4);
+    // Ultra-subtle +3 RGB 1px horizontal stripes matching site/index.html rgba(255,255,255,0.016)
+    let line_col = Color32::from_rgb(21, 25, 22);
     let mut y = rect.top().floor();
     let bottom = rect.bottom();
     while y < bottom {
-        painter.line_segment(
-            [egui::pos2(rect.left(), y + 0.5), egui::pos2(rect.right(), y + 0.5)],
-            Stroke::new(1.0_f32, line_col),
+        painter.rect_filled(
+            egui::Rect::from_min_max(
+                egui::pos2(rect.left(), y),
+                egui::pos2(rect.right(), y + 1.0),
+            ),
+            CornerRadius::ZERO,
+            line_col,
         );
         y += 3.0;
     }
@@ -3946,14 +4074,14 @@ fn gold_cta_button(
     min_size: Vec2,
     enabled: bool,
 ) -> egui::Response {
-    let font_id = egui::FontId::new(11.5, semibold_family());
+    let font_id = egui::FontId::new(12.0, semibold_family());
     let text_col = if enabled { GOLD_BTN_TEXT } else { TEXT_DIM };
     let galley = ui
         .ctx()
-        .fonts(|f| f.layout_no_wrap(label.to_string(), font_id, text_col));
+        .fonts_mut(|f| f.layout_no_wrap(label.to_string(), font_id, text_col));
     let desired = Vec2::new(
-        (galley.size().x + 20.0).max(min_size.x),
-        (galley.size().y + 10.0).max(min_size.y),
+        (galley.size().x + 20.0).max(min_size.x).ceil(),
+        (galley.size().y + 10.0).max(min_size.y).ceil(),
     );
     let sense = if enabled {
         egui::Sense::click()
@@ -3964,8 +4092,13 @@ fn gold_cta_button(
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
         if !enabled {
-            p.rect_filled(rect, Rounding::ZERO, Color32::from_rgb(31, 36, 32));
-            p.rect_stroke(rect, Rounding::ZERO, Stroke::new(1.0_f32, BORDER_DIM));
+            p.rect_filled(rect, CornerRadius::ZERO, Color32::from_rgb(31, 36, 32));
+            p.rect_stroke(
+                rect,
+                CornerRadius::ZERO,
+                Stroke::new(1.0_f32, BORDER_DIM),
+                StrokeKind::Inside,
+            );
         } else {
             let hovered = response.hovered();
             let active = response.is_pointer_button_down_on();
@@ -3982,8 +4115,8 @@ fn gold_cta_button(
             }
         }
         let text_pos = egui::pos2(
-            rect.center().x - galley.size().x * 0.5,
-            rect.center().y - galley.size().y * 0.5,
+            (rect.center().x - galley.size().x * 0.5).round(),
+            (rect.center().y - galley.size().y * 0.5).round(),
         );
         p.galley(text_pos, galley, text_col);
     }
@@ -4007,10 +4140,10 @@ fn retro_button(
     };
     let galley = ui
         .ctx()
-        .fonts(|f| f.layout_no_wrap(label.to_string(), font_id, text_col));
+        .fonts_mut(|f| f.layout_no_wrap(label.to_string(), font_id, text_col));
     let desired = Vec2::new(
-        (galley.size().x + 16.0).max(min_size.x),
-        (galley.size().y + 8.0).max(min_size.y),
+        (galley.size().x + 16.0).max(min_size.x).ceil(),
+        (galley.size().y + 8.0).max(min_size.y).ceil(),
     );
     let sense = if enabled {
         egui::Sense::click()
@@ -4021,8 +4154,13 @@ fn retro_button(
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
         if !enabled {
-            p.rect_filled(rect, Rounding::ZERO, Color32::from_rgb(28, 33, 29));
-            p.rect_stroke(rect, Rounding::ZERO, Stroke::new(1.0_f32, BORDER_DIM));
+            p.rect_filled(rect, CornerRadius::ZERO, Color32::from_rgb(28, 33, 29));
+            p.rect_stroke(
+                rect,
+                CornerRadius::ZERO,
+                Stroke::new(1.0_f32, BORDER_DIM),
+                StrokeKind::Inside,
+            );
         } else {
             let hovered = response.hovered();
             let active = response.is_pointer_button_down_on();
@@ -4046,49 +4184,50 @@ fn retro_button(
             }
         }
         let text_pos = egui::pos2(
-            rect.center().x - galley.size().x * 0.5,
-            rect.center().y - galley.size().y * 0.5,
+            (rect.center().x - galley.size().x * 0.5).round(),
+            (rect.center().y - galley.size().y * 0.5).round(),
         );
         p.galley(text_pos, galley, text_col);
     }
     response
 }
 
+/// Attached 2005 folder tab. Returns `Some(rect)` if this tab is active so caller leaves bottom border open under it.
 fn nav_tab_button(
     ui: &mut egui::Ui,
     current: &mut Tab,
     target: Tab,
     label: &str,
     badge_color: Option<Color32>,
-) {
+) -> Option<egui::Rect> {
     let selected = *current == target;
     let text_color = if selected { ACCENT_GOLD } else { TEXT_MUTED };
     let font_id = egui::FontId::new(11.5, semibold_family());
     let galley = ui
         .ctx()
-        .fonts(|f| f.layout_no_wrap(label.to_string(), font_id, text_color));
+        .fonts_mut(|f| f.layout_no_wrap(label.to_string(), font_id, text_color));
     let dot_extra = if badge_color.is_some() { 12.0 } else { 0.0 };
-    let desired = Vec2::new(galley.size().x + 22.0 + dot_extra, 27.0);
+    let desired = Vec2::new((galley.size().x + 22.0 + dot_extra).ceil(), 27.0);
     let (rect, response) = ui.allocate_exact_size(desired, egui::Sense::click());
     if response.clicked() {
         *current = target;
     }
+    let now_selected = *current == target;
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
-        let bg = if selected {
+        let bg = if now_selected {
             BG_CANVAS
         } else if response.hovered() {
             Color32::from_rgb(33, 39, 34)
         } else {
             Color32::from_rgb(25, 30, 26)
         };
-        p.rect_filled(rect, Rounding::ZERO, bg);
+        p.rect_filled(rect, CornerRadius::ZERO, bg);
         let r = rect.shrink(0.5);
-        if selected {
-            // 2px solid brass-gold top accent bar + raised left/right borders, open bottom
+        if now_selected {
             p.rect_filled(
                 egui::Rect::from_min_max(rect.left_top(), egui::pos2(rect.right(), rect.top() + 2.0)),
-                Rounding::ZERO,
+                CornerRadius::ZERO,
                 ACCENT_GOLD,
             );
             p.line_segment([r.left_top(), r.left_bottom()], Stroke::new(1.0_f32, BORDER_STRONG));
@@ -4096,38 +4235,37 @@ fn nav_tab_button(
                 [r.right_top(), r.right_bottom()],
                 Stroke::new(1.0_f32, Color32::from_rgb(58, 67, 59)),
             );
-            // Overdraw the 1px panel border below the active tab so it visually merges into canvas
-            p.line_segment(
-                [
-                    egui::pos2(rect.left() + 1.0, rect.bottom() + 0.5),
-                    egui::pos2(rect.right() - 1.0, rect.bottom() + 0.5),
-                ],
-                Stroke::new(2.0_f32, BG_CANVAS),
-            );
         } else {
             p.line_segment([r.left_top(), r.right_top()], Stroke::new(1.0_f32, BORDER_SUBTLE));
             p.line_segment([r.left_top(), r.left_bottom()], Stroke::new(1.0_f32, BORDER_SUBTLE));
             p.line_segment([r.right_top(), r.right_bottom()], Stroke::new(1.0_f32, BORDER_SUBTLE));
         }
 
-        let fg = if selected {
+        let fg = if now_selected {
             ACCENT_GOLD
         } else if response.hovered() {
             TEXT_PRIMARY
         } else {
             TEXT_MUTED
         };
-        let text_x = rect.left() + 11.0;
-        let text_pos = egui::pos2(text_x, rect.center().y - galley.size().y * 0.5 + 1.0);
+        let text_pos = egui::pos2(
+            (rect.left() + 11.0).round(),
+            (rect.center().y - galley.size().y * 0.5 + 1.0).round(),
+        );
         p.galley(text_pos, galley, fg);
 
         if let Some(dot_col) = badge_color {
             let dot_rect = egui::Rect::from_center_size(
-                egui::pos2(rect.right() - 10.0, rect.center().y + 1.0),
+                egui::pos2((rect.right() - 10.0).round(), (rect.center().y + 1.0).round()),
                 Vec2::splat(6.0),
             );
-            p.rect_filled(dot_rect, Rounding::ZERO, dot_col);
+            p.rect_filled(dot_rect, CornerRadius::ZERO, dot_col);
         }
+    }
+    if now_selected {
+        Some(rect)
+    } else {
+        None
     }
 }
 
@@ -4137,11 +4275,11 @@ fn full_width_card(
     border: Color32,
     add_body: impl FnOnce(&mut egui::Ui),
 ) {
-    egui::Frame::none()
+    egui::Frame::NONE
         .fill(bg)
-        .rounding(Rounding::ZERO)
+        .corner_radius(CornerRadius::ZERO)
         .stroke(Stroke::new(1.0_f32, border))
-        .inner_margin(egui::Margin::symmetric(12.0, 9.0))
+        .inner_margin(egui::Margin::symmetric(11, 8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             add_body(ui);
@@ -4155,18 +4293,17 @@ fn section_box(
     add_header_action: impl FnOnce(&mut egui::Ui),
     add_body: impl FnOnce(&mut egui::Ui),
 ) {
-    let outer = egui::Frame::none()
+    let outer = egui::Frame::NONE
         .fill(BG_CARD)
-        .rounding(Rounding::ZERO)
+        .corner_radius(CornerRadius::ZERO)
         .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
         .inner_margin(egui::Margin::ZERO)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
 
-            // Reserve a background layer slot for the header bar gradient
             let bg_shape = ui.painter().add(egui::Shape::Noop);
-            let head_resp = egui::Frame::none()
-                .inner_margin(egui::Margin::symmetric(10.0, 6.0))
+            let head_resp = egui::Frame::NONE
+                .inner_margin(egui::Margin::symmetric(10, 6))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
@@ -4190,7 +4327,6 @@ fn section_box(
                     });
                 });
             let hr = head_resp.response.rect;
-            // Fill background mesh into reserved slot
             let mut mesh = egui::epaint::Mesh::default();
             let uv = egui::epaint::WHITE_UV;
             mesh.vertices.push(egui::epaint::Vertex { pos: hr.left_top(), uv, color: BG_BOX_HEAD_TOP });
@@ -4204,18 +4340,20 @@ fn section_box(
                 Stroke::new(1.0_f32, BORDER_SUBTLE),
             );
 
-            // Body
-            egui::Frame::none()
-                .inner_margin(egui::Margin::symmetric(12.0, 10.0))
+            egui::Frame::NONE
+                .inner_margin(egui::Margin::symmetric(12, 10))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     add_body(ui);
                 });
         });
-    // Crisp 1px outer shadow ring like site/index.html (.box)
     let r = outer.response.rect.expand(0.5);
-    ui.painter()
-        .rect_stroke(r, Rounding::ZERO, Stroke::new(1.0_f32, BG_OUTER));
+    ui.painter().rect_stroke(
+        r,
+        CornerRadius::ZERO,
+        Stroke::new(1.0_f32, BG_OUTER),
+        StrokeKind::Outside,
+    );
 }
 
 fn subtle_divider(ui: &mut egui::Ui) {
@@ -4243,53 +4381,61 @@ fn row_spacer(ui: &mut egui::Ui) {
     ui.add_space(5.0);
 }
 
-fn rect_tag(ui: &mut egui::Ui, text: &str, bg: Color32, border: Color32, fg: Color32) {
+fn rect_tag(ui: &mut egui::Ui, text: &str, bg: Color32, border: Color32, fg: Color32) -> egui::Response {
     let font_id = egui::FontId::new(10.5, mono_semibold_family());
     let galley = ui
         .ctx()
-        .fonts(|f| f.layout_no_wrap(text.to_string(), font_id, fg));
-    let desired = galley.size() + Vec2::new(12.0, 5.0);
-    let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
+        .fonts_mut(|f| f.layout_no_wrap(text.to_string(), font_id, fg));
+    let desired = Vec2::new((galley.size().x + 12.0).ceil(), (galley.size().y + 5.0).ceil());
+    let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::hover());
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
-        p.rect(rect, Rounding::ZERO, bg, Stroke::new(1.0_f32, border));
+        p.rect(
+            rect,
+            CornerRadius::ZERO,
+            bg,
+            Stroke::new(1.0_f32, border),
+            StrokeKind::Inside,
+        );
         let text_pos = egui::pos2(
-            rect.left() + 6.0,
-            rect.center().y - galley.size().y * 0.5,
+            (rect.left() + 6.0).round(),
+            (rect.center().y - galley.size().y * 0.5).round(),
         );
         p.galley(text_pos, galley, fg);
     }
+    resp
 }
 
 fn ini_key_chip(ui: &mut egui::Ui, key: &str) {
     let font_id = egui::FontId::monospace(10.5);
     let galley = ui
         .ctx()
-        .fonts(|f| f.layout_no_wrap(key.to_string(), font_id, FILE_SAGE));
-    let desired = galley.size() + Vec2::new(10.0, 3.0);
+        .fonts_mut(|f| f.layout_no_wrap(key.to_string(), font_id, FILE_SAGE));
+    let desired = Vec2::new((galley.size().x + 10.0).ceil(), (galley.size().y + 3.0).ceil());
     let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
         p.rect(
             rect,
-            Rounding::ZERO,
+            CornerRadius::ZERO,
             BG_INSET,
             Stroke::new(1.0_f32, Color32::from_rgb(44, 53, 45)),
+            StrokeKind::Inside,
         );
         let text_pos = egui::pos2(
-            rect.left() + 5.0,
-            rect.center().y - galley.size().y * 0.5,
+            (rect.left() + 5.0).round(),
+            (rect.center().y - galley.size().y * 0.5).round(),
         );
         p.galley(text_pos, galley, FILE_SAGE);
     }
 }
 
 fn callout_banner(ui: &mut egui::Ui, bg: Color32, border: Color32, fg: Color32, text: &str) {
-    egui::Frame::none()
+    egui::Frame::NONE
         .fill(bg)
-        .rounding(Rounding::ZERO)
+        .corner_radius(CornerRadius::ZERO)
         .stroke(Stroke::new(1.0_f32, border))
-        .inner_margin(egui::Margin::symmetric(10.0, 6.0))
+        .inner_margin(egui::Margin::symmetric(10, 6))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.add(egui::Label::new(RichText::new(text).size(11.5).color(fg)).wrap());
@@ -4338,8 +4484,8 @@ fn format_comp_status(
             true,
             true,
         ),
-        ComponentHealth::Unmanaged { details } => (
-            details.to_uppercase(),
+        ComponentHealth::Unmanaged { .. } => (
+            "MANUAL INSTALL".to_string(),
             AMBER_BG,
             AMBER_BD,
             ACCENT_GOLD,
@@ -4361,7 +4507,7 @@ fn two_column_row(
     let left_w = (avail_w - right_w - gap).max(160.0);
     let start_pos = ui.cursor().min;
 
-    let left_resp = ui.allocate_new_ui(
+    let mut left_ui = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(egui::Rect::from_min_max(
                 start_pos,
@@ -4371,27 +4517,23 @@ fn two_column_row(
                 ),
             ))
             .layout(egui::Layout::top_down(egui::Align::LEFT)),
-        |ui| {
-            ui.set_width(left_w);
-            add_left(ui);
-        },
     );
-    let left_h = left_resp.response.rect.height();
+    left_ui.set_width(left_w);
+    add_left(&mut left_ui);
+    let left_h = left_ui.min_rect().height();
 
     let row_h = left_h.max(24.0);
     let right_rect = egui::Rect::from_min_size(
         egui::pos2(start_pos.x + left_w + gap, start_pos.y),
         Vec2::new(right_w, row_h),
     );
-    let right_resp = ui.allocate_new_ui(
+    let mut right_ui = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(right_rect)
             .layout(egui::Layout::right_to_left(egui::Align::Center)),
-        |ui| {
-            add_right(ui);
-        },
     );
-    let final_h = left_h.max(right_resp.response.rect.height());
+    add_right(&mut right_ui);
+    let final_h = left_h.max(right_ui.min_rect().height());
     ui.advance_cursor_after_rect(egui::Rect::from_min_size(
         start_pos,
         Vec2::new(avail_w, final_h),
@@ -4418,11 +4560,11 @@ fn component_row(
     out_secondary: &mut bool,
 ) {
     let fill = if row_alt { BG_ROW_ALT } else { BG_CARD };
-    egui::Frame::none()
+    egui::Frame::NONE
         .fill(fill)
-        .rounding(Rounding::ZERO)
+        .corner_radius(CornerRadius::ZERO)
         .stroke(Stroke::new(1.0_f32, BORDER_DIM))
-        .inner_margin(egui::Margin::symmetric(11.0, 9.0))
+        .inner_margin(egui::Margin::symmetric(11, 9))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             let buttons_w = 186.0;
@@ -4452,7 +4594,7 @@ fn component_row(
                     });
                     ui.add_space(3.0);
                     ui.add(
-                        egui::Label::new(RichText::new(desc).size(11.2).color(TEXT_MUTED)).wrap(),
+                        egui::Label::new(RichText::new(desc).size(11.0).color(TEXT_MUTED)).wrap(),
                     );
                 },
                 |ui| {
@@ -4497,7 +4639,7 @@ fn toggle_switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
         response.mark_changed();
     }
     response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), *on, "")
+        egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), *on, "")
     });
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
@@ -4509,9 +4651,9 @@ fn toggle_switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
         } else {
             Color32::from_rgb(60, 70, 61)
         };
-        p.rect_filled(rect, Rounding::ZERO, Color32::from_rgb(17, 20, 18));
+        p.rect_filled(rect, CornerRadius::ZERO, Color32::from_rgb(17, 20, 18));
 
-        let mid_x = rect.center().x;
+        let mid_x = rect.center().x.round();
         let left_half = egui::Rect::from_min_max(
             egui::pos2(rect.left() + 1.0, rect.top() + 1.0),
             egui::pos2(mid_x, rect.bottom() - 1.0),
@@ -4548,32 +4690,41 @@ fn toggle_switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
         };
 
         if on_bg != Color32::TRANSPARENT {
-            p.rect_filled(left_half, Rounding::ZERO, on_bg);
+            p.rect_filled(left_half, CornerRadius::ZERO, on_bg);
         }
         if off_bg != Color32::TRANSPARENT {
-            p.rect_filled(right_half, Rounding::ZERO, off_bg);
+            p.rect_filled(right_half, CornerRadius::ZERO, off_bg);
         }
         p.line_segment(
             [egui::pos2(mid_x, rect.top() + 1.0), egui::pos2(mid_x, rect.bottom() - 1.0)],
             Stroke::new(1.0_f32, div_col),
         );
-        p.rect_stroke(rect, Rounding::ZERO, Stroke::new(1.0_f32, border_col));
+        p.rect_stroke(
+            rect,
+            CornerRadius::ZERO,
+            Stroke::new(1.0_f32, border_col),
+            StrokeKind::Inside,
+        );
 
         let font_id = egui::FontId::new(10.5, mono_semibold_family());
-        let g_on = ui.ctx().fonts(|f| f.layout_no_wrap("ON".to_string(), font_id.clone(), on_fg));
-        let g_off = ui.ctx().fonts(|f| f.layout_no_wrap("OFF".to_string(), font_id, off_fg));
+        let (g_on, g_off) = ui.ctx().fonts_mut(|f| {
+            (
+                f.layout_no_wrap("ON".to_string(), font_id.clone(), on_fg),
+                f.layout_no_wrap("OFF".to_string(), font_id, off_fg),
+            )
+        });
         p.galley(
             egui::pos2(
-                left_half.center().x - g_on.size().x * 0.5,
-                left_half.center().y - g_on.size().y * 0.5,
+                (left_half.center().x - g_on.size().x * 0.5).round(),
+                (left_half.center().y - g_on.size().y * 0.5).round(),
             ),
             g_on,
             on_fg,
         );
         p.galley(
             egui::pos2(
-                right_half.center().x - g_off.size().x * 0.5,
-                right_half.center().y - g_off.size().y * 0.5,
+                (right_half.center().x - g_off.size().x * 0.5).round(),
+                (right_half.center().y - g_off.size().y * 0.5).round(),
             ),
             g_off,
             off_fg,
@@ -4635,7 +4786,7 @@ fn setting_row_with_control(
             if !desc.is_empty() {
                 ui.add_space(2.0);
                 ui.add(
-                    egui::Label::new(RichText::new(desc).size(11.2).color(TEXT_MUTED)).wrap(),
+                    egui::Label::new(RichText::new(desc).size(11.0).color(TEXT_MUTED)).wrap(),
                 );
             }
         },
