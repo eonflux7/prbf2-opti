@@ -31,7 +31,7 @@
 #include <cwctype>
 
 #ifndef PR_OPTI_VERSION_STR
-#define PR_OPTI_VERSION_STR "1.5.1"
+#define PR_OPTI_VERSION_STR "1.5.2"
 #endif
 #ifndef PR_OPTI_GIT_SHA_STR
 #define PR_OPTI_GIT_SHA_STR "unknown"

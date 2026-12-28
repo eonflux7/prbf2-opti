@@ -105,7 +105,7 @@ PR_HOOK_ALIGN BOOL CALLBACK initOnceCallback(PINIT_ONCE, PVOID, PVOID*) {
     HMODULE memMod = GetModuleHandleA("Memory.dll");
 
 #ifndef PR_OPTI_VERSION_STR
-#define PR_OPTI_VERSION_STR "1.5.1"
+#define PR_OPTI_VERSION_STR "1.5.2"
 #endif
 #ifndef PR_OPTI_GIT_SHA_STR
 #define PR_OPTI_GIT_SHA_STR "unknown"
