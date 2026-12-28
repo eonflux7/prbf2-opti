@@ -1266,6 +1266,19 @@ uint32_t executeInstancedWalkNear(RaShaderRaw* shader,
                 }
                 if (activeInstStream != instStream) {
                     dev->SetStreamSourceFreq(instStream, D3DSTREAMSOURCE_INSTANCEDATA | 1u);
+                    // Invalidate StateManager's mirror for instStream immediately so any subsequent
+                    // Material::applyStreams() binding a live VB to this stream is guaranteed to miss
+                    // StateManager's cache and set streamDirty[instStream] = 1 before releaseInstStream().
+                    if (instStream < 16u) {
+                        auto* smVBs     = reinterpret_cast<IDirect3DVertexBuffer9**>(smBase + kStateMgr_StreamVBBaseOff);
+                        auto* smOffsets = reinterpret_cast<uint32_t*>(smBase + kStateMgr_StreamOffsetBaseOff);
+                        auto* smStrides = reinterpret_cast<uint32_t*>(smBase + kStateMgr_StreamStrideBaseOff);
+                        auto* smDirty   = reinterpret_cast<uint32_t*>(smBase + kStateMgr_StreamDirtyBaseOff);
+                        smVBs[instStream] = nullptr;
+                        smOffsets[instStream] = ~0u;
+                        smStrides[instStream] = ~0u;
+                        smDirty[instStream] = 0u;
+                    }
                     activeInstStream = instStream;
                 }
 

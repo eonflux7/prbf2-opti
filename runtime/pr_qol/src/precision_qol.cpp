@@ -790,9 +790,10 @@ bool install1pWeaponBoneCaptureHook(uintptr_t exeBase) {
     std::memcpy(code + p, kExpected, 6); p += 6;
     // test eax, eax
     code[p++] = 0x85; code[p++] = 0xC0;
-    // jnz rel8 (patched below)
-    code[p++] = 0x75;
-    const size_t jnzDispPos = p++;
+    // jnz rel32 (patched below)
+    code[p++] = 0x0F; code[p++] = 0x85;
+    const size_t jnzDispPos = p;
+    p += 4;
     // pushad; pushfd
     code[p++] = 0x60;
     code[p++] = 0x9C;
@@ -835,8 +836,9 @@ bool install1pWeaponBoneCaptureHook(uintptr_t exeBase) {
     // popfd; popad
     code[p++] = 0x9D;
     code[p++] = 0x61;
-    // Patch jnz target to jump right here (jmp site + 6)
-    code[jnzDispPos] = static_cast<uint8_t>(p - (jnzDispPos + 1));
+    // Patch jnz rel32 target to jump right here (jmp site + 6)
+    const int32_t jnzRel = static_cast<int32_t>(p - (jnzDispPos + 4));
+    std::memcpy(code + jnzDispPos, &jnzRel, 4);
     // jmp site + 6
     code[p++] = 0xE9;
     const int32_t jmpRel = static_cast<int32_t>(

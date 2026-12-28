@@ -593,7 +593,10 @@ void syncOpenAlSoftDevice(bool forceReset, bool fromMainThread = false) {
     const int attribCount = buildOpenAlSoftAttribs(h, attribs, 12);
     bool resetOk = false;
     if (fnReset && attribCount > 0) {
+        // Lock order: g_openalCs -> g_listenerCommitLock (matches hookBfSoundOpen).
+        AcquireSRWLockExclusive(&g_listenerCommitLock);
         resetOk = (fnReset(h.dev, attribs) != 0);
+        ReleaseSRWLockExclusive(&g_listenerCommitLock);
         if (resetOk) {
             g_hrtfResets.fetch_add(1, std::memory_order_relaxed);
         }
@@ -702,7 +705,11 @@ bool tryReopenOpenAlSoftDevice() {
     if (fnReopen) {
         int attribs[12] = {0};
         const int attribCount = buildOpenAlSoftAttribs(h, attribs, 12);
-        if (fnReopen(h.dev, nullptr, attribCount > 0 ? attribs : nullptr) != 0) {
+        // Lock order: g_openalCs -> g_listenerCommitLock (matches hookBfSoundOpen).
+        AcquireSRWLockExclusive(&g_listenerCommitLock);
+        const char reopenRc = fnReopen(h.dev, nullptr, attribCount > 0 ? attribs : nullptr);
+        ReleaseSRWLockExclusive(&g_listenerCommitLock);
+        if (reopenRc != 0) {
             ok = true;
             g_openalReopens.fetch_add(1, std::memory_order_relaxed);
             int hrtfStatus = -1;
