@@ -6,7 +6,7 @@ REPO_ROOT="$(cd "$RUNTIME_DIR/.." && pwd)"
 OUT_DIR="$RUNTIME_DIR/build"
 mkdir -p "$OUT_DIR/obj" "$OUT_DIR/symbols"
 
-RUNTIME_VERSION="1.5.0"
+RUNTIME_VERSION="1.5.1"
 if [ -f "$RUNTIME_DIR/VERSION" ]; then
   RUNTIME_VERSION="$(tr -d '[:space:]' < "$RUNTIME_DIR/VERSION")"
 fi
