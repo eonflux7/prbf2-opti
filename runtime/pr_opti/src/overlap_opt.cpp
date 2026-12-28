@@ -181,7 +181,12 @@ using FnPsmApplySettings  = void (__attribute__((thiscall)) *)(void*, const void
 using FnTerrainWorldBegin = void (__attribute__((thiscall)) *)(void*);
 
 using FnSoundUpdateDemo   = void (__attribute__((thiscall)) *)(void*, int, const Mat4*, const Vec3*, bool);
-using FnSoundUpdateLive   = void (__attribute__((thiscall)) *)(void*, int);
+using FnSoundDtor         = void* (__attribute__((thiscall)) *)(void*, uint32_t);
+using FnSoundCreate       = void* (__attribute__((thiscall)) *)(void*, void*, void*);
+using FnSoundVoid         = void (__attribute__((thiscall)) *)(void*);
+using FnSoundPtrArg       = void (__attribute__((thiscall)) *)(void*, const void*);
+using FnSoundIntArg       = void (__attribute__((thiscall)) *)(void*, int);
+using FnSoundOpen         = int (__attribute__((thiscall)) *)(void*, int, const void*, int);
 using FnCalcRoomRatio     = float (__attribute__((thiscall)) *)(void*, const Vec3*);
 
 // ObjectManager spatial-query vtable slots sharing non-thread-safe scratch std::vector at [this+0x60].
@@ -220,7 +225,14 @@ void** g_lastRejectedTerrainVtbl = nullptr;
 bool g_terrainHooked = false;
 
 FnSoundUpdateDemo   g_origSoundUpdateDemo = nullptr;
-FnSoundUpdateLive   g_origSoundUpdateLive = nullptr;
+FnSoundDtor         g_origSoundDtor = nullptr;
+FnSoundCreate       g_origSoundCreate = nullptr;
+FnSoundVoid         g_origSoundLoadFiles = nullptr;
+FnSoundPtrArg       g_origSoundPlayStr = nullptr;
+FnSoundPtrArg       g_origSoundStopStr = nullptr;
+FnSoundIntArg       g_origSoundPlayInt = nullptr;
+FnSoundIntArg       g_origSoundStopInt = nullptr;
+FnSoundOpen         g_origSoundOpen = nullptr;
 FnCalcRoomRatio     g_origCalcRoomRatio = nullptr;
 bool                g_roomRatioHooked = false;
 
@@ -343,18 +355,10 @@ void runSoundJob(void* raw) {
     auto* job = static_cast<SoundJobCtx*>(raw);
     if (g_logEnabled) {
         const int64_t t0 = qpcNow();
-        if (job->isDemo) {
-            g_origSoundUpdateDemo(job->self, job->steps, &job->listener, &job->velocity, job->windActive);
-        } else {
-            g_origSoundUpdateLive(job->self, job->steps);
-        }
+        g_origSoundUpdateDemo(job->self, job->steps, &job->listener, &job->velocity, job->windActive);
         recordWorkerUs(qpcNow() - t0, g_usSoundWorker, g_maxUsSoundWorker);
     } else {
-        if (job->isDemo) {
-            g_origSoundUpdateDemo(job->self, job->steps, &job->listener, &job->velocity, job->windActive);
-        } else {
-            g_origSoundUpdateLive(job->self, job->steps);
-        }
+        g_origSoundUpdateDemo(job->self, job->steps, &job->listener, &job->velocity, job->windActive);
     }
 }
 
@@ -470,11 +474,7 @@ void flushPendingSoundSync() {
     if (!g_pendingSound.valid) return;
     SoundJobCtx job = g_pendingSound;
     g_pendingSound.valid = false;
-    if (job.isDemo) {
-        g_origSoundUpdateDemo(job.self, job.steps, &job.listener, &job.velocity, job.windActive);
-    } else {
-        g_origSoundUpdateLive(job.self, job.steps);
-    }
+    g_origSoundUpdateDemo(job.self, job.steps, &job.listener, &job.velocity, job.windActive);
     ++g_statSoundSync;
 }
 
@@ -537,6 +537,8 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookPsmUpdate(void* self, float dt)
     g_stage2LaunchedThisFrame = false;
 
     joinPsmIfNeeded();
+    // Enforce strict mutual exclusion between g_psmLane and g_soundLane (prevents AB-BA deadlocks).
+    joinSoundIfNeeded();
     // Only run PSM::update asynchronously when both ObjectDrawer::enqueue (pre-enqueue) AND
     // GeomStreamTick (end-of-renderFrame, covering beginScene failure / Alt-Tab early exits)
     // guarantee join barriers.
@@ -610,11 +612,17 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookPsmClearMeshList(void* self) {
 }
 
 // ---------------------------------------------------------------------------
-// BfSound hooks
+// BfSound hooks (slot 5 only + mutator join guards; slot 6 update(int) stays on main thread!)
 // ---------------------------------------------------------------------------
 
 PR_HOOK_ALIGN void __attribute__((thiscall)) hookSoundUpdateDemo(void* self, int steps, const Mat4* listener,
                                                    const Vec3* velocity, bool windActive) {
+    // Belt-and-suspenders guard: if ever invoked from g_soundLane itself, run inline.
+    if (g_soundLane.isSameThread()) {
+        g_origSoundUpdateDemo(self, steps, listener, velocity, windActive);
+        return;
+    }
+
     joinSoundIfNeeded();
     if (g_pendingSound.valid) {
         flushPendingSoundSync();
@@ -640,25 +648,46 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookSoundUpdateDemo(void* self, int
     ++g_statSoundSync;
 }
 
-PR_HOOK_ALIGN void __attribute__((thiscall)) hookSoundUpdateLive(void* self, int steps) {
+PR_HOOK_ALIGN void* __attribute__((thiscall)) hookSoundDtor(void* self, uint32_t flags) {
     joinSoundIfNeeded();
-    if (g_pendingSound.valid) {
-        flushPendingSoundSync();
-    }
+    g_pendingSound.valid = false;
+    return g_origSoundDtor(self, flags);
+}
 
-    if (g_soundLane.active() && g_renderEndBarrierActive && g_renderFrameSeq > 0 &&
-        g_renderFrameSeq != g_lastSoundFrameSeq) {
-        g_lastSoundFrameSeq = g_renderFrameSeq;
-        g_pendingSound.valid = true;
-        g_pendingSound.isDemo = false;
-        g_pendingSound.self = self;
-        g_pendingSound.steps = steps;
-        return;
-    }
+PR_HOOK_ALIGN void* __attribute__((thiscall)) hookSoundCreate(void* self, void* tmpl, void* obj) {
+    joinSoundIfNeeded();
+    return g_origSoundCreate(self, tmpl, obj);
+}
 
-    g_lastSoundFrameSeq = g_renderFrameSeq;
-    g_origSoundUpdateLive(self, steps);
-    ++g_statSoundSync;
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookSoundLoadFiles(void* self) {
+    joinSoundIfNeeded();
+    g_origSoundLoadFiles(self);
+}
+
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookSoundPlayStr(void* self, const void* str) {
+    joinSoundIfNeeded();
+    g_origSoundPlayStr(self, str);
+}
+
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookSoundStopStr(void* self, const void* str) {
+    joinSoundIfNeeded();
+    g_origSoundStopStr(self, str);
+}
+
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookSoundPlayInt(void* self, int id) {
+    joinSoundIfNeeded();
+    g_origSoundPlayInt(self, id);
+}
+
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookSoundStopInt(void* self, int id) {
+    joinSoundIfNeeded();
+    g_origSoundStopInt(self, id);
+}
+
+PR_HOOK_ALIGN int __attribute__((thiscall)) hookSoundOpen(void* self, int quality, const void* prov, int maxVoices) {
+    joinSoundIfNeeded();
+    g_pendingSound.valid = false;
+    return g_origSoundOpen(self, quality, prov, maxVoices);
 }
 
 } // namespace
@@ -729,21 +758,39 @@ bool installOverlapHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Log
     }
 
     int soundOk = 0;
+    int soundGuardsOk = 0;
     if (exeBase) {
         using namespace proffsets::exe;
-        if (patchVtableSlotRva(reinterpret_cast<void**>(exeBase + kVtable_BF2Sound), static_cast<size_t>(kSlot_BF2Sound_UpdateDemo),
+        auto* sndVt = reinterpret_cast<void**>(exeBase + kVtable_BF2Sound);
+        // Hook ONLY slot 5 (update(steps, listener, velocity, windActive)).
+        // Leave slot 6 (update(steps)) unhooked so live MP runs WeakPtr & camera snapshot on the
+        // main thread and then dispatches cleanly into slot 5 with snapshotted value arguments.
+        if (patchVtableSlotRva(sndVt, static_cast<size_t>(kSlot_BF2Sound_UpdateDemo),
                                exeBase, kFn_BF2Sound_UpdateDemo, reinterpret_cast<const void*>(&hookSoundUpdateDemo),
                                &orig, logFn, "BfSound::updateDemo")) {
             g_origSoundUpdateDemo = reinterpret_cast<FnSoundUpdateDemo>(orig);
             ++soundOk;
         }
-        if (patchVtableSlotRva(reinterpret_cast<void**>(exeBase + kVtable_BF2Sound), static_cast<size_t>(kSlot_BF2Sound_UpdateLive),
-                               exeBase, kFn_BF2Sound_UpdateLive, reinterpret_cast<const void*>(&hookSoundUpdateLive),
-                               &orig, logFn, "BfSound::updateLive")) {
-            g_origSoundUpdateLive = reinterpret_cast<FnSoundUpdateLive>(orig);
-            ++soundOk;
-        }
-        if (soundOk == 2) {
+        // Guard BfSound mutator vtable slots so HUD/UI playSound, createSound, open, or ~BfSound
+        // always join g_soundLane before mutating BfSoundEngine::m_newSamples or OpenAL device state.
+        if (patchVtableSlotRva(sndVt, 4u, exeBase, 0x3E1520u, reinterpret_cast<const void*>(&hookSoundDtor),
+                               &orig, logFn, "BfSound::dtor")) { g_origSoundDtor = reinterpret_cast<FnSoundDtor>(orig); ++soundGuardsOk; }
+        if (patchVtableSlotRva(sndVt, 7u, exeBase, 0x3DE130u, reinterpret_cast<const void*>(&hookSoundCreate),
+                               &orig, logFn, "BfSound::createSound")) { g_origSoundCreate = reinterpret_cast<FnSoundCreate>(orig); ++soundGuardsOk; }
+        if (patchVtableSlotRva(sndVt, 8u, exeBase, 0x3DE1B0u, reinterpret_cast<const void*>(&hookSoundLoadFiles),
+                               &orig, logFn, "BfSound::loadFiles")) { g_origSoundLoadFiles = reinterpret_cast<FnSoundVoid>(orig); ++soundGuardsOk; }
+        if (patchVtableSlotRva(sndVt, 10u, exeBase, 0x3DE210u, reinterpret_cast<const void*>(&hookSoundPlayStr),
+                               &orig, logFn, "BfSound::playStr")) { g_origSoundPlayStr = reinterpret_cast<FnSoundPtrArg>(orig); ++soundGuardsOk; }
+        if (patchVtableSlotRva(sndVt, 11u, exeBase, 0x3DE250u, reinterpret_cast<const void*>(&hookSoundStopStr),
+                               &orig, logFn, "BfSound::stopStr")) { g_origSoundStopStr = reinterpret_cast<FnSoundPtrArg>(orig); ++soundGuardsOk; }
+        if (patchVtableSlotRva(sndVt, 12u, exeBase, 0x3DE230u, reinterpret_cast<const void*>(&hookSoundPlayInt),
+                               &orig, logFn, "BfSound::playInt")) { g_origSoundPlayInt = reinterpret_cast<FnSoundIntArg>(orig); ++soundGuardsOk; }
+        if (patchVtableSlotRva(sndVt, 13u, exeBase, 0x3DE270u, reinterpret_cast<const void*>(&hookSoundStopInt),
+                               &orig, logFn, "BfSound::stopInt")) { g_origSoundStopInt = reinterpret_cast<FnSoundIntArg>(orig); ++soundGuardsOk; }
+        if (patchVtableSlotRva(sndVt, 19u, exeBase, kFn_BF2Sound_Open, reinterpret_cast<const void*>(&hookSoundOpen),
+                               &orig, logFn, "BfSound::open")) { g_origSoundOpen = reinterpret_cast<FnSoundOpen>(orig); ++soundGuardsOk; }
+
+        if (soundOk == 1) {
             void* origRoom = nullptr;
             if (patchRel32Call(exeBase + kCallSite_BF2Sound_CalcRoomRatio,
                                reinterpret_cast<uintptr_t>(exeBase + kFn_BF2Sound_CalcRoomRatio),
@@ -752,10 +799,9 @@ bool installOverlapHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Log
                 g_origCalcRoomRatio = reinterpret_cast<FnCalcRoomRatio>(origRoom);
                 g_roomRatioHooked = true;
             }
-            // Keep BfSound::update synchronous on the main thread: with calcRoomRatio cached,
-            // BfSound::update costs ~0.004ms/frame, whereas running it off-thread races with
-            // non-atomic WeakPtr refcounts (BfSound::updateLive), FileManager::open (ISoundFileIO),
-            // HUD/UI BfSound::playSound (BfSoundEngine::m_newSamples), and pr_qol OpenAL calls.
+            if (soundGuardsOk == 8) {
+                g_soundLane.start(THREAD_PRIORITY_NORMAL, 150u);
+            }
         }
     }
 
@@ -796,9 +842,9 @@ bool installOverlapHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Log
     }
 
     const int psmTarget = patchPsmGuards ? 8 : 2;
-    g_enabled = (psmOk == psmTarget) || (soundOk == 2);
-    logFn("overlap hooks installed: psm=%d/%d (lane=%d) sound=%d/2 (lane=%d) objMgr=%d/6",
-          psmOk, psmTarget, g_psmLane.active() ? 1 : 0, soundOk, g_soundLane.active() ? 1 : 0, objMgrOk);
+    g_enabled = (psmOk == psmTarget) || (soundOk == 1);
+    logFn("overlap hooks installed: psm=%d/%d (lane=%d) sound=%d/1 guards=%d/8 (lane=%d) objMgr=%d/6",
+          psmOk, psmTarget, g_psmLane.active() ? 1 : 0, soundOk, soundGuardsOk, g_soundLane.active() ? 1 : 0, objMgrOk);
     return g_enabled;
 }
 
