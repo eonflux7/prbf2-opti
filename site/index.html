@@ -8,6 +8,32 @@
   <link rel="icon" type="image/png" href="dogtags.png">
   <link rel="icon" type="image/x-icon" href="favicon.ico">
   <style>
+    :root {
+      --bg-outer: #101311;
+      --bg-canvas: #121513;
+      --bg-shell: #1b1f1c;
+      --bg-chrome: #151916;
+      --bg-card: #171b18;
+      --bg-inset: #121613;
+      --bg-row-odd: #191d1a;
+      --bg-row-even: #1e231f;
+      --border: #353d36;
+      --border-dim: #2d352e;
+      --bevel-hi: #4c564d;
+      --bevel-lo: #2c332d;
+      --text: #cfd6ce;
+      --text-bright: #eff4ee;
+      --text-muted: #939e94;
+      --text-dim: #7a857b;
+      --gold: #e2b14a;
+      --gold-bar: #d4a13c;
+      --green: #72d47e;
+      --file-sage: #8db88f;
+      --font-ui: Verdana, Tahoma, Arial, sans-serif;
+      --font-head: Tahoma, Verdana, Arial, sans-serif;
+      --font-mono: "Courier New", Courier, monospace;
+    }
+
     * {
       box-sizing: border-box;
     }
@@ -15,7 +41,7 @@
     body {
       margin: 0;
       padding: 22px 12px 32px;
-      background-color: #121513;
+      background-color: var(--bg-canvas);
       background-image: repeating-linear-gradient(
         0deg,
         rgba(255, 255, 255, 0.018) 0px,
@@ -23,14 +49,14 @@
         transparent 1px,
         transparent 3px
       );
-      color: #cfd6ce;
-      font-family: Verdana, Tahoma, Arial, sans-serif;
+      color: var(--text);
+      font-family: var(--font-ui);
       font-size: 12px;
       line-height: 1.55;
     }
 
     a {
-      color: #e2b14a;
+      color: var(--gold);
       text-decoration: none;
     }
 
@@ -40,8 +66,8 @@
     }
 
     code {
-      font-family: "Courier New", Courier, monospace;
-      font-size: 12px;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
       color: #e6ece4;
       background: #111412;
       border: 1px solid #323a33;
@@ -49,73 +75,134 @@
     }
 
     .shell {
-      max-width: 720px;
+      max-width: 760px;
       margin: 0 auto;
-      background: #1b1f1c;
-      border-top: 1px solid #4c564d;
-      border-left: 1px solid #4c564d;
-      border-right: 1px solid #2c332d;
-      border-bottom: 1px solid #2c332d;
+      background: var(--bg-shell);
+      border-top: 1px solid var(--bevel-hi);
+      border-left: 1px solid var(--bevel-hi);
+      border-right: 1px solid var(--bevel-lo);
+      border-bottom: 1px solid var(--bevel-lo);
       box-shadow: 0 0 0 1px #0a0c0a;
     }
 
-    /* Classic 2005 top banner */
+    /* Classic Tactical 2005 top banner (matches PR Opti Manager) */
     .banner {
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 12px;
       flex-wrap: wrap;
-      padding: 14px 16px;
-      background: linear-gradient(180deg, #2d342d 0%, #1e231f 55%, #171b18 100%);
-      border-bottom: 2px solid #d4a13c;
+      padding: 13px 16px;
+      background: linear-gradient(180deg, #2b322b 0%, #1d221e 60%, #161a17 100%);
+      border-bottom: 2px solid var(--gold-bar);
     }
 
     .banner-left {
       display: flex;
       align-items: center;
       gap: 11px;
+      min-width: 0;
     }
 
     .logo {
       width: 34px;
       height: 34px;
       image-rendering: pixelated;
-      background: #141815;
-      border: 1px solid #4c564d;
+      background: var(--bg-inset);
+      border-top: 1px solid #4b554c;
+      border-left: 1px solid #4b554c;
+      border-right: 1px solid #29302a;
+      border-bottom: 1px solid #29302a;
       padding: 2px;
       flex-shrink: 0;
     }
 
     .banner h1 {
       margin: 0;
-      font-family: Tahoma, Verdana, sans-serif;
+      font-family: var(--font-head);
       font-size: 18px;
       font-weight: bold;
       letter-spacing: 0.05em;
-      color: #f0f4ee;
+      color: var(--text-bright);
       text-shadow: 0 1px 0 #000;
     }
 
     .banner-sub {
       margin: 2px 0 0;
       font-size: 11px;
-      color: #9ba69c;
+      color: var(--text-muted);
+    }
+
+    .banner-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    /* Tactile 3-way hardware selector [ EN | PT | RU ] matching PR Opti Manager */
+    .lang-switch {
+      display: inline-flex;
+      background: var(--bg-inset);
+      border: 1px solid #343d35;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: bold;
+      flex-shrink: 0;
+    }
+
+    .lang-btn {
+      background: transparent;
+      border: none;
+      border-right: 1px solid #2b332c;
+      color: var(--text-muted);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: bold;
+      padding: 5px 8px;
+      line-height: 1.2;
+      cursor: pointer;
+      letter-spacing: 0.04em;
+    }
+
+    .lang-btn:last-child {
+      border-right: none;
+    }
+
+    .lang-btn:hover:not(.active) {
+      background: #1f2520;
+      color: var(--text-bright);
+    }
+
+    .lang-btn:focus-visible {
+      outline: 1px solid var(--gold);
+      outline-offset: -1px;
+    }
+
+    .lang-btn.active {
+      background: #283028;
+      color: var(--gold);
+      box-shadow: inset 0 2px 0 var(--gold);
     }
 
     .status-box {
-      font-family: "Courier New", Courier, monospace;
+      font-family: var(--font-mono);
       font-size: 11px;
       text-align: right;
-      background: #131714;
+      background: var(--bg-inset);
       border: 1px solid #343d35;
-      padding: 5px 8px;
+      padding: 4px 8px;
       line-height: 1.4;
-      color: #9ba69c;
+      color: var(--text-muted);
     }
 
     .status-ok {
-      color: #72d47e;
+      color: var(--green);
+      font-weight: bold;
+    }
+
+    .status-ver {
+      color: var(--gold);
       font-weight: bold;
     }
 
@@ -127,7 +214,7 @@
       flex-wrap: wrap;
       gap: 8px;
       padding: 5px 16px;
-      background: #151916;
+      background: var(--bg-chrome);
       border-bottom: 1px solid #303831;
       font-size: 11px;
       color: #828d83;
@@ -154,11 +241,11 @@
 
     .intro {
       margin: 0 0 14px;
-      color: #cfd6ce;
+      color: var(--text);
     }
 
     .intro strong {
-      color: #eff4ee;
+      color: var(--text-bright);
     }
 
     /* Beveled 2005 download bar */
@@ -170,16 +257,17 @@
       flex-wrap: wrap;
       padding: 11px 13px;
       margin-bottom: 16px;
-      background: #222723;
+      background: #1f2420;
       border: 1px solid #3f4840;
       border-top-color: #4d574e;
       border-left-color: #4d574e;
+      box-shadow: 0 0 0 1px #0c0e0c;
     }
 
     .dl-btn {
       display: inline-block;
       padding: 7px 14px;
-      font-family: Tahoma, Verdana, sans-serif;
+      font-family: var(--font-head);
       font-size: 12px;
       font-weight: bold;
       color: #111411;
@@ -195,6 +283,8 @@
       color: #000000;
       text-decoration: none;
       background: linear-gradient(180deg, #f5ce74 0%, #dfad47 55%, #c29130 100%);
+      border-top-color: #fff0be;
+      border-left-color: #fff0be;
     }
 
     .dl-btn:active {
@@ -205,7 +295,7 @@
     }
 
     .dl-arch {
-      font-family: "Courier New", Courier, monospace;
+      font-family: var(--font-mono);
       font-size: 11px;
       font-weight: bold;
       margin-left: 5px;
@@ -220,8 +310,9 @@
     /* Section boxes */
     .box {
       margin-bottom: 14px;
-      border: 1px solid #353d36;
-      background: #171b18;
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+      box-shadow: 0 0 0 1px #0c0e0c;
     }
 
     .box:last-child {
@@ -235,18 +326,18 @@
       gap: 8px;
       flex-wrap: wrap;
       padding: 5px 10px;
-      background: linear-gradient(180deg, #2a312b 0%, #202521 100%);
-      border-bottom: 1px solid #353d36;
-      font-family: Tahoma, Verdana, sans-serif;
+      background: linear-gradient(180deg, #2b322c 0%, #1f2420 100%);
+      border-bottom: 1px solid var(--border);
+      font-family: var(--font-head);
       font-size: 11px;
       font-weight: bold;
       letter-spacing: 0.06em;
       text-transform: uppercase;
-      color: #e2b14a;
+      color: var(--gold);
     }
 
-    .box-head span {
-      font-family: Verdana, sans-serif;
+    .box-head .box-sub {
+      font-family: var(--font-ui);
       font-size: 10px;
       font-weight: normal;
       letter-spacing: 0;
@@ -258,45 +349,55 @@
       padding: 10px 12px;
     }
 
-    /* Features list */
-    .feat-list {
+    /* Features & Troubleshooting lists */
+    .feat-list,
+    .ts-list {
       margin: 0;
       padding: 0;
       list-style: none;
     }
 
-    .feat-list li {
-      padding: 5px 0 5px 14px;
+    .feat-list li,
+    .ts-list li {
+      padding: 6px 0 6px 14px;
       border-bottom: 1px dotted #2f3730;
       position: relative;
     }
 
-    .feat-list li::before {
+    .feat-list li::before,
+    .ts-list li::before {
       content: "\00BB";
       position: absolute;
       left: 0;
-      color: #d4a13c;
+      color: var(--gold-bar);
       font-weight: bold;
     }
 
-    .feat-list li:first-child {
+    .feat-list li:first-child,
+    .ts-list li:first-child {
       padding-top: 0;
     }
 
-    .feat-list li:last-child {
+    .feat-list li:last-child,
+    .ts-list li:last-child {
       padding-bottom: 0;
       border-bottom: none;
     }
 
-    .feat-name {
+    .feat-name,
+    .ts-title {
       font-weight: bold;
-      color: #eef3ed;
+      color: var(--text-bright);
     }
 
     .feat-file {
-      font-family: "Courier New", Courier, monospace;
+      font-family: var(--font-mono);
       font-size: 11px;
-      color: #8db88f;
+      color: var(--file-sage);
+      background: var(--bg-inset);
+      border: 1px solid #2c352d;
+      padding: 0 5px;
+      margin-left: 3px;
     }
 
     /* Summary strip */
@@ -306,15 +407,15 @@
       gap: 4px 10px;
       padding: 6px 9px;
       margin-bottom: 10px;
-      background: #121613;
-      border: 1px solid #2d352e;
-      font-family: "Courier New", Courier, monospace;
+      background: var(--bg-inset);
+      border: 1px solid var(--border-dim);
+      font-family: var(--font-mono);
       font-size: 12px;
       color: #c5cec6;
     }
 
     .summary-bar strong {
-      color: #72d47e;
+      color: var(--green);
     }
 
     .summary-sep {
@@ -334,7 +435,7 @@
 
     th, td {
       padding: 5px 8px;
-      border: 1px solid #2d352e;
+      border: 1px solid var(--border-dim);
       text-align: right;
       white-space: nowrap;
     }
@@ -353,11 +454,11 @@
     }
 
     tbody tr:nth-child(odd) {
-      background: #191d1a;
+      background: var(--bg-row-odd);
     }
 
     tbody tr:nth-child(even) {
-      background: #1e231f;
+      background: var(--bg-row-even);
     }
 
     .map {
@@ -366,14 +467,14 @@
     }
 
     .layer {
-      font-family: "Courier New", Courier, monospace;
+      font-family: var(--font-mono);
       font-size: 10px;
       color: #7f8b80;
       margin-left: 4px;
     }
 
     .mono {
-      font-family: "Courier New", Courier, monospace;
+      font-family: var(--font-mono);
       font-size: 12px;
     }
 
@@ -386,10 +487,10 @@
     }
 
     .gain {
-      font-family: "Courier New", Courier, monospace;
+      font-family: var(--font-mono);
       font-size: 12px;
       font-weight: bold;
-      color: #72d47e;
+      color: var(--green);
     }
 
     .note {
@@ -413,16 +514,25 @@
     }
 
     .steps strong {
-      color: #eff4ee;
+      color: var(--text-bright);
     }
 
     .tip-note {
       margin-top: 8px;
       padding: 6px 9px;
-      background: #121613;
-      border: 1px solid #2d352e;
+      background: var(--bg-inset);
+      border: 1px solid var(--border-dim);
       font-size: 11px;
       color: #9da89e;
+    }
+
+    .tip-note.tip-warn {
+      border-left: 2px solid var(--gold-bar);
+    }
+
+    .tip-note.tip-support {
+      border-left: 2px solid var(--green);
+      margin-top: 10px;
     }
 
     .tip-note strong {
@@ -440,10 +550,14 @@
       background: #141815;
       border-top: 1px solid #303831;
       font-size: 10px;
-      color: #7a857b;
+      color: var(--text-dim);
     }
 
-    @media (max-width: 560px) {
+    @media (max-width: 600px) {
+      .banner-right {
+        width: 100%;
+        justify-content: space-between;
+      }
       .status-box {
         text-align: left;
       }
@@ -460,30 +574,38 @@
         <img class="logo" src="dogtags.png" width="34" height="34" alt="PR:BF2 Opti">
         <div>
           <h1>PR:BF2 OPTI</h1>
-          <div class="banner-sub">Runtime Performance, QoL &amp; Audio Suite for Project Reality: BF2</div>
+          <div class="banner-sub" data-i18n="bannerSub">Runtime Performance, QoL &amp; Audio Suite for Project Reality: BF2</div>
         </div>
       </div>
-      <div class="status-box">
-        <div>STATUS: <span class="status-ok">100% MP-SAFE</span></div>
-        <div>RELEASE: <span id="ver-tag">v1.5.0</span> &middot; PR v1.9.0.1</div>
+      <div class="banner-right">
+        <div class="lang-switch" role="group" aria-label="Language">
+          <button type="button" class="lang-btn active" data-lang="en" title="English" aria-pressed="true">EN</button>
+          <button type="button" class="lang-btn" data-lang="pt" title="Português" aria-pressed="false">PT</button>
+          <button type="button" class="lang-btn" data-lang="ru" title="Русский" aria-pressed="false">RU</button>
+        </div>
+        <div class="status-box">
+          <div><span data-i18n="statusLbl">STATUS:</span> <span class="status-ok" data-i18n="statusVal">100% MP-SAFE</span></div>
+          <div><span data-i18n="releaseLbl">RELEASE:</span> <span id="ver-tag" class="status-ver">v1.5.0</span> &middot; PR v1.9.0.1</div>
+        </div>
       </div>
     </header>
 
     <nav class="navbar" aria-label="Quick links">
       <div class="nav-links">
-        <a href="#install">[ Quick Install ]</a>
-        <a href="#features">[ Features ]</a>
-        <a href="#benchmarks">[ Benchmarks ]</a>
+        <a href="#install" data-i18n="navInstall">[ Quick Install ]</a>
+        <a href="#troubleshooting" data-i18n="navTroubleshoot">[ Troubleshooting ]</a>
+        <a href="#features" data-i18n="navFeatures">[ Features ]</a>
+        <a href="#benchmarks" data-i18n="navBenchmarks">[ Benchmarks ]</a>
       </div>
       <div class="nav-links">
         <a href="https://github.com/eonflux7/prbf2-opti">GitHub</a>
         <span>|</span>
-        <a href="https://github.com/eonflux7/prbf2-opti/blob/main/docs/TROUBLESHOOTING.md">Troubleshooting</a>
+        <a href="https://github.com/eonflux7/prbf2-opti/blob/main/docs/README.md" data-i18n="navDocs">Docs</a>
       </div>
     </nav>
 
     <main class="content">
-      <p class="intro">
+      <p class="intro" data-i18n-html="introHtml">
         Drop-in client-side optimizer for unmodified <strong>Project Reality: BF2 v1.9.0.1</strong>.
         Boosts FPS, cuts map load times, fixes legacy input/render/audio bugs, and leaves gameplay,
         hitboxes, maps, and netcode completely untouched.
@@ -491,67 +613,109 @@
 
       <div class="dl-panel">
         <a id="primary-dl" class="dl-btn" href="https://github.com/eonflux7/prbf2-opti/releases/latest/download/pr-opti-manager-windows-x64.exe">
-          DOWNLOAD PR OPTI MANAGER <span id="primary-arch" class="dl-arch">[WIN x64]</span>
+          <span data-i18n="dlBtn">DOWNLOAD PR OPTI MANAGER</span> <span id="primary-arch" class="dl-arch">[WIN x64]</span>
         </a>
         <div class="dl-links">
           <a id="alt-dl" href="https://github.com/eonflux7/prbf2-opti/releases/latest/download/pr-opti-manager-linux-x64">Linux x64</a>
           &middot;
-          <a href="https://github.com/eonflux7/prbf2-opti/releases/latest">Release Notes</a>
+          <a href="https://github.com/eonflux7/prbf2-opti/releases/latest" data-i18n="dlNotes">Release Notes</a>
           &middot;
-          <a href="https://github.com/eonflux7/prbf2-opti/releases">All Builds</a>
+          <a href="https://github.com/eonflux7/prbf2-opti/releases" data-i18n="dlAll">All Builds</a>
         </div>
       </div>
 
       <section id="install" class="box">
         <div class="box-head">
-          :: Quick Install
-          <span>Under 1 minute &middot; Clean uninstall</span>
+          <span data-i18n="secInstall">:: Quick Install</span>
+          <span class="box-sub" data-i18n="secInstallSub">Under 1 minute &middot; Clean uninstall</span>
         </div>
         <div class="box-body">
           <ol class="steps">
-            <li>Download and run <strong>PR Opti Manager</strong> using the button above.</li>
-            <li>Point it to your Project Reality folder containing <code>PRBF2.exe</code>.</li>
-            <li>Click <strong>Install</strong> (stock files are backed up automatically and restored on uninstall).</li>
+            <li data-i18n-html="step1Html">Download and run <strong>PR Opti Manager</strong> using the button above.</li>
+            <li data-i18n-html="step2Html">Point it to your Project Reality folder containing <code>PRBF2.exe</code>.</li>
+            <li data-i18n-html="step3Html">Click <strong>Install</strong> (stock files are backed up automatically and restored on uninstall).</li>
           </ol>
-          <div class="tip-note">
+          <div class="tip-note tip-warn" data-i18n-html="smartScreenHtml">
             <strong>Windows SmartScreen / Security:</strong>
             Binaries are open-source and unsigned (built in GitHub Actions with published <code>SHA256SUMS.txt</code>).
             If SmartScreen prompts, click <strong>More info &rarr; Run anyway</strong>. If Windows Security quarantines a DLL,
             check <strong>Protection history</strong> and add an exclusion for your PR:BF2 folder.
           </div>
-          <div class="tip-note">
+          <div class="tip-note" data-i18n-html="wineNoteHtml">
             <strong>Linux / Wine / Proton:</strong>
             Set <code>WINEDLLOVERRIDES="d3d9=n,b" %command%</code> or apply it from the Manager's Wine helper.
           </div>
         </div>
       </section>
 
+      <section id="troubleshooting" class="box">
+        <div class="box-head">
+          <span data-i18n="secTroubleshoot">:: Troubleshooting Guide</span>
+          <span class="box-sub" data-i18n="secTroubleshootSub">Common fixes &amp; support bundle</span>
+        </div>
+        <div class="box-body">
+          <ul class="ts-list">
+            <li data-i18n-html="ts1Html">
+              <span class="ts-title">Not loading / no <code>.log</code> files appear</span> &mdash;
+              Check <code>d3d9_loader.log</code> in your PR:BF2 folder (or <code>%LOCALAPPDATA%\PROpti\logs\</code>).
+              Verify <strong>Windows Security &rarr; Protection history</strong> did not quarantine a DLL and add a folder exclusion.
+              On Linux/Wine/Proton, confirm <code>WINEDLLOVERRIDES="d3d9=n,b"</code> (or patch <code>user.reg</code> in Manager &rarr; <strong>Diagnostics &amp; Linux</strong>).
+            </li>
+            <li data-i18n-html="ts2Html">
+              <span class="ts-title">"Access denied" when installing or saving <code>.ini</code></span> &mdash;
+              If PR:BF2 is inside <code>C:\Program Files (x86)\...</code>, close <code>PRBF2.exe</code> / <code>PRLauncher.exe</code>,
+              right-click <strong>PR Opti Manager</strong>, and choose <strong>Run as administrator</strong>.
+            </li>
+            <li data-i18n-html="ts3Html">
+              <span class="ts-title">Launch / Alt-Tab crashes, overlays, or ReShade / DXVK</span> &mdash;
+              Pre-existing <code>d3d9.dll</code> (ReShade/DXVK) is chained automatically as <code>d3d9_chain.dll</code>.
+              If crashes happen, temporarily disable RTSS, MSI Afterburner, Discord, or GPU overlays, or test the
+              <strong>Safe (1T)</strong> (Opti) / <strong>Bugfixes Only</strong> (QoL) presets to isolate the cause.
+            </li>
+            <li data-i18n-html="ts4Html">
+              <span class="ts-title">PRLauncher file check or PR:BF2 update</span> &mdash;
+              Stock <code>Memory.dll</code> is never modified on disk, so PRLauncher hash checks pass cleanly.
+              If PRLauncher restores stock <code>BF2OpenAL.dll</code>, Manager flags it for 1-click reinstall.
+              On new PR patches, DLLs stand down safely until updated.
+            </li>
+          </ul>
+          <div class="tip-note tip-support">
+            <span data-i18n-html="tsSupportHtml">
+              <strong>Need help? Export a Support Bundle:</strong>
+              Open <strong>PR Opti Manager &rarr; Diagnostics &rarr; Export Support Bundle (.zip)</strong>
+              and attach <code>pr-opti-support-bundle.zip</code> to a GitHub Issue or Discord report.
+            </span>
+            <a href="https://github.com/eonflux7/prbf2-opti/blob/main/docs/TROUBLESHOOTING.md" data-i18n="tsFullGuide">[ Full Troubleshooting Guide &raquo; ]</a>
+          </div>
+        </div>
+      </section>
+
       <section id="features" class="box">
         <div class="box-head">
-          :: Main Features
-          <span>All components toggleable in PR Opti Manager</span>
+          <span data-i18n="secFeatures">:: Main Features</span>
+          <span class="box-sub" data-i18n="secFeaturesSub">All components toggleable in PR Opti Manager</span>
         </div>
         <div class="box-body">
           <ul class="feat-list">
-            <li>
-              <span class="feat-name">CPU &amp; Renderer Optimizer</span> <span class="feat-file">(pr_opti.dll)</span> &mdash;
+            <li data-i18n-html="feat1Html">
+              <span class="feat-name">CPU &amp; Renderer Optimizer</span> <span class="feat-file">pr_opti.dll</span> &mdash;
               SM 3.0 hardware instancing (&minus;47% to &minus;68% draw calls), physical-core multi-threaded culling &amp; OverGrowth,
-              direct D3D9 shader binding, thread-safe allocator, and ~4&times; faster map loads.
+              direct D3D9 shader binding, runtime-integrated thread-safe allocator (stock <code>Memory.dll</code> untouched), and ~4&times; faster map loads.
             </li>
-            <li>
-              <span class="feat-name">QoL &amp; Verified Bugfixes</span> <span class="feat-file">(pr_qol.dll)</span> &mdash;
-              Raw Input &amp; aiming/deadzone fixes, 16&times; AF, MSAA ATOC, 2048&ndash;4096 px stabilized shadows,
-              double-precision 4&ndash;8 km sightlines, frame pacing, and retail crash fixes.
+            <li data-i18n-html="feat2Html">
+              <span class="feat-name">QoL &amp; Verified Bugfixes</span> <span class="feat-file">pr_qol.dll</span> &mdash;
+              Raw Input &amp; aiming/deadzone fixes, remote soldier/vehicle/turret interpolation smoothing, 16&times; AF, MSAA ATOC,
+              2048&ndash;4096 px stabilized shadows, double-precision 4&ndash;8 km sightlines, frame pacing, and retail crash fixes.
             </li>
-            <li>
-              <span class="feat-name">OpenAL Soft 1.25.2 Audio</span> <span class="feat-file">(BF2OpenAL.dll)</span> &mdash;
-              Patched 32-bit OpenAL Soft with EAX, embedded HRTF, render-rate 3D listener, and &minus;33% to &minus;75%
-              fewer audio stalls in 100-player firefights.
+            <li data-i18n-html="feat3Html">
+              <span class="feat-name">OpenAL Soft 1.25.2 Audio</span> <span class="feat-file">BF2OpenAL.dll</span> &mdash;
+              Patched 32-bit OpenAL Soft with EAX 3.0/5.0, embedded binaural HRTF, render-rate 3D listener, hot-plug auto-reopen,
+              and &minus;33% to &minus;75% fewer audio stalls in 100-player firefights.
             </li>
-            <li>
-              <span class="feat-name">Safe Installer &amp; Configurator</span> <span class="feat-file">(PR Opti Manager)</span> &mdash;
-              SHA-256 verified updater and visual <code>.ini</code> editor for Windows &amp; Linux. Stock files stay untouched or
-              auto-backed up; chains DXVK &amp; ReShade via <code>d3d9_chain.dll</code>.
+            <li data-i18n-html="feat4Html">
+              <span class="feat-name">Safe Installer &amp; Configurator</span> <span class="feat-file">PR Opti Manager</span> &mdash;
+              SHA-256 verified updater, visual <code>.ini</code> editor (EN/PT/RU), and 1-click Support Bundle export for Windows &amp; Linux.
+              Stock files stay untouched or auto-backed up; chains DXVK &amp; ReShade via <code>d3d9_chain.dll</code>.
             </li>
           </ul>
         </div>
@@ -559,26 +723,26 @@
 
       <section id="benchmarks" class="box">
         <div class="box-head">
-          :: Latest Benchmark Results
-          <span>100-player battle hotzones &middot; 1080p High &middot; Client-only</span>
+          <span data-i18n="secBench">:: Latest Benchmark Results</span>
+          <span class="box-sub" data-i18n="secBenchSub">100-player battle hotzones &middot; 1080p High &middot; Client-only</span>
         </div>
         <div class="box-body">
           <div class="summary-bar">
-            <span>AVG FPS: <strong>3.1-3.7x</strong></span>
+            <span><span data-i18n="sumAvg">AVG FPS:</span> <strong>3.1-3.7x</strong></span>
             <span class="summary-sep">|</span>
-            <span>1% LOW: <strong>2.6-3.6x</strong></span>
+            <span><span data-i18n="sumLow">1% LOW:</span> <strong>2.6-3.6x</strong></span>
             <span class="summary-sep">|</span>
-            <span>LOAD TIME: <strong>~80s -&gt; ~20s</strong></span>
+            <span><span data-i18n="sumLoad">LOAD TIME:</span> <strong>~80s -&gt; ~20s</strong></span>
           </div>
 
           <div class="table-scroll">
             <table>
               <thead>
                 <tr>
-                  <th>Map (100p Layer)</th>
-                  <th>Retail Avg / 1% Low</th>
-                  <th>Full Stack Avg / 1% Low</th>
-                  <th>Avg Gain</th>
+                  <th data-i18n="thMap">Map (100p Layer)</th>
+                  <th data-i18n="thRetail">Retail Avg / 1% Low</th>
+                  <th data-i18n="thFull">Full Stack Avg / 1% Low</th>
+                  <th data-i18n="thGain">Avg Gain</th>
                 </tr>
               </thead>
               <tbody>
@@ -617,21 +781,23 @@
           </div>
 
           <p class="note">
-            Real 100-player <code>.bf2demo</code> combat windows (1,800 frames, locked clocks, Wine 11.23 + DXVK 3.2.1, RTX 2060)
-            running <code>pr_opti.dll</code> + <code>pr_qol.dll</code> + OpenAL Soft 1.25.2 on unmodified retail maps.
-            <a href="https://github.com/eonflux7/prbf2-opti/blob/main/docs/benchmarks/benchmark_results.md">[ Full Benchmarks &raquo; ]</a>
+            <span data-i18n-html="benchNoteHtml">
+              Real 100-player <code>.bf2demo</code> combat windows (1,800 frames, locked clocks, Wine 11.23 + DXVK 3.2.1, RTX 2060)
+              running <code>pr_opti.dll</code> + <code>pr_qol.dll</code> + OpenAL Soft 1.25.2 on unmodified retail maps.
+            </span>
+            <a href="https://github.com/eonflux7/prbf2-opti/blob/main/docs/benchmarks/benchmark_results.md" data-i18n="benchLink">[ Full Benchmarks &raquo; ]</a>
           </p>
         </div>
       </section>
     </main>
 
     <footer class="footer">
-      <span>PR:BF2 Opti &middot; MIT License (OpenAL Soft: LGPL-2.0+)</span>
+      <span data-i18n="footerLic">PR:BF2 Opti &middot; MIT License (OpenAL Soft: LGPL-2.0+)</span>
       <span>
         <a href="https://github.com/eonflux7/prbf2-opti">GitHub</a> &middot;
-        <a href="https://github.com/eonflux7/prbf2-opti/blob/main/docs/README.md">Docs</a> &middot;
-        <a href="https://github.com/eonflux7/prbf2-opti/blob/main/docs/benchmarks/benchmark_results.md">Benchmarks</a> &middot;
-        <a href="https://github.com/eonflux7/prbf2-opti/blob/main/docs/TROUBLESHOOTING.md">Troubleshooting</a>
+        <a href="https://github.com/eonflux7/prbf2-opti/blob/main/docs/README.md" data-i18n="footDocs">Docs</a> &middot;
+        <a href="https://github.com/eonflux7/prbf2-opti/blob/main/docs/benchmarks/benchmark_results.md" data-i18n="footBench">Benchmarks</a> &middot;
+        <a href="https://github.com/eonflux7/prbf2-opti/blob/main/docs/TROUBLESHOOTING.md" data-i18n="footTs">Troubleshooting</a>
       </span>
     </footer>
   </div>
@@ -641,6 +807,227 @@
       var repo = "eonflux7/prbf2-opti";
       var winUrl = "https://github.com/" + repo + "/releases/latest/download/pr-opti-manager-windows-x64.exe";
       var linUrl = "https://github.com/" + repo + "/releases/latest/download/pr-opti-manager-linux-x64";
+
+      var i18n = {
+        en: {
+          pageTitle: "PR:BF2 Opti :: Performance & QoL Suite",
+          pageDesc: "100% multiplayer-safe client-side CPU/renderer optimizer, QoL & bugfix pack, and OpenAL Soft audio upgrade for Project Reality: BF2.",
+          bannerSub: "Runtime Performance, QoL & Audio Suite for Project Reality: BF2",
+          statusLbl: "STATUS:",
+          statusVal: "100% MP-SAFE",
+          releaseLbl: "RELEASE:",
+          navInstall: "[ Quick Install ]",
+          navTroubleshoot: "[ Troubleshooting ]",
+          navFeatures: "[ Features ]",
+          navBenchmarks: "[ Benchmarks ]",
+          navDocs: "Docs",
+          introHtml: 'Drop-in client-side optimizer for unmodified <strong>Project Reality: BF2 v1.9.0.1</strong>. Boosts FPS, cuts map load times, fixes legacy input/render/audio bugs, and leaves gameplay, hitboxes, maps, and netcode completely untouched.',
+          dlBtn: "DOWNLOAD PR OPTI MANAGER",
+          dlNotes: "Release Notes",
+          dlAll: "All Builds",
+          secInstall: ":: Quick Install",
+          secInstallSub: "Under 1 minute \u00b7 Clean uninstall",
+          step1Html: 'Download and run <strong>PR Opti Manager</strong> using the button above.',
+          step2Html: 'Point it to your Project Reality folder containing <code>PRBF2.exe</code>.',
+          step3Html: 'Click <strong>Install</strong> (stock files are backed up automatically and restored on uninstall).',
+          smartScreenHtml: '<strong>Windows SmartScreen / Security:</strong> Binaries are open-source and unsigned (built in GitHub Actions with published <code>SHA256SUMS.txt</code>). If SmartScreen prompts, click <strong>More info &rarr; Run anyway</strong>. If Windows Security quarantines a DLL, check <strong>Protection history</strong> and add an exclusion for your PR:BF2 folder.',
+          wineNoteHtml: '<strong>Linux / Wine / Proton:</strong> Set <code>WINEDLLOVERRIDES="d3d9=n,b" %command%</code> or apply it from the Manager\'s Wine helper.',
+          secTroubleshoot: ":: Troubleshooting Guide",
+          secTroubleshootSub: "Common fixes & support bundle",
+          ts1Html: '<span class="ts-title">Not loading / no <code>.log</code> files appear</span> &mdash; Check <code>d3d9_loader.log</code> in your PR:BF2 folder (or <code>%LOCALAPPDATA%\\PROpti\\logs\\</code>). Verify <strong>Windows Security &rarr; Protection history</strong> did not quarantine a DLL and add a folder exclusion. On Linux/Wine/Proton, confirm <code>WINEDLLOVERRIDES="d3d9=n,b"</code> (or patch <code>user.reg</code> in Manager &rarr; <strong>Diagnostics &amp; Linux</strong>).',
+          ts2Html: '<span class="ts-title">"Access denied" when installing or saving <code>.ini</code></span> &mdash; If PR:BF2 is inside <code>C:\\Program Files (x86)\\...</code>, close <code>PRBF2.exe</code> / <code>PRLauncher.exe</code>, right-click <strong>PR Opti Manager</strong>, and choose <strong>Run as administrator</strong>.',
+          ts3Html: '<span class="ts-title">Launch / Alt-Tab crashes, overlays, or ReShade / DXVK</span> &mdash; Pre-existing <code>d3d9.dll</code> (ReShade/DXVK) is chained automatically as <code>d3d9_chain.dll</code>. If crashes happen, temporarily disable RTSS, MSI Afterburner, Discord, or GPU overlays, or test the <strong>Safe (1T)</strong> (Opti) / <strong>Bugfixes Only</strong> (QoL) presets to isolate the cause.',
+          ts4Html: '<span class="ts-title">PRLauncher file check or PR:BF2 update</span> &mdash; Stock <code>Memory.dll</code> is never modified on disk, so PRLauncher hash checks pass cleanly. If PRLauncher restores stock <code>BF2OpenAL.dll</code>, Manager flags it for 1-click reinstall. On new PR patches, DLLs stand down safely until updated.',
+          tsSupportHtml: '<strong>Need help? Export a Support Bundle:</strong> Open <strong>PR Opti Manager &rarr; Diagnostics &rarr; Export Support Bundle (.zip)</strong> and attach <code>pr-opti-support-bundle.zip</code> to a GitHub Issue or Discord report.',
+          tsFullGuide: "[ Full Troubleshooting Guide \u00bb ]",
+          secFeatures: ":: Main Features",
+          secFeaturesSub: "All components toggleable in PR Opti Manager",
+          feat1Html: '<span class="feat-name">CPU &amp; Renderer Optimizer</span> <span class="feat-file">pr_opti.dll</span> &mdash; SM 3.0 hardware instancing (&minus;47% to &minus;68% draw calls), physical-core multi-threaded culling &amp; OverGrowth, direct D3D9 shader binding, runtime-integrated thread-safe allocator (stock <code>Memory.dll</code> untouched), and ~4&times; faster map loads.',
+          feat2Html: '<span class="feat-name">QoL &amp; Verified Bugfixes</span> <span class="feat-file">pr_qol.dll</span> &mdash; Raw Input &amp; aiming/deadzone fixes, remote soldier/vehicle/turret interpolation smoothing, 16&times; AF, MSAA ATOC, 2048&ndash;4096 px stabilized shadows, double-precision 4&ndash;8 km sightlines, frame pacing, and retail crash fixes.',
+          feat3Html: '<span class="feat-name">OpenAL Soft 1.25.2 Audio</span> <span class="feat-file">BF2OpenAL.dll</span> &mdash; Patched 32-bit OpenAL Soft with EAX 3.0/5.0, embedded binaural HRTF, render-rate 3D listener, hot-plug auto-reopen, and &minus;33% to &minus;75% fewer audio stalls in 100-player firefights.',
+          feat4Html: '<span class="feat-name">Safe Installer &amp; Configurator</span> <span class="feat-file">PR Opti Manager</span> &mdash; SHA-256 verified updater, visual <code>.ini</code> editor (EN/PT/RU), and 1-click Support Bundle export for Windows &amp; Linux. Stock files stay untouched or auto-backed up; chains DXVK &amp; ReShade via <code>d3d9_chain.dll</code>.',
+          secBench: ":: Latest Benchmark Results",
+          secBenchSub: "100-player battle hotzones \u00b7 1080p High \u00b7 Client-only",
+          sumAvg: "AVG FPS:",
+          sumLow: "1% LOW:",
+          sumLoad: "LOAD TIME:",
+          thMap: "Map (100p Layer)",
+          thRetail: "Retail Avg / 1% Low",
+          thFull: "Full Stack Avg / 1% Low",
+          thGain: "Avg Gain",
+          benchNoteHtml: 'Real 100-player <code>.bf2demo</code> combat windows (1,800 frames, locked clocks, Wine 11.23 + DXVK 3.2.1, RTX 2060) running <code>pr_opti.dll</code> + <code>pr_qol.dll</code> + OpenAL Soft 1.25.2 on unmodified retail maps.',
+          benchLink: "[ Full Benchmarks \u00bb ]",
+          footerLic: "PR:BF2 Opti \u00b7 MIT License (OpenAL Soft: LGPL-2.0+)",
+          footDocs: "Docs",
+          footBench: "Benchmarks",
+          footTs: "Troubleshooting"
+        },
+        pt: {
+          pageTitle: "PR:BF2 Opti :: Pacote de Desempenho e QoL",
+          pageDesc: "Otimizador de CPU/renderização 100% cliente e seguro para multiplayer, pacote QoL com correções verificadas e áudio OpenAL Soft para Project Reality: BF2.",
+          bannerSub: "Pacote de Desempenho, QoL e Áudio em Runtime para Project Reality: BF2",
+          statusLbl: "STATUS:",
+          statusVal: "100% MP-SAFE",
+          releaseLbl: "VERSÃO:",
+          navInstall: "[ Instalação Rápida ]",
+          navTroubleshoot: "[ Solução de Problemas ]",
+          navFeatures: "[ Recursos ]",
+          navBenchmarks: "[ Benchmarks ]",
+          navDocs: "Docs",
+          introHtml: 'Otimizador 100% cliente para o <strong>Project Reality: BF2 v1.9.0.1</strong> original. Aumenta o FPS, reduz o tempo de carregamento de mapas, corrige bugs antigos de entrada/renderização/áudio e mantém jogabilidade, hitboxes, mapas e netcode completamente intactos.',
+          dlBtn: "BAIXAR PR OPTI MANAGER",
+          dlNotes: "Notas da Versão",
+          dlAll: "Todas as Versões",
+          secInstall: ":: Instalação Rápida",
+          secInstallSub: "Menos de 1 minuto \u00b7 Desinstalação limpa",
+          step1Html: 'Baixe e execute o <strong>PR Opti Manager</strong> usando o botão acima.',
+          step2Html: 'Aponte para a pasta do Project Reality contendo <code>PRBF2.exe</code>.',
+          step3Html: 'Clique em <strong>Instalar</strong> (arquivos originais têm backup automático e são restaurados ao desinstalar).',
+          smartScreenHtml: '<strong>Windows SmartScreen / Segurança:</strong> Os binários são open-source e não assinados (compilados no GitHub Actions com <code>SHA256SUMS.txt</code>). Se o SmartScreen avisar, clique em <strong>Mais informações &rarr; Executar assim mesmo</strong>. Se o Windows Security colocar uma DLL em quarentena, abra o <strong>Histórico de proteção</strong> e adicione uma exclusão para a pasta do PR:BF2.',
+          wineNoteHtml: '<strong>Linux / Wine / Proton:</strong> Defina <code>WINEDLLOVERRIDES="d3d9=n,b" %command%</code> ou aplique pelo assistente Wine do Manager.',
+          secTroubleshoot: ":: Solução de Problemas",
+          secTroubleshootSub: "Correções rápidas e pacote de suporte",
+          ts1Html: '<span class="ts-title">Não carrega / nenhum arquivo <code>.log</code> aparece</span> &mdash; Verifique <code>d3d9_loader.log</code> na pasta do PR:BF2 (ou em <code>%LOCALAPPDATA%\\PROpti\\logs\\</code>). Confira no <strong>Windows Security &rarr; Histórico de proteção</strong> se alguma DLL foi colocada em quarentena e adicione uma exclusão. No Linux/Wine/Proton, confirme <code>WINEDLLOVERRIDES="d3d9=n,b"</code> (ou aplique em <strong>Diagnóstico e Linux</strong> no Manager).',
+          ts2Html: '<span class="ts-title">Erro "Acesso negado" ao instalar ou salvar <code>.ini</code></span> &mdash; Se o PR:BF2 estiver em <code>C:\\Program Files (x86)\\...</code>, feche o <code>PRBF2.exe</code> / <code>PRLauncher.exe</code>, clique com o botão direito no <strong>PR Opti Manager</strong> e escolha <strong>Executar como administrador</strong>.',
+          ts3Html: '<span class="ts-title">Crashes ao abrir / Alt-Tab, overlays ou ReShade / DXVK</span> &mdash; Qualquer <code>d3d9.dll</code> existente (ReShade/DXVK) é encadeada automaticamente como <code>d3d9_chain.dll</code>. Se ocorrer crash, desative temporariamente overlays (RTSS, MSI Afterburner, Discord, NVIDIA/AMD) ou teste os perfis <strong>Seguro (1T)</strong> (Opti) / <strong>Só Correções</strong> (QoL) para isolar a causa.',
+          ts4Html: '<span class="ts-title">Verificação do PRLauncher ou atualização do PR:BF2</span> &mdash; A <code>Memory.dll</code> original nunca é modificada em disco, passando na verificação do PRLauncher. Se o PRLauncher restaurar a <code>BF2OpenAL.dll</code> original, o Manager permite reinstalar em 1 clique. Em novos patches do PR, as DLLs se desativam com segurança até serem atualizadas.',
+          tsSupportHtml: '<strong>Precisa de ajuda? Exporte um Pacote de Suporte:</strong> Abra <strong>PR Opti Manager &rarr; Diagnóstico &rarr; Exportar Pacote (.zip)</strong> e anexe o <code>pr-opti-support-bundle.zip</code> ao reportar no GitHub ou Discord.',
+          tsFullGuide: "[ Guia Completo de Solução de Problemas \u00bb ]",
+          secFeatures: ":: Recursos Principais",
+          secFeaturesSub: "Todos os componentes alternáveis no PR Opti Manager",
+          feat1Html: '<span class="feat-name">Otimizador de CPU e Renderizador</span> <span class="feat-file">pr_opti.dll</span> &mdash; Instancing por hardware SM 3.0 (&minus;47% a &minus;68% draw calls), culling e OverGrowth multi-thread em núcleos físicos, vinculação direta de shaders D3D9, alocador seguro integrado em runtime (<code>Memory.dll</code> original intacta) e carregamentos ~4&times; mais rápidos.',
+          feat2Html: '<span class="feat-name">QoL e Correções Verificadas</span> <span class="feat-file">pr_qol.dll</span> &mdash; Raw Input e correções de mira/zona morta, suavização de interpolação de infantaria/veículos/torres remotas, AF 16&times;, MSAA ATOC, sombras estabilizadas de 2048&ndash;4096 px, precisão dupla em 4&ndash;8 km, frame pacing e correções de crashes originais.',
+          feat3Html: '<span class="feat-name">Áudio OpenAL Soft 1.25.2</span> <span class="feat-file">BF2OpenAL.dll</span> &mdash; OpenAL Soft 32-bit adaptado com EAX 3.0/5.0, HRTF binaural integrado, ouvinte 3D na taxa de quadros, reconexão automática hot-plug e &minus;33% a &minus;75% menos travamentos de áudio em combates de 100 jogadores.',
+          feat4Html: '<span class="feat-name">Instalador e Configurador Seguro</span> <span class="feat-file">PR Opti Manager</span> &mdash; Atualizador verificado por SHA-256, editor visual de <code>.ini</code> (EN/PT/RU) e exportação de Pacote de Suporte em 1 clique para Windows e Linux. Arquivos originais permanecem intactos ou salvos em backup; encadeia DXVK e ReShade via <code>d3d9_chain.dll</code>.',
+          secBench: ":: Últimos Resultados de Benchmark",
+          secBenchSub: "Zonas de combate com 100 jogadores \u00b7 1080p Alto \u00b7 Só cliente",
+          sumAvg: "FPS MÉDIO:",
+          sumLow: "1% LOW:",
+          sumLoad: "CARREGAMENTO:",
+          thMap: "Mapa (Layer 100p)",
+          thRetail: "Original Médio / 1% Low",
+          thFull: "Stack Completo / 1% Low",
+          thGain: "Ganho Médio",
+          benchNoteHtml: 'Janelas reais de combate <code>.bf2demo</code> com 100 jogadores (1.800 quadros, clocks travados, Wine 11.23 + DXVK 3.2.1, RTX 2060) rodando <code>pr_opti.dll</code> + <code>pr_qol.dll</code> + OpenAL Soft 1.25.2 em mapas originais.',
+          benchLink: "[ Benchmarks Completos \u00bb ]",
+          footerLic: "PR:BF2 Opti \u00b7 Licença MIT (OpenAL Soft: LGPL-2.0+)",
+          footDocs: "Docs",
+          footBench: "Benchmarks",
+          footTs: "Solução de Problemas"
+        },
+        ru: {
+          pageTitle: "PR:BF2 Opti :: Пакет производительности и QoL",
+          pageDesc: "100% безопасный для мультиплеера клиентский оптимизатор CPU/рендера, набор QoL-улучшений и фиксов, а также звук OpenAL Soft для Project Reality: BF2.",
+          bannerSub: "Клиентский пакет производительности, QoL и звука для Project Reality: BF2",
+          statusLbl: "СТАТУС:",
+          statusVal: "100% MP-SAFE",
+          releaseLbl: "РЕЛИЗ:",
+          navInstall: "[ Быстрая установка ]",
+          navTroubleshoot: "[ Решение проблем ]",
+          navFeatures: "[ Возможности ]",
+          navBenchmarks: "[ Бенчмарки ]",
+          navDocs: "Документация",
+          introHtml: 'Клиентский оптимизатор для оригинального <strong>Project Reality: BF2 v1.9.0.1</strong>. Повышает FPS, ускоряет загрузку карт, исправляет старые баги ввода/рендера/звука и не затрагивает геймплей, хитбоксы, карты и сетевой код.',
+          dlBtn: "СКАЧАТЬ PR OPTI MANAGER",
+          dlNotes: "Список изменений",
+          dlAll: "Все сборки",
+          secInstall: ":: Быстрая установка",
+          secInstallSub: "Меньше минуты \u00b7 Чистое удаление",
+          step1Html: 'Скачайте и запустите <strong>PR Opti Manager</strong> по кнопке выше.',
+          step2Html: 'Укажите папку Project Reality, содержащую <code>PRBF2.exe</code>.',
+          step3Html: 'Нажмите <strong>Установить</strong> (оригинальные файлы сохраняются автоматически и восстанавливаются при удалении).',
+          smartScreenHtml: '<strong>Windows SmartScreen / Защитник:</strong> Бинарники открытые и без цифровой подписи (собраны в GitHub Actions с <code>SHA256SUMS.txt</code>). При окне SmartScreen нажмите <strong>Подробнее &rarr; Выполнить в любом случае</strong>. Если Защитник Windows отправил DLL в карантин, откройте <strong>Журнал защиты</strong> и добавьте папку PR:BF2 в исключения.',
+          wineNoteHtml: '<strong>Linux / Wine / Proton:</strong> Укажите <code>WINEDLLOVERRIDES="d3d9=n,b" %command%</code> или примените параметр через помощник Wine в менеджере.',
+          secTroubleshoot: ":: Решение проблем",
+          secTroubleshootSub: "Частые ошибки и пакет поддержки",
+          ts1Html: '<span class="ts-title">Мод не загружается / не появляются файлы <code>.log</code></span> &mdash; Проверьте <code>d3d9_loader.log</code> в папке PR:BF2 (или в <code>%LOCALAPPDATA%\\PROpti\\logs\\</code>). Убедитесь в <strong>Безопасности Windows &rarr; Журнал защиты</strong>, что DLL не попали в карантин, и добавьте папку в исключения. На Linux/Wine/Proton проверьте <code>WINEDLLOVERRIDES="d3d9=n,b"</code> (или пропатчите <code>user.reg</code> во вкладке <strong>Диагностика и Linux</strong>).',
+          ts2Html: '<span class="ts-title">Ошибка «Отказано в доступе» при установке или сохранении <code>.ini</code></span> &mdash; Если PR:BF2 установлен в <code>C:\\Program Files (x86)\\...</code>, закройте <code>PRBF2.exe</code> / <code>PRLauncher.exe</code>, нажмите ПКМ по <strong>PR Opti Manager</strong> и выберите <strong>Запуск от имени администратора</strong>.',
+          ts3Html: '<span class="ts-title">Вылеты при запуске / Alt-Tab, оверлеи или ReShade / DXVK</span> &mdash; Сторонний <code>d3d9.dll</code> (ReShade/DXVK) автоматически подключается цепочкой как <code>d3d9_chain.dll</code>. При вылетах временно отключите оверлеи (RTSS, MSI Afterburner, Discord, NVIDIA/AMD) или проверьте пресеты <strong>Безопасный (1T)</strong> (Opti) / <strong>Только фиксы</strong> (QoL), чтобы локализовать причину.',
+          ts4Html: '<span class="ts-title">Проверка файлов PRLauncher или обновление PR:BF2</span> &mdash; Оригинальный <code>Memory.dll</code> не изменяется на диске, поэтому проверки PRLauncher проходят чисто. Если PRLauncher восстановит штатный <code>BF2OpenAL.dll</code>, менеджер позволит переустановить его в 1 клик. При новых патчах PR библиотеки безопасно отключаются до обновления.',
+          tsSupportHtml: '<strong>Нужна помощь? Экспортируйте пакет поддержки:</strong> Откройте <strong>PR Opti Manager &rarr; Диагностика &rarr; Экспорт пакета (.zip)</strong> и приложите <code>pr-opti-support-bundle.zip</code> к отчёту на GitHub или в Discord.',
+          tsFullGuide: "[ Полное руководство по решению проблем \u00bb ]",
+          secFeatures: ":: Основные возможности",
+          secFeaturesSub: "Все компоненты переключаются в PR Opti Manager",
+          feat1Html: '<span class="feat-name">Оптимизатор CPU и рендера</span> <span class="feat-file">pr_opti.dll</span> &mdash; Аппаратный инстансинг SM 3.0 (&minus;47%..&minus;68% draw calls), многопоточный culling и OverGrowth на физических ядрах, прямая привязка шейдеров D3D9, потокобезопасный аллокатор в runtime (штатный <code>Memory.dll</code> не тронут) и ~4&times; ускорение загрузки карт.',
+          feat2Html: '<span class="feat-name">QoL и проверенные фиксы</span> <span class="feat-file">pr_qol.dll</span> &mdash; Raw Input и фиксы прицеливания/мёртвой зоны, сглаживание интерполяции удалённых бойцов/техники/турелей, 16&times; AF, MSAA ATOC, стабилизированные тени 2048&ndash;4096 px, двойная точность на 4&ndash;8 км, фрейм-пейсер и фиксы вылетов оригинала.',
+          feat3Html: '<span class="feat-name">Звук OpenAL Soft 1.25.2</span> <span class="feat-file">BF2OpenAL.dll</span> &mdash; Пропатченный 32-битный OpenAL Soft с EAX 3.0/5.0, встроенным бинауральным HRTF, 3D-слушателем на частоте рендера, автопереподключением hot-plug и на 33%&ndash;75% меньше звуковых фризов в боях на 100 игроков.',
+          feat4Html: '<span class="feat-name">Безопасный установщик и редактор</span> <span class="feat-file">PR Opti Manager</span> &mdash; Обновлятор с проверкой SHA-256, визуальный редактор <code>.ini</code> (EN/PT/RU) и экспорт пакета поддержки в 1 клик для Windows и Linux. Оригинальные файлы не меняются или сохраняются в бэкап; цепочка DXVK и ReShade через <code>d3d9_chain.dll</code>.',
+          secBench: ":: Последние результаты бенчмарков",
+          secBenchSub: "Горячие точки боёв на 100 игроков \u00b7 1080p High \u00b7 Только клиент",
+          sumAvg: "СРЕДНИЙ FPS:",
+          sumLow: "1% LOW:",
+          sumLoad: "ЗАГРУЗКА:",
+          thMap: "Карта (100p)",
+          thRetail: "Оригинал Ср. / 1% Low",
+          thFull: "Полный стек / 1% Low",
+          thGain: "Прирост",
+          benchNoteHtml: 'Реальные боевые фрагменты <code>.bf2demo</code> на 100 игроков (1 800 кадров, фикс. частоты, Wine 11.23 + DXVK 3.2.1, RTX 2060) с <code>pr_opti.dll</code> + <code>pr_qol.dll</code> + OpenAL Soft 1.25.2 на оригинальных картах.',
+          benchLink: "[ Полные бенчмарки \u00bb ]",
+          footerLic: "PR:BF2 Opti \u00b7 Лицензия MIT (OpenAL Soft: LGPL-2.0+)",
+          footDocs: "Документация",
+          footBench: "Бенчмарки",
+          footTs: "Решение проблем"
+        }
+      };
+
+      function detectInitialLang() {
+        try {
+          var q = new URLSearchParams(window.location.search).get("lang");
+          if (q && i18n[q.toLowerCase()]) return q.toLowerCase();
+        } catch (e) {}
+        try {
+          var saved = localStorage.getItem("pr_opti_lang");
+          if (saved && i18n[saved]) return saved;
+        } catch (e) {}
+        var langs = navigator.languages && navigator.languages.length ? navigator.languages : [navigator.language || "en"];
+        for (var i = 0; i < langs.length; i++) {
+          var code = String(langs[i] || "").toLowerCase();
+          if (code.indexOf("pt") === 0) return "pt";
+          if (code.indexOf("ru") === 0) return "ru";
+          if (code.indexOf("en") === 0) return "en";
+        }
+        return "en";
+      }
+
+      function applyLang(lang, persist) {
+        var dict = i18n[lang] || i18n.en;
+        document.documentElement.lang = lang;
+        document.title = dict.pageTitle;
+        var metaDesc = document.querySelector('meta[name="description"]');
+        if (metaDesc) metaDesc.setAttribute("content", dict.pageDesc);
+
+        var btns = document.querySelectorAll(".lang-btn");
+        for (var i = 0; i < btns.length; i++) {
+          var isAct = btns[i].getAttribute("data-lang") === lang;
+          btns[i].classList.toggle("active", isAct);
+          btns[i].setAttribute("aria-pressed", isAct ? "true" : "false");
+        }
+
+        var textEls = document.querySelectorAll("[data-i18n]");
+        for (var j = 0; j < textEls.length; j++) {
+          var key = textEls[j].getAttribute("data-i18n");
+          if (dict[key] !== undefined) textEls[j].textContent = dict[key];
+        }
+
+        var htmlEls = document.querySelectorAll("[data-i18n-html]");
+        for (var k = 0; k < htmlEls.length; k++) {
+          var hkey = htmlEls[k].getAttribute("data-i18n-html");
+          if (dict[hkey] !== undefined) htmlEls[k].innerHTML = dict[hkey];
+        }
+
+        if (persist) {
+          try { localStorage.setItem("pr_opti_lang", lang); } catch (e) {}
+        }
+      }
+
+      var langButtons = document.querySelectorAll(".lang-btn");
+      for (var b = 0; b < langButtons.length; b++) {
+        langButtons[b].addEventListener("click", function () {
+          applyLang(this.getAttribute("data-lang"), true);
+        });
+      }
+
+      applyLang(detectInitialLang(), false);
 
       var isLinux = /Linux/i.test(navigator.userAgent || "") && !/Android/i.test(navigator.userAgent || "");
       if (isLinux) {
