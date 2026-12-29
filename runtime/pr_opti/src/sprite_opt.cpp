@@ -52,6 +52,9 @@ void fastSpriteRadixSort(uint8_t** arr, uint32_t n) {
     }
     KeyPtrEntry<uint8_t>* src = g_partSortA.data();
     for (uint32_t i = 0; i < n; ++i) {
+        if (i + 8u < n) {
+            _mm_prefetch(reinterpret_cast<const char*>(arr[i + 8u] + 0x14), _MM_HINT_T0);
+        }
         uint8_t* p = arr[i];
         src[i].key = *reinterpret_cast<const uint32_t*>(p + 0x14);
         src[i].ptr = p;
@@ -100,7 +103,6 @@ void fastPrepareSpriteEmitter(uint8_t* self, uint8_t* emit, uint8_t* tmpl,
     const uint32_t numUvFrames = hasUvAnim ? *reinterpret_cast<const uint32_t*>(tmpl + 0xE0) : 0u;
     const float uvSpeed = hasUvAnim ? *reinterpret_cast<const float*>(tmpl + 0xD0) : 0.0f;
     const uint32_t uvCols = hasUvAnim ? *reinterpret_cast<const uint32_t*>(tmpl + 0xE4) : 1u;
-    const float uvInvCols = hasUvAnim ? *reinterpret_cast<const float*>(tmpl + 0xE8) : 0.0f;
     const float uvBaseU = hasUvAnim ? (static_cast<float>(*reinterpret_cast<const int16_t*>(tmpl + 0x21E)) * 3.0518509447574615e-05f) : 0.0f;
     const float uvBaseV = hasUvAnim ? (static_cast<float>(*reinterpret_cast<const int16_t*>(tmpl + 0x220)) * 3.0518509447574615e-05f) : 0.0f;
     const float uvStepU = hasUvAnim ? *reinterpret_cast<const float*>(tmpl + 0x13C) : 0.0f;
@@ -216,24 +218,36 @@ void fastPrepareSpriteEmitter(uint8_t* self, uint8_t* emit, uint8_t* tmpl,
                 *reinterpret_cast<float*>(p + 0x78) = frameF;
                 const int32_t frameI = fastFloorIntGuarded(frameF);
                 *reinterpret_cast<float*>(p + 0x30) = frameF - static_cast<float>(frameI);
-                int32_t wrapped = frameI % static_cast<int32_t>(numUvFrames);
-                if (wrapped < 0) wrapped += static_cast<int32_t>(numUvFrames);
-                const uint32_t curFrame = static_cast<uint32_t>(wrapped);
+                uint32_t curFrame = 0u;
+                if (numUvFrames > 1u) {
+                    int32_t wrapped = frameI % static_cast<int32_t>(numUvFrames);
+                    if (wrapped < 0) wrapped += static_cast<int32_t>(numUvFrames);
+                    curFrame = static_cast<uint32_t>(wrapped);
+                }
                 if (curFrame != (pFlags & 0xFu)) {
                     *reinterpret_cast<uint32_t*>(p + 0x54) = (pFlags & ~0xFu) | (curFrame & 0xFu);
-                    const uint32_t nextFrame = (curFrame + 1u) % numUvFrames;
-                    const uint32_t col0 = curFrame % uvCols;
-                    const uint32_t row0 = curFrame - col0;
-                    const uint32_t col1 = nextFrame % uvCols;
-                    const uint32_t row1 = nextFrame - col1;
+                    const uint32_t nextFrame = (curFrame + 1u >= numUvFrames) ? 0u : (curFrame + 1u);
+                    uint32_t col0 = 0u, rowIdx0 = 0u, col1 = 0u, rowIdx1 = 0u;
+                    if (numUvFrames > 1u) {
+                        rowIdx0 = curFrame / uvCols;
+                        col0 = curFrame - rowIdx0 * uvCols;
+                        if (nextFrame != 0u) {
+                            col1 = col0 + 1u;
+                            rowIdx1 = rowIdx0;
+                            if (col1 >= uvCols) {
+                                col1 = 0u;
+                                ++rowIdx1;
+                            }
+                        }
+                    }
                     *reinterpret_cast<int16_t*>(p + 0x40) = static_cast<int16_t>(
                         static_cast<int32_t>((uvBaseU + static_cast<float>(col0) * uvStepU) * 32767.0f));
                     *reinterpret_cast<int16_t*>(p + 0x42) = static_cast<int16_t>(
-                        static_cast<int32_t>((uvBaseV + static_cast<float>(row0) * uvInvCols * uvStepV) * 32767.0f));
+                        static_cast<int32_t>((uvBaseV + static_cast<float>(rowIdx0) * uvStepV) * 32767.0f));
                     *reinterpret_cast<int16_t*>(p + 0x44) = static_cast<int16_t>(
                         static_cast<int32_t>((uvBaseU + static_cast<float>(col1) * uvStepU) * 32767.0f));
                     *reinterpret_cast<int16_t*>(p + 0x46) = static_cast<int16_t>(
-                        static_cast<int32_t>((uvBaseV + static_cast<float>(row1) * uvInvCols * uvStepV) * 32767.0f));
+                        static_cast<int32_t>((uvBaseV + static_cast<float>(rowIdx1) * uvStepV) * 32767.0f));
                 }
             }
         }
@@ -397,10 +411,11 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookSpriteParticlePrep(
 
         ++g_statSpriteEmittersVis;
         uint8_t* tmpl = *reinterpret_cast<uint8_t**>(emit + 0x2C);
+        if (!tmpl) continue;
         void* prepFn = *reinterpret_cast<void**>(tmpl + 0x2A0);
         if (prepFn == g_fnSpritePrepareEmitAddr && psm) {
             fastPrepareSpriteEmitter(self, emit, tmpl, camPos, nearPlane, psm);
-        } else {
+        } else if (prepFn) {
             reinterpret_cast<FnSpritePrepareEmit>(prepFn)(self, view, emit, tmpl);
         }
     }

@@ -38,6 +38,8 @@ struct alignas(16) FusedGridCullCtx {
     uint32_t predMask;
     bool frustumTestEachObject;
     CullConstsRaw baseConsts;
+    CullConstsRaw pcoConsts;
+    CullConstsRaw subConsts;
     float cullConstVal;
     float cullConstPcoVal;
     float subCullConstVal;
@@ -185,6 +187,11 @@ void fastCullChild(void* obj, const CullConstsRaw& parentC, const CullConstsRaw&
     }
 }
 
+inline void pushDeferMain(std::vector<void*>& defer, void* obj, bool whollyInside) {
+    defer.push_back(reinterpret_cast<void*>(
+        reinterpret_cast<uintptr_t>(obj) | (whollyInside ? static_cast<uintptr_t>(1u) : static_cast<uintptr_t>(0u))));
+}
+
 inline void fastCullRootWithBounds(void* obj, uint32_t flags, const Vec3& pos, float visRad,
                                    const FusedGridCullCtx* ctx, std::vector<void*>& out) {
     void* const tmpl = objectTemplate(obj);
@@ -194,27 +201,26 @@ inline void fastCullRootWithBounds(void* obj, uint32_t flags, const Vec3& pos, f
     void* const geom = objectGeometry(obj);
     const bool hasChildren = (flags & 0x00800000u) != 0;
 
-    CullConstsRaw c = ctx->baseConsts;
-    c.distanceCullConst = isPcoOrSoldier ? ctx->cullConstPcoVal : ctx->cullConstVal;
+    const CullConstsRaw& baseC = isPcoOrSoldier ? ctx->pcoConsts : ctx->baseConsts;
+    float thr = 0.0f;
 
     if (geom || hasChildren) {
         const float cullScale = tmpl ? fastTmplCullRadiusScale(tmpl) : 1.0f;
         const float scaledRadius = cullScale * visRad;
-        const float thr = scaledRadius * 0.8f;
-        c.radiusThreshold = thr;
+        thr = scaledRadius * 0.8f;
 
         if (geom) {
-            if (!fastSetCullFade(obj, geom, pos, scaledRadius, c)) return;
+            if (!fastSetCullFade(obj, geom, pos, scaledRadius, baseC)) return;
         }
     }
 
     out.push_back(obj);
 
     if (hasChildren) {
-        CullConstsRaw sc = ctx->baseConsts;
-        sc.distanceCullConst = ctx->subCullConstVal;
-        sc.minCullDistance = ctx->subMinCullVal;
-        sc.radiusThreshold = c.radiusThreshold;
+        CullConstsRaw c = baseC;
+        c.radiusThreshold = thr;
+        CullConstsRaw sc = ctx->subConsts;
+        sc.radiusThreshold = thr;
         for (void* ch = fastObjectChild(obj); ch; ch = objectSibling(ch)) {
             fastCullChild(ch, c, sc, ctx, out);
         }
@@ -263,7 +269,7 @@ inline void fastCullFlatLeaf(const FlatBinLeaf& leaf, bool whollyInside,
     // GeometryTemplate::LocalBoundingBox or parent transform chains.
     if (deferMain && (!posFresh || !radFresh || hasChildren ||
                       (geom && *reinterpret_cast<void**>(geom) != g_vtableStaticMesh))) {
-        deferMain->push_back(obj);
+        pushDeferMain(*deferMain, obj, whollyInside);
         return;
     }
 
@@ -283,23 +289,20 @@ inline void fastCullFlatLeaf(const FlatBinLeaf& leaf, bool whollyInside,
     if (geom || hasChildren) {
         if (!hasRad) visRad = objectVisualBoundingRadius(obj);
         const float scaledRadius = leaf.cullScale * visRad;
-
-        CullConstsRaw c = ctx->baseConsts;
-        c.distanceCullConst = isPcoOrSoldier ? ctx->cullConstPcoVal : ctx->cullConstVal;
-        const float thr = scaledRadius * 0.8f;
-        c.radiusThreshold = thr;
+        const CullConstsRaw& baseC = isPcoOrSoldier ? ctx->pcoConsts : ctx->baseConsts;
 
         if (geom) {
             if (!hasPos) pos = objectAbsolutePosition(obj);
-            if (!fastSetCullFade(obj, geom, pos, scaledRadius, c)) return;
+            if (!fastSetCullFade(obj, geom, pos, scaledRadius, baseC)) return;
         }
 
         out.push_back(obj);
 
         if (hasChildren) {
-            CullConstsRaw sc = ctx->baseConsts;
-            sc.distanceCullConst = ctx->subCullConstVal;
-            sc.minCullDistance = ctx->subMinCullVal;
+            const float thr = scaledRadius * 0.8f;
+            CullConstsRaw c = baseC;
+            c.radiusThreshold = thr;
+            CullConstsRaw sc = ctx->subConsts;
             sc.radiusThreshold = thr;
             for (void* ch = fastObjectChild(obj); ch; ch = objectSibling(ch)) {
                 fastCullChild(ch, c, sc, ctx, out);
@@ -354,7 +357,7 @@ void fusedGridWorkerSlice(uint32_t begin, uint32_t end, uint32_t workerIdx, void
                         void* geom = objectGeometry(obj);
                         if (!objSafeForParallelPosRad(obj, flags) || (flags & 0x00800000u) != 0u ||
                             (geom && *reinterpret_cast<void**>(geom) != g_vtableStaticMesh)) {
-                            deferMain->push_back(obj);
+                            pushDeferMain(*deferMain, obj, false);
                             continue;
                         }
                     }
@@ -388,7 +391,7 @@ void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const voi
     // Join any in-flight PSM::update before reading/mutating ObjectManager grids & objects
     // (e.g. when LightManager::shadowMaps calls getObjectsFromGrid before ObjectDrawer::enqueue).
     propti::joinOverlapPsm();
-    if (!self || !frustum || !out || !g_mtCullPrep || !g_pool || !g_pool->active() ||
+    if (!self || !frustum || !out || !g_mtCullPrep ||
         !g_ptrVecResize || !g_exeRendererPtr || !*g_exeRendererPtr) {
         ++g_statGridFallbackCalls;
         if (collision) g_origGetFromGrid(self, frustum, out, predicator, frustumTestEachObject, unused, fadeStep);
@@ -537,7 +540,13 @@ void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const voi
     const int64_t t0 = g_logEnabled ? qpcNow() : 0;
     ++g_statGridFusedCalls;
 
-    // 1. Ensure FlatBinTree is up to date & split largest visible subtrees into <= 20 balanced tasks.
+    const bool poolActive = (g_pool != nullptr && g_pool->active());
+    const uint32_t numSlots = poolActive
+        ? std::min<uint32_t>(kMaxWorkers, g_pool->workerCount() + 1u)
+        : 1u;
+    const uint32_t maxFlatTasks = std::max(16u, numSlots * 4u);
+
+    // 1. Ensure FlatBinTree is up to date & split largest visible subtrees into balanced tasks.
     g_flatTasks.clear();
     FlatBinCache* flatCache = cullerA ? ensureFlatBinTree(cullerA) : nullptr;
     if (cullerA && !flatCache) {
@@ -551,7 +560,7 @@ void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const voi
         bool rootIn = false;
         if (frustumTestNodeSSE<true>(frustumSse, nodes[0].position.x, nodes[0].position.y, nodes[0].position.z, nodes[0].radius, rootIn)) {
             g_flatTasks.push_back(FlatGridTask{0u, nodes[0].leafBegin, nodes[0].leafEnd, rootIn});
-            while (g_flatTasks.size() < 20u) {
+            while (g_flatTasks.size() < maxFlatTasks) {
                 int bestIdx = -1;
                 uint32_t bestCount = 128u;
                 for (size_t i = 0; i < g_flatTasks.size(); ++i) {
@@ -633,14 +642,21 @@ void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const voi
     const float dcPco = self->distanceCullConstPCO;
     const float cullConstVal = dc * dc * baseConsts.cullConstScale;
     const float cullConstPcoVal = dcPco * dcPco * baseConsts.cullConstScale;
+    baseConsts.distanceCullConst = cullConstVal;
 
-    const uint32_t numSlots = std::min<uint32_t>(kMaxWorkers, g_pool->workerCount() + 1u);
+    CullConstsRaw pcoConsts = baseConsts;
+    pcoConsts.distanceCullConst = cullConstPcoVal;
+
+    CullConstsRaw subConsts = baseConsts;
+    subConsts.distanceCullConst = cullConstVal * 0.5f;
+    subConsts.minCullDistance = baseConsts.minCullDistance * 0.25f;
+
     for (uint32_t w = 0; w < numSlots; ++w) {
         g_gridVecOut[w].v.clear();
         g_gridDeferMain[w].v.clear();
     }
 
-    const bool runParallel = (totalTasks >= 4u) && (!predicator || predIsFlag);
+    const bool runParallel = poolActive && (totalTasks >= 2u) && (!predicator || predIsFlag);
 
     FusedGridCullCtx ctx{};
     ctx.frustumSse = frustumSse;
@@ -651,10 +667,12 @@ void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const voi
     ctx.predMask = predMask;
     ctx.frustumTestEachObject = (frustumTestEachObject & 0xFFu) != 0;
     ctx.baseConsts = baseConsts;
+    ctx.pcoConsts = pcoConsts;
+    ctx.subConsts = subConsts;
     ctx.cullConstVal = cullConstVal;
     ctx.cullConstPcoVal = cullConstPcoVal;
-    ctx.subCullConstVal = cullConstVal * 0.5f;
-    ctx.subMinCullVal = baseConsts.minCullDistance * 0.25f;
+    ctx.subCullConstVal = subConsts.distanceCullConst;
+    ctx.subMinCullVal = subConsts.minCullDistance;
     ctx.flatNodes = flatCache ? flatCache->nodes.data() : nullptr;
     ctx.flatLeaves = flatCache ? flatCache->leaves.data() : nullptr;
     ctx.flatTasks = g_flatTasks.data();
@@ -667,11 +685,15 @@ void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const voi
 
     if (runParallel) {
         ++g_statGridParDispatches;
+        // totalTasks is already pre-chunked into subtree + quad slices; minGrain=1 balances uneven subtrees.
         g_pool->parallelFor(totalTasks, 1u, &fusedGridWorkerSlice, &ctx);
         std::vector<void*>& out0 = g_gridVecOut[0].v;
         for (uint32_t w = 0; w < numSlots; ++w) {
-            for (void* obj : g_gridDeferMain[w].v) {
-                fastCullRoot(obj, false, &ctx, out0);
+            for (void* raw : g_gridDeferMain[w].v) {
+                const uintptr_t bits = reinterpret_cast<uintptr_t>(raw);
+                void* obj = reinterpret_cast<void*>(bits & ~static_cast<uintptr_t>(1u));
+                const bool whollyInside = (bits & static_cast<uintptr_t>(1u)) != 0u;
+                fastCullRoot(obj, whollyInside, &ctx, out0);
             }
         }
     } else if (totalTasks > 0u) {
@@ -748,9 +770,10 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookGetNoCollisionObjectsFromGrid(O
 } // namespace
 
 void reserveGridCullArenas() {
-    g_flatTasks.reserve(32);
+    g_flatTasks.reserve(std::max<size_t>(64u, static_cast<size_t>(kMaxWorkers) * 4u));
     for (uint32_t w = 0; w < kMaxWorkers; ++w) {
         g_gridVecOut[w].v.reserve(2048);
+        g_gridDeferMain[w].v.reserve(256);
     }
 }
 

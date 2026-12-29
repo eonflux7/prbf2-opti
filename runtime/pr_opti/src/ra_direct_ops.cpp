@@ -7,6 +7,7 @@ namespace propti::ra {
 
 // Main-thread-only static scratch buffers (out of executeDirectOps stack frame).
 alignas(16) static float g_fusedMatBuf[36] = {};
+alignas(16) static float g_fusedVsBuf[128] = {};
 alignas(16) static float g_userDataBuf[28 * 4] = {};
 alignas(16) static float g_bonePackBuf[26 * 16] = {};
 
@@ -230,6 +231,72 @@ static void executeDirectOpsImpl(IDirect3DDevice9* dev,
 
     for (uint32_t i = 0; i < opCount; ++i) {
         const DirectOp& op = ops[i];
+        if (isVsBatchHead(op)) {
+            const uint32_t blen = op.u.val.vsBatchLen;
+            const uint32_t bregs = op.u.val.vsBatchRegs;
+            if (__builtin_expect(i + blen <= opCount && bregs <= 32u, 1)) {
+                bool allOk = true;
+                for (uint32_t k = 0; k < blen; ++k) {
+                    if (!blocks[ops[i + k].blockIdx]) { allOk = false; break; }
+                }
+                if (__builtin_expect(allOk, 1)) {
+                    float* dst = g_fusedVsBuf;
+                    for (uint32_t k = 0; k < blen; ++k) {
+                        const DirectOp& bop = ops[i + k];
+                        const uint8_t* bp = blocks[bop.blockIdx] + bop.byteOffset + 4;
+                        switch (bop.kind) {
+                        case HolderKind::Mat4: {
+                            const float* m = reinterpret_cast<const float*>(bp);
+                            if (bop.vsTranspose) {
+                                if (bop.vsCount == 4u) {
+                                    transpose4x4Aligned(m, dst);
+                                } else if (bop.vsCount == 3u) {
+                                    transpose4x3Aligned(m, dst);
+                                } else {
+                                    alignas(16) float t[16];
+                                    transpose4x4Aligned(m, t);
+                                    copyMat4Regs(dst, t, bop.vsCount);
+                                }
+                            } else {
+                                copyMat4Regs(dst, m, bop.vsCount);
+                            }
+                            dst += static_cast<size_t>(bop.vsCount) * 4u;
+                            break;
+                        }
+                        case HolderKind::Vec4: {
+                            _mm_store_ps(dst, _mm_loadu_ps(reinterpret_cast<const float*>(bp)));
+                            dst += 4u;
+                            break;
+                        }
+                        case HolderKind::Vec3: {
+                            const float* v = reinterpret_cast<const float*>(bp);
+                            _mm_store_ps(dst, _mm_set_ps(0.0f, v[2], v[1], v[0]));
+                            dst += 4u;
+                            break;
+                        }
+                        case HolderKind::Vec2: {
+                            const float* v = reinterpret_cast<const float*>(bp);
+                            _mm_store_ps(dst, _mm_set_ps(0.0f, 0.0f, v[1], v[0]));
+                            dst += 4u;
+                            break;
+                        }
+                        case HolderKind::Float:
+                        case HolderKind::FloatSplat: {
+                            _mm_store_ps(dst, _mm_set1_ps(*reinterpret_cast<const float*>(bp)));
+                            dst += 4u;
+                            break;
+                        }
+                        default:
+                            break;
+                        }
+                    }
+                    dev->SetVertexShaderConstantF(static_cast<UINT>(op.vsReg), g_fusedVsBuf, bregs);
+                    if constexpr (Profile) ++localConstWrites;
+                    i += blen - 1u;
+                    continue;
+                }
+            }
+        }
         uint8_t* block = blocks[op.blockIdx];
         if (!block) continue;
         uint8_t* holder = block + op.byteOffset;
@@ -423,17 +490,17 @@ static void executeDirectOpsImpl(IDirect3DDevice9* dev,
             break;
         }
         case HolderKind::Vec4: {
-            const uint32_t* d = reinterpret_cast<const uint32_t*>(payload);
-            const uint8_t tag = op.u.dedupTag;
+            const uint8_t tag = op.u.val.dedupTag;
             if (tag != 0) {
-                const uint16_t bit = static_cast<uint16_t>(1u << tag);
-                uint32_t* c = g_dedupVal[tag];
+                const uint32_t bit = 1u << tag;
+                __m128i* c = reinterpret_cast<__m128i*>(g_dedupVal[tag]);
+                const __m128i cur = _mm_loadu_si128(reinterpret_cast<const __m128i*>(payload));
                 if ((g_dedupValidMask & bit) &&
-                    (((d[0] ^ c[0]) | (d[1] ^ c[1]) | (d[2] ^ c[2]) | (d[3] ^ c[3])) == 0u)) {
+                    _mm_movemask_epi8(_mm_cmpeq_epi32(cur, _mm_load_si128(c))) == 0xFFFF) {
                     if constexpr (Profile) ++localConstSkipped;
                     break;
                 }
-                c[0] = d[0]; c[1] = d[1]; c[2] = d[2]; c[3] = d[3];
+                _mm_store_si128(c, cur);
                 g_dedupValidMask |= bit;
             }
             const float* v = reinterpret_cast<const float*>(payload);
@@ -448,8 +515,26 @@ static void executeDirectOpsImpl(IDirect3DDevice9* dev,
             break;
         }
         case HolderKind::Vec3: {
-            const float* v = reinterpret_cast<const float*>(payload);
-            alignas(16) float tmp[4] = {v[0], v[1], v[2], 0.0f};
+            const uint32_t* d = reinterpret_cast<const uint32_t*>(payload);
+            const uint8_t tag = op.u.val.dedupTag;
+            alignas(16) float tmp[4];
+            if (tag != 0) {
+                const uint32_t bit = 1u << tag;
+                __m128i* c = reinterpret_cast<__m128i*>(g_dedupVal[tag]);
+                const __m128i cur = _mm_set_epi32(0, static_cast<int>(d[2]),
+                                                  static_cast<int>(d[1]), static_cast<int>(d[0]));
+                if ((g_dedupValidMask & bit) &&
+                    _mm_movemask_epi8(_mm_cmpeq_epi32(cur, _mm_load_si128(c))) == 0xFFFF) {
+                    if constexpr (Profile) ++localConstSkipped;
+                    break;
+                }
+                _mm_store_si128(c, cur);
+                g_dedupValidMask |= bit;
+                _mm_store_ps(tmp, _mm_castsi128_ps(cur));
+            } else {
+                const float* v = reinterpret_cast<const float*>(payload);
+                _mm_store_ps(tmp, _mm_set_ps(0.0f, v[2], v[1], v[0]));
+            }
             if (op.vsReg >= 0) {
                 dev->SetVertexShaderConstantF(static_cast<UINT>(op.vsReg), tmp, 1);
                 if constexpr (Profile) ++localConstWrites;
@@ -462,20 +547,24 @@ static void executeDirectOpsImpl(IDirect3DDevice9* dev,
         }
         case HolderKind::Vec2: {
             const uint32_t* d = reinterpret_cast<const uint32_t*>(payload);
-            const uint8_t tag = op.u.dedupTag;
+            const uint8_t tag = op.u.val.dedupTag;
+            alignas(16) float tmp[4];
             if (tag != 0) {
-                const uint16_t bit = static_cast<uint16_t>(1u << tag);
-                uint32_t* c = g_dedupVal[tag];
+                const uint32_t bit = 1u << tag;
+                __m128i* c = reinterpret_cast<__m128i*>(g_dedupVal[tag]);
+                const __m128i cur = _mm_set_epi32(0, 0, static_cast<int>(d[1]), static_cast<int>(d[0]));
                 if ((g_dedupValidMask & bit) &&
-                    (((d[0] ^ c[0]) | (d[1] ^ c[1]) | c[2] | c[3]) == 0u)) {
+                    _mm_movemask_epi8(_mm_cmpeq_epi32(cur, _mm_load_si128(c))) == 0xFFFF) {
                     if constexpr (Profile) ++localConstSkipped;
                     break;
                 }
-                c[0] = d[0]; c[1] = d[1]; c[2] = 0u; c[3] = 0u;
+                _mm_store_si128(c, cur);
                 g_dedupValidMask |= bit;
+                _mm_store_ps(tmp, _mm_castsi128_ps(cur));
+            } else {
+                const float* v = reinterpret_cast<const float*>(payload);
+                _mm_store_ps(tmp, _mm_set_ps(0.0f, 0.0f, v[1], v[0]));
             }
-            const float* v = reinterpret_cast<const float*>(payload);
-            alignas(16) float tmp[4] = {v[0], v[1], 0.0f, 0.0f};
             if (op.vsReg >= 0) {
                 dev->SetVertexShaderConstantF(static_cast<UINT>(op.vsReg), tmp, 1);
                 if constexpr (Profile) ++localConstWrites;
@@ -489,16 +578,15 @@ static void executeDirectOpsImpl(IDirect3DDevice9* dev,
         case HolderKind::Float:
         case HolderKind::FloatSplat: {
             const uint32_t bits = *reinterpret_cast<const uint32_t*>(payload);
-            const uint8_t tag = op.u.dedupTag;
+            const uint8_t tag = op.u.val.dedupTag;
             if (tag != 0) {
-                const uint16_t bit = static_cast<uint16_t>(1u << tag);
+                const uint32_t bit = 1u << tag;
                 uint32_t* c = g_dedupVal[tag];
-                if ((g_dedupValidMask & bit) &&
-                    (((bits ^ c[0]) | (bits ^ c[1]) | (bits ^ c[2]) | (bits ^ c[3])) == 0u)) {
+                if ((g_dedupValidMask & bit) && c[0] == bits) {
                     if constexpr (Profile) ++localConstSkipped;
                     break;
                 }
-                c[0] = c[1] = c[2] = c[3] = bits;
+                c[0] = bits;
                 g_dedupValidMask |= bit;
             }
             const float f = *reinterpret_cast<const float*>(payload);

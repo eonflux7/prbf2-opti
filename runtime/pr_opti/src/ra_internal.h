@@ -131,13 +131,29 @@ struct DirectOp {
             uint8_t rsD3dState;  // D3DRS_* enum value (14, 15, 24, 27)
         } rs;
         int16_t  samplerStage;   // -1 if not a texture
-        uint8_t  dedupTag;       // 1..11
+        struct {
+            uint8_t dedupTag;    // 0 or 1..31
+            uint8_t vsBatchLen;  // >= 2 on head of contiguous VS-only non-dedup batch; 0 otherwise
+            uint8_t vsBatchRegs; // total VS registers in batch (<= 32)
+        } val;
         uint32_t raw[3];
     } u;
     uint32_t   metaIdx;      // +0x1C: index into parallel DirectOpMeta vector
 };
 static_assert(sizeof(DirectOp) == 32, "DirectOp must be 32 bytes");
 static_assert(alignof(DirectOp) == 4, "DirectOp alignment must be 4 bytes");
+
+inline bool isVsBatchEligibleKind(HolderKind k) noexcept {
+    return k == HolderKind::Mat4 || k == HolderKind::Vec4 || k == HolderKind::Vec3 ||
+           k == HolderKind::Vec2 || k == HolderKind::Float || k == HolderKind::FloatSplat;
+}
+
+inline bool isVsBatchHead(const DirectOp& op) noexcept {
+    return isVsBatchEligibleKind(op.kind) &&
+           op.psReg < 0 &&
+           op.u.val.dedupTag == 0 &&
+           op.u.val.vsBatchLen >= 2u;
+}
 
 struct DirectOpMeta {
     D3DXHANDLE fallbackHandle = nullptr; // used only when kind == EffectFallback
@@ -161,6 +177,13 @@ enum class InstPackKind : uint8_t {
     LightPos,     // {f[0], f[1], f[2], 0} -> 1 float4
     LightDir,     // {f[3], f[4], f[5], 0} -> 1 float4
     LightColor    // {f[6], f[7], f[8], f[9]} -> 1 float4
+};
+
+enum class InstFastPackKind : uint8_t {
+    Generic = 0,
+    Stm28,          // Mat4T4(b1,dst0) + Mat4T3(b1,dst16), stride 28
+    Stm32,          // Mat4T4(b1,dst0) + Mat4T3(b1,dst16) + Vec4(b1,dst28), stride 32
+    Mat4PairLight,  // Mat4T4(b1,dst0) + Mat4T3(b1,dst16) + Light{Pos,Dir,Color}(same b/off) [+ optional FloatSplat(b1)]
 };
 
 struct InstPackStep {
@@ -230,6 +253,7 @@ struct PassPlan {
     InstStmWorldPsFixup instStmPsFixup;
     mutable InstancedVsProgram instProg;
     mutable std::vector<InstPackStep> instPackSteps;
+    mutable InstFastPackKind instFastPack = InstFastPackKind::Generic;
 #ifdef PR_OPTI_WITH_INST_PROBE
     std::string shaderName;
     uint32_t vsVersion = 0;
@@ -569,8 +593,8 @@ extern bool g_templateDirectDirty;
 extern bool g_inWalkNearBucket;
 extern CachedMaterialDip g_cachedMat;
 
-extern uint32_t g_dedupVal[12][4];
-extern uint16_t g_dedupValidMask;
+extern uint32_t g_dedupVal[32][4];
+extern uint32_t g_dedupValidMask;
 extern float g_lastDirectLights[15];
 extern uint8_t g_lastDirectLightsRegs;
 

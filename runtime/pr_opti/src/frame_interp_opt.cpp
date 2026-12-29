@@ -106,11 +106,13 @@ void interpObjectImpl(FrameInterpRaw* self, void* obj, float fraction, bool useG
                     ++g_statInterpVisited;
                     const float* pm = previous->m;
                     const float* cm = currentTransform->m;
-                    const int m0 = _mm_movemask_ps(_mm_cmpeq_ps(_mm_loadu_ps(pm + 0),  _mm_loadu_ps(cm + 0)));
-                    const int m1 = _mm_movemask_ps(_mm_cmpeq_ps(_mm_loadu_ps(pm + 4),  _mm_loadu_ps(cm + 4)));
-                    const int m2 = _mm_movemask_ps(_mm_cmpeq_ps(_mm_loadu_ps(pm + 8),  _mm_loadu_ps(cm + 8)));
-                    const int m3 = _mm_movemask_ps(_mm_cmpeq_ps(_mm_loadu_ps(pm + 12), _mm_loadu_ps(cm + 12)));
-                    const bool allSame = ((m0 & m1 & m2 & m3) == 0xF);
+                    const __m128 eq0 = _mm_cmpeq_ps(_mm_loadu_ps(pm + 0),  _mm_loadu_ps(cm + 0));
+                    const __m128 eq1 = _mm_cmpeq_ps(_mm_loadu_ps(pm + 4),  _mm_loadu_ps(cm + 4));
+                    const __m128 eq2 = _mm_cmpeq_ps(_mm_loadu_ps(pm + 8),  _mm_loadu_ps(cm + 8));
+                    const __m128 eq3 = _mm_cmpeq_ps(_mm_loadu_ps(pm + 12), _mm_loadu_ps(cm + 12));
+                    const int mRot = _mm_movemask_ps(_mm_and_ps(_mm_and_ps(eq0, eq1), eq2));
+                    const int m3   = _mm_movemask_ps(eq3);
+                    const bool allSame = ((mRot & m3) == 0xF);
                     if (allSame) {
                         // Stationary between sim ticks: A -> A interpolation is an exact identity no-op,
                         // avoiding Quat conversions, setTransformation dirtying, and postRender restore.
@@ -119,7 +121,7 @@ void interpObjectImpl(FrameInterpRaw* self, void* obj, float fraction, bool useG
                         pushInterpEntry(self, cur, *currentTransform);
 
                         Mat4 out;
-                        const bool rotSame = ((m0 & m1 & m2 & 0x7) == 0x7);
+                        const bool rotSame = ((mRot & 0x7) == 0x7);
 
                         if (rotSame) {
                             ++g_statInterpTransOnly;

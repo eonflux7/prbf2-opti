@@ -401,10 +401,7 @@ inline void sampleBoneAnimFast(const DecodedAnimFrame& df, int boneIndex,
     const bool tySame = decodeChannelPair(bd, 5, df.frameA, df.frameB, frameCount, df.posScale, ta.y, tb.y);
     const bool tzSame = decodeChannelPair(bd, 6, df.frameA, df.frameB, frameCount, df.posScale, ta.z, tb.z);
 
-    if ((txSame && tySame && tzSame) ||
-        (std::fabs(ta.x - tb.x) <= FLT_EPSILON &&
-         std::fabs(ta.y - tb.y) <= FLT_EPSILON &&
-         std::fabs(ta.z - tb.z) <= FLT_EPSILON)) {
+    if (txSame && tySame && tzSame) {
         outPos = ta;
     } else {
         const float f = df.frac;
@@ -504,16 +501,10 @@ void calculateTransformedFast(SkeletonRaw* skel, int boneIndex, const DecodedAni
 
     Quat inv{0.0f, 0.0f, 0.0f, 1.0f};
     quatFromMatFast(inv, hierarchy);
-    const float lenSq = inv.x * inv.x + inv.y * inv.y + inv.z * inv.z + inv.w * inv.w;
+    // quatFromMatFast always returns a unit quaternion, so inverse == conjugate.
     inv.x = -inv.x;
     inv.y = -inv.y;
     inv.z = -inv.z;
-    if (std::fabs(lenSq) <= FLT_EPSILON) {
-        inv = {0.0f, 0.0f, 0.0f, 0.0f};
-    } else {
-        const float s = 1.0f / lenSq;
-        inv.w *= s; inv.x *= s; inv.y *= s; inv.z *= s;
-    }
 
     const float ax = accum.x, ay = accum.y, az = accum.z, aw = accum.w;
     outRot.w = inv.w * aw - (ay * inv.y + ax * inv.x + az * inv.z);

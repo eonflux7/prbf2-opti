@@ -475,8 +475,13 @@ bool cellLowLodMatchesExact(const OverGrowthCellRaw* cell,
         const bool inClose = evalInstanceCloseDist(inst, tm, camPos, distSq, drawRadSq);
         if (matched && outMinMargin) {
             const float absDrawRad = std::fabs(tm.cullRadiusScale * inst->cullRadius + tm.extraDist);
-            const float margin = std::fabs(std::sqrt(distSq) - absDrawRad);
-            if (margin < minMargin) minMargin = margin;
+            const float band = minMargin + 1e-4f;
+            const float lo = (absDrawRad > band) ? (absDrawRad - band) : 0.0f;
+            const float hi = absDrawRad + band;
+            if (distSq >= lo * lo && distSq <= hi * hi) {
+                const float margin = std::fabs(std::sqrt(distSq) - absDrawRad);
+                if (margin < minMargin) minMargin = margin;
+            }
         }
 
         if (matched) {

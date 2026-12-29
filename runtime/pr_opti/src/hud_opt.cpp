@@ -343,16 +343,44 @@ struct PerRef2TexCache {
 
 struct Ref2TexCache {
     std::unordered_map<void*, PerRef2TexCache> perRef2;
+    void* lastRef2 = nullptr;
+    PerRef2TexCache* lastCache = nullptr;
+
+    PerRef2TexCache* find(void* ref2) noexcept {
+        if (lastCache && ref2 == lastRef2) return lastCache;
+        auto it = perRef2.find(ref2);
+        if (it == perRef2.end()) return nullptr;
+        lastRef2 = ref2;
+        lastCache = &it->second;
+        return lastCache;
+    }
+
+    PerRef2TexCache& getOrCreate(void* ref2) {
+        if (lastCache && ref2 == lastRef2) return *lastCache;
+        PerRef2TexCache& cache = perRef2[ref2];
+        lastRef2 = ref2;
+        lastCache = &cache;
+        return cache;
+    }
 
     void eraseByHandle(void* ref2, uint32_t handle) noexcept {
-        auto it = perRef2.find(ref2);
-        if (it != perRef2.end()) {
-            it->second.eraseByHandle(handle);
+        if (PerRef2TexCache* cache = find(ref2)) {
+            cache->eraseByHandle(handle);
         }
     }
 
     void eraseByRef2(void* ref2) noexcept {
+        if (lastRef2 == ref2) {
+            lastRef2 = nullptr;
+            lastCache = nullptr;
+        }
         perRef2.erase(ref2);
+    }
+
+    void clear() noexcept {
+        lastRef2 = nullptr;
+        lastCache = nullptr;
+        perRef2.clear();
     }
 };
 
@@ -657,16 +685,14 @@ PR_HOOK_ALIGN uint32_t __fastcall hookLoadTexture(void* self, void* /*edx*/, con
         bool hasPrepared = false;
         uint32_t savedGen = 0u;
 
-        auto cit = g_texCache.perRef2.find(self);
-        if (cit != g_texCache.perRef2.end()) {
-            PerRef2TexCache& cache = cit->second;
-            if (cache.byName.findSlotHashed(keyView, hash32, foundSlot, insertSlot)) {
+        if (PerRef2TexCache* cache = g_texCache.find(self)) {
+            if (cache->byName.findSlotHashed(keyView, hash32, foundSlot, insertSlot)) {
                 ++g_texHits;
-                return cache.byName.slots[foundSlot].value;
+                return cache->byName.slots[foundSlot].value;
             }
-            if (cache.byName.canInsertAtWithoutRehash(insertSlot)) {
+            if (cache->byName.canInsertAtWithoutRehash(insertSlot)) {
                 hasPrepared = true;
-                savedGen = cache.byName.mutationGen;
+                savedGen = cache->byName.mutationGen;
             }
         }
 
@@ -674,7 +700,7 @@ PR_HOOK_ALIGN uint32_t __fastcall hookLoadTexture(void* self, void* /*edx*/, con
         const uint32_t h = g_origLoadTex(self, name, menuPath);
         ++g_texMisses;
         if (h != 0u && g_ref2CloseGen == savedCloseGen) {
-            auto& cache = g_texCache.perRef2[self];
+            auto& cache = g_texCache.getOrCreate(self);
             if (hasPrepared && cache.byName.mutationGen == savedGen &&
                 cache.byName.canInsertAtWithoutRehash(insertSlot)) {
                 cache.insertAtPrepared(insertSlot, keyView, hash32, h);
@@ -803,14 +829,20 @@ PR_HOOK_ALIGN void __fastcall hookSplitNodeRender(void* self, void* /*edx*/,
         void** vptr = *reinterpret_cast<void***>(node);
 
         if (vptr == g_vtBf2Split || vptr == g_vtSplit) {
-            void* c2 = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(node) + 0x08);
+            const auto* nb = reinterpret_cast<const uint8_t*>(node);
+            void* c2 = *reinterpret_cast<void* const*>(nb + 0x08);
+            if (!c2) {
+                void* c1 = *reinterpret_cast<void* const*>(nb + 0x04);
+                if (c1) stack[top++] = reinterpret_cast<uintptr_t>(c1);
+                continue;
+            }
             if (top + 2 > 128) {
                 g_origSplitRender(node, a0, a1, a2, a3, ctx);
                 continue;
             }
             // Push tagged parent so m_next (+0x04) is reloaded AFTER c2 (+0x08) completes.
             stack[top++] = reinterpret_cast<uintptr_t>(node) | 1u;
-            if (c2) stack[top++] = reinterpret_cast<uintptr_t>(c2);
+            stack[top++] = reinterpret_cast<uintptr_t>(c2);
         } else if (vptr == g_vtBf2Cull || vptr == g_vtCull) {
             const auto* nb = reinterpret_cast<const uint8_t*>(node);
             void* ch = *reinterpret_cast<void* const*>(nb + 0x04);
@@ -859,7 +891,13 @@ PR_HOOK_ALIGN uint8_t __fastcall hookSplitNodeUpdate(void* self, void* /*edx*/,
         void** vptr = *reinterpret_cast<void***>(node);
 
         if (vptr == g_vtBf2Split || vptr == g_vtSplit) {
-            void* c2 = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(node) + 0x08);
+            const auto* nb = reinterpret_cast<const uint8_t*>(node);
+            void* c2 = *reinterpret_cast<void* const*>(nb + 0x08);
+            if (!c2) {
+                void* c1 = *reinterpret_cast<void* const*>(nb + 0x04);
+                if (c1) stack[top++] = reinterpret_cast<uintptr_t>(c1);
+                continue;
+            }
             if (top + 2 > 128) {
                 if (!g_origSplitUpdate(node, a0, a1, a2, dt)) {
                     g_hudUpdCullSkip += updCullSkip;
@@ -869,7 +907,7 @@ PR_HOOK_ALIGN uint8_t __fastcall hookSplitNodeUpdate(void* self, void* /*edx*/,
             }
             // Push tagged parent so m_next (+0x04) is reloaded AFTER c2 (+0x08) completes.
             stack[top++] = reinterpret_cast<uintptr_t>(node) | 1u;
-            if (c2) stack[top++] = reinterpret_cast<uintptr_t>(c2);
+            stack[top++] = reinterpret_cast<uintptr_t>(c2);
         } else if (vptr == g_vtBf2Cull || vptr == g_vtCull) {
             const auto* nb = reinterpret_cast<const uint8_t*>(node);
             void* ch = *reinterpret_cast<void* const*>(nb + 0x04);
@@ -878,15 +916,29 @@ PR_HOOK_ALIGN uint8_t __fastcall hookSplitNodeUpdate(void* self, void* /*edx*/,
                 continue;
             }
             void* cond = *reinterpret_cast<void* const*>(nb + 0x08);
-            float alpha = *reinterpret_cast<const float*>(nb + 0x14);
-            if (cond && *reinterpret_cast<void**>(cond) == g_vtShowCond) {
+            const float alpha = *reinterpret_cast<const float*>(nb + 0x14);
+            const bool isBf2 = (vptr == g_vtBf2Cull);
+            const uint32_t prevVis = isBf2 ? *reinterpret_cast<const uint32_t*>(nb + 0x1C) : 0u;
+            bool condKnown = false;
+            bool condTrue = false;
+            if (!cond) {
+                condKnown = true;
+                condTrue = true;
+            } else if (*reinterpret_cast<void**>(cond) == g_vtShowCond) {
                 const uint8_t* bp = *reinterpret_cast<const uint8_t* const*>(
                     reinterpret_cast<const uint8_t*>(cond) + 0x08);
-                bool condTrue = (bp && *bp == 1u);
-                bool isBf2 = (vptr == g_vtBf2Cull);
-                uint32_t prevVis = isBf2 ? *reinterpret_cast<const uint32_t*>(nb + 0x1C) : 0u;
+                condKnown = true;
+                condTrue = (bp && *bp == 1u);
+            }
+            if (condKnown) {
                 if (!condTrue && alpha == 0.0f && prevVis == 0u) {
                     ++updCullSkip;
+                    continue;
+                }
+                // Steady-state visible fast path: matches retail CullNode::update (0x00835ED0)
+                // and Bf2CullNode::update (0x007CDFF0) with zero mutations or show/hide callbacks.
+                if (condTrue && alpha == 1.0f && (!isBf2 || prevVis == 1u) && top < 128) {
+                    stack[top++] = reinterpret_cast<uintptr_t>(ch);
                     continue;
                 }
             }
@@ -1078,7 +1130,7 @@ void resetHudOptCaches() {
     ++g_ref2CloseGen;
     g_cachedQuadDrawer = nullptr;
     g_containers.clear();
-    g_texCache.perRef2.clear();
+    g_texCache.clear();
 }
 
 void logHudOptStats(HudOptLogFn logFn) {

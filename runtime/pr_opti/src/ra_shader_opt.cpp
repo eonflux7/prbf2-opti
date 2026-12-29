@@ -62,8 +62,8 @@ bool g_templateDirectDirty = true;
 bool g_inWalkNearBucket = false;
 CachedMaterialDip g_cachedMat{};
 
-alignas(16) uint32_t g_dedupVal[12][4] = {};
-uint16_t g_dedupValidMask = 0;
+alignas(16) uint32_t g_dedupVal[32][4] = {};
+uint32_t g_dedupValidMask = 0;
 alignas(16) float g_lastDirectLights[15] = {};
 uint8_t g_lastDirectLightsRegs = 0;
 

@@ -13,10 +13,12 @@ namespace {
 
 using FnTerrainVoid = void(__attribute__((thiscall))*)(void* self);
 using FnEffectSetTechnique = uint8_t(__attribute__((thiscall))*)(void* self, const VC71String* name);
+using FnEffectSetTechniqueRecord = uint8_t(__attribute__((thiscall))*)(void* self, const void* techPtr);
 using FnParamSetPtr = void(__attribute__((thiscall))*)(void* param, const void* val, uint32_t unused0);
 using FnParamSetFloat = void(__attribute__((thiscall))*)(void* param, float val);
-using FnD3dxGetCurrentTechnique = const void*(__stdcall*)(const void* d3dx);
-using FnD3dxSetTechnique = HRESULT(__stdcall*)(const void* d3dx, const void* techHandle);
+
+// Verified retail RendDX9.dll Effect::setTechniqueRecord (VA 0x1001DD30, shifted +0x1B0 vs BF2 1.50's 0x1DB80).
+constexpr uintptr_t kFn_Effect_SetTechniqueRecord = 0x01DD30;
 
 uint8_t* g_stubPage = nullptr;
 size_t g_stubOffset = 0;
@@ -24,11 +26,14 @@ size_t g_stubOffset = 0;
 FnTerrainVoid g_origDrawMain = nullptr;
 FnTerrainVoid g_origDrawFinal = nullptr;
 FnEffectSetTechnique g_origSetTechnique = nullptr;
+FnEffectSetTechniqueRecord g_fnSetTechniqueRecord = nullptr;
 
 struct TechCacheEntry {
     const void* self;
     const void* d3dx;
+    const void* techMapHead;
     const void* techPtr;
+    uint32_t techMapSize;
     uint64_t nameHash;
 };
 constexpr size_t kTechCacheSets = 64u;
@@ -102,75 +107,104 @@ PR_HOOK_ALIGN uint8_t __attribute__((thiscall)) hookEffectSetTechnique(void* sel
     }
 
     const auto* bytes = static_cast<const uint8_t*>(self);
+    // Verified retail RendDX9.dll Effect layout: +0x08 ID3DXEffect*, +0x2C m_techniques._Myhead,
+    // +0x30 m_techniques._Mysize, +0x34 EffectTechnique*, +0x38 VC71String current technique name.
     const void* d3dx = *reinterpret_cast<void* const*>(bytes + 0x08);
+    const void* techMapHead = *reinterpret_cast<void* const*>(bytes + 0x2C);
+    const uint32_t techMapSize = *reinterpret_cast<const uint32_t*>(bytes + 0x30);
     const void* techPtr = *reinterpret_cast<void* const*>(bytes + 0x34);
+
+    // Fast-path 1 (already active): zero fnv1a64 hash, zero table probe, zero COM call.
+    // Guard techPtr->handle (+0x1C) != nullptr against Effect::resetTechniqueRecords().
+    if (d3dx && techPtr &&
+        *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(techPtr) + 0x1C) != nullptr &&
+        vc71StringEquals(reinterpret_cast<const VC71String*>(bytes + 0x38), name)) {
+        ++g_techSkip;
+        return 1;
+    }
+
+    // Fast-path 2 (cached technique switch): hit (self, d3dx, techMapHead, techMapSize, nameHash) and call
+    // retail Effect::setTechniqueRecord(self, slot.techPtr) directly, skipping std::map::find.
     const char* nameStr = name->c_str();
     const uint64_t nameHash = nameStr ? fnv1a64(nameStr, name->size) : 0ull;
     const size_t setIdx = ((reinterpret_cast<uintptr_t>(self) >> 5) ^
                            static_cast<size_t>(nameHash)) & (kTechCacheSets - 1u);
     TechCacheEntry* ways = &g_techCache[setIdx * kTechCacheWays];
 
-    for (size_t w = 0; w < kTechCacheWays; ++w) {
-        const TechCacheEntry& slot = ways[w];
-        if (d3dx && techPtr &&
-            slot.self == self && slot.d3dx == d3dx &&
-            slot.nameHash == nameHash && slot.techPtr == techPtr &&
-            vc71StringEquals(reinterpret_cast<const VC71String*>(bytes + 0x38), name)) {
-            const void* wantHandle = *reinterpret_cast<void* const*>(
-                static_cast<const uint8_t*>(techPtr) + 0x1C);
-            void** d3dxVtbl = *reinterpret_cast<void***>(const_cast<void*>(d3dx));
-            if (wantHandle && d3dxVtbl) {
-                // ID3DXEffect::SetTechnique is at +0xE8, GetCurrentTechnique at +0xEC (d3dx9effect.h).
-                auto getCurTech = reinterpret_cast<FnD3dxGetCurrentTechnique>(d3dxVtbl[0xEC / 4]);
-                if (getCurTech(d3dx) == wantHandle) {
-                    g_techCacheMru[setIdx] = static_cast<uint8_t>(w);
-                    ++g_techSkip;
-                    return 1;
-                }
-                auto setTech = reinterpret_cast<FnD3dxSetTechnique>(d3dxVtbl[0xE8 / 4]);
-                if (SUCCEEDED(setTech(d3dx, wantHandle))) {
-                    g_techCacheMru[setIdx] = static_cast<uint8_t>(w);
-                    ++g_techFastSet;
-                    return 1;
-                }
+    if (d3dx && techMapHead && g_fnSetTechniqueRecord) {
+        for (size_t w = 0; w < kTechCacheWays; ++w) {
+            const TechCacheEntry& slot = ways[w];
+            if (slot.self == self && slot.d3dx == d3dx &&
+                slot.techMapHead == techMapHead &&
+                slot.techMapSize == techMapSize && slot.nameHash == nameHash &&
+                slot.techPtr != nullptr &&
+                *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(slot.techPtr) + 0x1C) != nullptr &&
+                vc71StringEquals(reinterpret_cast<const VC71String*>(slot.techPtr), name)) {
+                g_techCacheMru[setIdx] = static_cast<uint8_t>(w);
+                ++g_techFastSet;
+                return g_fnSetTechniqueRecord(self, slot.techPtr);
             }
-            break;
         }
     }
 
     const uint8_t ok = g_origSetTechnique(self, name);
     if (ok) {
         const void* newD3dx = *reinterpret_cast<void* const*>(bytes + 0x08);
+        const void* newMapHead = *reinterpret_cast<void* const*>(bytes + 0x2C);
+        const uint32_t newMapSize = *reinterpret_cast<const uint32_t*>(bytes + 0x30);
         const void* newTech = *reinterpret_cast<void* const*>(bytes + 0x34);
-        size_t victim = (g_techCacheMru[setIdx] ^ 1u) & 1u;
-        for (size_t w = 0; w < kTechCacheWays; ++w) {
-            if (ways[w].self == self && ways[w].d3dx == newD3dx && ways[w].nameHash == nameHash) {
-                victim = w;
-                break;
+        if (newD3dx && newMapHead && newTech &&
+            *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(newTech) + 0x1C) != nullptr) {
+            size_t victim = (g_techCacheMru[setIdx] ^ 1u) & 1u;
+            for (size_t w = 0; w < kTechCacheWays; ++w) {
+                if (ways[w].self == self && ways[w].d3dx == newD3dx && ways[w].nameHash == nameHash) {
+                    victim = w;
+                    break;
+                }
+                if (!ways[w].self) {
+                    victim = w;
+                    break;
+                }
             }
-            if (!ways[w].self) {
-                victim = w;
-                break;
-            }
+            ways[victim].self = self;
+            ways[victim].d3dx = newD3dx;
+            ways[victim].techMapHead = newMapHead;
+            ways[victim].techPtr = newTech;
+            ways[victim].techMapSize = newMapSize;
+            ways[victim].nameHash = nameHash;
+            g_techCacheMru[setIdx] = static_cast<uint8_t>(victim);
         }
-        ways[victim].self = self;
-        ways[victim].d3dx = newD3dx;
-        ways[victim].techPtr = newTech;
-        ways[victim].nameHash = nameHash;
-        g_techCacheMru[setIdx] = static_cast<uint8_t>(victim);
     }
     ++g_techMiss;
     return ok;
 }
 
 bool installEffectSetTechniqueDetour(uint8_t* rendBase, TerrainOptLogFn logFn) {
-    static const uint8_t kExpected[9] = {0x55, 0x8B, 0xEC, 0x81, 0xEC, 0xF8, 0x00, 0x00, 0x00};
+    static const uint8_t kExpectedSetTech[9] = {0x55, 0x8B, 0xEC, 0x81, 0xEC, 0xF8, 0x00, 0x00, 0x00};
+    static const uint8_t kExpectedSetTechRec[16] = {
+        0x55, 0x8B, 0xEC, 0x8B, 0x45, 0x08, 0x56, 0x8B,
+        0xF1, 0x50, 0x8D, 0x4E, 0x38, 0x89, 0x46, 0x34
+    };
+
+    uint8_t* recSite = rendBase + kFn_Effect_SetTechniqueRecord;
+    if (isReadable(recSite, sizeof(kExpectedSetTechRec)) &&
+        std::memcmp(recSite, kExpectedSetTechRec, sizeof(kExpectedSetTechRec)) == 0) {
+        g_fnSetTechniqueRecord = reinterpret_cast<FnEffectSetTechniqueRecord>(recSite);
+    } else {
+        g_fnSetTechniqueRecord = nullptr;
+        if (logFn) {
+            logFn("terrain_opt: Effect::setTechniqueRecord @ +0x%X prologue mismatch; Fast-path 2 disabled",
+                  static_cast<unsigned>(kFn_Effect_SetTechniqueRecord));
+        }
+    }
+
     uint8_t* site = rendBase + proffsets::renddx9::kFn_Effect_SetTechnique;
     void* orig = nullptr;
-    if (!patchDetourWithTrampoline(site, kExpected, sizeof(kExpected),
+    if (!patchDetourWithTrampoline(site, kExpectedSetTech, sizeof(kExpectedSetTech),
                                    reinterpret_cast<const void*>(&hookEffectSetTechnique),
                                    &orig, g_stubPage, g_stubOffset,
                                    logFn, "Effect::setTechnique")) {
+        g_fnSetTechniqueRecord = nullptr;
         return false;
     }
     g_origSetTechnique = reinterpret_cast<FnEffectSetTechnique>(orig);

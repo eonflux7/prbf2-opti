@@ -827,18 +827,15 @@ template <bool AlignedDst>
 static void packInstancesToVbImpl(float* dstBase,
                                   uint32_t strideFloats,
                                   const std::vector<InstPackStep>& steps,
+                                  InstFastPackKind fastPack,
                                   const InstSortEntry* entries,
                                   uint32_t count,
                                   uint8_t* globalConstBlk) noexcept {
     const InstPackStep* stepArr = steps.data();
     const size_t nSteps = steps.size();
 
-    // Fast path for the 2 dominant opaque StaticMesh layouts:
-    //   2-step (stride 28): Mat4T4 (block 1) + Mat4T3 (block 1)
-    //   3-step (stride 32): Mat4T4 (block 1) + Mat4T3 (block 1) + Vec4 (block 1)
-    if (nSteps == 2u && strideFloats == 28u &&
-        stepArr[0].kind == InstPackKind::Mat4T4 && stepArr[0].blockIdx == 1u && stepArr[0].dstFloats == 0u &&
-        stepArr[1].kind == InstPackKind::Mat4T3 && stepArr[1].blockIdx == 1u && stepArr[1].dstFloats == 16u) {
+    // Pre-validated fast paths for the dominant StaticMesh, Trunk, and Leaf layouts.
+    if (fastPack == InstFastPackKind::Stm28) {
         const uint32_t off0 = stepArr[0].byteOffset + 4u;
         const uint32_t off1 = stepArr[1].byteOffset + 4u;
         for (uint32_t i = 0; i < count; ++i) {
@@ -863,10 +860,7 @@ static void packInstancesToVbImpl(float* dstBase,
         }
         return;
     }
-    if (nSteps == 3u && strideFloats == 32u &&
-        stepArr[0].kind == InstPackKind::Mat4T4 && stepArr[0].blockIdx == 1u && stepArr[0].dstFloats == 0u &&
-        stepArr[1].kind == InstPackKind::Mat4T3 && stepArr[1].blockIdx == 1u && stepArr[1].dstFloats == 16u &&
-        stepArr[2].kind == InstPackKind::Vec4   && stepArr[2].blockIdx == 1u && stepArr[2].dstFloats == 28u) {
+    if (fastPack == InstFastPackKind::Stm32) {
         const uint32_t off0 = stepArr[0].byteOffset + 4u;
         const uint32_t off1 = stepArr[1].byteOffset + 4u;
         const uint32_t off2 = stepArr[2].byteOffset + 4u;
@@ -890,6 +884,86 @@ static void packInstancesToVbImpl(float* dstBase,
                 transpose4x3(reinterpret_cast<const float*>(blk + off1), out + 16);
             }
             storeFloat4<AlignedDst>(out + 28, _mm_loadu_ps(reinterpret_cast<const float*>(blk + off2)));
+        }
+        return;
+    }
+    if (fastPack == InstFastPackKind::Mat4PairLight) {
+        const uint32_t off0 = stepArr[0].byteOffset + 4u;
+        const uint32_t off1 = stepArr[1].byteOffset + 4u;
+        bool hasWind = false;
+        uint32_t windOff = 0;
+        uint16_t windDst = 0;
+        uint8_t lightBlkIdx = 0;
+        uint32_t lightOff = 0;
+        int32_t posDst = -1, dirDst = -1, colDst = -1;
+        for (size_t s = 2; s < nSteps; ++s) {
+            const InstPackStep& st = stepArr[s];
+            switch (st.kind) {
+            case InstPackKind::FloatSplat:
+                hasWind = true;
+                windOff = st.byteOffset + 4u;
+                windDst = st.dstFloats;
+                break;
+            case InstPackKind::LightPos:
+                lightBlkIdx = st.blockIdx;
+                lightOff = st.byteOffset + 4u;
+                posDst = static_cast<int32_t>(st.dstFloats);
+                break;
+            case InstPackKind::LightDir:
+                lightBlkIdx = st.blockIdx;
+                lightOff = st.byteOffset + 4u;
+                dirDst = static_cast<int32_t>(st.dstFloats);
+                break;
+            case InstPackKind::LightColor:
+                lightBlkIdx = st.blockIdx;
+                lightOff = st.byteOffset + 4u;
+                colDst = static_cast<int32_t>(st.dstFloats);
+                break;
+            default:
+                break;
+            }
+        }
+        const bool lightFromLighting = (lightBlkIdx == 3u);
+        for (uint32_t i = 0; i < count; ++i) {
+            if (i + 2u < count) {
+                RenderQueueEntryRaw* ne = entries[i + 2u].e;
+                __builtin_prefetch(ne, 0, 1);
+                if (ne->objectParameters) __builtin_prefetch(ne->objectParameters, 0, 1);
+                if (lightFromLighting) __builtin_prefetch(ne->lighting, 0, 1);
+            }
+            RenderQueueEntryRaw* e = entries[i].e;
+            const auto* objBlk = static_cast<const uint8_t*>(e->objectParameters);
+            float* const out = dstBase + static_cast<size_t>(i) * strideFloats;
+            if (objBlk) {
+                if constexpr (AlignedDst) {
+                    transpose4x4Aligned(reinterpret_cast<const float*>(objBlk + off0), out);
+                    transpose4x3Aligned(reinterpret_cast<const float*>(objBlk + off1), out + 16);
+                } else {
+                    transpose4x4(reinterpret_cast<const float*>(objBlk + off0), out);
+                    transpose4x3(reinterpret_cast<const float*>(objBlk + off1), out + 16);
+                }
+                if (hasWind) {
+                    const float w = *reinterpret_cast<const float*>(objBlk + windOff);
+                    storeFloat4<AlignedDst>(out + windDst, _mm_set1_ps(w));
+                }
+            } else {
+                std::memset(out, 0, 28u * sizeof(float));
+                if (hasWind) storeFloat4<AlignedDst>(out + windDst, _mm_setzero_ps());
+            }
+            const uint8_t* lightBlk = lightFromLighting ? e->lighting : objBlk;
+            const float* f = lightBlk
+                ? *reinterpret_cast<const float* const*>(lightBlk + lightOff)
+                : nullptr;
+            if (f) {
+                if (posDst >= 0) storeFloat4<AlignedDst>(out + posDst, _mm_set_ps(0.0f, f[2], f[1], f[0]));
+                if (dirDst >= 0) storeFloat4<AlignedDst>(out + dirDst, _mm_set_ps(0.0f, f[5], f[4], f[3]));
+                if (colDst >= 0) storeFloat4<AlignedDst>(out + colDst, _mm_loadu_ps(f + 6));
+            } else {
+                const __m128 z = _mm_setzero_ps();
+                if (posDst >= 0) storeFloat4<AlignedDst>(out + posDst, z);
+                if (dirDst >= 0) storeFloat4<AlignedDst>(out + dirDst, z);
+                if (colDst >= 0) storeFloat4<AlignedDst>(out + colDst, z);
+            }
         }
         return;
     }
@@ -997,14 +1071,15 @@ static void packInstancesToVbImpl(float* dstBase,
 static inline void packInstancesToVb(float* dstBase,
                                      uint32_t strideFloats,
                                      const std::vector<InstPackStep>& steps,
+                                     InstFastPackKind fastPack,
                                      const InstSortEntry* entries,
                                      uint32_t count,
                                      uint8_t* globalConstBlk) noexcept {
     // strideFloats and step.dstFloats are always multiples of 4 floats (16B).
     if (__builtin_expect((reinterpret_cast<uintptr_t>(dstBase) & 15u) == 0u, 1)) {
-        packInstancesToVbImpl<true>(dstBase, strideFloats, steps, entries, count, globalConstBlk);
+        packInstancesToVbImpl<true>(dstBase, strideFloats, steps, fastPack, entries, count, globalConstBlk);
     } else {
-        packInstancesToVbImpl<false>(dstBase, strideFloats, steps, entries, count, globalConstBlk);
+        packInstancesToVbImpl<false>(dstBase, strideFloats, steps, fastPack, entries, count, globalConstBlk);
     }
 }
 
@@ -1140,7 +1215,8 @@ bool tryPrepareInstancedWalkNear(RaShaderRaw* shader,
     }
 
     packInstancesToVb(static_cast<float*>(mapped), strideBytes / 4u,
-                      plan0->instPackSteps, g_instBucketBuf.data(), totalPacked, globalConstBlk);
+                      plan0->instPackSteps, plan0->instFastPack,
+                      g_instBucketBuf.data(), totalPacked, globalConstBlk);
     g_instVbRing.unmap();
     outCallPlan = plan0;
     outCallOrigVs = origVs;

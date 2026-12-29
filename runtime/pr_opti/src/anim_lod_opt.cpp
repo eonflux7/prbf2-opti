@@ -434,14 +434,14 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookRagDollUpdateInstances(
             }
         }
 
-        int32_t mode = useFastMode2 ? 2 : ((awakeSeen > 2) ? 1 : 0);
-        const uint64_t nowTs = g_ragUseTsc ? rdtscNow() : static_cast<uint64_t>(qpcNow());
         if (!awake && sleepRunThisFrame >= 2 && wasSameRag && prevAge < stride * 4u) {
             slot.accumDt = effDt;
             slot.lastFrame = prevLastFrame;
             ++g_statRagSkipSleep;
             continue;
         }
+        int32_t mode = useFastMode2 ? 2 : ((awakeSeen > 2) ? 1 : 0);
+        const uint64_t nowTs = g_ragUseTsc ? rdtscNow() : static_cast<uint64_t>(qpcNow());
         if (static_cast<int64_t>(nowTs - deadline) > 0) {
             if (wasSameRag) {
                 if (!awake && prevAge < stride * 4u) {

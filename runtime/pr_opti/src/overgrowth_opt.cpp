@@ -318,6 +318,7 @@ uint32_t g_geomStampGen = 0;
 std::vector<LowLodJob> g_lowLodJobs;
 std::vector<LowLodCellMargin> g_lowLodMargins;
 std::vector<OgFastRebuildJob> g_fastRebJobs;
+std::vector<uint32_t> g_fastRebOrder;
 std::vector<uint32_t> g_fastPackIndices;
 std::vector<CellCand> g_visCandCells;
 std::vector<OverGrowthCellRaw*> g_visCells;
@@ -536,7 +537,7 @@ void updateOverGrowthFast(OverGrowthRaw* self, void* view,
     LowLodCtx lodCtx{g_lowLodJobs.data(), camPos, &g_typeMeta};
     if (g_mtOverGrowth && g_pool && g_pool->workerCount() > 0 && totalInsts >= 1024u && jobCount >= 4u) {
         const uint32_t numSlots = g_pool->workerCount() + 1u;
-        const uint32_t grain = std::max<uint32_t>(1u, jobCount / (numSlots * 2u));
+        const uint32_t grain = std::max<uint32_t>(4u, jobCount / (numSlots * 2u));
         g_pool->parallelFor(jobCount, grain, &lowLodEvalWorkerSlice, &lodCtx);
     } else if (jobCount > 0u) {
         lowLodEvalWorkerSlice(0u, jobCount, 0u, &lodCtx);
@@ -602,24 +603,30 @@ void updateOverGrowthFast(OverGrowthRaw* self, void* view,
             ? std::min<uint32_t>(kMaxDirtyRebuildsZoomOut,
                                  std::max<uint32_t>(kMaxDirtyRebuildsPerFrame, zoomOutCount))
             : kMaxDirtyRebuildsPerFrame;
+        g_fastRebOrder.resize(dirtyCount);
+        for (uint32_t di = 0; di < dirtyCount; ++di) {
+            g_fastRebOrder[di] = di;
+        }
+        const uint32_t selCount = (dirtyCount > cap) ? cap : dirtyCount;
         if (dirtyCount > kMaxDirtyRebuildsPerFrame) {
-            std::sort(g_fastRebJobs.begin(), g_fastRebJobs.begin() + dirtyCount,
-                      [&camPos](const OgFastRebuildJob& a, const OgFastRebuildJob& b) {
-                          const bool aZoomOut = a.job->newInsts.size() > a.job->cell->lowLodInsts.size();
-                          const bool bZoomOut = b.job->newInsts.size() > b.job->cell->lowLodInsts.size();
-                          if (aZoomOut != bZoomOut) return aZoomOut;
-                          const float ha = a.job->cell->size * 0.5f;
-                          const float hb = b.job->cell->size * 0.5f;
-                          const float dax = a.job->cell->pos.x + ha - camPos.x;
-                          const float daz = a.job->cell->pos.z + ha - camPos.z;
-                          const float dbx = b.job->cell->pos.x + hb - camPos.x;
-                          const float dbz = b.job->cell->pos.z + hb - camPos.z;
-                          return (dax * dax + daz * daz) < (dbx * dbx + dbz * dbz);
-                      });
+            std::partial_sort(
+                g_fastRebOrder.begin(), g_fastRebOrder.begin() + selCount, g_fastRebOrder.end(),
+                [&camPos](uint32_t ia, uint32_t ib) {
+                    const OgFastRebuildJob& a = g_fastRebJobs[ia];
+                    const OgFastRebuildJob& b = g_fastRebJobs[ib];
+                    const bool aZoomOut = a.job->newInsts.size() > a.job->cell->lowLodInsts.size();
+                    const bool bZoomOut = b.job->newInsts.size() > b.job->cell->lowLodInsts.size();
+                    if (aZoomOut != bZoomOut) return aZoomOut;
+                    const float ha = a.job->cell->size * 0.5f;
+                    const float hb = b.job->cell->size * 0.5f;
+                    const float dax = a.job->cell->pos.x + ha - camPos.x;
+                    const float daz = a.job->cell->pos.z + ha - camPos.z;
+                    const float dbx = b.job->cell->pos.x + hb - camPos.x;
+                    const float dbz = b.job->cell->pos.z + hb - camPos.z;
+                    return (dax * dax + daz * daz) < (dbx * dbx + dbz * dbz);
+                });
         }
-        if (dirtyCount > cap) {
-            dirtyCount = cap;
-        }
+        dirtyCount = selCount;
         if (g_geomStamp.size() < typeCount) {
             g_geomStamp.assign(typeCount, 0u);
             g_geomStampGen = 0u;
@@ -632,7 +639,8 @@ void updateOverGrowthFast(OverGrowthRaw* self, void* view,
 
         uint32_t retailPlanned = 0u;
         g_fastPackIndices.clear();
-        for (uint32_t di = 0; di < dirtyCount; ++di) {
+        for (uint32_t si = 0; si < dirtyCount; ++si) {
+            const uint32_t di = g_fastRebOrder[si];
             OgFastRebuildJob& rj = g_fastRebJobs[di];
             LowLodJob& job = *rj.job;
             OverGrowthCellRaw* cell = job.cell;
@@ -703,8 +711,8 @@ void updateOverGrowthFast(OverGrowthRaw* self, void* view,
         }
 
         uint32_t retailExecuted = 0u;
-        for (uint32_t di = 0; di < dirtyCount; ++di) {
-            OgFastRebuildJob& rj = g_fastRebJobs[di];
+        for (uint32_t si = 0; si < dirtyCount; ++si) {
+            OgFastRebuildJob& rj = g_fastRebJobs[g_fastRebOrder[si]];
             if (rj.useRetail == 2u) continue;
             LowLodJob& job = *rj.job;
             OverGrowthCellRaw* cell = job.cell;

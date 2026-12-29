@@ -630,7 +630,8 @@ bool dispatchStaticAndSkinnedBatch(FrameSnapshot& snap,
 
     if (totalChunks > 0u) {
         if (runParallel) {
-            g_pool->parallelFor(totalChunks, 4u, &enqueueWorkerSlice, &workCtx);
+            // totalChunks is already pre-chunked by stGrain/skGrain (~8-20 chunks); minGrain=1 ensures full fan-out.
+            g_pool->parallelFor(totalChunks, 1u, &enqueueWorkerSlice, &workCtx);
         } else {
             enqueueWorkerSlice(0u, totalChunks, 0u, &workCtx);
         }

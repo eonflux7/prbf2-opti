@@ -210,9 +210,9 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookObjectDrawerSort(int /*count*/,
             if (pGeom) {
                 const auto* pBytes = static_cast<const char*>(pGeom);
                 _mm_prefetch(pBytes, _MM_HINT_T0);
-                if (g_vtableStaticMesh && *reinterpret_cast<void* const*>(pGeom) == g_vtableStaticMesh) {
-                    _mm_prefetch(pBytes + 0x280, _MM_HINT_T0);
-                }
+                // Unconditional prefetch avoids stalling on *pGeom before its cache line arrives.
+                // _mm_prefetch is architecturally non-faulting on x86.
+                _mm_prefetch(pBytes + 0x280, _MM_HINT_T0);
             }
         }
         void* obj = first[i];

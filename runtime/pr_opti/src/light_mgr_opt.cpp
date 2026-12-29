@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <emmintrin.h>
 
 #include "pr_math_sse.h"
 #include "pr_offsets.h"
@@ -70,18 +71,33 @@ uint64_t g_statFullCalls = 0;
 alignas(64) std::atomic<uint32_t> g_statSampleShadowCalls{0};
 alignas(64) std::atomic<uint32_t> g_statSampleShadowIOCalls{0};
 
-// 100% lossless bounding-sphere pre-filter over LightManager::visibleLights, rebuilt directly
-// on every LightManager::update (+0x10) call. Avoids allocating temp vectors, sorting, and
-// running ObjectManager::testRay when zero visible lights overlap the queried sphere/geometry.
+// 100% lossless bounding-sphere + immutable template-flag pre-filter over LightManager::visibleLights,
+// stored as 4-wide SoA4 blocks and rebuilt on every LightManager::update (+0x10) call.
+// Avoids allocating temp vectors, sorting, and running ObjectManager::testRay when zero visible
+// lights overlap the queried sphere/geometry and satisfy required/forbidden masks.
 constexpr size_t kMaxCachedVisLights = 64u;
-struct CachedVisLight {
-    float x;
-    float y;
-    float z;
-    float radius;
+constexpr size_t kMaxVisLightBlocks = kMaxCachedVisLights / 4u;
+static_assert((kMaxCachedVisLights % 4u) == 0u, "kMaxCachedVisLights must be a multiple of 4");
+
+struct alignas(16) VisLightBlock4 {
+    float x[4];
+    float y[4];
+    float z[4];
+    float r[4];
+    uint32_t flags[4];
 };
-CachedVisLight g_visLightCache[kMaxCachedVisLights]{};
+static_assert(sizeof(VisLightBlock4) == 80, "VisLightBlock4 must be 80 bytes");
+
+// Flag bits verified against retail RendDX9+0x0F1C10 (lightMatchesMask).
+// Dynamic enabled/disabled bits (0x1/0x2) are excluded so mid-frame setEnabled() toggles
+// cannot cause a false negative; all cached bits come from immutable LightSourceTemplate getters.
+constexpr uint32_t kLightFlagSimpleMask = 0x1C0FCu; // bits 2..7, 14..16
+constexpr uint32_t kLightFlagTypeMask   = 0x03C00u; // bits 10..13 (type 0..3 OR mask)
+constexpr uint32_t kLightFlagValidBit   = 0x80000000u; // 0 on padded trailing lanes
+
+VisLightBlock4 g_visLightBlocks[kMaxVisLightBlocks]{};
 size_t g_cacheCount = 0u;
+size_t g_cacheBlockCount = 0u;
 bool g_cacheValid = false;
 void* g_cacheMgr = nullptr;
 void* const* g_cacheFirst = nullptr;
@@ -92,6 +108,7 @@ void* g_cacheLastLight = nullptr;
 inline void clearVisLightCache() noexcept {
     g_cacheValid = false;
     g_cacheCount = 0u;
+    g_cacheBlockCount = 0u;
     g_cacheMgr = nullptr;
     g_cacheFirst = nullptr;
     g_cacheLast = nullptr;
@@ -107,22 +124,64 @@ inline bool rebuildVisLightCache(void* mgr, const VC71Vector<void*>* visLights) 
 
     using FnGetFloat = float (__attribute__((thiscall)) *)(void*);
     using FnGetVec3Ptr = const Vec3* (__attribute__((thiscall)) *)(void*);
+    using FnGetBool = uint8_t (__attribute__((thiscall)) *)(void*);
+    using FnGetInt = int (__attribute__((thiscall)) *)(void*);
+
     for (size_t i = 0u; i < count; ++i) {
         void* light = visLights->first[i];
         if (!light) return false;
         void** vtbl = *reinterpret_cast<void***>(light);
         if (!vtbl) return false;
+        void* tpl = *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(light) + 0x144);
+        if (!tpl) return false;
+        void** tvtbl = *reinterpret_cast<void***>(tpl);
+        if (!tvtbl) return false;
+
         const float r = reinterpret_cast<FnGetFloat>(vtbl[0x90 / 4])(light);
         const Vec3* p = reinterpret_cast<FnGetVec3Ptr>(vtbl[0x68 / 4])(light);
         if (!p || !std::isfinite(r) || r < 0.0f ||
             !std::isfinite(p->x) || !std::isfinite(p->y) || !std::isfinite(p->z)) {
             return false;
         }
-        g_visLightCache[i] = CachedVisLight{p->x, p->y, p->z, r};
+
+        uint32_t flags = kLightFlagValidBit;
+        flags |= reinterpret_cast<FnGetBool>(tvtbl[0xF0 / 4])(tpl) ? 0x0008u : 0x0004u;
+        if (reinterpret_cast<FnGetBool>(tvtbl[0xF8 / 4])(tpl))  flags |= 0x0010u;
+        if (reinterpret_cast<FnGetBool>(tvtbl[0x100 / 4])(tpl)) flags |= 0x0020u;
+        if (reinterpret_cast<FnGetBool>(tvtbl[0x110 / 4])(tpl)) flags |= 0x0040u;
+        if (reinterpret_cast<FnGetBool>(tvtbl[0x108 / 4])(tpl)) flags |= 0x0080u;
+        const int ltype = reinterpret_cast<FnGetInt>(tvtbl[0xE8 / 4])(tpl);
+        if (ltype < 0 || ltype > 3) return false;
+        flags |= (1u << (10 + ltype));
+        if (reinterpret_cast<FnGetBool>(tvtbl[0x128 / 4])(tpl)) flags |= 0x4000u;
+        if (reinterpret_cast<FnGetBool>(tvtbl[0x130 / 4])(tpl)) flags |= 0x8000u;
+        if (reinterpret_cast<FnGetBool>(tvtbl[0x138 / 4])(tpl)) flags |= 0x10000u;
+
+        VisLightBlock4& blk = g_visLightBlocks[i >> 2];
+        const size_t lane = i & 3u;
+        blk.x[lane] = p->x;
+        blk.y[lane] = p->y;
+        blk.z[lane] = p->z;
+        blk.r[lane] = r;
+        blk.flags[lane] = flags;
+    }
+
+    const size_t blockCount = (count + 3u) >> 2;
+    const size_t rem = count & 3u;
+    if (rem != 0u) {
+        VisLightBlock4& tail = g_visLightBlocks[blockCount - 1u];
+        for (size_t lane = rem; lane < 4u; ++lane) {
+            tail.x[lane] = 0.0f;
+            tail.y[lane] = 0.0f;
+            tail.z[lane] = 0.0f;
+            tail.r[lane] = -1e30f;
+            tail.flags[lane] = 0u;
+        }
     }
 
     g_cacheMgr = mgr;
     g_cacheCount = count;
+    g_cacheBlockCount = blockCount;
     g_cacheFirst = visLights->first;
     g_cacheLast = visLights->last;
     g_cacheFirstLight = visLights->first[0];
@@ -154,17 +213,58 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookLightMgrUpdate(void* self, doub
     }
 }
 
-inline bool anyCachedLightOverlapsSphere(float px, float py, float pz, float radius) noexcept {
+inline bool anyVisLightMatchesSse4(float px, float py, float pz, float radius,
+                                   uint32_t required, uint32_t forbidden) noexcept {
     if (!(radius >= 0.0f) || !std::isfinite(px) || !std::isfinite(py) || !std::isfinite(pz)) {
         return true; // fall back conservatively on NaN/negative radius
     }
-    for (size_t i = 0u; i < g_cacheCount; ++i) {
-        const CachedVisLight& L = g_visLightCache[i];
-        const float dx = px - L.x;
-        const float dy = py - L.y;
-        const float dz = pz - L.z;
-        const float sumR = L.radius + radius;
-        if (dx * dx + dy * dy + dz * dz <= sumR * sumR) {
+    const uint32_t reqSimple = required & kLightFlagSimpleMask;
+    const uint32_t forbSimple = forbidden & kLightFlagSimpleMask;
+    if ((reqSimple & forbSimple) != 0u) {
+        return false;
+    }
+    const uint32_t reqType = required & kLightFlagTypeMask;
+    const uint32_t forbType = forbidden & kLightFlagTypeMask;
+    const uint32_t simpleMask = reqSimple | forbSimple | kLightFlagValidBit;
+    const uint32_t simpleWant = reqSimple | kLightFlagValidBit;
+
+    const __m128 vx = _mm_set1_ps(px);
+    const __m128 vy = _mm_set1_ps(py);
+    const __m128 vz = _mm_set1_ps(pz);
+    const __m128 vr = _mm_set1_ps(radius);
+    const __m128 vZeroF = _mm_setzero_ps();
+    const __m128i vZeroI = _mm_setzero_si128();
+    const __m128i vSimpleMask = _mm_set1_epi32(static_cast<int32_t>(simpleMask));
+    const __m128i vSimpleWant = _mm_set1_epi32(static_cast<int32_t>(simpleWant));
+    const __m128i vReqType = _mm_set1_epi32(static_cast<int32_t>(reqType));
+    const __m128i vForbType = _mm_set1_epi32(static_cast<int32_t>(forbType));
+
+    for (size_t b = 0u; b < g_cacheBlockCount; ++b) {
+        const VisLightBlock4& blk = g_visLightBlocks[b];
+        const __m128 dx = _mm_sub_ps(vx, _mm_load_ps(blk.x));
+        const __m128 dy = _mm_sub_ps(vy, _mm_load_ps(blk.y));
+        const __m128 dz = _mm_sub_ps(vz, _mm_load_ps(blk.z));
+        const __m128 sumR = _mm_add_ps(_mm_load_ps(blk.r), vr);
+        const __m128 distSq = _mm_add_ps(_mm_add_ps(_mm_mul_ps(dx, dx), _mm_mul_ps(dy, dy)),
+                                         _mm_mul_ps(dz, dz));
+        const __m128 overlap = _mm_and_ps(_mm_cmple_ps(distSq, _mm_mul_ps(sumR, sumR)),
+                                          _mm_cmpge_ps(sumR, vZeroF));
+        const int overlapMask = _mm_movemask_ps(overlap);
+        if (overlapMask == 0) continue;
+
+        const __m128i fv = _mm_load_si128(reinterpret_cast<const __m128i*>(blk.flags));
+        __m128i fOk = _mm_cmpeq_epi32(_mm_and_si128(fv, vSimpleMask), vSimpleWant);
+        if (reqType != 0u) {
+            // Retail RendDX9+0x0F1DA3: passes if any required type bit matches.
+            const __m128i missReqType = _mm_cmpeq_epi32(_mm_and_si128(fv, vReqType), vZeroI);
+            fOk = _mm_andnot_si128(missReqType, fOk);
+        }
+        if (forbType != 0u) {
+            // Exact retail RendDX9+0x0F1DDA semantics: passes if any forbidden type bit matches.
+            const __m128i missForbType = _mm_cmpeq_epi32(_mm_and_si128(fv, vForbType), vZeroI);
+            fOk = _mm_andnot_si128(missForbType, fOk);
+        }
+        if ((overlapMask & _mm_movemask_ps(_mm_castsi128_ps(fOk))) != 0) {
             return true;
         }
     }
@@ -321,9 +421,19 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookGatherLightsForGeometry(
                     using FnGetRad = float (__attribute__((thiscall)) *)(void*);
                     const float* mat = reinterpret_cast<FnGetMat>(gvtbl[0x48 / 4])(geometry);
                     const float r = reinterpret_cast<FnGetRad>(gvtbl[0x44 / 4])(geometry);
-                    if (mat && std::isfinite(r) && !anyCachedLightOverlapsSphere(mat[12], mat[13], mat[14], r)) {
-                        if (g_logEnabled) ++g_statGeomPrefilterSkips;
-                        return;
+                    if (mat && std::isfinite(r)) {
+                        if (!anyVisLightMatchesSse4(mat[12], mat[13], mat[14], r, required, forbidden)) {
+                            if (g_logEnabled) ++g_statGeomPrefilterSkips;
+                            return;
+                        }
+                        // Retail lm_gatherLightsForGeometry (RendDX9+0x0F1EB0) literally fetches
+                        // mat (vptr+0x48) and r (vptr+0x44) and calls gatherLightsForSphere with
+                        // mat+12, r, and identical trailing args; bypass it to drop 2 virtual calls.
+                        if (g_origGatherSphere) {
+                            if (g_logEnabled) ++g_statFullCalls;
+                            g_origGatherSphere(self, mat + 12, r, out, maxLights, required, forbidden, occlusionTest);
+                            return;
+                        }
                     }
                 }
             }
@@ -356,7 +466,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookGatherLightsForSphere(
                 return;
             }
             if (pos && std::isfinite(radius) && isVisLightCacheFresh(self, visLights) &&
-                !anyCachedLightOverlapsSphere(pos[0], pos[1], pos[2], radius)) {
+                !anyVisLightMatchesSse4(pos[0], pos[1], pos[2], radius, required, forbidden)) {
                 if (g_logEnabled) ++g_statSpherePrefilterSkips;
                 return;
             }

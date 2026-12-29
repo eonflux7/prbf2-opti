@@ -380,14 +380,6 @@ PR_HOOK_ALIGN float __attribute__((thiscall)) hookBfSoundEvaluate(
     }
 
     uint32_t ud = 0u;
-    if (retailCacheOn) {
-        using FnGetUserData = uint32_t(__attribute__((thiscall)) *)(void*, int);
-        ud = reinterpret_cast<FnGetUserData>(sndVtbl[0x68 / 4])(sound, 2);
-        if (ud != 0u && (ud >> 16) > 0u) {
-            g_statOccRetailSkip.fetch_add(1u, std::memory_order_relaxed);
-            return g_origBfSoundEvaluate(selfPlus0x10, sound, argPos);
-        }
-    }
 
     // Fetch exact listener endpoint matching retail PRBF2.exe 0x007DF14A..0x007DF151.
     uint8_t* bfSound = static_cast<uint8_t*>(selfPlus0x10) - 0x10;
@@ -428,6 +420,20 @@ PR_HOOK_ALIGN float __attribute__((thiscall)) hookBfSoundEvaluate(
     if (minDist >= 0.0f && distSq <= minDist * minDist) {
         g_statOccRetailSkip.fetch_add(1u, std::memory_order_relaxed);
         return 0.0f;
+    }
+
+    // Inline retail per-sound skip counter (PRBF2.exe 0x007DF1D6..0x007DF22E):
+    // checked AFTER minDist early-out so nearby sounds return 0.0f without decrementing hi16.
+    if (retailCacheOn) {
+        using FnGetUserData = uint32_t(__attribute__((thiscall)) *)(void*, int);
+        ud = reinterpret_cast<FnGetUserData>(sndVtbl[0x68 / 4])(sound, 2);
+        if (ud != 0u && (ud >> 16) > 0u) {
+            const uint32_t newUd = (((ud >> 16) - 1u) << 16) | (ud & 0xFFFFu);
+            using FnSetUserData = void(__attribute__((thiscall)) *)(void*, int, uint32_t);
+            reinterpret_cast<FnSetUserData>(sndVtbl[0x64 / 4])(sound, 2, newUd);
+            g_statOccRetailSkip.fetch_add(1u, std::memory_order_relaxed);
+            return static_cast<float>(newUd & 0xFFFFu) * (1.0f / 65535.0f);
+        }
     }
 
     // Automatic QPC tick rollover ONLY when BfSound::updateDemo hook isn't driving ticks (mtOverlap=0).

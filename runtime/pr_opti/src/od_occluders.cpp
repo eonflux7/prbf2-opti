@@ -89,8 +89,9 @@ inline void appendPlanesSoA4(const Plane3* planes, size_t count, std::vector<Occ
     }
 }
 
-// Unified O(1) sphere + OBB/AABB projected-radius (p-vertex) SSE2 4-plane-per-iteration
-// occluder containment test.
+// Cold out-of-line OBB/AABB projected-radius (p-vertex) SSE2 occluder test.
+// Factored out of isObbOccludedByArena so the hot sphere-reject loop keeps only
+// vCx, vCy, vCz, vNegRadius + temporaries live inside x86-32's 8 XMM registers.
 //
 // BF2 Mat4 is row-major (row-vector * matrix):
 //   row 0 = local X world basis (m[0], m[1], m[2])
@@ -98,9 +99,88 @@ inline void appendPlanesSoA4(const Plane3* planes, size_t count, std::vector<Occ
 //   row 2 = local Z world basis (m[8], m[9], m[10])
 //   row 3 = world translation   (m[12], m[13], m[14])
 //
-// When outWorldMat == nullptr, bounds are treated as a world-space AABB (identity transform).
-// Exact IEEE-754 NaN semantics are preserved via _mm_cmpnle_ps (i.e. !(x <= 0.0f) / !(dist <= negRadius))
+// Exact IEEE-754 NaN semantics are preserved via _mm_cmpnle_ps (i.e. !(x <= 0.0f))
 // so NaN conservatively stays visible.
+template <bool IsWorldAabb>
+[[gnu::noinline]] static bool testObbAgainstOccluders(
+    const LocalBoundingBoxRaw* lb,
+    const float* m,
+    const OccluderPlaneSoA4* planesSoA,
+    const OccluderRange* ranges,
+    size_t oStart,
+    uint32_t cStart,
+    int firstNeedMask,
+    size_t numOccluders) {
+    const float lcx = 0.5f * (lb->minPt.x + lb->maxPt.x);
+    const float lcy = 0.5f * (lb->minPt.y + lb->maxPt.y);
+    const float lcz = 0.5f * (lb->minPt.z + lb->maxPt.z);
+    const __m128 vHx = _mm_set1_ps(std::fabs(0.5f * (lb->maxPt.x - lb->minPt.x)));
+    const __m128 vHy = _mm_set1_ps(std::fabs(0.5f * (lb->maxPt.y - lb->minPt.y)));
+    const __m128 vHz = _mm_set1_ps(std::fabs(0.5f * (lb->maxPt.z - lb->minPt.z)));
+
+    float bcx, bcy, bcz;
+    if constexpr (IsWorldAabb) {
+        bcx = lcx;
+        bcy = lcy;
+        bcz = lcz;
+    } else {
+        bcx = lcx * m[0] + lcy * m[4] + lcz * m[8]  + m[12];
+        bcy = lcx * m[1] + lcy * m[5] + lcz * m[9]  + m[13];
+        bcz = lcx * m[2] + lcy * m[6] + lcz * m[10] + m[14];
+    }
+    const __m128 vZero = _mm_setzero_ps();
+    const __m128 absMask = _mm_castsi128_ps(_mm_set1_epi32(0x7FFFFFFF));
+
+    for (size_t o = oStart; o < numOccluders; ++o) {
+        const OccluderPlaneSoA4* p = planesSoA + ranges[o].soaStart;
+        const uint32_t cCount = ranges[o].soaCount;
+        const uint32_t iBegin = (o == oStart) ? cStart : 0u;
+        bool hidden = true;
+
+        for (uint32_t i = iBegin; i < cCount; ++i) {
+            const __m128 nx = _mm_loadu_ps(p[i].nx);
+            const __m128 ny = _mm_loadu_ps(p[i].ny);
+            const __m128 nz = _mm_loadu_ps(p[i].nz);
+            const __m128 d  = _mm_loadu_ps(p[i].d);
+
+            __m128 ax, ay, az;
+            if constexpr (IsWorldAabb) {
+                ax = nx;
+                ay = ny;
+                az = nz;
+            } else {
+                ax = _mm_add_ps(_mm_add_ps(_mm_mul_ps(_mm_set1_ps(m[0]), nx),
+                                           _mm_mul_ps(_mm_set1_ps(m[1]), ny)),
+                                _mm_mul_ps(_mm_set1_ps(m[2]), nz));
+                ay = _mm_add_ps(_mm_add_ps(_mm_mul_ps(_mm_set1_ps(m[4]), nx),
+                                           _mm_mul_ps(_mm_set1_ps(m[5]), ny)),
+                                _mm_mul_ps(_mm_set1_ps(m[6]), nz));
+                az = _mm_add_ps(_mm_add_ps(_mm_mul_ps(_mm_set1_ps(m[8]), nx),
+                                           _mm_mul_ps(_mm_set1_ps(m[9]), ny)),
+                                _mm_mul_ps(_mm_set1_ps(m[10]), nz));
+            }
+            const __m128 vProj = _mm_add_ps(
+                _mm_add_ps(_mm_mul_ps(_mm_and_ps(ax, absMask), vHx),
+                           _mm_mul_ps(_mm_and_ps(ay, absMask), vHy)),
+                _mm_mul_ps(_mm_and_ps(az, absMask), vHz));
+            const __m128 vBDist = _mm_add_ps(
+                _mm_add_ps(_mm_mul_ps(nx, _mm_set1_ps(bcx)),
+                           _mm_mul_ps(ny, _mm_set1_ps(bcy))),
+                _mm_add_ps(_mm_mul_ps(nz, _mm_set1_ps(bcz)), d));
+            const int failMask = _mm_movemask_ps(_mm_cmpnle_ps(_mm_add_ps(vBDist, vProj), vZero));
+            const int mask = (o == oStart && i == cStart) ? firstNeedMask : 0xF;
+            if ((failMask & mask) != 0) {
+                hidden = false;
+                break;
+            }
+        }
+        if (hidden) return true;
+    }
+    return false;
+}
+
+// Unified O(1) sphere-reject fast path + cold OBB/AABB fallback across SoA4 occluders.
+// When outWorldMat == nullptr, bounds are treated as a world-space AABB (identity transform).
 template <typename FetchBoxFn>
 inline bool isObbOccludedByArena(float cx, float cy, float cz, float radius,
                                  bool precise,
@@ -113,16 +193,8 @@ inline bool isObbOccludedByArena(float cx, float cy, float cz, float radius,
     const __m128 vCz = _mm_set1_ps(cz);
     const __m128 vNegRadius = _mm_set1_ps(-radius);
     const __m128 vZero = _mm_setzero_ps();
-    const __m128 absMask = _mm_castsi128_ps(_mm_set1_epi32(0x7FFFFFFF));
 
-    bool boxReady = false;
-    bool hasBox = false;
-    const float* m = nullptr;
-    __m128 vBcx = vZero, vBcy = vZero, vBcz = vZero;
-    __m128 vHx = vZero, vHy = vZero, vHz = vZero;
-    __m128 m00 = vZero, m01 = vZero, m02 = vZero;
-    __m128 m10 = vZero, m11 = vZero, m12 = vZero;
-    __m128 m20 = vZero, m21 = vZero, m22 = vZero;
+    bool boxUnavailable = false;
 
     for (size_t o = 0; o < numOccluders; ++o) {
         const OccluderPlaneSoA4* p = planesSoA + ranges[o].soaStart;
@@ -152,59 +224,23 @@ inline bool isObbOccludedByArena(float cx, float cy, float cz, float radius,
             }
             const int needMask = _mm_movemask_ps(_mm_cmpnle_ps(vDist, vNegRadius));
             if (needMask != 0) {
-                if (!boxReady) {
-                    const LocalBoundingBoxRaw* lb = nullptr;
-                    const float* worldMat = nullptr;
-                    hasBox = fetchBox(lb, worldMat);
-                    if (hasBox) {
-                        m = worldMat;
-                        const float lcx = 0.5f * (lb->minPt.x + lb->maxPt.x);
-                        const float lcy = 0.5f * (lb->minPt.y + lb->maxPt.y);
-                        const float lcz = 0.5f * (lb->minPt.z + lb->maxPt.z);
-                        vHx = _mm_set1_ps(std::fabs(0.5f * (lb->maxPt.x - lb->minPt.x)));
-                        vHy = _mm_set1_ps(std::fabs(0.5f * (lb->maxPt.y - lb->minPt.y)));
-                        vHz = _mm_set1_ps(std::fabs(0.5f * (lb->maxPt.z - lb->minPt.z)));
-                        if (m) {
-                            vBcx = _mm_set1_ps(lcx * m[0] + lcy * m[4] + lcz * m[8]  + m[12]);
-                            vBcy = _mm_set1_ps(lcx * m[1] + lcy * m[5] + lcz * m[9]  + m[13]);
-                            vBcz = _mm_set1_ps(lcx * m[2] + lcy * m[6] + lcz * m[10] + m[14]);
-                            m00 = _mm_set1_ps(m[0]); m01 = _mm_set1_ps(m[1]); m02 = _mm_set1_ps(m[2]);
-                            m10 = _mm_set1_ps(m[4]); m11 = _mm_set1_ps(m[5]); m12 = _mm_set1_ps(m[6]);
-                            m20 = _mm_set1_ps(m[8]); m21 = _mm_set1_ps(m[9]); m22 = _mm_set1_ps(m[10]);
-                        } else {
-                            vBcx = _mm_set1_ps(lcx);
-                            vBcy = _mm_set1_ps(lcy);
-                            vBcz = _mm_set1_ps(lcz);
-                        }
-                    }
-                    boxReady = true;
-                }
-                if (!hasBox) {
+                if (boxUnavailable) {
                     hidden = false;
                     break;
                 }
-                __m128 ax, ay, az;
-                if (m) {
-                    ax = _mm_add_ps(_mm_add_ps(_mm_mul_ps(m00, nx), _mm_mul_ps(m01, ny)), _mm_mul_ps(m02, nz));
-                    ay = _mm_add_ps(_mm_add_ps(_mm_mul_ps(m10, nx), _mm_mul_ps(m11, ny)), _mm_mul_ps(m12, nz));
-                    az = _mm_add_ps(_mm_add_ps(_mm_mul_ps(m20, nx), _mm_mul_ps(m21, ny)), _mm_mul_ps(m22, nz));
-                } else {
-                    ax = nx;
-                    ay = ny;
-                    az = nz;
-                }
-                const __m128 vProj = _mm_add_ps(
-                    _mm_add_ps(_mm_mul_ps(_mm_and_ps(ax, absMask), vHx),
-                               _mm_mul_ps(_mm_and_ps(ay, absMask), vHy)),
-                    _mm_mul_ps(_mm_and_ps(az, absMask), vHz));
-                const __m128 vBDist = _mm_add_ps(
-                    _mm_add_ps(_mm_mul_ps(nx, vBcx), _mm_mul_ps(ny, vBcy)),
-                    _mm_add_ps(_mm_mul_ps(nz, vBcz), d));
-                const int failMask = _mm_movemask_ps(_mm_cmpnle_ps(_mm_add_ps(vBDist, vProj), vZero));
-                if ((failMask & needMask) != 0) {
+                const LocalBoundingBoxRaw* lb = nullptr;
+                const float* worldMat = nullptr;
+                if (!fetchBox(lb, worldMat)) {
+                    boxUnavailable = true;
                     hidden = false;
                     break;
                 }
+                if (worldMat == nullptr) {
+                    return testObbAgainstOccluders<true>(
+                        lb, nullptr, planesSoA, ranges, o, i, needMask, numOccluders);
+                }
+                return testObbAgainstOccluders<false>(
+                    lb, worldMat, planesSoA, ranges, o, i, needMask, numOccluders);
             }
         }
         if (hidden) return true;
@@ -280,20 +316,38 @@ void cullSliceWorker(uint32_t begin, uint32_t end, uint32_t /*workerIdx*/, void*
         bool needMain = false;
         const bool hidden = isObbOccludedByArena(
             centre.x, centre.y, centre.z, radius, precise, planesSoA, ranges, numOcc,
-            [&needMain](const LocalBoundingBoxRaw*&, const float*&) -> bool {
-                // Straddling precise OBB test would call virtual geomLocalBounds/getAbsTransform;
-                // defer to the main thread instead of mutating shared bounds on a worker.
+            [obj, oFlags, &needMain](const LocalBoundingBoxRaw*& outLb, const float*& outWorldMat) -> bool {
+                // Allow read-only finalized StaticMesh objects to run the OBB test on workers
+                // without calling virtual getters or mutating shared bounds/transform caches.
+                // Verified against retail RendDX9+0x1040E0 (StaticMesh::getLocalBounds -> *(this+0x30C)+0x04)
+                // and PRBF2+0x31DB50 (Object::getAbsoluteTransformation -> this+0x88 when (flags&0x88000)!=0x80000).
+                if ((oFlags & 0x00080000u) == 0u && g_vtableStaticMesh && g_fnObjGetAbsPos &&
+                    vtblOf(obj)[0x80 / 4] == static_cast<const uint8_t*>(g_fnObjGetAbsPos) + 0x40) {
+                    void* geom = objectGeometry(obj);
+                    if (geom && *reinterpret_cast<void**>(geom) == g_vtableStaticMesh) {
+                        const auto* lod = *reinterpret_cast<const uint8_t* const*>(
+                            static_cast<const uint8_t*>(geom) + 0x30C);
+                        if (lod) {
+                            const auto* lb = reinterpret_cast<const LocalBoundingBoxRaw*>(lod + 0x04);
+                            if (!lb->derivedDirty) {
+                                outLb = lb;
+                                outWorldMat = reinterpret_cast<const float*>(
+                                    static_cast<const uint8_t*>(obj) + 0x88);
+                                return true;
+                            }
+                        }
+                    }
+                }
                 needMain = true;
                 return false;
             });
-        if (needMain) {
-            flags[i] = kFlagNeedsMain;
-            continue;
-        }
+        // Check hidden BEFORE needMain: a later occluder may have fully hidden the sphere.
         if (hidden) {
             const bool hasGeom = (objectGeometry(obj) != nullptr);
             const bool isCand = (oFlags & 0x00001000u) != 0;
             flags[i] = static_cast<uint8_t>(kFlagHidden | (hasGeom ? kFlagHasGeom : 0u) | (isCand ? kFlagVisDistCand : 0u));
+        } else if (needMain) {
+            flags[i] = kFlagNeedsMain;
         } else {
             flags[i] = 0u;
         }
@@ -519,6 +573,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookCullObjects(ObjectDrawerRaw* se
 
         const uint8_t* flags = g_hiddenFlags.ptr;
         for (size_t i = 0; i < count; ++i) {
+            if (!first[i]) continue;
             uint8_t f = flags[i];
             if (f & kFlagNeedsMain) {
                 bool hasGeom = false;
@@ -599,8 +654,25 @@ PR_HOOK_ALIGN bool __attribute__((thiscall)) hookIsBoundsOccluded(ObjectDrawerRa
         g_meshBoundsFinalize(bounds);
     }
 
+    float cx, cy, cz, radius;
+    if (!bounds->derivedDirty) {
+        cx = bounds->centre.x;
+        cy = bounds->centre.y;
+        cz = bounds->centre.z;
+        // OpenBF2 LocalBoundingBox::m_radiusFromCentre sits at +0x1C (pad1C in LocalBoundingBoxRaw).
+        radius = bounds->pad1C;
+    } else {
+        cx = 0.5f * (bounds->minPt.x + bounds->maxPt.x);
+        cy = 0.5f * (bounds->minPt.y + bounds->maxPt.y);
+        cz = 0.5f * (bounds->minPt.z + bounds->maxPt.z);
+        const float hx = 0.5f * (bounds->maxPt.x - bounds->minPt.x);
+        const float hy = 0.5f * (bounds->maxPt.y - bounds->minPt.y);
+        const float hz = 0.5f * (bounds->maxPt.z - bounds->minPt.z);
+        radius = std::sqrt(hx * hx + hy * hy + hz * hz);
+    }
+
     const bool hidden = isObbOccludedByArena(
-        bounds->centre.x, bounds->centre.y, bounds->centre.z, bounds->radiusFromOrigin,
+        cx, cy, cz, radius,
         self->byte68 != 0,
         g_flatPlanesSoA.data(), g_flatRanges.data(), g_flatRanges.size(),
         [bounds](const LocalBoundingBoxRaw*& outLb, const float*& outWorldMat) -> bool {
