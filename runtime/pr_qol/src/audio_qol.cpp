@@ -143,6 +143,10 @@ FnAlListenerfv         g_cachedListenerfv = nullptr;
 // OpenAL Soft device sync state (guarded by g_openalCs)
 CRITICAL_SECTION      g_openalCs{};
 bool                  g_openalCsInit = false;
+// Serializes alcResetDeviceSOFT / alcReopenDeviceSOFT (exclusive) against BfSound::update (shared),
+// preventing audioMonitorThread from resetting OpenAL concurrently with pr_opti's g_soundLane.
+// Lock order: g_openalCs -> g_audioUpdateLock -> g_listenerCommitLock.
+SRWLOCK               g_audioUpdateLock = SRWLOCK_INIT;
 std::atomic<void*>    g_configuredDevice{nullptr};
 std::atomic<bool>     g_isOpenAlSoft{false};
 std::atomic<int>      g_lastHrtfStatus{-1};
@@ -593,10 +597,12 @@ void syncOpenAlSoftDevice(bool forceReset, bool fromMainThread = false) {
     const int attribCount = buildOpenAlSoftAttribs(h, attribs, 12);
     bool resetOk = false;
     if (fnReset && attribCount > 0) {
-        // Lock order: g_openalCs -> g_listenerCommitLock (matches hookBfSoundOpen).
+        // Lock order: g_openalCs -> g_audioUpdateLock -> g_listenerCommitLock (matches hookBfSoundOpen).
+        AcquireSRWLockExclusive(&g_audioUpdateLock);
         AcquireSRWLockExclusive(&g_listenerCommitLock);
         resetOk = (fnReset(h.dev, attribs) != 0);
         ReleaseSRWLockExclusive(&g_listenerCommitLock);
+        ReleaseSRWLockExclusive(&g_audioUpdateLock);
         if (resetOk) {
             g_hrtfResets.fetch_add(1, std::memory_order_relaxed);
         }
@@ -705,10 +711,12 @@ bool tryReopenOpenAlSoftDevice() {
     if (fnReopen) {
         int attribs[12] = {0};
         const int attribCount = buildOpenAlSoftAttribs(h, attribs, 12);
-        // Lock order: g_openalCs -> g_listenerCommitLock (matches hookBfSoundOpen).
+        // Lock order: g_openalCs -> g_audioUpdateLock -> g_listenerCommitLock (matches hookBfSoundOpen).
+        AcquireSRWLockExclusive(&g_audioUpdateLock);
         AcquireSRWLockExclusive(&g_listenerCommitLock);
         const char reopenRc = fnReopen(h.dev, nullptr, attribCount > 0 ? attribs : nullptr);
         ReleaseSRWLockExclusive(&g_listenerCommitLock);
+        ReleaseSRWLockExclusive(&g_audioUpdateLock);
         if (reopenRc != 0) {
             ok = true;
             g_openalReopens.fetch_add(1, std::memory_order_relaxed);
@@ -754,9 +762,11 @@ int __fastcall hookBfSoundOpen(void* thisPtr, void* /*edx*/,
         // Serialize against audioMonitorThread / hotplug reopen so no background thread can
         // dereference an ALCdevice* while BF2Audio closes and recreates the OpenAL provider.
         if (g_openalCsInit) EnterCriticalSection(&g_openalCs);
-        // Drain any in-flight alListenerfv commit before BF2Audio closes/recreates the OpenAL provider
+        // Drain any in-flight BfSound::update & alListenerfv commit before provider teardown
+        AcquireSRWLockExclusive(&g_audioUpdateLock);
         AcquireSRWLockExclusive(&g_listenerCommitLock);
         ReleaseSRWLockExclusive(&g_listenerCommitLock);
+        ReleaseSRWLockExclusive(&g_audioUpdateLock);
 
         // Invalidate cached listener dispatch before BF2Audio closes/recreates the OpenAL provider
         setCachedListenerDispatch(nullptr, nullptr);
@@ -815,7 +825,9 @@ void __fastcall hookBfSoundUpdate4(void* thisPtr, void* /*edx*/, int steps,
     maybeLiftBootVoiceCap(thisPtr);
 
     if (!listener || !velocity || steps <= 0) {
+        AcquireSRWLockShared(&g_audioUpdateLock);
         g_origBfSoundUpdate4(thisPtr, steps, listener, velocity, windActive);
+        ReleaseSRWLockShared(&g_audioUpdateLock);
         return;
     }
 
@@ -825,6 +837,7 @@ void __fastcall hookBfSoundUpdate4(void* thisPtr, void* /*edx*/, int steps,
     bool validPose = isFiniteMat4(*listener);
 
     if (!validPose) {
+        AcquireSRWLockShared(&g_audioUpdateLock);
         if (g_fixAudioDoppler) {
             safeListener = Mat4f{{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}};
             useListener = &safeListener;
@@ -835,6 +848,7 @@ void __fastcall hookBfSoundUpdate4(void* thisPtr, void* /*edx*/, int steps,
         } else {
             g_origBfSoundUpdate4(thisPtr, steps, listener, velocity, windActive);
         }
+        ReleaseSRWLockShared(&g_audioUpdateLock);
         return;
     }
 
@@ -883,7 +897,9 @@ void __fastcall hookBfSoundUpdate4(void* thisPtr, void* /*edx*/, int steps,
         }
     }
 
+    AcquireSRWLockShared(&g_audioUpdateLock);
     g_origBfSoundUpdate4(thisPtr, steps, useListener, &cleanVel, windActive);
+    ReleaseSRWLockShared(&g_audioUpdateLock);
 
     // Immediately record the new 30Hz sim listener pose and resynchronize OpenAL's delta
     // AL_ORIENTATION so newly uploaded listener-relative sources never double-rotate for a frame.

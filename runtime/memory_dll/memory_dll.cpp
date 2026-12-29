@@ -29,7 +29,8 @@
 namespace {
 
 constexpr uint32_t kHeaderSize = 8;
-constexpr uint32_t kHeapTag = 0xFFFFFFFFu;
+constexpr uint32_t kHeapTag = 0x7FFFFFFFu;
+constexpr uint32_t kFreedTagBit = 0x80000000u;
 constexpr uint32_t kNumClasses = 10;
 // Block sizes = exact power-of-two/stepped payloads (16, 32, 48, 64, 96, 128, 192, 256, 512, 1024) + 8B header.
 constexpr uint32_t kClassBlockSizes[kNumClasses] = {
@@ -72,11 +73,13 @@ struct SizeClassLut {
 };
 constexpr SizeClassLut kSizeClassLut{};
 
+// Keep classTag at +4 so FreeNode::next at raw + 0 never clobbers the freed-state bit.
 struct BlockHeader {
-    uint32_t classTag; // 0..kNumClasses-1 for slab, kHeapTag for HeapAlloc
-    uint32_t reqSize;  // original requested size (>= 1)
+    uint32_t reqSize;  // original requested size (>= 1), at raw + 0
+    uint32_t classTag; // 0..kNumClasses-1 for slab, kHeapTag for HeapAlloc; bit 31 = freed sentinel
 };
 static_assert(sizeof(BlockHeader) == kHeaderSize, "BlockHeader must be 8 bytes");
+static_assert(offsetof(BlockHeader, classTag) == 4u, "classTag must sit at raw + 4");
 
 struct FreeNode {
     FreeNode* next;
@@ -437,7 +440,10 @@ void __cdecl mem_bf_free(void* p) {
     auto* hdr = reinterpret_cast<BlockHeader*>(raw);
     uint32_t tag = hdr->classTag;
 
+    if (__builtin_expect((tag & kFreedTagBit) != 0u, 0)) return; // double-free guard
+
     if (tag < kNumClasses) {
+        hdr->classTag = tag | kFreedTagBit;
         ThreadCache* tc = nullptr;
         if (g_tlsIdx != TLS_OUT_OF_INDEXES) {
             if (g_tlsIdx < 64u) {
@@ -470,6 +476,7 @@ void __cdecl mem_bf_free(void* p) {
     }
 
     if (tag != kHeapTag || !g_heap) return;
+    hdr->classTag = tag | kFreedTagBit;
     DWORD lastErr = GetLastError();
     HeapFree(g_heap, 0, raw);
     SetLastError(lastErr);

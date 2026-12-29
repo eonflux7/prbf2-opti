@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "lifecycle.h"
+#include "overlap_opt.h"
 #include "pr_offsets.h"
 #include "pr_patch.h"
 #include "pr_vc71.h"
@@ -663,6 +664,11 @@ void invalidateLooseOnly() {
 }
 
 PR_HOOK_ALIGN void* __fastcall hookOpen(void* self, void* /*edx*/, const VC71String* name, int mode, int access, uint32_t a6) {
+    // Serialize main-thread FileManager::open / ZipArchive::open / LastFromArchive against
+    // g_soundLane's ISoundFileIO streaming opens (1 predicted-not-taken branch when idle;
+    // safe pass-through when called from g_soundLane itself).
+    joinOverlapSound();
+
     // BF2 IFileSystem::FILEMODE_READ == 2; access 1 or 2 are write modes.
     if (mode != 2 || access == 1 || access == 2 || !name) {
         invalidateLooseOnly();

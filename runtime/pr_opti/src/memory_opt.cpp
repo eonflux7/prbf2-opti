@@ -10,8 +10,11 @@
 //     ChunkPools (bit 1 = 1) and MSVCR71!malloc (bit 1 = 0) allocations.
 //   - Post-hook allocations place an 8-byte BlockHeader { reqSize, classTag } right
 //     before ptr so classTag sits at ptr - 4 with bit 0 ALWAYS set to 1:
-//       * Slab classes 0..9: classTag = (cls << 1) | 1u
-//       * LFH Win32 heap:    classTag = 0xFFFFFFFFu
+//       * Live slab classes 0..9:  classTag = (cls << 1) | 1u        (bit 31 == 0)
+//       * Live LFH Win32 heap:     classTag = 0x7FFFFFFFu            (bit 31 == 0)
+//       * Freed slab / LFH block:  classTag |= 0x80000000u           (bit 31 == 1)
+//   - bf_free checks bit 31 before pushing back onto any freelist or HeapFree, so a
+//     double-free is dropped and counted instead of silently aliasing two live objects.
 //   - bf_free and getSizeOfAllocation check (*(uint32_t*)(p - 4) & 1u) BEFORE ever
 //     reading p - 8, guaranteeing O(1) ownership discrimination with zero risk of
 //     faulting before a 4-byte stock header at a page boundary.
@@ -33,7 +36,8 @@ namespace propti {
 namespace {
 
 constexpr uint32_t kHeaderSize = 8u;
-constexpr uint32_t kHeapTag = 0xFFFFFFFFu;
+constexpr uint32_t kHeapTag = 0x7FFFFFFFu;
+constexpr uint32_t kFreedTagBit = 0x80000000u;
 constexpr uint32_t kNumClasses = 10u;
 // Block sizes = payloads (16, 32, 48, 64, 96, 128, 192, 256, 512, 1024) + 8B header.
 // Every block size is a multiple of 8 bytes, so all returned pointers are 8-byte aligned.
@@ -78,10 +82,11 @@ struct SizeClassLut {
 constexpr SizeClassLut kSizeClassLut{};
 
 // NOTE: classTag MUST remain at offset +4 (i.e. ptr - 4) so bit 0 is checked
-// before ever touching reqSize at ptr - 8 (stock Memory.dll headers are 4 bytes).
+// before ever touching reqSize at ptr - 8 (stock Memory.dll headers are 4 bytes),
+// and so FreeNode::next at raw + 0 never clobbers the freed-state bit in classTag.
 struct BlockHeader {
     uint32_t reqSize;  // original requested size (>= 1), at ptr - 8
-    uint32_t classTag; // bit 0 ALWAYS 1: (cls << 1) | 1 for slab, 0xFFFFFFFF for LFH heap
+    uint32_t classTag; // bit 0 ALWAYS 1; bit 31 = freed sentinel; live: (cls<<1)|1 or kHeapTag
 };
 static_assert(sizeof(BlockHeader) == kHeaderSize, "BlockHeader must be 8 bytes");
 static_assert(offsetof(BlockHeader, classTag) == 4u, "classTag must sit at ptr - 4");
@@ -128,6 +133,7 @@ std::atomic<uint64_t> g_legacyCrtFrees{0u};
 std::atomic<uint64_t> g_legacyPoolFrees{0u};
 std::atomic<uint64_t> g_legacyDeferredEnq{0u};
 std::atomic<uint64_t> g_legacyDeferredDrained{0u};
+std::atomic<uint64_t> g_doubleFreesBlocked{0u};
 
 inline uint32_t payloadToClass(uint32_t payload) noexcept {
     return kSizeClassLut.entries[(payload + 15u) >> 4u];
@@ -456,7 +462,7 @@ PR_HOOK_ALIGN void* __cdecl hookBfMalloc(unsigned int size, int /*unused*/) {
     if (!raw) return nullptr;
     auto* hdr = static_cast<BlockHeader*>(raw);
     hdr->reqSize = size;
-    hdr->classTag = kHeapTag; // 0xFFFFFFFFu (bit 0 == 1)
+    hdr->classTag = kHeapTag; // 0x7FFFFFFFu (bit 0 == 1, bit 31 == 0)
     return static_cast<char*>(raw) + kHeaderSize;
 }
 
@@ -467,10 +473,17 @@ PR_HOOK_ALIGN void __cdecl hookBfFree(void* p) {
     // and 8B post-hook headers.
     const uint32_t tag = reinterpret_cast<const uint32_t*>(p)[-1];
     if (__builtin_expect((tag & 1u) != 0u, 1)) {
+        if (__builtin_expect((tag & kFreedTagBit) != 0u, 0)) {
+            // Double-free guard: never push an already-freed block back onto a freelist
+            // (which would silently alias two live allocations at the same address).
+            g_doubleFreesBlocked.fetch_add(1u, std::memory_order_relaxed);
+            return;
+        }
         char* raw = static_cast<char*>(p) - kHeaderSize;
         if (__builtin_expect(tag != kHeapTag, 1)) {
             const uint32_t cls = tag >> 1u;
             if (__builtin_expect(cls >= kNumClasses, 0)) return;
+            reinterpret_cast<BlockHeader*>(raw)->classTag = tag | kFreedTagBit;
             ThreadCache* tc = nullptr;
             if (g_tlsIdx != TLS_OUT_OF_INDEXES) {
                 if (g_tlsIdx < 64u) {
@@ -501,6 +514,7 @@ PR_HOOK_ALIGN void __cdecl hookBfFree(void* p) {
             return;
         }
         if (g_heap) {
+            reinterpret_cast<BlockHeader*>(raw)->classTag = tag | kFreedTagBit;
             DWORD lastErr = GetLastError();
             HeapFree(g_heap, 0, raw);
             SetLastError(lastErr);
@@ -735,12 +749,13 @@ void drainMemoryOptDeferredFrees() noexcept {
 
 void logMemoryOptStats(LogFn logFn) {
     if (!logFn || !g_hooksActive.load(std::memory_order_acquire)) return;
-    logFn("memory_opt: active=1 legacy_crt_free=%llu legacy_pool_free=%llu legacy_deferred=%llu legacy_drained=%llu pending=%u",
+    logFn("memory_opt: active=1 legacy_crt_free=%llu legacy_pool_free=%llu legacy_deferred=%llu legacy_drained=%llu pending=%u double_free_blocked=%llu",
           static_cast<unsigned long long>(g_legacyCrtFrees.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(g_legacyPoolFrees.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(g_legacyDeferredEnq.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(g_legacyDeferredDrained.load(std::memory_order_relaxed)),
-          static_cast<unsigned>(g_deferredPending.load(std::memory_order_relaxed)));
+          static_cast<unsigned>(g_deferredPending.load(std::memory_order_relaxed)),
+          static_cast<unsigned long long>(g_doubleFreesBlocked.load(std::memory_order_relaxed)));
 }
 
 } // namespace propti

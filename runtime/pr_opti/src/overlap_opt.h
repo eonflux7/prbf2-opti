@@ -39,6 +39,10 @@ bool onRenderFrameEndOverlapHook();
 // main-thread code accesses ObjectManager spatial grids or ParticleSystemManager::getInstances().
 void joinOverlapPsm();
 
+// Ensures any in-flight Stage 2 BfSound::update() job has completed before main-thread code
+// mutates shared FileManager / ZipArchive state (ISoundFileIO). Safe no-op on g_soundLane itself.
+void joinOverlapSound();
+
 // Reset per-level overlap caches/session state on level transitions.
 void resetOverlapCaches();
 

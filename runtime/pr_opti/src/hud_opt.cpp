@@ -64,10 +64,11 @@ struct FlatStringMap {
 
     std::vector<Slot> slots;
     std::vector<char> arena;
-    size_t   count      = 0u;
-    size_t   tombstones = 0u;
-    uint32_t rehashGen  = 0u;
-    bool     dirty      = false;
+    size_t   count       = 0u;
+    size_t   tombstones  = 0u;
+    uint32_t rehashGen   = 0u;
+    uint32_t mutationGen = 0u;
+    bool     dirty       = false;
 
     void clear() noexcept {
         for (Slot& s : slots) {
@@ -77,6 +78,7 @@ struct FlatStringMap {
         arena.clear();
         count = 0u;
         tombstones = 0u;
+        ++mutationGen;
     }
 
     bool rehash(size_t newCap) {
@@ -102,6 +104,7 @@ struct FlatStringMap {
         arena.swap(nextArena);
         tombstones = 0u;
         ++rehashGen;
+        ++mutationGen;
         return true;
     }
 
@@ -157,6 +160,7 @@ struct FlatStringMap {
         }
         dst = Slot{h, off, len, value};
         ++count;
+        ++mutationGen;
     }
 
     size_t insertHashed(std::string_view key, uint32_t h, Value value,
@@ -194,6 +198,7 @@ struct FlatStringMap {
         slots[slotIdx].value  = Value{};
         --count;
         ++tombstones;
+        ++mutationGen;
         if (count == 0u) {
             clear();
         }
@@ -661,7 +666,7 @@ PR_HOOK_ALIGN uint32_t __fastcall hookLoadTexture(void* self, void* /*edx*/, con
             }
             if (cache.byName.canInsertAtWithoutRehash(insertSlot)) {
                 hasPrepared = true;
-                savedGen = cache.byName.rehashGen;
+                savedGen = cache.byName.mutationGen;
             }
         }
 
@@ -670,7 +675,7 @@ PR_HOOK_ALIGN uint32_t __fastcall hookLoadTexture(void* self, void* /*edx*/, con
         ++g_texMisses;
         if (h != 0u && g_ref2CloseGen == savedCloseGen) {
             auto& cache = g_texCache.perRef2[self];
-            if (hasPrepared && cache.byName.rehashGen == savedGen &&
+            if (hasPrepared && cache.byName.mutationGen == savedGen &&
                 cache.byName.canInsertAtWithoutRehash(insertSlot)) {
                 cache.insertAtPrepared(insertSlot, keyView, hash32, h);
             } else {

@@ -178,6 +178,7 @@ using FnPsmCreateInst     = void* (__attribute__((thiscall)) *)(void*, void*);
 using FnPsmRemoveInst     = void (__attribute__((thiscall)) *)(void*, void*);
 using FnPsmVoid           = void (__attribute__((thiscall)) *)(void*);
 using FnPsmApplySettings  = void (__attribute__((thiscall)) *)(void*, const void*);
+using FnPsmQueueReclass   = void (__attribute__((thiscall)) *)(void*, void*);
 using FnTerrainWorldBegin = void (__attribute__((thiscall)) *)(void*);
 
 using FnSoundUpdateDemo   = void (__attribute__((thiscall)) *)(void*, int, const Mat4*, const Vec3*, bool);
@@ -186,6 +187,9 @@ using FnSoundCreate       = void* (__attribute__((thiscall)) *)(void*, void*, vo
 using FnSoundVoid         = void (__attribute__((thiscall)) *)(void*);
 using FnSoundPtrArg       = void (__attribute__((thiscall)) *)(void*, const void*);
 using FnSoundIntArg       = void (__attribute__((thiscall)) *)(void*, int);
+using FnSoundIntFloatArg  = void (__attribute__((thiscall)) *)(void*, int, float);
+using FnSoundIntBoolArg   = void (__attribute__((thiscall)) *)(void*, int, uint8_t);
+using FnSoundBoolPtrArg   = uint8_t (__attribute__((thiscall)) *)(void*, const void*);
 using FnSoundOpen         = int (__attribute__((thiscall)) *)(void*, int, const void*, int);
 using FnCalcRoomRatio     = float (__attribute__((thiscall)) *)(void*, const Vec3*);
 
@@ -218,6 +222,7 @@ FnPsmVoid           g_origPsmClearAll = nullptr;
 FnPsmVoid           g_origPsmTogglePause = nullptr;
 FnPsmApplySettings  g_origPsmApplySettings = nullptr;
 FnPsmVoid           g_origPsmClearMeshList = nullptr;
+FnPsmQueueReclass   g_origPsmQueueReclass = nullptr;
 
 FnTerrainWorldBegin g_origTerrainWorldBegin = nullptr;
 void** g_hookedTerrainVtbl = nullptr;
@@ -228,11 +233,22 @@ FnSoundUpdateDemo   g_origSoundUpdateDemo = nullptr;
 FnSoundDtor         g_origSoundDtor = nullptr;
 FnSoundCreate       g_origSoundCreate = nullptr;
 FnSoundVoid         g_origSoundLoadFiles = nullptr;
-FnSoundPtrArg       g_origSoundPlayStr = nullptr;
-FnSoundPtrArg       g_origSoundStopStr = nullptr;
 FnSoundIntArg       g_origSoundPlayInt = nullptr;
+FnSoundPtrArg       g_origSoundPlayStr = nullptr;
 FnSoundIntArg       g_origSoundStopInt = nullptr;
+FnSoundPtrArg       g_origSoundStopStr = nullptr;
 FnSoundOpen         g_origSoundOpen = nullptr;
+FnSoundVoid         g_origSoundStartTinnitus = nullptr;
+FnSoundVoid         g_origSoundStopTinnitus = nullptr;
+FnSoundVoid         g_origSoundStartManDown = nullptr;
+FnSoundVoid         g_origSoundStopManDown = nullptr;
+FnSoundVoid         g_origSoundStartWind = nullptr;
+FnSoundVoid         g_origSoundStopWind = nullptr;
+FnSoundVoid         g_origSoundMute = nullptr;
+FnSoundVoid         g_origSoundUnmute = nullptr;
+FnSoundIntFloatArg  g_origSoundSetVolGroup = nullptr;
+FnSoundIntBoolArg   g_origSoundSetMuteState = nullptr;
+FnSoundBoolPtrArg   g_origSoundLoadMusic = nullptr;
 FnCalcRoomRatio     g_origCalcRoomRatio = nullptr;
 bool                g_roomRatioHooked = false;
 
@@ -611,6 +627,11 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookPsmClearMeshList(void* self) {
     g_origPsmClearMeshList(self);
 }
 
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookPsmQueueReclass(void* self, void* inst) {
+    joinPsmIfNeeded();
+    g_origPsmQueueReclass(self, inst);
+}
+
 // ---------------------------------------------------------------------------
 // BfSound hooks (slot 5 only + mutator join guards; slot 6 update(int) stays on main thread!)
 // ---------------------------------------------------------------------------
@@ -664,19 +685,14 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookSoundLoadFiles(void* self) {
     g_origSoundLoadFiles(self);
 }
 
-PR_HOOK_ALIGN void __attribute__((thiscall)) hookSoundPlayStr(void* self, const void* str) {
-    joinSoundIfNeeded();
-    g_origSoundPlayStr(self, str);
-}
-
-PR_HOOK_ALIGN void __attribute__((thiscall)) hookSoundStopStr(void* self, const void* str) {
-    joinSoundIfNeeded();
-    g_origSoundStopStr(self, str);
-}
-
 PR_HOOK_ALIGN void __attribute__((thiscall)) hookSoundPlayInt(void* self, int id) {
     joinSoundIfNeeded();
     g_origSoundPlayInt(self, id);
+}
+
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookSoundPlayStr(void* self, const void* str) {
+    joinSoundIfNeeded();
+    g_origSoundPlayStr(self, str);
 }
 
 PR_HOOK_ALIGN void __attribute__((thiscall)) hookSoundStopInt(void* self, int id) {
@@ -684,10 +700,70 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookSoundStopInt(void* self, int id
     g_origSoundStopInt(self, id);
 }
 
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookSoundStopStr(void* self, const void* str) {
+    joinSoundIfNeeded();
+    g_origSoundStopStr(self, str);
+}
+
 PR_HOOK_ALIGN int __attribute__((thiscall)) hookSoundOpen(void* self, int quality, const void* prov, int maxVoices) {
     joinSoundIfNeeded();
     g_pendingSound.valid = false;
     return g_origSoundOpen(self, quality, prov, maxVoices);
+}
+
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookSoundStartTinnitus(void* self) {
+    joinSoundIfNeeded();
+    g_origSoundStartTinnitus(self);
+}
+
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookSoundStopTinnitus(void* self) {
+    joinSoundIfNeeded();
+    g_origSoundStopTinnitus(self);
+}
+
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookSoundStartManDown(void* self) {
+    joinSoundIfNeeded();
+    g_origSoundStartManDown(self);
+}
+
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookSoundStopManDown(void* self) {
+    joinSoundIfNeeded();
+    g_origSoundStopManDown(self);
+}
+
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookSoundStartWind(void* self) {
+    joinSoundIfNeeded();
+    g_origSoundStartWind(self);
+}
+
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookSoundStopWind(void* self) {
+    joinSoundIfNeeded();
+    g_origSoundStopWind(self);
+}
+
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookSoundMute(void* self) {
+    joinSoundIfNeeded();
+    g_origSoundMute(self);
+}
+
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookSoundUnmute(void* self) {
+    joinSoundIfNeeded();
+    g_origSoundUnmute(self);
+}
+
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookSoundSetVolGroup(void* self, int grp, float vol) {
+    joinSoundIfNeeded();
+    g_origSoundSetVolGroup(self, grp, vol);
+}
+
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookSoundSetMuteState(void* self, int state, uint8_t muted) {
+    joinSoundIfNeeded();
+    g_origSoundSetMuteState(self, state, muted);
+}
+
+PR_HOOK_ALIGN uint8_t __attribute__((thiscall)) hookSoundLoadMusic(void* self, const void* str) {
+    joinSoundIfNeeded();
+    return g_origSoundLoadMusic(self, str);
 }
 
 } // namespace
@@ -753,8 +829,25 @@ bool installOverlapHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Log
         }
     }
 
+    int psmReclassOk = 0;
     if (patchPsmGuards && psmOk == 8) {
-        g_psmLane.start(THREAD_PRIORITY_NORMAL, 150u);
+        g_origPsmQueueReclass = reinterpret_cast<FnPsmQueueReclass>(g_rendBase + kFn_PSM_QueueReclassification);
+        const uintptr_t reclassSites[5] = {
+            kCallSite_PSM_Reclass0, kCallSite_PSM_Reclass1, kCallSite_PSM_Reclass2,
+            kCallSite_PSM_Reclass3, kCallSite_PSM_Reclass4
+        };
+        for (size_t i = 0; i < 5u; ++i) {
+            void* origReclass = nullptr;
+            if (patchRel32Call(g_rendBase + reclassSites[i],
+                               reinterpret_cast<uintptr_t>(g_rendBase + kFn_PSM_QueueReclassification),
+                               reinterpret_cast<const void*>(&hookPsmQueueReclass),
+                               &origReclass, logFn, "PSM::queueReclass")) {
+                ++psmReclassOk;
+            }
+        }
+        if (psmReclassOk == 5) {
+            g_psmLane.start(THREAD_PRIORITY_NORMAL, 150u);
+        }
     }
 
     int soundOk = 0;
@@ -771,24 +864,46 @@ bool installOverlapHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Log
             g_origSoundUpdateDemo = reinterpret_cast<FnSoundUpdateDemo>(orig);
             ++soundOk;
         }
-        // Guard BfSound mutator vtable slots so HUD/UI playSound, createSound, open, or ~BfSound
-        // always join g_soundLane before mutating BfSoundEngine::m_newSamples or OpenAL device state.
+        // Guard BfSound mutator vtable slots so HUD/UI playSound, createSound, tinnitus/mandown,
+        // wind, mute/volume, loadMusic, open, or ~BfSound always join g_soundLane first.
         if (patchVtableSlotRva(sndVt, 4u, exeBase, 0x3E1520u, reinterpret_cast<const void*>(&hookSoundDtor),
                                &orig, logFn, "BfSound::dtor")) { g_origSoundDtor = reinterpret_cast<FnSoundDtor>(orig); ++soundGuardsOk; }
         if (patchVtableSlotRva(sndVt, 7u, exeBase, 0x3DE130u, reinterpret_cast<const void*>(&hookSoundCreate),
                                &orig, logFn, "BfSound::createSound")) { g_origSoundCreate = reinterpret_cast<FnSoundCreate>(orig); ++soundGuardsOk; }
         if (patchVtableSlotRva(sndVt, 8u, exeBase, 0x3DE1B0u, reinterpret_cast<const void*>(&hookSoundLoadFiles),
                                &orig, logFn, "BfSound::loadFiles")) { g_origSoundLoadFiles = reinterpret_cast<FnSoundVoid>(orig); ++soundGuardsOk; }
-        if (patchVtableSlotRva(sndVt, 10u, exeBase, 0x3DE210u, reinterpret_cast<const void*>(&hookSoundPlayStr),
-                               &orig, logFn, "BfSound::playStr")) { g_origSoundPlayStr = reinterpret_cast<FnSoundPtrArg>(orig); ++soundGuardsOk; }
-        if (patchVtableSlotRva(sndVt, 11u, exeBase, 0x3DE250u, reinterpret_cast<const void*>(&hookSoundStopStr),
-                               &orig, logFn, "BfSound::stopStr")) { g_origSoundStopStr = reinterpret_cast<FnSoundPtrArg>(orig); ++soundGuardsOk; }
-        if (patchVtableSlotRva(sndVt, 12u, exeBase, 0x3DE230u, reinterpret_cast<const void*>(&hookSoundPlayInt),
+        if (patchVtableSlotRva(sndVt, 10u, exeBase, 0x3DE210u, reinterpret_cast<const void*>(&hookSoundPlayInt),
                                &orig, logFn, "BfSound::playInt")) { g_origSoundPlayInt = reinterpret_cast<FnSoundIntArg>(orig); ++soundGuardsOk; }
-        if (patchVtableSlotRva(sndVt, 13u, exeBase, 0x3DE270u, reinterpret_cast<const void*>(&hookSoundStopInt),
+        if (patchVtableSlotRva(sndVt, 11u, exeBase, 0x3DE250u, reinterpret_cast<const void*>(&hookSoundPlayStr),
+                               &orig, logFn, "BfSound::playStr")) { g_origSoundPlayStr = reinterpret_cast<FnSoundPtrArg>(orig); ++soundGuardsOk; }
+        if (patchVtableSlotRva(sndVt, 12u, exeBase, 0x3DE230u, reinterpret_cast<const void*>(&hookSoundStopInt),
                                &orig, logFn, "BfSound::stopInt")) { g_origSoundStopInt = reinterpret_cast<FnSoundIntArg>(orig); ++soundGuardsOk; }
+        if (patchVtableSlotRva(sndVt, 13u, exeBase, 0x3DE270u, reinterpret_cast<const void*>(&hookSoundStopStr),
+                               &orig, logFn, "BfSound::stopStr")) { g_origSoundStopStr = reinterpret_cast<FnSoundPtrArg>(orig); ++soundGuardsOk; }
         if (patchVtableSlotRva(sndVt, 19u, exeBase, kFn_BF2Sound_Open, reinterpret_cast<const void*>(&hookSoundOpen),
                                &orig, logFn, "BfSound::open")) { g_origSoundOpen = reinterpret_cast<FnSoundOpen>(orig); ++soundGuardsOk; }
+        if (patchVtableSlotRva(sndVt, 29u, exeBase, 0x3DE490u, reinterpret_cast<const void*>(&hookSoundStartTinnitus),
+                               &orig, logFn, "BfSound::startTinnitus")) { g_origSoundStartTinnitus = reinterpret_cast<FnSoundVoid>(orig); ++soundGuardsOk; }
+        if (patchVtableSlotRva(sndVt, 30u, exeBase, 0x3DE4E0u, reinterpret_cast<const void*>(&hookSoundStopTinnitus),
+                               &orig, logFn, "BfSound::stopTinnitus")) { g_origSoundStopTinnitus = reinterpret_cast<FnSoundVoid>(orig); ++soundGuardsOk; }
+        if (patchVtableSlotRva(sndVt, 31u, exeBase, 0x3DE520u, reinterpret_cast<const void*>(&hookSoundStartManDown),
+                               &orig, logFn, "BfSound::startManDown")) { g_origSoundStartManDown = reinterpret_cast<FnSoundVoid>(orig); ++soundGuardsOk; }
+        if (patchVtableSlotRva(sndVt, 32u, exeBase, 0x3DE570u, reinterpret_cast<const void*>(&hookSoundStopManDown),
+                               &orig, logFn, "BfSound::stopManDown")) { g_origSoundStopManDown = reinterpret_cast<FnSoundVoid>(orig); ++soundGuardsOk; }
+        if (patchVtableSlotRva(sndVt, 34u, exeBase, 0x3DE670u, reinterpret_cast<const void*>(&hookSoundStartWind),
+                               &orig, logFn, "BfSound::startWind")) { g_origSoundStartWind = reinterpret_cast<FnSoundVoid>(orig); ++soundGuardsOk; }
+        if (patchVtableSlotRva(sndVt, 35u, exeBase, 0x3DE690u, reinterpret_cast<const void*>(&hookSoundStopWind),
+                               &orig, logFn, "BfSound::stopWind")) { g_origSoundStopWind = reinterpret_cast<FnSoundVoid>(orig); ++soundGuardsOk; }
+        if (patchVtableSlotRva(sndVt, 41u, exeBase, 0x3DE7B0u, reinterpret_cast<const void*>(&hookSoundMute),
+                               &orig, logFn, "BfSound::mute")) { g_origSoundMute = reinterpret_cast<FnSoundVoid>(orig); ++soundGuardsOk; }
+        if (patchVtableSlotRva(sndVt, 42u, exeBase, 0x3DE7F0u, reinterpret_cast<const void*>(&hookSoundUnmute),
+                               &orig, logFn, "BfSound::unmute")) { g_origSoundUnmute = reinterpret_cast<FnSoundVoid>(orig); ++soundGuardsOk; }
+        if (patchVtableSlotRva(sndVt, 43u, exeBase, 0x3DE820u, reinterpret_cast<const void*>(&hookSoundSetVolGroup),
+                               &orig, logFn, "BfSound::setVolGroup")) { g_origSoundSetVolGroup = reinterpret_cast<FnSoundIntFloatArg>(orig); ++soundGuardsOk; }
+        if (patchVtableSlotRva(sndVt, 45u, exeBase, 0x3DE890u, reinterpret_cast<const void*>(&hookSoundSetMuteState),
+                               &orig, logFn, "BfSound::setMuteState")) { g_origSoundSetMuteState = reinterpret_cast<FnSoundIntBoolArg>(orig); ++soundGuardsOk; }
+        if (patchVtableSlotRva(sndVt, 48u, exeBase, 0x3DE8F0u, reinterpret_cast<const void*>(&hookSoundLoadMusic),
+                               &orig, logFn, "BfSound::loadMusic")) { g_origSoundLoadMusic = reinterpret_cast<FnSoundBoolPtrArg>(orig); ++soundGuardsOk; }
 
         if (soundOk == 1) {
             void* origRoom = nullptr;
@@ -799,7 +914,7 @@ bool installOverlapHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Log
                 g_origCalcRoomRatio = reinterpret_cast<FnCalcRoomRatio>(origRoom);
                 g_roomRatioHooked = true;
             }
-            if (soundGuardsOk == 8) {
+            if (soundGuardsOk == 19) {
                 g_soundLane.start(THREAD_PRIORITY_NORMAL, 150u);
             }
         }
@@ -843,8 +958,9 @@ bool installOverlapHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Log
 
     const int psmTarget = patchPsmGuards ? 8 : 2;
     g_enabled = (psmOk == psmTarget) || (soundOk == 1);
-    logFn("overlap hooks installed: psm=%d/%d (lane=%d) sound=%d/1 guards=%d/8 (lane=%d) objMgr=%d/6",
-          psmOk, psmTarget, g_psmLane.active() ? 1 : 0, soundOk, soundGuardsOk, g_soundLane.active() ? 1 : 0, objMgrOk);
+    logFn("overlap hooks installed: psm=%d/%d reclass=%d/5 (lane=%d) sound=%d/1 guards=%d/19 (lane=%d) objMgr=%d/6",
+          psmOk, psmTarget, psmReclassOk, g_psmLane.active() ? 1 : 0, soundOk, soundGuardsOk,
+          g_soundLane.active() ? 1 : 0, objMgrOk);
     return g_enabled;
 }
 
@@ -887,6 +1003,12 @@ bool onRenderFrameEndOverlapHook() {
 void joinOverlapPsm() {
     if (!g_enabled) return;
     joinPsmIfNeeded();
+}
+
+void joinOverlapSound() {
+    if (__builtin_expect(g_soundInFlight.load(std::memory_order_acquire), 0)) {
+        joinSoundIfNeeded();
+    }
 }
 
 void resetOverlapCaches() {

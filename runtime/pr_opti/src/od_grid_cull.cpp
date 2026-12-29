@@ -448,25 +448,33 @@ void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const voi
             if (quadMirrorEligible) {
                 const uint32_t expectedCount = *reinterpret_cast<const uint32_t*>(
                     static_cast<const uint8_t*>(cullerB) + proffsets::exe::kQuadTree_ObjectCountOff);
-                SharedSRWGuard lockGuard(&g_quadMirrorLock);
-                if (QuadMirror* m = findQuadMirrorLocked(cullerB)) {
-                    if (m->entries.size() == expectedCount) {
-                        quadMirrorUsed = true;
-                        const QuadMirrorEntry* quadEntries = m->entries.data();
-                        for (uint32_t i = 0; i < expectedCount; ++i) {
-                            if (i + 4u < expectedCount && quadEntries[i + 4u].obj) {
-                                _mm_prefetch(static_cast<const char*>(quadEntries[i + 4u].obj), _MM_HINT_T0);
-                            }
-                            void* obj = quadEntries[i].obj;
-                            if (!obj) continue;
-                            const uint32_t flags = objectFlags(obj);
-                            if (predIsFlag && (flags & predMask) != predMask) continue;
-                            const float visRad = fastObjectVisualBoundingRadius(obj, flags);
-                            const Vec3& pos = fastObjectAbsolutePosition(obj, flags);
-                            if (!frustumTestSphereSSE<true>(frustumSse, pos.x, pos.y, pos.z, visRad)) continue;
-                            ++partialCount;
-                            tmpOut.push_back(obj);
+                // Snapshot entries under shared SRWLOCK and release BEFORE calling virtual
+                // object getters (non-recursive SRWLOCK would self-deadlock if a virtual getter
+                // lazily updates QuadTreeCuller).
+                {
+                    SharedSRWGuard lockGuard(&g_quadMirrorLock);
+                    if (QuadMirror* m = findQuadMirrorLocked(cullerB)) {
+                        if (m->entries.size() == expectedCount) {
+                            g_quadMirrorScratch.assign(m->entries.begin(), m->entries.end());
+                            quadMirrorUsed = true;
                         }
+                    }
+                }
+                if (quadMirrorUsed) {
+                    const QuadMirrorEntry* quadEntries = g_quadMirrorScratch.data();
+                    for (uint32_t i = 0; i < expectedCount; ++i) {
+                        if (i + 4u < expectedCount && quadEntries[i + 4u].obj) {
+                            _mm_prefetch(static_cast<const char*>(quadEntries[i + 4u].obj), _MM_HINT_T0);
+                        }
+                        void* obj = quadEntries[i].obj;
+                        if (!obj) continue;
+                        const uint32_t flags = objectFlags(obj);
+                        if (predIsFlag && (flags & predMask) != predMask) continue;
+                        const float visRad = fastObjectVisualBoundingRadius(obj, flags);
+                        const Vec3& pos = fastObjectAbsolutePosition(obj, flags);
+                        if (!frustumTestSphereSSE<true>(frustumSse, pos.x, pos.y, pos.z, visRad)) continue;
+                        ++partialCount;
+                        tmpOut.push_back(obj);
                     }
                 }
             }
