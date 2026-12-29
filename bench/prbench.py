@@ -13,7 +13,8 @@ Usage examples:
   python3 bench/prbench.py run --map fallujah_west
   python3 bench/prbench.py run --map fallujah_west --label baseline --no-overlay --max-frames 300
   python3 bench/prbench.py run --map fallujah_west --staging staging --label opti_m1 --baseline bench/results/baseline/prbench_summary.json
-  python3 bench/prbench.py timedemo --demo bench/demos/fallujah_west_ins64.bf2demo --cam bench/demos/fallujah_west.bf2cam --label td_base
+  python3 bench/prbench.py timedemo --label td_base
+  python3 bench/prbench.py timedemo --hotzone bench/demos/battle/omaha_beach_battle_gpm_cq_64_hotzone.json --opt-dll runtime/build/pr_opti.dll --qol-dll runtime/build/pr_qol.dll --label td_opti
   python3 bench/prbench.py compare bench/results/baseline/prbench_summary.json bench/results/opti_m1/prbench_summary.json
   python3 bench/prbench.py kill
 """
@@ -1535,6 +1536,12 @@ def cmd_run(args: argparse.Namespace) -> int:
 
 
 def cmd_timedemo(args: argparse.Namespace) -> int:
+    if not getattr(args, "hotzone", None) and not getattr(args, "demo", None):
+        default_hz = REPO_ROOT / "bench" / "demos" / "battle" / "omaha_beach_battle_gpm_cq_64_hotzone.json"
+        if default_hz.is_file():
+            args.hotzone = str(default_hz)
+            print(f"[prbench] No --demo/--hotzone specified; using default hotzone: {default_hz.name}")
+
     if getattr(args, "hotzone", None):
         hz_path = Path(args.hotzone).expanduser().resolve()
         hz = json.loads(hz_path.read_text(encoding="utf-8"))
@@ -2472,7 +2479,7 @@ def add_common_launch_args(p: argparse.ArgumentParser) -> None:
 def add_timedemo_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--demo", default=None, help="Path to .bf2demo file")
     p.add_argument("--cam", default=None, help="Optional .bf2cam camera track")
-    p.add_argument("--hotzone", default=None, help="Optional *_hotzone.json from analyze_demo.py (auto-wires demo, cam, sync, fast-forward)")
+    p.add_argument("--hotzone", default=None, help="Optional *_hotzone.json from analyze_demo.py (auto-wires demo, cam, sync, fast-forward; defaults to omaha_beach_battle_gpm_cq_64_hotzone.json when omitted)")
     p.add_argument("--sync-camera", action="store_true", help="Set demo.syncCameraAndDemo 1 (use exact world ticks from .bf2cam)")
     p.add_argument("--skip-render-frames", type=int, default=0, help="Fast-forward N 3D frames skipping GPU draws/Present before warmup")
     p.add_argument("--fps", type=int, default=30, help="Demo target renderFps")

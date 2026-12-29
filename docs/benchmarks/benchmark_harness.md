@@ -38,17 +38,16 @@ python3 bench/prbench.py record-demo --map fallujah_west --duration 15 --out ben
 # Generate a deterministic .bf2cam free-camera track from waypoints
 python3 bench/prbench.py gen-cam --waypoints bench/waypoints/fallujah_west.json --out bench/demos/fallujah_west.bf2cam
 
-# Run hands-free baseline timedemo (zero overlay overhead, auto-exits at camera EOF or --max-frames)
+# Run hands-free baseline timedemo (defaults to the v1.9.0.1 100p Omaha Beach battle hotzone when --demo/--hotzone are omitted)
 python3 bench/prbench.py timedemo \
-  --demo bench/demos/fallujah_west_ins64.bf2demo \
-  --cam bench/demos/fallujah_west.bf2cam \
   --label ab_base \
-  --warmup-frames 20 --max-frames 300 --screenshot-frames 50,150,250
+  --no-overlay --max-frames 300 --screenshot-frames 50,150,250
 
-# Run hands-free runtime DLL A/B on a 100p battle hotzone with CPU profiling
+# Run hands-free runtime DLL verification on the default 100p Omaha Beach battle hotzone with CPU profiling
 python3 bench/prbench.py timedemo \
   --hotzone bench/demos/battle/omaha_beach_battle_gpm_cq_64_hotzone.json \
   --opt-dll runtime/build/pr_opti.dll \
+  --qol-dll runtime/build/pr_qol.dll \
   --memory-dll runtime/build/Memory.dll \
   --label rt_omaha \
   --no-overlay --cpu-profile

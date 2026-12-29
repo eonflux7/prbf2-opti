@@ -28,7 +28,7 @@ bash offline/native/build.sh
 bash bench/hook/build.sh
 bash runtime/build.sh
 cargo test --manifest-path manager/Cargo.toml
-python3 bench/prbench.py timedemo --demo bench/demos/fallujah_west_ins64.bf2demo --cam bench/demos/fallujah_west.bf2cam --label base
+python3 bench/prbench.py timedemo --hotzone bench/demos/battle/omaha_beach_battle_gpm_cq_64_hotzone.json --label base
 python3 bench/prbench.py compare bench/results/base/prbench_summary.json bench/results/opti/prbench_summary.json
 ```
 
@@ -48,5 +48,6 @@ python3 bench/prbench.py compare bench/results/base/prbench_summary.json bench/r
 7. **Wine 11.23 benchmark & launch harness (`bench/`, details in [docs/benchmarks/benchmark_harness.md](docs/benchmarks/benchmark_harness.md)):**
    - Default runner: `/usr/bin/wine` (**Wine 11.23 Staging**) + `WINESERVER=~/.local/bin/wineserver-prfix` with isolated bench prefix `~/.local/share/pr-bench/winepfx` (synced with `~/.wine` DXVK `d3d9.dll` + native DX9 DLLs, and isolated `Documents`); optional `--proton` fallback. Never pass `+noSound 1`, always run windowed (`+fullscreen 0`), and never seed a stub `General.con` with `GeneralSettings.setAutoReady 1` (causes exit code `5`).
    - `.bf2cam` tracks are zlib-compressed **36-byte** `<Ii4f3f` records (`tick, mode=0, quat, pos`) with `demo.syncCameraAndDemo 0` and `qz * qx * qy` Euler order.
+   - Default timedemo: `bench/demos/battle/omaha_beach_battle_gpm_cq_64_hotzone.json` (auto-selected when `--demo`/`--hotzone` are omitted; do **not** use the legacy pre-v1.9.0.1 `fallujah_west_ins64.bf2demo`, which hits a networkable-count assert on retail v1.9.0.1).
    - Always rebuild `d3d9.dll` via `bash bench/hook/build.sh` (header-timestamp aware) and `runtime/` DLLs via `bash runtime/build.sh`; clean up aborted runs with `python3 bench/prbench.py kill`.
 8. **Git hygiene & commit style:** Commit all tracked changes cleanly after every turn using a consistent scoped format: `<scope>: <concise imperative lowercase summary>` (no trailing period, subject `<= 72` chars where practical). Use component scopes (`runtime`, `pr_opti`, `pr_qol`, `manager`, `offline`, `bench`, `site`, `docs`, `release`, sub-scopes like `runtime/loader`, or comma-separated scopes like `runtime,manager`), imperative verbs (`add`, `fix`, `update`, `refactor`, `bump`), and an optional body for non-trivial rationale.
