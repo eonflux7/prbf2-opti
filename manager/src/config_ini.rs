@@ -38,6 +38,14 @@ pub struct PrOptiConfig {
     pub fast_cpu_probe: bool,
     pub shader_fx_cache: bool,
     pub fast_ui_tex_load: bool,
+    pub throttle_shader_load_ui: bool,
+
+    // Disconnect, frame-tail & 32-bit VA optimizations
+    pub fast_disconnect: bool,
+    pub skip_geom_preload: bool,
+    pub sound_obstruction_cache: bool,
+    pub reclaim_memory: bool,
+    pub default_pool_textures: bool,
 
     /// Extra unrecognized `key=value` lines preserved on round-trip save.
     pub extra_lines: Vec<String>,
@@ -89,6 +97,12 @@ impl PrOptiConfig {
             fast_cpu_probe: true,
             shader_fx_cache: true,
             fast_ui_tex_load: true,
+            throttle_shader_load_ui: true,
+            fast_disconnect: true,
+            skip_geom_preload: true,
+            sound_obstruction_cache: true,
+            reclaim_memory: true,
+            default_pool_textures: true,
             extra_lines: Vec::new(),
         }
     }
@@ -111,6 +125,8 @@ impl PrOptiConfig {
         c.instancing = false;
         c.terrain = false;
         c.hud_render = false;
+        c.skip_geom_preload = false;
+        c.sound_obstruction_cache = false;
         c
     }
 
@@ -191,6 +207,18 @@ impl PrOptiConfig {
                 "fast_cpu_probe" | "l9" => cfg.fast_cpu_probe = parse_bool(v),
                 "shader_fx_cache" | "l10" => cfg.shader_fx_cache = parse_bool(v),
                 "fast_ui_tex_load" | "l11" => cfg.fast_ui_tex_load = parse_bool(v),
+                "throttle_shader_load_ui" | "l12" => cfg.throttle_shader_load_ui = parse_bool(v),
+                "fast_disconnect" | "d1" => cfg.fast_disconnect = parse_bool(v),
+                "skip_geom_preload" | "geom_preload_skip" => {
+                    cfg.skip_geom_preload = parse_bool(v)
+                }
+                "sound_obstruction_cache" | "snd_occ_cache" => {
+                    cfg.sound_obstruction_cache = parse_bool(v)
+                }
+                "reclaim_memory" | "va_reclaim" => cfg.reclaim_memory = parse_bool(v),
+                "default_pool_textures" | "va_default_pool" => {
+                    cfg.default_pool_textures = parse_bool(v)
+                }
                 "threads" | "workers" => {
                     if let Ok(n) = v.parse::<i32>() {
                         cfg.threads = n.clamp(0, 16);
@@ -252,6 +280,23 @@ impl PrOptiConfig {
         out.push_str(&format!("fast_cpu_probe={}\n", b(self.fast_cpu_probe)));
         out.push_str(&format!("shader_fx_cache={}\n", b(self.shader_fx_cache)));
         out.push_str(&format!("fast_ui_tex_load={}\n", b(self.fast_ui_tex_load)));
+        out.push_str(&format!(
+            "throttle_shader_load_ui={}\n\n",
+            b(self.throttle_shader_load_ui)
+        ));
+
+        out.push_str("# Disconnect, frame-tail & 32-bit VA optimizations\n");
+        out.push_str(&format!("fast_disconnect={}\n", b(self.fast_disconnect)));
+        out.push_str(&format!("skip_geom_preload={}\n", b(self.skip_geom_preload)));
+        out.push_str(&format!(
+            "sound_obstruction_cache={}\n",
+            b(self.sound_obstruction_cache)
+        ));
+        out.push_str(&format!("reclaim_memory={}\n", b(self.reclaim_memory)));
+        out.push_str(&format!(
+            "default_pool_textures={}\n",
+            b(self.default_pool_textures)
+        ));
 
         if !self.extra_lines.is_empty() {
             out.push_str("\n# Custom / preserved keys\n");
@@ -290,6 +335,9 @@ mod tests {
         cfg.threads = 6;
         cfg.deferred_shaders = true;
         cfg.shader_fx_cache = false;
+        cfg.throttle_shader_load_ui = false;
+        cfg.fast_disconnect = false;
+        cfg.default_pool_textures = false;
         cfg.extra_lines.push("custom_flag=42".to_string());
         let text = cfg.serialize();
         let parsed = PrOptiConfig::parse(&text);
@@ -315,7 +363,7 @@ mod tests {
     #[test]
     fn parses_cpp_aliases() {
         let parsed = PrOptiConfig::parse(
-            "\u{FEFF}enable=1 # master switch\n1a=0 ; disable cull\n1f=0 ; disable instancing\nw8_terrain=0 # off\nfast_hud_render=no ; off\n2b=0\nl2c=yes\nl9=0\nl10=no\nl11=false\nworkers=20\n",
+            "\u{FEFF}enable=1 # master switch\n1a=0 ; disable cull\n1f=0 ; disable instancing\nw8_terrain=0 # off\nfast_hud_render=no ; off\n2b=0\nl2c=yes\nl9=0\nl10=no\nl11=false\nl12=0\nd1=0\ngeom_preload_skip=0\nsnd_occ_cache=0\nva_reclaim=0\nva_default_pool=0\nworkers=20\n",
         );
         assert!(parsed.enabled);
         assert!(!parsed.cull);
@@ -327,6 +375,12 @@ mod tests {
         assert!(!parsed.fast_cpu_probe);
         assert!(!parsed.shader_fx_cache);
         assert!(!parsed.fast_ui_tex_load);
+        assert!(!parsed.throttle_shader_load_ui);
+        assert!(!parsed.fast_disconnect);
+        assert!(!parsed.skip_geom_preload);
+        assert!(!parsed.sound_obstruction_cache);
+        assert!(!parsed.reclaim_memory);
+        assert!(!parsed.default_pool_textures);
         assert_eq!(parsed.threads, 16);
         assert!(parsed.extra_lines.is_empty());
     }

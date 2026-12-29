@@ -55,7 +55,27 @@ constexpr uint32_t kMaxSmallPayload = kMaxSmallTotal - kHeaderSize;
 static_assert(kMaxSmallPayload == 1024u, "Slab classes must cover up to 1024B payload");
 
 constexpr uint32_t kSlabBytes = 64u * 1024u; // 64 KiB VirtualAlloc slabs
+constexpr uint32_t kSlabMask = kSlabBytes - 1u;
+constexpr uint32_t kSlabMagic = 0x534C4142u;        // 'SLAB'
+constexpr uint32_t kSlabReclaimMagic = 0x46524545u; // 'FREE'
+constexpr uint32_t kAutoReclaimHighWater = 16u;
+constexpr uint32_t kAutoReclaimKeepEmpty = 8u;
 constexpr uint32_t kLutSize = (kMaxSmallPayload + 15u) / 16u + 1u; // 65
+
+struct SlabHeader {
+    uint32_t magic;
+    uint32_t cls;
+    uint32_t capacity;
+    uint32_t centralFreeCount; // number of blocks currently residing in CentralPool::head
+    SlabHeader* prev;
+    SlabHeader* next;
+    uint32_t pad[2];
+};
+static_assert(sizeof(SlabHeader) == 32u, "SlabHeader must be 32 bytes for 8B block alignment");
+
+inline SlabHeader* slabOf(void* node) noexcept {
+    return reinterpret_cast<SlabHeader*>(reinterpret_cast<uintptr_t>(node) & ~static_cast<uintptr_t>(kSlabMask));
+}
 
 constexpr uint8_t computeClassForPayload(uint32_t payload) {
     if (payload <= 16u)  return 0u;
@@ -99,6 +119,9 @@ struct alignas(64) CentralPool {
     SRWLOCK lock = SRWLOCK_INIT;
     FreeNode* head = nullptr;
     uint32_t count = 0u;
+    SlabHeader* slabHead = nullptr;
+    uint32_t slabCount = 0u;
+    uint32_t emptySlabCount = 0u;
 };
 
 struct alignas(64) ThreadCache {
@@ -129,6 +152,10 @@ uint32_t g_deferredCap = 0u;
 std::atomic<uint32_t> g_deferredPending{0u};
 
 // Diagnostics counters
+std::atomic<bool> g_reclaimEnabled{true};
+std::atomic<uint64_t> g_slabsAllocated{0u};
+std::atomic<uint64_t> g_slabsReclaimed{0u};
+std::atomic<uint64_t> g_peakSlabs{0u};
 std::atomic<uint64_t> g_legacyCrtFrees{0u};
 std::atomic<uint64_t> g_legacyPoolFrees{0u};
 std::atomic<uint64_t> g_legacyDeferredEnq{0u};
@@ -221,27 +248,144 @@ inline ThreadCache* getThreadCache() noexcept {
     return getThreadCacheSlow();
 }
 
-FreeNode* carveSlabUnlocked(uint32_t cls, uint32_t& outCount, FreeNode*& outTail) noexcept {
+FreeNode* carveSlabUnlocked(uint32_t cls, SlabHeader*& outSlab, uint32_t& outCount, FreeNode*& outTail) noexcept {
     const uint32_t blockSize = kClassBlockSizes[cls];
     DWORD lastErr = GetLastError();
     void* mem = VirtualAlloc(nullptr, kSlabBytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    SetLastError(lastErr);
     if (!mem) {
+        SetLastError(lastErr);
+        outSlab = nullptr;
         outCount = 0u;
         outTail = nullptr;
         return nullptr;
     }
-    const uint32_t numBlocks = kSlabBytes / blockSize;
-    char* base = static_cast<char*>(mem);
+    if ((reinterpret_cast<uintptr_t>(mem) & kSlabMask) != 0u) {
+        VirtualFree(mem, 0, MEM_RELEASE);
+        SetLastError(lastErr);
+        outSlab = nullptr;
+        outCount = 0u;
+        outTail = nullptr;
+        return nullptr;
+    }
+    SetLastError(lastErr);
+
+    auto* slab = static_cast<SlabHeader*>(mem);
+    const uint32_t numBlocks = (kSlabBytes - static_cast<uint32_t>(sizeof(SlabHeader))) / blockSize;
+    slab->magic = kSlabMagic;
+    slab->cls = cls;
+    slab->capacity = numBlocks;
+    slab->centralFreeCount = 0u;
+    slab->prev = nullptr;
+    slab->next = nullptr;
+    slab->pad[0] = 0u;
+    slab->pad[1] = 0u;
+
+    char* base = static_cast<char*>(mem) + sizeof(SlabHeader);
     for (uint32_t i = 0; i + 1u < numBlocks; ++i) {
         auto* node = reinterpret_cast<FreeNode*>(base + i * blockSize);
         node->next = reinterpret_cast<FreeNode*>(base + (i + 1u) * blockSize);
     }
     auto* tail = reinterpret_cast<FreeNode*>(base + (numBlocks - 1u) * blockSize);
     tail->next = nullptr;
+
+    const uint64_t alloc = g_slabsAllocated.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    const uint64_t recl = g_slabsReclaimed.load(std::memory_order_relaxed);
+    const uint64_t live = (alloc > recl) ? (alloc - recl) : 0u;
+    uint64_t prevPeak = g_peakSlabs.load(std::memory_order_relaxed);
+    while (live > prevPeak &&
+           !g_peakSlabs.compare_exchange_weak(prevPeak, live, std::memory_order_relaxed)) {
+    }
+
+    outSlab = slab;
     outCount = numBlocks;
     outTail = tail;
     return reinterpret_cast<FreeNode*>(base);
+}
+
+inline void onNodePoppedLocked(CentralPool& pool, FreeNode* node) noexcept {
+    SlabHeader* sh = slabOf(node);
+    if (sh->magic == kSlabMagic) {
+        if (sh->centralFreeCount == sh->capacity && pool.emptySlabCount > 0u) {
+            pool.emptySlabCount--;
+        }
+        if (sh->centralFreeCount > 0u) {
+            sh->centralFreeCount--;
+        }
+    }
+}
+
+inline void onNodePushedLocked(CentralPool& pool, FreeNode* node) noexcept {
+    SlabHeader* sh = slabOf(node);
+    if (sh->magic == kSlabMagic) {
+        sh->centralFreeCount++;
+        if (sh->centralFreeCount == sh->capacity) {
+            pool.emptySlabCount++;
+        }
+    }
+}
+
+void reclaimEmptySlabsForClass(uint32_t cls, uint32_t keepEmpty) noexcept {
+    if (cls >= kNumClasses) return;
+    if (!g_reclaimEnabled.load(std::memory_order_acquire)) return;
+
+    CentralPool& pool = g_central[cls];
+    constexpr uint32_t kMaxBatch = 64u;
+    void* victims[kMaxBatch];
+
+    for (;;) {
+        uint32_t victimCount = 0u;
+        AcquireSRWLockExclusive(&pool.lock);
+        if (pool.emptySlabCount <= keepEmpty) {
+            ReleaseSRWLockExclusive(&pool.lock);
+            break;
+        }
+        uint32_t toReclaim = pool.emptySlabCount - keepEmpty;
+        if (toReclaim > kMaxBatch) toReclaim = kMaxBatch;
+
+        SlabHeader* sh = pool.slabHead;
+        while (sh && victimCount < toReclaim) {
+            SlabHeader* next = sh->next;
+            if (sh->magic == kSlabMagic && sh->centralFreeCount == sh->capacity) {
+                sh->magic = kSlabReclaimMagic;
+                if (sh->prev) sh->prev->next = sh->next;
+                else pool.slabHead = sh->next;
+                if (sh->next) sh->next->prev = sh->prev;
+                sh->prev = nullptr;
+                sh->next = nullptr;
+                victims[victimCount++] = sh;
+            }
+            sh = next;
+        }
+        if (victimCount == 0u) {
+            ReleaseSRWLockExclusive(&pool.lock);
+            break;
+        }
+
+        // Single O(pool.count) pass removing all nodes belonging to marked victim slabs.
+        FreeNode** pp = &pool.head;
+        uint32_t removedNodes = 0u;
+        while (*pp) {
+            FreeNode* cur = *pp;
+            if (slabOf(cur)->magic == kSlabReclaimMagic) {
+                *pp = cur->next;
+                ++removedNodes;
+            } else {
+                pp = &cur->next;
+            }
+        }
+        pool.count = (pool.count >= removedNodes) ? (pool.count - removedNodes) : 0u;
+        pool.slabCount = (pool.slabCount >= victimCount) ? (pool.slabCount - victimCount) : 0u;
+        pool.emptySlabCount = (pool.emptySlabCount >= victimCount) ? (pool.emptySlabCount - victimCount) : 0u;
+        ReleaseSRWLockExclusive(&pool.lock);
+
+        DWORD lastErr = GetLastError();
+        for (uint32_t i = 0u; i < victimCount; ++i) {
+            VirtualFree(victims[i], 0, MEM_RELEASE);
+        }
+        SetLastError(lastErr);
+        g_slabsReclaimed.fetch_add(victimCount, std::memory_order_relaxed);
+        if (victimCount < kMaxBatch) break;
+    }
 }
 
 inline uint32_t splitBatch(FreeNode* start, uint32_t maxCount, FreeNode*& outTail, FreeNode*& outRest) noexcept {
@@ -272,15 +416,24 @@ void* allocFromCentral(uint32_t cls, ThreadCache* tc) noexcept {
                 pool.head = nullptr;
                 batchTaken = pool.count - 1u;
                 pool.count = 0u;
+                for (FreeNode* n = ret; n; n = n->next) {
+                    onNodePoppedLocked(pool, n);
+                }
             } else {
                 FreeNode* rest = nullptr;
                 batchTaken = splitBatch(batchHead, batchCount - 1u, batchTail, rest);
                 pool.head = rest;
                 pool.count -= (1u + batchTaken);
+                onNodePoppedLocked(pool, ret);
+                for (FreeNode* n = batchHead; n; n = n->next) {
+                    onNodePoppedLocked(pool, n);
+                    if (n == batchTail) break;
+                }
             }
         } else {
             pool.head = ret->next;
             pool.count -= 1u;
+            onNodePoppedLocked(pool, ret);
         }
         ReleaseSRWLockExclusive(&pool.lock);
 
@@ -295,10 +448,11 @@ void* allocFromCentral(uint32_t cls, ThreadCache* tc) noexcept {
     }
     ReleaseSRWLockExclusive(&pool.lock);
 
+    SlabHeader* slab = nullptr;
     uint32_t numBlocks = 0u;
     FreeNode* slabTail = nullptr;
-    FreeNode* slabHead = carveSlabUnlocked(cls, numBlocks, slabTail);
-    if (!slabHead) return nullptr;
+    FreeNode* slabHead = carveSlabUnlocked(cls, slab, numBlocks, slabTail);
+    if (!slabHead || !slab) return nullptr;
 
     FreeNode* ret = slabHead;
     FreeNode* cur = ret->next;
@@ -316,17 +470,27 @@ void* allocFromCentral(uint32_t cls, ThreadCache* tc) noexcept {
         tc->counts[cls] += batchTaken;
     }
 
+    // Always register the slab in pool.slabHead even if rem == 0 so future flushes track it.
+    AcquireSRWLockExclusive(&pool.lock);
+    slab->prev = nullptr;
+    slab->next = pool.slabHead;
+    if (pool.slabHead) pool.slabHead->prev = slab;
+    pool.slabHead = slab;
+    pool.slabCount++;
+    slab->centralFreeCount = rem;
+    if (rem == numBlocks) {
+        pool.emptySlabCount++;
+    }
     if (cur) {
-        AcquireSRWLockExclusive(&pool.lock);
         slabTail->next = pool.head;
         pool.head = cur;
         pool.count += rem;
-        ReleaseSRWLockExclusive(&pool.lock);
     }
+    ReleaseSRWLockExclusive(&pool.lock);
     return ret;
 }
 
-void flushToCentral(uint32_t cls, ThreadCache* tc, uint32_t countToFlush) noexcept {
+void flushToCentral(uint32_t cls, ThreadCache* tc, uint32_t countToFlush, bool allowAutoReclaim = true) noexcept {
     if (countToFlush == 0u || !tc->heads[cls]) return;
     FreeNode* batchHead = tc->heads[cls];
     FreeNode* batchTail = batchHead;
@@ -339,11 +503,23 @@ void flushToCentral(uint32_t cls, ThreadCache* tc, uint32_t countToFlush) noexce
     tc->counts[cls] -= moved;
 
     CentralPool& pool = g_central[cls];
+    bool shouldReclaim = false;
     AcquireSRWLockExclusive(&pool.lock);
+    for (FreeNode* n = batchHead; n; n = n->next) {
+        onNodePushedLocked(pool, n);
+        if (n == batchTail) break;
+    }
     batchTail->next = pool.head;
     pool.head = batchHead;
     pool.count += moved;
+    if (allowAutoReclaim && g_reclaimEnabled.load(std::memory_order_relaxed) && pool.emptySlabCount > kAutoReclaimHighWater) {
+        shouldReclaim = true;
+    }
     ReleaseSRWLockExclusive(&pool.lock);
+
+    if (shouldReclaim) {
+        reclaimEmptySlabsForClass(cls, kAutoReclaimKeepEmpty);
+    }
 }
 
 void detachThreadCache() noexcept {
@@ -361,7 +537,7 @@ void detachThreadCache() noexcept {
     }
     for (uint32_t cls = 0u; cls < kNumClasses; ++cls) {
         if (tc->counts[cls] > 0u) {
-            flushToCentral(cls, tc, tc->counts[cls]);
+            flushToCentral(cls, tc, tc->counts[cls], /*allowAutoReclaim=*/false);
         }
     }
     if (g_heap) {
@@ -507,6 +683,7 @@ PR_HOOK_ALIGN void __cdecl hookBfFree(void* p) {
             CentralPool& pool = g_central[cls];
             auto* node = reinterpret_cast<FreeNode*>(raw);
             AcquireSRWLockExclusive(&pool.lock);
+            onNodePushedLocked(pool, node);
             node->next = pool.head;
             pool.head = node;
             pool.count++;
@@ -747,9 +924,48 @@ void drainMemoryOptDeferredFrees() noexcept {
     drainDeferredLegacyFreesOnMain();
 }
 
+void setMemoryOptReclaimEnabled(bool enabled) noexcept {
+    g_reclaimEnabled.store(enabled, std::memory_order_release);
+}
+
+void flushCurrentThreadMemoryCache() noexcept {
+    if (!g_hooksActive.load(std::memory_order_acquire)) return;
+    if (g_tlsIdx == TLS_OUT_OF_INDEXES) return;
+    DWORD lastErr = GetLastError();
+    auto* tc = static_cast<ThreadCache*>(TlsGetValue(g_tlsIdx));
+    if (isValidThreadCache(tc)) {
+        for (uint32_t cls = 0u; cls < kNumClasses; ++cls) {
+            if (tc->counts[cls] > 0u) {
+                flushToCentral(cls, tc, tc->counts[cls]);
+            }
+        }
+    }
+    SetLastError(lastErr);
+}
+
+void reclaimEmptyMemorySlabs(bool forceAll) noexcept {
+    if (!g_hooksActive.load(std::memory_order_acquire)) return;
+    if (!g_reclaimEnabled.load(std::memory_order_acquire)) return;
+    const uint32_t keepEmpty = forceAll ? 0u : kAutoReclaimKeepEmpty;
+    for (uint32_t cls = 0u; cls < kNumClasses; ++cls) {
+        reclaimEmptySlabsForClass(cls, keepEmpty);
+    }
+}
+
 void logMemoryOptStats(LogFn logFn) {
     if (!logFn || !g_hooksActive.load(std::memory_order_acquire)) return;
-    logFn("memory_opt: active=1 legacy_crt_free=%llu legacy_pool_free=%llu legacy_deferred=%llu legacy_drained=%llu pending=%u double_free_blocked=%llu",
+    const uint64_t alloc = g_slabsAllocated.load(std::memory_order_relaxed);
+    const uint64_t recl = g_slabsReclaimed.load(std::memory_order_relaxed);
+    const uint64_t live = (alloc > recl) ? (alloc - recl) : 0u;
+    const uint64_t peak = g_peakSlabs.load(std::memory_order_relaxed);
+    const double freedMB = static_cast<double>(recl * static_cast<uint64_t>(kSlabBytes)) / (1024.0 * 1024.0);
+    logFn("memory_opt: active=1 slabs(alloc=%llu reclaimed=%llu live=%llu peak=%llu freedMB=%.2f) "
+          "legacy_crt_free=%llu legacy_pool_free=%llu legacy_deferred=%llu legacy_drained=%llu pending=%u double_free_blocked=%llu",
+          static_cast<unsigned long long>(alloc),
+          static_cast<unsigned long long>(recl),
+          static_cast<unsigned long long>(live),
+          static_cast<unsigned long long>(peak),
+          freedMB,
           static_cast<unsigned long long>(g_legacyCrtFrees.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(g_legacyPoolFrees.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(g_legacyDeferredEnq.load(std::memory_order_relaxed)),

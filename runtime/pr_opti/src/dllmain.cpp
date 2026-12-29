@@ -10,6 +10,7 @@
 #include "config.h"
 #include "console_opt.h"
 #include "diag.h"
+#include "disconnect_opt.h"
 #include "enqueue_opt.h"
 #include "file_index_opt.h"
 #include "frame_opt.h"
@@ -28,6 +29,7 @@
 #include "status_overlay.h"
 #include "terrain_opt.h"
 #include "tex_prefetch_opt.h"
+#include "tex_va_opt.h"
 #include "thread_pool.h"
 
 namespace {
@@ -82,6 +84,8 @@ void logAllStatsOnce() {
     if (g_statsLogged.exchange(true, std::memory_order_acq_rel)) return;
     propti::logMemoryOptStats(&logLine);
     propti::logLoadOptStats(&logLine);
+    propti::logDisconnectOptStats(&logLine);
+    propti::logTexVaOptStats(&logLine);
     propti::logFileIndexStats(&logLine);
     propti::logConsoleOptStats(&logLine);
     propti::logHudOptStats(&logLine);
@@ -119,7 +123,7 @@ PR_HOOK_ALIGN BOOL CALLBACK initOnceCallback(PINIT_ONCE, PVOID, PVOID*) {
 #define PR_OPTI_GIT_SHA_STR "unknown"
 #endif
 
-    logLine("loaded: version=%s git=%s enabled=%d crash_dumps=%d allow_unverified=%d cull=%d sim=%d light_fast=%d rashader=%d instancing=%d terrain=%d hud_render=%d mt_cull=%d mt_enq=%d mt_ovl=%d mt_og=%d l1_gsi=%d l2a=%d l2b=%d l2c=%d l5=%d l6=%d l7=%d l8=%d l9=%d l10=%d l11=%d threads=%d",
+    logLine("loaded: version=%s git=%s enabled=%d crash_dumps=%d allow_unverified=%d cull=%d sim=%d light_fast=%d rashader=%d instancing=%d terrain=%d hud_render=%d mt_cull=%d mt_enq=%d mt_ovl=%d mt_og=%d l1_gsi=%d l2a=%d l2b=%d l2c=%d l5=%d l6=%d l7=%d l8=%d l9=%d l10=%d l11=%d l12=%d fast_disc=%d skip_geom_pre=%d snd_occ=%d reclaim_mem=%d def_pool_tex=%d threads=%d",
             PR_OPTI_VERSION_STR,
             PR_OPTI_GIT_SHA_STR,
             g_cfg.enabled ? 1 : 0,
@@ -147,6 +151,12 @@ PR_HOOK_ALIGN BOOL CALLBACK initOnceCallback(PINIT_ONCE, PVOID, PVOID*) {
             g_cfg.optFastCpuProbe ? 1 : 0,
             g_cfg.optShaderFxCache ? 1 : 0,
             g_cfg.optFastUiTexLoad ? 1 : 0,
+            g_cfg.optThrottleShaderLoadUi ? 1 : 0,
+            g_cfg.optFastDisconnect ? 1 : 0,
+            g_cfg.optSkipGeomPreload ? 1 : 0,
+            g_cfg.optSoundObstructionCache ? 1 : 0,
+            g_cfg.optReclaimMemory ? 1 : 0,
+            g_cfg.optDefaultPoolTextures ? 1 : 0,
             g_cfg.workerThreads);
     if (g_log.fallbackUsed) {
         logLine("WARN: game folder (%s) not writable; writing logs to fallback %s",
@@ -196,6 +206,7 @@ PR_HOOK_ALIGN BOOL CALLBACK initOnceCallback(PINIT_ONCE, PVOID, PVOID*) {
     std::string memStatus;
     bool safeMem = prdiag::isThreadSafeMemoryDll(memMod, memStatus);
     logLine("Memory.dll check: standalone_thread_safe=%d status=\"%s\"", safeMem ? 1 : 0, memStatus.c_str());
+    propti::setMemoryOptReclaimEnabled(g_cfg.optReclaimMemory);
     if (!safeMem) {
         if (propti::installRuntimeMemoryAllocator(memMod, g_self, &logLine)) {
             safeMem = true;
@@ -215,8 +226,10 @@ PR_HOOK_ALIGN BOOL CALLBACK initOnceCallback(PINIT_ONCE, PVOID, PVOID*) {
     g_initHookMismatches = 0;
     g_trackingInitMismatches = true;
 
-    // Load-time optimizations (install early, before SwiffHost::init / level load)
+    // Load-time, disconnect & 32-bit VA optimizations (install early, before SwiffHost::init / level load)
     propti::installLoadOptHooks(exeMod, rendMod, g_cfg, g_log.dir.c_str(), &logLine);
+    propti::installDisconnectOptHooks(exeMod, g_cfg, &logLine);
+    propti::installTexVaOptHooks(exeMod, rendMod, g_cfg, &logLine);
     propti::installFileIndexHooks(exeMod, g_cfg, &logLine);
     propti::installConsoleOptHooks(exeMod, g_cfg, &logLine);
     propti::installHudOptHooks(exeMod, g_cfg, &logLine);
@@ -237,7 +250,7 @@ PR_HOOK_ALIGN BOOL CALLBACK initOnceCallback(PINIT_ONCE, PVOID, PVOID*) {
         if (g_cfg.optCullPrep) {
             propti::installObjectDrawerHooks(exeMod, rendMod, g_cfg, &g_pool, &logLine);
         }
-        if (g_cfg.optCullPrep || g_cfg.mtOverlap) {
+        if (g_cfg.optCullPrep || g_cfg.mtOverlap || g_cfg.optSkipGeomPreload) {
             propti::installFrameOptHooks(exeMod, rendMod, g_cfg, &logLine);
         }
         if (g_cfg.optSimOpt) {
@@ -258,7 +271,7 @@ PR_HOOK_ALIGN BOOL CALLBACK initOnceCallback(PINIT_ONCE, PVOID, PVOID*) {
         if (g_cfg.mtOverGrowth) {
             propti::installOverGrowthHooks(rendMod, g_cfg, &g_pool, &logLine);
         }
-        if (g_cfg.mtOverlap) {
+        if (g_cfg.mtOverlap || g_cfg.optSoundObstructionCache) {
             propti::installOverlapHooks(exeMod, rendMod, g_cfg, &logLine);
         }
     }
@@ -344,6 +357,7 @@ void shutdownOnce() {
     g_pool.stop();
     propti::shutdownFrameOpt();
     propti::shutdownTexPrefetch();
+    propti::resetTexVaOptCaches();
     propti::resetRaShaderCaches();
     propti::drainMemoryOptDeferredFrees();
     logAllStatsOnce();
@@ -371,9 +385,12 @@ void notifyLevelReset() {
     resetFrameCaches();
     resetLightManagerCaches();
     resetLoadOptSessionCaches();
+    resetTexVaOptCaches();
     invalidateConsoleCache();
     invalidatePrefetchCdCache();
     drainMemoryOptDeferredFrees();
+    flushCurrentThreadMemoryCache();
+    reclaimEmptyMemorySlabs(true);
 }
 
 void notifyDeviceLost() {
@@ -389,6 +406,7 @@ void notifyDeviceLost() {
     resetOverGrowthCaches();
     resetHudOptCaches();
     resetLightManagerCaches();
+    resetTexVaOptCaches();
 }
 
 void notifyDeviceReset() {

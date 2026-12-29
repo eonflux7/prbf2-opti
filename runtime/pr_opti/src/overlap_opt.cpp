@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 
@@ -192,6 +193,7 @@ using FnSoundIntBoolArg   = void (__attribute__((thiscall)) *)(void*, int, uint8
 using FnSoundBoolPtrArg   = uint8_t (__attribute__((thiscall)) *)(void*, const void*);
 using FnSoundOpen         = int (__attribute__((thiscall)) *)(void*, int, const void*, int);
 using FnCalcRoomRatio     = float (__attribute__((thiscall)) *)(void*, const Vec3*);
+using FnBfSoundEvaluate   = float (__attribute__((thiscall)) *)(void*, void*, const Vec3*);
 
 // ObjectManager spatial-query vtable slots sharing non-thread-safe scratch std::vector at [this+0x60].
 // Verified in retail PRBF2.exe (vtable 0x009202E0): all 6 return integer/bool in EAX/AL (never ST0).
@@ -209,6 +211,7 @@ using FnObjMgrQuery12 = uint32_t (__attribute__((thiscall)) *)(
 
 bool g_enabled = false;
 bool g_logEnabled = false;
+uint8_t* g_exeBase = nullptr;
 uint8_t* g_rendBase = nullptr;
 LogFn g_logFn = nullptr;
 AsyncLane g_psmLane;
@@ -294,6 +297,192 @@ PR_HOOK_ALIGN float __attribute__((thiscall)) hookBfSoundCalcRoomRatio(void* sel
     return calcRoomRatioCached(self, listenerPos);
 }
 
+// ---------------------------------------------------------------------------
+// P_snd: BfSound::evaluate spatial obstruction cache + per-tick raycast budget
+// ---------------------------------------------------------------------------
+FnBfSoundEvaluate g_origBfSoundEvaluate = nullptr;
+bool              g_occEvalHooked = false;
+const int* const*   g_occDisableSlot = nullptr;
+const int* const*   g_occCacheOnSlot = nullptr;
+const float* const* g_occOffsetSlot  = nullptr;
+
+constexpr uint32_t kOccCacheSets = 256u; // 2-way set-associative => 512 entries (8 KB)
+constexpr uint32_t kOccCacheWays = 2u;
+constexpr uint32_t kOccCacheTtlTicks = 6u;     // ~200 ms at 30 Hz
+constexpr uint32_t kMaxFreshEvalsPerTick = 12u;
+
+struct OccCacheEntry {
+    uint64_t key;
+    uint32_t tick;
+    float    obstruction;
+};
+
+OccCacheEntry g_occCache[kOccCacheSets][kOccCacheWays] = {};
+uint32_t g_sndEvalTick = 1u;
+uint32_t g_sndEvalBudgetUsed = 0u;
+int64_t  g_sndEvalLastTickQpc = 0;
+int64_t  g_sndEvalAutoRollQpc = 0;
+
+std::atomic<uint64_t> g_statOccHit{0};
+std::atomic<uint64_t> g_statOccMiss{0};
+std::atomic<uint64_t> g_statOccRetailSkip{0};
+std::atomic<uint64_t> g_statOccBudgetDefer{0};
+
+inline uint64_t splitmix64(uint64_t x) noexcept {
+    x += 0x9E3779B97F4A7C15ULL;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+    return x ^ (x >> 31);
+}
+
+inline uint64_t mixOccKey(int32_t lx, int32_t ly, int32_t lz,
+                          int32_t sx, int32_t sy, int32_t sz,
+                          uint32_t distBucket) noexcept {
+    uint64_t h = splitmix64(static_cast<uint64_t>(static_cast<uint32_t>(lx)) |
+                            (static_cast<uint64_t>(static_cast<uint32_t>(ly)) << 32));
+    h ^= splitmix64(static_cast<uint64_t>(static_cast<uint32_t>(lz)) |
+                    (static_cast<uint64_t>(static_cast<uint32_t>(sx)) << 32));
+    h ^= splitmix64(static_cast<uint64_t>(static_cast<uint32_t>(sy)) |
+                    (static_cast<uint64_t>(static_cast<uint32_t>(sz)) << 32));
+    h = splitmix64(h ^ static_cast<uint64_t>(distBucket));
+    return h;
+}
+
+inline void bumpSoundEvalTick(int64_t now) noexcept {
+    ++g_sndEvalTick;
+    if (g_sndEvalTick == 0u) {
+        // Wrap safety: invalidate entries rather than colliding with tick 0 sentinel.
+        std::memset(g_occCache, 0, sizeof(g_occCache));
+        g_sndEvalTick = 1u;
+    }
+    g_sndEvalBudgetUsed = 0u;
+    g_sndEvalLastTickQpc = now;
+}
+
+PR_HOOK_ALIGN float __attribute__((thiscall)) hookBfSoundEvaluate(
+    void* selfPlus0x10, void* sound, const Vec3* argPos) {
+    if (!g_origBfSoundEvaluate) return 0.0f;
+    if (!g_exeBase || !selfPlus0x10 || !sound || !argPos) {
+        return g_origBfSoundEvaluate(selfPlus0x10, sound, argPos);
+    }
+
+    // Retail disable flag check (0x00A2449C: int**, validated once at init).
+    if (g_occDisableSlot && *g_occDisableSlot && **g_occDisableSlot != 0) {
+        return 0.0f;
+    }
+
+    // Check retail per-sound skip counter first (userData slot 2, hi16 > 0 => zero raycasts).
+    const bool retailCacheOn = (g_occCacheOnSlot && *g_occCacheOnSlot && **g_occCacheOnSlot != 0);
+    void** sndVtbl = vtblOf(sound);
+    if (!sndVtbl) {
+        return g_origBfSoundEvaluate(selfPlus0x10, sound, argPos);
+    }
+
+    uint32_t ud = 0u;
+    if (retailCacheOn) {
+        using FnGetUserData = uint32_t(__attribute__((thiscall)) *)(void*, int);
+        ud = reinterpret_cast<FnGetUserData>(sndVtbl[0x68 / 4])(sound, 2);
+        if (ud != 0u && (ud >> 16) > 0u) {
+            g_statOccRetailSkip.fetch_add(1u, std::memory_order_relaxed);
+            return g_origBfSoundEvaluate(selfPlus0x10, sound, argPos);
+        }
+    }
+
+    // Fetch exact listener endpoint matching retail PRBF2.exe 0x007DF14A..0x007DF151.
+    uint8_t* bfSound = static_cast<uint8_t*>(selfPlus0x10) - 0x10;
+    void** bfVtbl = vtblOf(bfSound);
+    if (!bfVtbl) {
+        return g_origBfSoundEvaluate(selfPlus0x10, sound, argPos);
+    }
+    using FnGetObj = void*(__attribute__((thiscall)) *)(void*);
+    using FnGetPos = const Vec3*(__attribute__((thiscall)) *)(void*);
+    void* listenerObj = reinterpret_cast<FnGetObj>(bfVtbl[0x24 / 4])(bfSound);
+    void** lstVtbl = listenerObj ? vtblOf(listenerObj) : nullptr;
+    const Vec3* listenerPos = lstVtbl
+        ? reinterpret_cast<FnGetPos>(lstVtbl[0x30 / 4])(listenerObj)
+        : nullptr;
+    if (!listenerPos) {
+        return g_origBfSoundEvaluate(selfPlus0x10, sound, argPos);
+    }
+
+    const float dx = argPos->x - listenerPos->x;
+    const float dy = argPos->y - listenerPos->y;
+    const float dz = argPos->z - listenerPos->z;
+    const float distSq = dx * dx + dy * dy + dz * dz;
+    if (!std::isfinite(distSq) ||
+        !std::isfinite(listenerPos->x) || !std::isfinite(listenerPos->y) || !std::isfinite(listenerPos->z) ||
+        !std::isfinite(argPos->x) || !std::isfinite(argPos->y) || !std::isfinite(argPos->z)) {
+        return g_origBfSoundEvaluate(selfPlus0x10, sound, argPos);
+    }
+
+    // Match retail zero-raycast early exit: dist - max(radius, 0.05f) - offset <= 0.0f.
+    using FnGetTmpl = void*(__attribute__((thiscall)) *)(void*);
+    using FnGetFloat = float(__attribute__((thiscall)) *)(void*);
+    void* tmpl = reinterpret_cast<FnGetTmpl>(sndVtbl[0x70 / 4])(sound);
+    void** tmplVtbl = tmpl ? vtblOf(tmpl) : nullptr;
+    float rad = tmplVtbl ? reinterpret_cast<FnGetFloat>(tmplVtbl[0x94 / 4])(tmpl) : 0.0f;
+    if (!(rad > 0.0f)) rad = 0.05f;
+    const float offset = (g_occOffsetSlot && *g_occOffsetSlot) ? **g_occOffsetSlot : 0.0f;
+    const float minDist = rad + offset;
+    if (minDist >= 0.0f && distSq <= minDist * minDist) {
+        g_statOccRetailSkip.fetch_add(1u, std::memory_order_relaxed);
+        return 0.0f;
+    }
+
+    // Automatic QPC tick rollover ONLY when BfSound::updateDemo hook isn't driving ticks (mtOverlap=0).
+    if (!g_enabled) {
+        const int64_t now = qpcNow();
+        if (g_sndEvalLastTickQpc == 0 || (now - g_sndEvalLastTickQpc) >= g_sndEvalAutoRollQpc) {
+            bumpSoundEvalTick(now);
+        }
+    }
+
+    // 2.0 m quantized endpoints + distance bucket.
+    const int32_t lx = static_cast<int32_t>(std::floor(listenerPos->x * 0.5f));
+    const int32_t ly = static_cast<int32_t>(std::floor(listenerPos->y * 0.5f));
+    const int32_t lz = static_cast<int32_t>(std::floor(listenerPos->z * 0.5f));
+    const int32_t sx = static_cast<int32_t>(std::floor(argPos->x * 0.5f));
+    const int32_t sy = static_cast<int32_t>(std::floor(argPos->y * 0.5f));
+    const int32_t sz = static_cast<int32_t>(std::floor(argPos->z * 0.5f));
+    const uint32_t distBucket = static_cast<uint32_t>(distSq * (1.0f / 64.0f));
+    const uint64_t key = mixOccKey(lx, ly, lz, sx, sy, sz, distBucket);
+    const uint32_t setIdx = static_cast<uint32_t>(key) & (kOccCacheSets - 1u);
+
+    OccCacheEntry* set = g_occCache[setIdx];
+    for (uint32_t w = 0u; w < kOccCacheWays; ++w) {
+        if (set[w].tick != 0u &&
+            (g_sndEvalTick - set[w].tick) <= kOccCacheTtlTicks &&
+            set[w].key == key) {
+            g_statOccHit.fetch_add(1u, std::memory_order_relaxed);
+            const float occ = set[w].obstruction;
+            if (retailCacheOn) {
+                const uint32_t occU16 = static_cast<uint32_t>(std::clamp(occ, 0.0f, 1.0f) * 65535.0f);
+                using FnSetUserData = void(__attribute__((thiscall)) *)(void*, int, uint32_t);
+                reinterpret_cast<FnSetUserData>(sndVtbl[0x64 / 4])(sound, 2, (3u << 16) | (occU16 & 0xFFFFu));
+            }
+            return occ;
+        }
+    }
+
+    g_statOccMiss.fetch_add(1u, std::memory_order_relaxed);
+    if (g_sndEvalBudgetUsed >= kMaxFreshEvalsPerTick) {
+        g_statOccBudgetDefer.fetch_add(1u, std::memory_order_relaxed);
+        return static_cast<float>(ud & 0xFFFFu) * (1.0f / 65535.0f);
+    }
+
+    ++g_sndEvalBudgetUsed;
+    const float occ = g_origBfSoundEvaluate(selfPlus0x10, sound, argPos);
+
+    uint32_t victim = 0u;
+    if (set[0].tick != 0u && (set[1].tick == 0u || set[1].tick < set[0].tick)) {
+        victim = 1u;
+    }
+    set[victim].key = key;
+    set[victim].tick = g_sndEvalTick;
+    set[victim].obstruction = occ;
+    return occ;
+}
+
 FnObjMgrQuery7      g_origObjMgrQuery3C = nullptr;
 FnObjMgrQuery4      g_origObjMgrQuery64 = nullptr;
 FnObjMgrQuery12     g_origObjMgrTestRay = nullptr;
@@ -369,6 +558,9 @@ void runPsmJob(void* raw) {
 
 void runSoundJob(void* raw) {
     auto* job = static_cast<SoundJobCtx*>(raw);
+    if (g_occEvalHooked) {
+        bumpSoundEvalTick(qpcNow());
+    }
     if (g_logEnabled) {
         const int64_t t0 = qpcNow();
         g_origSoundUpdateDemo(job->self, job->steps, &job->listener, &job->velocity, job->windActive);
@@ -490,6 +682,9 @@ void flushPendingSoundSync() {
     if (!g_pendingSound.valid) return;
     SoundJobCtx job = g_pendingSound;
     g_pendingSound.valid = false;
+    if (g_occEvalHooked) {
+        bumpSoundEvalTick(qpcNow());
+    }
     g_origSoundUpdateDemo(job.self, job.steps, &job.listener, &job.velocity, job.windActive);
     ++g_statSoundSync;
 }
@@ -665,6 +860,9 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookSoundUpdateDemo(void* self, int
     }
 
     g_lastSoundFrameSeq = g_renderFrameSeq;
+    if (g_occEvalHooked) {
+        bumpSoundEvalTick(qpcNow());
+    }
     g_origSoundUpdateDemo(self, steps, listener, velocity, windActive);
     ++g_statSoundSync;
 }
@@ -769,21 +967,54 @@ PR_HOOK_ALIGN uint8_t __attribute__((thiscall)) hookSoundLoadMusic(void* self, c
 } // namespace
 
 bool installOverlapHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, LogFn logFn) {
-    if (!cfg.mtOverlap || !rendMod) return false;
+    const bool wantOverlap = cfg.mtOverlap && (rendMod != nullptr);
+    const bool wantOccCache = cfg.optSoundObstructionCache && (exeMod != nullptr);
+    if (!wantOverlap && !wantOccCache) return false;
 
     g_logEnabled = cfg.logEnabled;
     const int64_t freq = qpcFreq();
     g_qpcToUs = (freq > 0) ? (1000000.0 / static_cast<double>(freq)) : 1.0;
+    g_sndEvalAutoRollQpc = std::max<int64_t>(1, (freq * 25) / 1000);
+    g_exeBase = reinterpret_cast<uint8_t*>(exeMod);
     g_rendBase = reinterpret_cast<uint8_t*>(rendMod);
     g_logFn = logFn;
-    uint8_t* exeBase = reinterpret_cast<uint8_t*>(exeMod);
+    uint8_t* exeBase = g_exeBase;
     g_roomRatioHooked = false;
     g_origCalcRoomRatio = nullptr;
     g_roomRatioCache = RoomRatioCache{};
+    g_occEvalHooked = false;
+    g_origBfSoundEvaluate = nullptr;
+
+    void* orig = nullptr;
+    if (wantOccCache) {
+        using namespace proffsets::exe;
+        auto* evalVt = reinterpret_cast<void**>(exeBase + kVtable_BF2Sound_Evaluator);
+        if (patchVtableSlotRva(evalVt, 0u, exeBase, kFn_BF2Sound_Evaluate,
+                               reinterpret_cast<const void*>(&hookBfSoundEvaluate),
+                               &orig, logFn, "BfSound::evaluate")) {
+            g_origBfSoundEvaluate = reinterpret_cast<FnBfSoundEvaluate>(orig);
+            g_occEvalHooked = true;
+            auto* disSlot = reinterpret_cast<const int* const*>(exeBase + kGlobal_SoundOccDisabled);
+            auto* cacheSlot = reinterpret_cast<const int* const*>(exeBase + kGlobal_SoundOccCacheOn);
+            auto* offSlot = reinterpret_cast<const float* const*>(exeBase + kGlobal_SoundOccOffset);
+            g_occDisableSlot = isReadable(disSlot, sizeof(void*)) ? disSlot : nullptr;
+            g_occCacheOnSlot = isReadable(cacheSlot, sizeof(void*)) ? cacheSlot : nullptr;
+            g_occOffsetSlot  = isReadable(offSlot, sizeof(void*)) ? offSlot : nullptr;
+            std::memset(g_occCache, 0, sizeof(g_occCache));
+            g_sndEvalTick = 1u;
+            g_sndEvalBudgetUsed = 0u;
+            g_sndEvalLastTickQpc = 0;
+        }
+        if (!wantOverlap) {
+            if (logFn) {
+                logFn("overlap hooks installed: mt_overlap=0 occEval=%d/1", g_occEvalHooked ? 1 : 0);
+            }
+            return g_occEvalHooked;
+        }
+    }
 
     int psmOk = 0;
     using namespace proffsets::renddx9;
-    void* orig = nullptr;
     const bool patchPsmGuards = g_enqueueBarrierActive;
 
     if (patchVtableSlotRva(reinterpret_cast<void**>(g_rendBase + kVtable_ParticleManager), static_cast<size_t>(kSlot_ParticleMgr_Update),
@@ -958,10 +1189,10 @@ bool installOverlapHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Log
 
     const int psmTarget = patchPsmGuards ? 8 : 2;
     g_enabled = (psmOk == psmTarget) || (soundOk == 1);
-    logFn("overlap hooks installed: psm=%d/%d reclass=%d/5 (lane=%d) sound=%d/1 guards=%d/19 (lane=%d) objMgr=%d/6",
+    logFn("overlap hooks installed: psm=%d/%d reclass=%d/5 (lane=%d) sound=%d/1 guards=%d/19 (lane=%d) objMgr=%d/6 occEval=%d/1",
           psmOk, psmTarget, psmReclassOk, g_psmLane.active() ? 1 : 0, soundOk, soundGuardsOk,
-          g_soundLane.active() ? 1 : 0, objMgrOk);
-    return g_enabled;
+          g_soundLane.active() ? 1 : 0, objMgrOk, g_occEvalHooked ? 1 : 0);
+    return g_enabled || g_occEvalHooked;
 }
 
 void setEnqueueBarrierActive(bool active) {
@@ -1016,6 +1247,10 @@ void resetOverlapCaches() {
     g_pendingSound.valid = false;
     joinSoundIfNeeded();
     g_roomRatioCache = RoomRatioCache{};
+    std::memset(g_occCache, 0, sizeof(g_occCache));
+    g_sndEvalTick = 1u;
+    g_sndEvalBudgetUsed = 0u;
+    g_sndEvalLastTickQpc = 0;
     g_terrainHooked = false;
     g_hookedTerrainVtbl = nullptr;
     g_lastRejectedTerrainVtbl = nullptr;
@@ -1031,36 +1266,45 @@ void shutdownOverlapHooks() {
 }
 
 void logOverlapStats(LogFn logFn) {
-    if (!logFn || !g_enabled) return;
-    const double toMs = 1000.0 / static_cast<double>(qpcFreq());
-    const double psmAvgWorker = g_statPsmAsync
-        ? (static_cast<double>(g_usPsmWorker.load(std::memory_order_relaxed)) * 0.001 / g_statPsmAsync) : 0.0;
-    const double psmMaxWorker = static_cast<double>(g_maxUsPsmWorker.load(std::memory_order_relaxed)) * 0.001;
-    const double psmAvgWait   = g_statPsmJoinWaits
-        ? (g_ticksPsmJoinWait * toMs / g_statPsmJoinWaits) : 0.0;
-    const double sndAvgWorker = g_statSoundAsync
-        ? (static_cast<double>(g_usSoundWorker.load(std::memory_order_relaxed)) * 0.001 / g_statSoundAsync) : 0.0;
-    const double sndMaxWorker = static_cast<double>(g_maxUsSoundWorker.load(std::memory_order_relaxed)) * 0.001;
-    const double sndAvgWait   = g_statSoundJoinWaits
-        ? (g_ticksSoundJoinWait * toMs / g_statSoundJoinWaits) : 0.0;
-    logFn("overlap stats: psmAsync=%llu (worker=%.3fms maxW=%.2fms wait=%.3fms/w maxWait=%.2fms waits=%llu) "
-          "soundAsync=%llu sync=%llu (worker=%.3fms maxW=%.2fms wait=%.3fms/w maxWait=%.2fms waits=%llu "
-          "drawBypass=%llu drawJoin=%llu omJoin[snd=%llu psm=%llu] roomHook=%d(hit=%llu miss=%llu))",
-          static_cast<unsigned long long>(g_statPsmAsync), psmAvgWorker, psmMaxWorker,
-          psmAvgWait, g_maxTicksPsmJoinWait * toMs,
-          static_cast<unsigned long long>(g_statPsmJoinWaits),
-          static_cast<unsigned long long>(g_statSoundAsync),
-          static_cast<unsigned long long>(g_statSoundSync),
-          sndAvgWorker, sndMaxWorker,
-          sndAvgWait, g_maxTicksSoundJoinWait * toMs,
-          static_cast<unsigned long long>(g_statSoundJoinWaits),
-          static_cast<unsigned long long>(g_statSoundDrawBypass),
-          static_cast<unsigned long long>(g_statSoundDrawJoin),
-          static_cast<unsigned long long>(g_statOmSoundJoins.load(std::memory_order_relaxed)),
-          static_cast<unsigned long long>(g_statOmPsmJoins.load(std::memory_order_relaxed)),
-          g_roomRatioHooked ? 1 : 0,
-          static_cast<unsigned long long>(g_statRoomHit),
-          static_cast<unsigned long long>(g_statRoomMiss));
+    if (!logFn || (!g_enabled && !g_occEvalHooked)) return;
+    if (g_enabled) {
+        const double toMs = 1000.0 / static_cast<double>(qpcFreq());
+        const double psmAvgWorker = g_statPsmAsync
+            ? (static_cast<double>(g_usPsmWorker.load(std::memory_order_relaxed)) * 0.001 / g_statPsmAsync) : 0.0;
+        const double psmMaxWorker = static_cast<double>(g_maxUsPsmWorker.load(std::memory_order_relaxed)) * 0.001;
+        const double psmAvgWait   = g_statPsmJoinWaits
+            ? (g_ticksPsmJoinWait * toMs / g_statPsmJoinWaits) : 0.0;
+        const double sndAvgWorker = g_statSoundAsync
+            ? (static_cast<double>(g_usSoundWorker.load(std::memory_order_relaxed)) * 0.001 / g_statSoundAsync) : 0.0;
+        const double sndMaxWorker = static_cast<double>(g_maxUsSoundWorker.load(std::memory_order_relaxed)) * 0.001;
+        const double sndAvgWait   = g_statSoundJoinWaits
+            ? (g_ticksSoundJoinWait * toMs / g_statSoundJoinWaits) : 0.0;
+        logFn("overlap stats: psmAsync=%llu (worker=%.3fms maxW=%.2fms wait=%.3fms/w maxWait=%.2fms waits=%llu) "
+              "soundAsync=%llu sync=%llu (worker=%.3fms maxW=%.2fms wait=%.3fms/w maxWait=%.2fms waits=%llu "
+              "drawBypass=%llu drawJoin=%llu omJoin[snd=%llu psm=%llu] roomHook=%d(hit=%llu miss=%llu))",
+              static_cast<unsigned long long>(g_statPsmAsync), psmAvgWorker, psmMaxWorker,
+              psmAvgWait, g_maxTicksPsmJoinWait * toMs,
+              static_cast<unsigned long long>(g_statPsmJoinWaits),
+              static_cast<unsigned long long>(g_statSoundAsync),
+              static_cast<unsigned long long>(g_statSoundSync),
+              sndAvgWorker, sndMaxWorker,
+              sndAvgWait, g_maxTicksSoundJoinWait * toMs,
+              static_cast<unsigned long long>(g_statSoundJoinWaits),
+              static_cast<unsigned long long>(g_statSoundDrawBypass),
+              static_cast<unsigned long long>(g_statSoundDrawJoin),
+              static_cast<unsigned long long>(g_statOmSoundJoins.load(std::memory_order_relaxed)),
+              static_cast<unsigned long long>(g_statOmPsmJoins.load(std::memory_order_relaxed)),
+              g_roomRatioHooked ? 1 : 0,
+              static_cast<unsigned long long>(g_statRoomHit),
+              static_cast<unsigned long long>(g_statRoomMiss));
+    }
+    if (g_occEvalHooked) {
+        logFn("overlap occCache(hit=%llu miss=%llu retailSkip=%llu defer=%llu)",
+              static_cast<unsigned long long>(g_statOccHit.load(std::memory_order_relaxed)),
+              static_cast<unsigned long long>(g_statOccMiss.load(std::memory_order_relaxed)),
+              static_cast<unsigned long long>(g_statOccRetailSkip.load(std::memory_order_relaxed)),
+              static_cast<unsigned long long>(g_statOccBudgetDefer.load(std::memory_order_relaxed)));
+    }
 }
 
 } // namespace propti

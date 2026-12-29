@@ -39,6 +39,14 @@ struct Config {
     bool optFastCpuProbe = true;          // L9: shorten RendDX9 CPU MHz probe Sleep(1000) -> 20ms
     bool optShaderFxCache = true;         // L10: persistent binary FX cache for ShaderManager/DiceEffect .fx compiles
     bool optFastUiTexLoad = true;         // L11: fast Swiff/UI D3DXCreateTextureFromFileInMemoryEx (skip CPU mipgen/dither)
+    bool optThrottleShaderLoadUi = true;  // L12: throttle unthrottled shaderLoadingEvent() UI redraws + DONOTWAIT on load
+
+    // Disconnect, frame-tail & 32-bit VA optimizations (100% client-side)
+    bool optFastDisconnect = true;        // D1/D2/D4: O(N) ObjectTemplateManager::deleteAll(true), 20ms select wakeup, no-op unmount skip
+    bool optSkipGeomPreload = true;       // Skip legacy AGP Renderer::geomStreamTick PreLoad() stutter (keeps render-end overlap barrier)
+    bool optSoundObstructionCache = true; // Spatial obstruction cache + per-tick raycast budget on BfSound::evaluate
+    bool optReclaimMemory = true;         // Empty-slab VirtualFree reclamation + psmPreLoadLevel map-change leak guard
+    bool optDefaultPoolTextures = true;   // Selective D3DPOOL_DEFAULT upload for static 2D .dds textures (eliminates 32-bit VA mirrors)
 
     int workerThreads = 0;       // 0 = auto (physical-core-aware, max 4)
 };

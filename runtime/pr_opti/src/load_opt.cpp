@@ -34,8 +34,20 @@ bool g_l9Applied = false;
 bool g_l10aApplied = false;
 bool g_l10bApplied = false;
 bool g_l11Applied = false;
+bool g_l12Applied = false;
 bool g_shaderDiagApplied = false;
 bool g_d3dx24LaaApplied = false;
+
+std::atomic<uint32_t> g_l12Posted{0};
+std::atomic<uint32_t> g_l12Skipped{0};
+std::atomic<uint32_t> g_l12PresentNoWait{0};
+void*   g_l12LastCb = nullptr;
+int64_t g_l12LastPostQpc = 0;
+bool    g_l12HasPosted = false;
+int64_t g_l12MinIntervalQpc = 0;
+
+using FnRendererPresent = uint8_t(__attribute__((thiscall)) *)(void* self, uint32_t mode);
+FnRendererPresent g_origRendererPresent = nullptr;
 
 std::atomic<uint32_t> g_gsiFastCalls{0};
 std::atomic<uint32_t> g_cfxDoubleReadSkips{0};
@@ -1902,6 +1914,140 @@ bool installD3dx24LaaFix(uintptr_t rendBase, LoadOptLogFn logFn) {
     return g_d3dx24LaaApplied;
 }
 
+// ---------------------------------------------------------------------------
+// L12: Throttle unthrottled shaderLoadingEvent() UI redraws (~30 Hz) and
+//      switch Renderer::present mode=2 to D3DPRESENT_DONOTWAIT during loads.
+// ---------------------------------------------------------------------------
+PR_HOOK_ALIGN void __stdcall throttledPostShaderLoadEvent(float percent) {
+    if (!g_rendBase) return;
+    auto** evtMgrSlot = reinterpret_cast<void**>(g_rendBase + proffsets::renddx9::kGlobal_RendEventManager);
+    if (!isReadable(evtMgrSlot, sizeof(void*)) || !*evtMgrSlot) return;
+    void* evtMgr = *evtMgrSlot;
+
+    void* cb = nullptr;
+    auto** loadStatSlot = reinterpret_cast<void**>(g_rendBase + proffsets::renddx9::kGlobal_RendLoadStat);
+    if (isReadable(loadStatSlot, sizeof(void*)) && *loadStatSlot &&
+        isReadable(*loadStatSlot, sizeof(void*))) {
+        cb = *reinterpret_cast<void**>(*loadStatSlot);
+    }
+
+    const int64_t now = qpcNow();
+    const bool passThrough = !g_l12HasPosted ||
+                             cb != g_l12LastCb ||
+                             percent >= 99.9f ||
+                             percent <= 0.01f ||
+                             (now - g_l12LastPostQpc) >= g_l12MinIntervalQpc;
+    if (!passThrough) {
+        g_l12Skipped.fetch_add(1u, std::memory_order_relaxed);
+        return;
+    }
+
+    g_l12LastCb = cb;
+    g_l12LastPostQpc = now;
+    g_l12HasPosted = true;
+    g_l12Posted.fetch_add(1u, std::memory_order_relaxed);
+
+    void** vtbl = *reinterpret_cast<void***>(evtMgr);
+    if (!vtbl || !isReadable(vtbl + (0x10 / 4), sizeof(void*))) return;
+    using FnPostEvent = void(__attribute__((thiscall)) *)(void*, int, int, const void*, float);
+    reinterpret_cast<FnPostEvent>(vtbl[0x10 / 4])(evtMgr, 10, 4, &percent, 0.0f);
+}
+
+PR_HOOK_ALIGN uint8_t __attribute__((thiscall)) hookRendererPresent(void* self, uint32_t mode) {
+    if (mode == 2u && g_rendBase && self) {
+        void* cb = nullptr;
+        auto** loadStatSlot = reinterpret_cast<void**>(g_rendBase + proffsets::renddx9::kGlobal_RendLoadStat);
+        if (isReadable(loadStatSlot, sizeof(void*)) && *loadStatSlot &&
+            isReadable(*loadStatSlot, sizeof(void*))) {
+            cb = *reinterpret_cast<void**>(*loadStatSlot);
+        }
+        const uint8_t spinIfBusy = *reinterpret_cast<const uint8_t*>(static_cast<const uint8_t*>(self) + 0x3AD);
+        if (cb != nullptr && spinIfBusy == 0u) {
+            g_l12PresentNoWait.fetch_add(1u, std::memory_order_relaxed);
+            return g_origRendererPresent ? g_origRendererPresent(self, 1u) : 0u;
+        }
+    }
+    return g_origRendererPresent ? g_origRendererPresent(self, mode) : 0u;
+}
+
+bool installThrottleShaderLoadUi(uintptr_t rendBase, LoadOptLogFn logFn) {
+    g_l12MinIntervalQpc = (qpcFreq() * 33) / 1000;
+
+    // Site 1: ShaderManager (0x1002328D, 24 bytes)
+    //   orig: D9 5D 08 | 8B 0D <evtMgrVa> 8B 11 6A 00 8D 45 08 50 6A 04 6A 0A FF 52 10
+    //   new : D9 5D 08 | FF 75 08 E8 <rel32> <13 NOPs>
+    const uint32_t evtMgrVa = static_cast<uint32_t>(rendBase + proffsets::renddx9::kGlobal_RendEventManager);
+    uint8_t expectedShaderEvt[24] = {
+        0xD9, 0x5D, 0x08, 0x8B, 0x0D, 0x00, 0x00, 0x00,
+        0x00, 0x8B, 0x11, 0x6A, 0x00, 0x8D, 0x45, 0x08,
+        0x50, 0x6A, 0x04, 0x6A, 0x0A, 0xFF, 0x52, 0x10,
+    };
+    std::memcpy(expectedShaderEvt + 5, &evtMgrVa, sizeof(evtMgrVa));
+
+    // Site 2: EffectManager::compileEffect (0x10036661, 24 bytes)
+    //   orig: 8B 0D <evtMgrVa> D9 5D 10 8B 11 6A 00 8D 45 10 50 6A 04 6A 0A FF 52 10
+    //   new : D9 5D 10 | FF 75 10 E8 <rel32> <13 NOPs>
+    uint8_t expectedEffectEvt[24] = {
+        0x8B, 0x0D, 0x00, 0x00, 0x00, 0x00, 0xD9, 0x5D,
+        0x10, 0x8B, 0x11, 0x6A, 0x00, 0x8D, 0x45, 0x10,
+        0x50, 0x6A, 0x04, 0x6A, 0x0A, 0xFF, 0x52, 0x10,
+    };
+    std::memcpy(expectedEffectEvt + 2, &evtMgrVa, sizeof(evtMgrVa));
+
+    auto buildPatch = [](uint8_t out[24], uint8_t ebpOff, uint8_t* site) {
+        out[0] = 0xD9; out[1] = 0x5D; out[2] = ebpOff; // fstp dword ptr [ebp+off]
+        out[3] = 0xFF; out[4] = 0x75; out[5] = ebpOff; // push dword ptr [ebp+off]
+        out[6] = 0xE8;                                 // call throttledPostShaderLoadEvent
+        const intptr_t diff =
+            static_cast<intptr_t>(reinterpret_cast<uintptr_t>(&throttledPostShaderLoadEvent)) -
+            static_cast<intptr_t>(reinterpret_cast<uintptr_t>(site + 11));
+        const int32_t rel = static_cast<int32_t>(diff);
+        std::memcpy(out + 7, &rel, sizeof(rel));
+        std::memset(out + 11, 0x90, 13u);
+    };
+
+    int evtPatched = 0;
+    uint8_t* site1 = reinterpret_cast<uint8_t*>(rendBase + proffsets::renddx9::kPatch_ShaderMgr_LoadEvent);
+    uint8_t repl1[24];
+    buildPatch(repl1, 0x08u, site1);
+    if (patchBytes(site1, expectedShaderEvt, repl1, sizeof(repl1), logFn, "L12 shader_load_evt[1]")) {
+        ++evtPatched;
+    }
+
+    uint8_t* site2 = reinterpret_cast<uint8_t*>(rendBase + proffsets::renddx9::kPatch_EffectMgr_LoadEvent);
+    uint8_t repl2[24];
+    buildPatch(repl2, 0x10u, site2);
+    if (patchBytes(site2, expectedEffectEvt, repl2, sizeof(repl2), logFn, "L12 shader_load_evt[2]")) {
+        ++evtPatched;
+    }
+
+    int presentPatched = 0;
+    const uintptr_t expectedPresent = rendBase + proffsets::renddx9::kFn_Renderer_Present;
+    void* orig1 = nullptr;
+    if (patchVtableSlotAt(reinterpret_cast<void**>(rendBase + proffsets::renddx9::kVtableSlot_Rend_Present1),
+                          expectedPresent, reinterpret_cast<const void*>(&hookRendererPresent),
+                          &orig1, logFn, "L12 rend_present[1]")) {
+        g_origRendererPresent = reinterpret_cast<FnRendererPresent>(orig1);
+        ++presentPatched;
+    }
+    void* orig2 = nullptr;
+    if (patchVtableSlotAt(reinterpret_cast<void**>(rendBase + proffsets::renddx9::kVtableSlot_Rend_Present2),
+                          expectedPresent, reinterpret_cast<const void*>(&hookRendererPresent),
+                          &orig2, logFn, "L12 rend_present[2]")) {
+        if (!g_origRendererPresent) {
+            g_origRendererPresent = reinterpret_cast<FnRendererPresent>(orig2);
+        }
+        ++presentPatched;
+    }
+
+    g_l12Applied = (evtPatched > 0 || presentPatched > 0);
+    if (logFn) {
+        logFn("L12 throttle_shader_load_ui installed: evt=%d/2 present=%d/2",
+              evtPatched, presentPatched);
+    }
+    return g_l12Applied;
+}
+
 } // namespace
 
 void installLoadOptHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg,
@@ -1933,6 +2079,9 @@ void installLoadOptHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg,
         if (cfg.optFastUiTexLoad) {
             installFastUiTexLoad(rendBase, logFn);
         }
+        if (cfg.optThrottleShaderLoadUi) {
+            installThrottleShaderLoadUi(rendBase, logFn);
+        }
         installD3dx24LaaFix(rendBase, logFn);
         if (cfg.logEnabled) {
             installShaderDiagHooks(rendBase, logFn);
@@ -1951,6 +2100,9 @@ void diagCheckSkinnedShaderLookup(uint32_t bits, const char* caller) {
 
 void resetLoadOptSessionCaches() {
     fxCacheResetSession();
+    g_l12LastCb = nullptr;
+    g_l12LastPostQpc = 0;
+    g_l12HasPosted = false;
 }
 
 void flushLoadOptCaches() {
@@ -2030,6 +2182,12 @@ void logLoadOptStats(LoadOptLogFn logFn) {
               static_cast<unsigned>(g_l11FastCalls.load(std::memory_order_relaxed)),
               static_cast<unsigned>(g_l11Fallbacks.load(std::memory_order_relaxed)),
               static_cast<double>(g_l11Ticks.load(std::memory_order_relaxed)) * toMs);
+    }
+    if (g_l12Applied) {
+        logFn("L12 shader_load_ui: posted=%u skipped=%u presentNoWait=%u",
+              static_cast<unsigned>(g_l12Posted.load(std::memory_order_relaxed)),
+              static_cast<unsigned>(g_l12Skipped.load(std::memory_order_relaxed)),
+              static_cast<unsigned>(g_l12PresentNoWait.load(std::memory_order_relaxed)));
     }
     if (g_d3dx24LaaApplied) {
         size_t liveCrt = 0u;

@@ -81,6 +81,12 @@ void applyKeyValue(Config& cfg, const std::string& rawKey, const std::string& ra
     else if (k == "fast_cpu_probe" || k == "l9") cfg.optFastCpuProbe = parseBool(v);
     else if (k == "shader_fx_cache" || k == "l10") cfg.optShaderFxCache = parseBool(v);
     else if (k == "fast_ui_tex_load" || k == "l11") cfg.optFastUiTexLoad = parseBool(v);
+    else if (k == "throttle_shader_load_ui" || k == "l12") cfg.optThrottleShaderLoadUi = parseBool(v);
+    else if (k == "fast_disconnect" || k == "d1") cfg.optFastDisconnect = parseBool(v);
+    else if (k == "skip_geom_preload" || k == "geom_preload_skip") cfg.optSkipGeomPreload = parseBool(v);
+    else if (k == "sound_obstruction_cache" || k == "snd_occ_cache") cfg.optSoundObstructionCache = parseBool(v);
+    else if (k == "reclaim_memory" || k == "va_reclaim") cfg.optReclaimMemory = parseBool(v);
+    else if (k == "default_pool_textures" || k == "va_default_pool") cfg.optDefaultPoolTextures = parseBool(v);
     else if (k == "threads" || k == "workers") {
         errno = 0;
         char* end = nullptr;

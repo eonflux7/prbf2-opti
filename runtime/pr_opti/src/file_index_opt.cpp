@@ -55,6 +55,7 @@ SRWLOCK g_arcRwLock = SRWLOCK_INIT;
 CRITICAL_SECTION g_looseCs;
 bool g_looseCsInit = false;
 bool g_installed = false;
+bool g_fastDisconnectEnabled = false;
 std::atomic<bool> g_indexDirty{true};
 uint64_t g_looseEpoch = 0;
 
@@ -266,6 +267,7 @@ std::atomic<uint64_t> g_pathArcHits{0};
 std::atomic<uint64_t> g_pathLooseHits{0};
 std::atomic<uint64_t> g_pathNegHits{0};
 std::atomic<uint64_t> g_pathFallbacks{0};
+std::atomic<uint64_t> g_unmountNoopSkips{0};
 
 struct NormPathBuf {
     char stack[1024];
@@ -934,7 +936,11 @@ PR_HOOK_ALIGN void* __fastcall hookMountArchive(void* self, void* /*edx*/, const
 PR_HOOK_ALIGN bool __fastcall hookUnmountArchive(void* self, void* /*edx*/, const VC71String* name) {
     ArcExclGuard arcGuard;
     bool r = g_origUnmountArchive(self, name);
-    invalidateAll();
+    if (r || !g_fastDisconnectEnabled) {
+        invalidateAll();
+    } else {
+        g_unmountNoopSkips.fetch_add(1, std::memory_order_relaxed);
+    }
     return r;
 }
 PR_HOOK_ALIGN void __fastcall hookUnmountAll(void* self, void* /*edx*/) {
@@ -962,6 +968,7 @@ PR_HOOK_ALIGN void __fastcall hookRemoveAllPaths(void* self, void* /*edx*/) {
 
 void installFileIndexHooks(HMODULE exeMod, const Config& cfg, FileIndexLogFn logFn) {
     if (!cfg.optFastArchiveIndex || !exeMod || g_installed) return;
+    g_fastDisconnectEnabled = cfg.optFastDisconnect;
 
     if (!g_looseCsInit) {
         InitializeCriticalSection(&g_looseCs);
@@ -1067,7 +1074,7 @@ void releaseArchiveSnapshot(ArchiveSnapshot* snap) noexcept {
 
 void logFileIndexStats(FileIndexLogFn logFn) {
     if (!logFn || !g_installed) return;
-    logFn("L5 fast_archive_index stats: rebuilds=%llu indexed=%llu | open(arcHit=%llu negHit=%llu fb=%llu) | exists(arcHit=%llu negHit=%llu fb=%llu) | path(arc=%llu loose=%llu neg=%llu fb=%llu)",
+    logFn("L5 fast_archive_index stats: rebuilds=%llu indexed=%llu | open(arcHit=%llu negHit=%llu fb=%llu) | exists(arcHit=%llu negHit=%llu fb=%llu) | path(arc=%llu loose=%llu neg=%llu fb=%llu) | unmountNoopSkips=%llu",
           static_cast<unsigned long long>(g_rebuilds.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(g_indexedEntries.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(g_openArcHits.load(std::memory_order_relaxed)),
@@ -1079,7 +1086,8 @@ void logFileIndexStats(FileIndexLogFn logFn) {
           static_cast<unsigned long long>(g_pathArcHits.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(g_pathLooseHits.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(g_pathNegHits.load(std::memory_order_relaxed)),
-          static_cast<unsigned long long>(g_pathFallbacks.load(std::memory_order_relaxed)));
+          static_cast<unsigned long long>(g_pathFallbacks.load(std::memory_order_relaxed)),
+          static_cast<unsigned long long>(g_unmountNoopSkips.load(std::memory_order_relaxed)));
 }
 
 } // namespace propti

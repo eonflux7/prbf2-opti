@@ -121,6 +121,7 @@ SRCS=(
   "$RT/common/thread_pool.cpp"
   "$RT/pr_opti/src/dllmain.cpp"
   "$RT/pr_opti/src/console_opt.cpp"
+  "$RT/pr_opti/src/disconnect_opt.cpp"
   "$RT/pr_opti/src/enqueue_bundled.cpp"
   "$RT/pr_opti/src/enqueue_opt.cpp"
   "$RT/pr_opti/src/enqueue_snapshot.cpp"
@@ -153,6 +154,7 @@ SRCS=(
   "$RT/pr_opti/src/skel_anim_opt.cpp"
   "$RT/pr_opti/src/terrain_opt.cpp"
   "$RT/pr_opti/src/tex_prefetch_opt.cpp"
+  "$RT/pr_opti/src/tex_va_opt.cpp"
 )
 if [ "${PR_OPTI_WITH_INST_PROBE:-0}" = "1" ]; then
   SRCS+=("$RT/pr_opti/src/ra_inst_probe.cpp")

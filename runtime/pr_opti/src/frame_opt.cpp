@@ -24,6 +24,7 @@ void** g_psmGlobalPtr = nullptr;
 namespace {
 
 bool g_geomStreamCadenceEnabled = false;
+bool g_skipGeomPreload = false;
 
 // ---------------------------------------------------------------------------
 // 1. Player::handleGasClouds once-per-frame active-cloud cache
@@ -182,6 +183,10 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookGeomStreamTick(void* renderer) 
     // (after ParticleMgr::draw + PostProduction + HudMgr::render + EndScene + Present).
     const bool waitedLongForSound = onRenderFrameEndOverlapHook();
     if (!renderer) return;
+    if (g_skipGeomPreload) {
+        ++g_statStreamSkip;
+        return;
+    }
     if (!g_geomStreamCadenceEnabled) {
         g_origGeomStreamTick(renderer);
         return;
@@ -250,10 +255,11 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookGeomStreamTick(void* renderer) 
 } // namespace frame
 
 bool installFrameOptHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, LogFn logFn) {
-    if ((!cfg.optCullPrep && !cfg.mtOverlap) || !exeMod || !rendMod) return false;
+    if ((!cfg.optCullPrep && !cfg.mtOverlap && !cfg.optSkipGeomPreload) || !exeMod || !rendMod) return false;
 
     frame::g_logEnabled = cfg.logEnabled;
     frame::g_geomStreamCadenceEnabled = cfg.optCullPrep;
+    frame::g_skipGeomPreload = cfg.optSkipGeomPreload;
 
     // Hoist QPC frequency & TSC calibration once at init for geomStreamTick & ragdoll deadline checks.
     frame::g_qpcFreq = qpcFreq();
@@ -288,7 +294,8 @@ bool installFrameOptHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Lo
 
     if (!cfg.optCullPrep) {
         if (logFn) {
-            logFn("frame_opt geomStreamTick barrier hook installed: %d/1 (cull=0)", geomStreamOk);
+            logFn("frame_opt geomStreamTick barrier hook installed: %d/1 (cull=0 skip_geom_preload=%d)",
+                  geomStreamOk, frame::g_skipGeomPreload ? 1 : 0);
         }
         return geomStreamOk > 0;
     }
@@ -383,8 +390,8 @@ bool installFrameOptHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Lo
         logFn,
         "RagDollTmpl::updateInstances") ? 1 : 0;
 
-    logFn("frame_opt hooks installed: %d/2 (gasClouds + geomStreamTick), interpObj=%d/4, skelExec=%d/1, spritePrep=%d/2, soldAnim=%d/1, ragUpd=%d/1",
-          ok, okInterp, okSkel, okSprite, okSoldAnim, okRag);
+    logFn("frame_opt hooks installed: %d/2 (gasClouds + geomStreamTick, skip_geom_preload=%d), interpObj=%d/4, skelExec=%d/1, spritePrep=%d/2, soldAnim=%d/1, ragUpd=%d/1",
+          ok, frame::g_skipGeomPreload ? 1 : 0, okInterp, okSkel, okSprite, okSoldAnim, okRag);
     return (ok + okInterp + okSkel + okSprite + okSoldAnim + okRag) > 0;
 }
 
@@ -409,12 +416,13 @@ void resetFrameCaches() {
 
 void logFrameOptStats(LogFn logFn) {
     const frame::InterpSkelStats is = frame::getInterpSkelStats();
-    if (!logFn || (frame::g_statGasCalls == 0 && frame::g_statStreamRun == 0 && is.interpVisited == 0)) return;
+    if (!logFn || (frame::g_statGasCalls == 0 && frame::g_statStreamRun == 0 &&
+                   frame::g_statStreamSkip == 0 && is.interpVisited == 0)) return;
     const double origGsMs = frame::g_qpcToMs;
     const double origGsAvg = frame::g_statStreamRun ? (frame::g_ticksOrigGeomStream * origGsMs / frame::g_statStreamRun) : 0.0;
     const double origGsMax = frame::g_maxTicksOrigGeomStream * origGsMs;
     logFn("frame_opt stats: gasClouds(calls=%llu scans=%llu empty=%llu cached=%llu blurs=%llu) "
-          "geomStream(run=%llu skip=%llu origAvg=%.3fms origMax=%.3fms) interpObj(vis=%llu skipSame=%llu transOnly=%llu slerp=%llu tp3d=%llu fastVert=%llu) "
+          "geomStream(run=%llu skip=%llu skip_geom_preload=%d origAvg=%.3fms origMax=%.3fms) interpObj(vis=%llu skipSame=%llu transOnly=%llu slerp=%llu tp3d=%llu fastVert=%llu) "
           "skelExec(calls=%u bones=%u cSkip=%u nlerp=%u slerp=%u)",
           static_cast<unsigned long long>(frame::g_statGasCalls),
           static_cast<unsigned long long>(frame::g_statGasScans),
@@ -423,6 +431,7 @@ void logFrameOptStats(LogFn logFn) {
           static_cast<unsigned long long>(frame::g_statGasBlursTriggered),
           static_cast<unsigned long long>(frame::g_statStreamRun),
           static_cast<unsigned long long>(frame::g_statStreamSkip),
+          frame::g_skipGeomPreload ? 1 : 0,
           origGsAvg, origGsMax,
           static_cast<unsigned long long>(is.interpVisited),
           static_cast<unsigned long long>(is.interpSkipSame),
