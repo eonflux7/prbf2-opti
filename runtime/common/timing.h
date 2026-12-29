@@ -50,7 +50,21 @@ inline int64_t cachedQpcFreq() noexcept {
     return s_freq;
 }
 
+inline bool hasInvariantTsc() noexcept {
+    int info[4] = {0, 0, 0, 0};
+    __cpuid(info, static_cast<int>(0x80000000u));
+    if (static_cast<uint32_t>(info[0]) < 0x80000007u) {
+        return false;
+    }
+    __cpuid(info, static_cast<int>(0x80000007u));
+    return (static_cast<uint32_t>(info[3]) & (1u << 8)) != 0u;
+}
+
 PR_HOOK_ALIGN inline BOOL WINAPI initTscPerUs(PINIT_ONCE, PVOID param, PVOID*) noexcept {
+    if (!hasInvariantTsc()) {
+        *static_cast<uint64_t*>(param) = 1u;
+        return TRUE;
+    }
     const int64_t freq = cachedQpcFreq();
     const int64_t qpcTarget = (freq / 2000 > 0) ? (freq / 2000) : 1;
 
@@ -116,12 +130,13 @@ inline bool spinWaitUntil(Pred&& pred, bool useTsc, uint64_t spinLimit,
                           int pauseBatch = 64, int checkMask = 15) noexcept {
     if (pred()) return true;
     const uint64_t start = useTsc ? rdtscNow() : static_cast<uint64_t>(qpcNow());
+    const bool checkedOnLastPause = pauseBatch > 0 && (((pauseBatch - 1) & checkMask) == checkMask);
     for (;;) {
         for (int p = 0; p < pauseBatch; ++p) {
             _mm_pause();
             if ((p & checkMask) == checkMask && pred()) return true;
         }
-        if (pred()) return true;
+        if (!checkedOnLastPause && pred()) return true;
         const uint64_t now = useTsc ? rdtscNow() : static_cast<uint64_t>(qpcNow());
         if ((now - start) >= spinLimit) return false;
     }

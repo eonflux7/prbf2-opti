@@ -95,7 +95,6 @@ uint64_t g_statWalkDefEntries = 0;
 uint64_t g_statWalkDefShaderSwitches = 0;
 uint64_t g_statWalkDefTmplSkipped = 0;
 int64_t  g_ticksWalkDef = 0;
-std::unordered_map<std::string, uint64_t> g_fallbackNameCounts;
 std::vector<std::string> g_compiledPlanSummary;
 
 // Walk-near hash/bucket scratch buffers
@@ -1048,7 +1047,7 @@ bool installRaShaderHooks(HMODULE rendMod, const Config& cfg, LogFn logFn) {
     if (!rendMod || !cfg.optRaShader) return false;
 
     uint8_t* base = reinterpret_cast<uint8_t*>(rendMod);
-    g_profileEnabled = cfg.logEnabled;
+    g_profileEnabled = cfg.profileEnabled;
     g_raShaderConstantsPtr = reinterpret_cast<void**>(base + kGlobal_RaShaderConstants);
     g_stateManagerPtr = reinterpret_cast<void**>(base + kGlobal_StateManager);
     g_effectManagerPtr = reinterpret_cast<void**>(base + kGlobal_EffectManager);
@@ -1183,6 +1182,36 @@ void resetRaShaderCaches() {
     g_cachedMat = CachedMaterialDip{};
     std::memset(g_lastTex, 0, sizeof(g_lastTex));
     g_compiledPlanSummary.clear();
+
+    // Release oversized high-water scratch buffers across map transitions so
+    // rare 32-bit VA spikes do not stay pinned for the rest of the session.
+    if (g_walkNearHash.capacity() > 65536u) {
+        std::vector<MatHashSlot>().swap(g_walkNearHash);
+        g_walkNearHashMask = 0;
+        g_walkNearHashShift = 0;
+        g_walkNearGen = 0;
+    }
+    if (g_walkNearBuckets.capacity() > 4096u) {
+        std::vector<MatBucket>().swap(g_walkNearBuckets);
+    } else {
+        g_walkNearBuckets.clear();
+    }
+    if (g_walkNearNext.capacity() > 16384u) {
+        std::vector<uint32_t>().swap(g_walkNearNext);
+    } else {
+        g_walkNearNext.clear();
+    }
+    if (g_walkNearRemScratch.capacity() > 8192u) {
+        std::vector<RenderQueueEntryRaw*>().swap(g_walkNearRemScratch);
+    } else {
+        g_walkNearRemScratch.clear();
+    }
+    if (g_walkDefSortBuf.capacity() > 4096u) {
+        std::vector<WalkDefSortKey>().swap(g_walkDefSortBuf);
+    } else {
+        g_walkDefSortBuf.clear();
+    }
+    shrinkInstancingScratch();
     resetAllPassCaches();
 }
 
@@ -1249,19 +1278,35 @@ void logRaShaderStats(LogFn logFn) {
         logFn("%s", line.c_str());
     }
     logInstProbeStats(logFn);
-    if (!g_fallbackNameCounts.empty()) {
-        std::vector<std::pair<uint64_t, const char*>> top;
-        top.reserve(g_fallbackNameCounts.size());
-        for (const auto& kv : g_fallbackNameCounts) top.push_back({kv.second, kv.first.c_str()});
-        std::sort(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-        std::string line = "RaShader top fallback params:";
-        const size_t lim = std::min<size_t>(top.size(), 10);
-        for (size_t i = 0; i < lim; ++i) {
-            char buf[96];
-            std::snprintf(buf, sizeof(buf), " %s=%llu", top[i].second, static_cast<unsigned long long>(top[i].first));
-            line += buf;
+    if (g_statEffectFallbackOps > 0) {
+        std::unordered_map<std::string, uint64_t> fallbackByName;
+        auto accumulate = [&](const std::vector<DirectOpMeta>& metas) {
+            for (const auto& m : metas) {
+                if (m.hitCount > 0 && m.debugName[0]) {
+                    fallbackByName[std::string(m.debugName)] += m.hitCount;
+                }
+            }
+        };
+        for (const auto& plan : g_planCache.storage) {
+            accumulate(plan.templateFallbackMetas);
+            accumulate(plan.instanceFallbackMetas);
+            accumulate(plan.directTemplateMetas);
+            accumulate(plan.directConstMetas);
         }
-        logFn("%s", line.c_str());
+        if (!fallbackByName.empty()) {
+            std::vector<std::pair<uint64_t, const char*>> top;
+            top.reserve(fallbackByName.size());
+            for (const auto& kv : fallbackByName) top.push_back({kv.second, kv.first.c_str()});
+            std::sort(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+            std::string line = "RaShader top fallback params:";
+            const size_t lim = std::min<size_t>(top.size(), 10);
+            for (size_t i = 0; i < lim; ++i) {
+                char buf[96];
+                std::snprintf(buf, sizeof(buf), " %s=%llu", top[i].second, static_cast<unsigned long long>(top[i].first));
+                line += buf;
+            }
+            logFn("%s", line.c_str());
+        }
     }
 }
 

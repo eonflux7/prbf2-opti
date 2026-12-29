@@ -1057,6 +1057,7 @@ bool tryPrepareInstancedWalkNear(RaShaderRaw* shader,
     }
 
     g_instBucketBuf.clear();
+    if (g_instBucketBuf.capacity() < count) g_instBucketBuf.reserve(count);
     g_instBucketRanges.resize(numBuckets);
     uint32_t multiInstBuckets = 0;
     const bool hasBatchKey =
@@ -1252,8 +1253,9 @@ uint32_t executeInstancedWalkNear(RaShaderRaw* shader,
             IDirect3DVertexDeclaration9* instDecl = origDecl
                 ? g_instDeclCache.getOrCreate(dev, origDecl, callPlan->instProg, instStream)
                 : nullptr;
+            IDirect3DVertexBuffer9* const instVb = g_instVbRing.vb;
 
-            if (instDecl) {
+            if (instDecl && instVb && dip.numVertices > 0 && dip.primitiveCount > 0) {
                 if (activeInstStream != 0xFF && activeInstStream != instStream) {
                     releaseInstStream(activeInstStream);
                     activeInstStream = 0xFF;
@@ -1346,10 +1348,9 @@ uint32_t executeInstancedWalkNear(RaShaderRaw* shader,
                                                stmWorldPsUploaded, stmLightsPsUploaded, lastLightKey);
 
                     const uint32_t instOffsetBytes = callVbBaseOffset + runStart * strideBytes;
-                    if (g_instVbRing.vb && runLen > 0u &&
-                        dip.numVertices > 0 && dip.primitiveCount > 0 &&
+                    if (runLen > 0u &&
                         instOffsetBytes + runLen * strideBytes <= InstanceBufferRing::kCapacityBytes) {
-                        dev->SetStreamSource(instStream, g_instVbRing.vb, instOffsetBytes, strideBytes);
+                        dev->SetStreamSource(instStream, instVb, instOffsetBytes, strideBytes);
                         if (runLen != lastFreq0) {
                             dev->SetStreamSourceFreq(0, D3DSTREAMSOURCE_INDEXEDDATA | runLen);
                             lastFreq0 = runLen;
@@ -1394,6 +1395,19 @@ uint32_t executeInstancedWalkNear(RaShaderRaw* shader,
 
     restoreInstState();
     return failedBucket;
+}
+
+void shrinkInstancingScratch() noexcept {
+    if (g_instBucketBuf.capacity() > 16384u) {
+        std::vector<InstSortEntry>().swap(g_instBucketBuf);
+    } else {
+        g_instBucketBuf.clear();
+    }
+    if (g_instBucketRanges.capacity() > 4096u) {
+        std::vector<InstBucketRange>().swap(g_instBucketRanges);
+    } else {
+        g_instBucketRanges.clear();
+    }
 }
 
 } // namespace ra

@@ -234,23 +234,6 @@ void processStaticMeshOnWorker(uint8_t* sm, const FrameSnapshot& snap, WorkerScr
         // Only update current material index after surviving frustum cull.
         fieldAt<uint32_t>(sm, 0x31C) = i;
 
-        const uint32_t slot = scratch.claimPoolSlot(nextPoolSlot);
-        uint8_t* entry = snap.poolEntries[slot];
-        fieldAt<uint32_t>(entry, 0x114) = 0;
-        fieldAt<uint32_t>(entry, 0x13C) = 0;
-        fieldAt<void*>(entry, 0x000) = mat;
-        fieldAt<void*>(entry, 0x004) = mat + 0x2C;
-        fieldAt<void*>(entry, 0x118) = sm + 0x38;
-
-        auto* sun = fieldAt<RaLightRecordRaw*>(entry, 0x128);
-        sun->color[0] = snap.staticSunColor.x;
-        sun->color[1] = snap.staticSunColor.y;
-        sun->color[2] = snap.staticSunColor.z;
-        sun->scaled24 = 0.0f;
-        sun->direction[0] = sunDir[0];
-        sun->direction[1] = sunDir[1];
-        sun->direction[2] = sunDir[2];
-
         const uint8_t* shaderMat = cfieldAt<const uint8_t*>(mat, 0x28);
         if (!shaderMat) {
             scratch.items.resize(itemsMark);
@@ -269,24 +252,51 @@ void processStaticMeshOnWorker(uint8_t* sm, const FrameSnapshot& snap, WorkerScr
         if (casterThisFrame) bits |= 0x200u;
         if (cfieldAt<uint32_t>(mat, 0x17C) == 2u) bits |= 0x800u;
 
-        void* shader = nullptr;
+        const bool isTree = isVegetation && (cfieldAt<uint8_t>(mat, 0x1EC) != 0);
+        uint32_t shaderKey;
         if (!isVegetation) {
-            if (!scratch.tryLookupStaticShader(qualityMask & bits, allowDirectShaderLookup, shader)) {
-                scratch.items.resize(itemsMark);
-                scratch.fallbackStatic.push_back(sm);
-                return;
-            }
-        } else if (cfieldAt<uint8_t>(mat, 0x1EC) != 0) {
+            shaderKey = qualityMask & bits;
+        } else if (isTree) {
+            shaderKey = qualityMask & (casterThisFrame ? 0xF0000200u : 0xF0000000u);
+        } else {
+            uint32_t key = casterThisFrame ? 0x200u : 0u;
+            key |= (bits & 4u) ? 0xF9000000u : 0xFA000000u;
+            shaderKey = qualityMask & key;
+        }
+
+        void* shader = nullptr;
+        if (!scratch.tryLookupStaticShader(shaderKey, allowDirectShaderLookup, shader)) {
+            scratch.items.resize(itemsMark);
+            scratch.fallbackStatic.push_back(sm);
+            return;
+        }
+
+        void* queue = transparent ? snap.transparencyQueue : (shader ? cfieldAt<void*>(shader, 0x04) : nullptr);
+        if (!queue) continue;
+
+        const uint32_t slot = scratch.claimPoolSlot(nextPoolSlot);
+        uint8_t* entry = snap.poolEntries[slot];
+        fieldAt<uint32_t>(entry, 0x114) = 0;
+        fieldAt<uint32_t>(entry, 0x13C) = 0;
+        fieldAt<void*>(entry, 0x000) = mat;
+        fieldAt<void*>(entry, 0x004) = mat + 0x2C;
+        fieldAt<void*>(entry, 0x118) = sm + 0x38;
+
+        auto* sun = fieldAt<RaLightRecordRaw*>(entry, 0x128);
+        sun->scaled24 = 0.0f;
+        sun->direction[0] = sunDir[0];
+        sun->direction[1] = sunDir[1];
+        sun->direction[2] = sunDir[2];
+
+        if (!isVegetation) {
+            sun->color[0] = snap.staticSunColor.x;
+            sun->color[1] = snap.staticSunColor.y;
+            sun->color[2] = snap.staticSunColor.z;
+        } else if (isTree) {
             const float f = cfieldAt<float>(sm, 0x25C);
             sun->color[0] = (f * snap.treeSunColor.x) * f;
             sun->color[1] = (f * snap.treeSunColor.y) * f;
             sun->color[2] = (f * snap.treeSunColor.z) * f;
-            if (!scratch.tryLookupStaticShader(qualityMask & (casterThisFrame ? 0xF0000200u : 0xF0000000u),
-                                               allowDirectShaderLookup, shader)) {
-                scratch.items.resize(itemsMark);
-                scratch.fallbackStatic.push_back(sm);
-                return;
-            }
 
             float* ogAmb = reinterpret_cast<float*>(entry + 0x58);
             ogAmb[0] = f * snap.treeAmbientColor.x;
@@ -296,20 +306,11 @@ void processStaticMeshOnWorker(uint8_t* sm, const FrameSnapshot& snap, WorkerScr
 
             fieldAt<float>(sm, 0x204) = snap.globalWindSpeed;
         } else {
-            uint32_t key = casterThisFrame ? 0x200u : 0u;
-            key |= (bits & 4u) ? 0xF9000000u : 0xFA000000u;
-            if (!scratch.tryLookupStaticShader(qualityMask & key, allowDirectShaderLookup, shader)) {
-                scratch.items.resize(itemsMark);
-                scratch.fallbackStatic.push_back(sm);
-                return;
-            }
-
             const float f = cfieldAt<float>(sm, 0x25C);
             const float f2 = f * f;
-            sun->color[0] *= f2;
-            sun->color[1] *= f2;
-            sun->color[2] *= f2;
-            sun->scaled24 *= f2;
+            sun->color[0] = snap.staticSunColor.x * f2;
+            sun->color[1] = snap.staticSunColor.y * f2;
+            sun->color[2] = snap.staticSunColor.z * f2;
 
             float* ogAmb = reinterpret_cast<float*>(entry + 0x58);
             ogAmb[0] = f * snap.staticSkyColor.x;
@@ -329,10 +330,7 @@ void processStaticMeshOnWorker(uint8_t* sm, const FrameSnapshot& snap, WorkerScr
         }
 
         fieldAt<void*>(entry, 0x138) = shader;
-        void* queue = transparent ? snap.transparencyQueue : (shader ? cfieldAt<void*>(shader, 0x04) : nullptr);
-        if (queue) {
-            scratch.items.push_back(PendingQueueItem{queue, entry, desiredLm});
-        }
+        scratch.items.push_back(PendingQueueItem{queue, entry, desiredLm});
     }
 
     fieldAt<uint32_t>(sm, 0x20) = snap.frameOrdinal;
@@ -632,7 +630,7 @@ bool dispatchStaticAndSkinnedBatch(FrameSnapshot& snap,
 
     if (totalChunks > 0u) {
         if (runParallel) {
-            g_pool->parallelFor(totalChunks, 1u, &enqueueWorkerSlice, &workCtx);
+            g_pool->parallelFor(totalChunks, 4u, &enqueueWorkerSlice, &workCtx);
         } else {
             enqueueWorkerSlice(0u, totalChunks, 0u, &workCtx);
         }

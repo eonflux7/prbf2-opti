@@ -162,84 +162,89 @@ constexpr uint32_t kMaxWindAffectors = 128u;
 constexpr uint32_t kMaxDynamicLights = 128u;
 
 struct FrameSnapshot {
-    bool valid = false;
-    void* mainView = nullptr;
-    void* viewDup = nullptr;
+    // --- Worker-hot fields (packed into the first ~320 bytes) ---
+    alignas(16) float camRelViewProjF[16] = {};
+    FrustumPlanesRaw frustum;
     Mat4 camMat;
     Mat4 dupCamMat;
     Mat4 viewProj;
     double dupCamPosD[3] = {0.0, 0.0, 0.0};
-    alignas(16) float camRelViewProjF[16] = {};
-    bool hasCamRelViewProjD = false;
-    FrustumPlanesRaw frustum;
-    float invZoom = 1.0f;
-    uint32_t frameOrdinal = 0;
 
-    float lodScale = 1.0f;
-    bool shaderLodEnabled = false;
-    float shaderLodThresholds[4] = {};
-
-    uint32_t raPath = 0;
-    bool useLodAsQuality = false;
+    uint8_t** poolEntries = nullptr;
+    void* transparencyQueue = nullptr;
     const uint32_t* qualityMasksFirst = nullptr;
     uint32_t qualityMasksCount = 0;
 
-    bool smrEnabled = true;
-    bool smrCullMaterials = true;
-    bool smrForceLod0 = false;
+    float invZoom = 1.0f;
+    float lodScale = 1.0f;
+    uint32_t frameOrdinal = 0;
+    uint32_t raPath = 0;
     int32_t smrMaxLightmapLod = 9;
-    bool allowOvergrowth = true;
-    bool qualityUsesLightmaps = true;
+    float shaderLodThresholds[4] = {};
 
     Vec3 staticSunColor{1.0f, 1.0f, 1.0f};
     Vec3 skyLightDir{0.0f, -1.0f, 0.0f};
     Vec3 skyLightColor{1.0f, 1.0f, 1.0f};
-    bool hasSkyLight = false;
     Vec3 treeSunColor{1.0f, 1.0f, 1.0f};
     Vec3 treeAmbientColor{0.5f, 0.5f, 0.5f};
     Vec3 staticSkyColor{0.5f, 0.5f, 0.5f};
+    float globalWindSpeed = 0.0f;
+
+    bool valid = false;
+    bool hasCamRelViewProjD = false;
+    bool shaderLodEnabled = false;
+    bool useLodAsQuality = false;
+    bool smrEnabled = true;
+    bool smrCullMaterials = true;
+    bool smrForceLod0 = false;
+    bool allowOvergrowth = true;
+    bool qualityUsesLightmaps = true;
+    bool hasSkyLight = false;
 
     // SkinnedMesh full-parallel snapshot fields
-    bool skmEnabled = true;
-    bool skmLitPath = true;
-    bool skmFlag69C = false;
-    bool skmExpansionPack = false;
-    int skmMode = 0;
-    uint32_t skmVideoQuality = 0;
-    float skmShaderLodDist = 100.0f;
-    float skmShadowSunScalePower = 1.0f;
-    Vec2 skmShadowSunHeightFade{0.0f, 1.0f};
-    double skmPostTime = 0.0;
-    double skmFadeSeconds = 1.0;
-    Vec3 skmSunColor{1.0f, 1.0f, 1.0f};
-    Vec3 skmSunSpecColor{1.0f, 1.0f, 1.0f};
-    Vec3 skmSkyColor{0.5f, 0.5f, 0.5f};
     const uint32_t* skmQualityMasksFirst = nullptr;
     uint32_t skmQualityMasksCount = 0;
     uint8_t* lightMgr = nullptr;
     FnSampleShadowMap fnSampleShadow = nullptr;
     FnSampleShadowMap fnSampleShadowIO = nullptr;
     void* localPlayer1PRoot = nullptr;
+    double skmPostTime = 0.0;
+    double skmFadeSeconds = 1.0;
+    int skmMode = 0;
+    uint32_t skmVideoQuality = 0;
+    float skmShaderLodDist = 100.0f;
+    float skmShadowSunScalePower = 1.0f;
+    Vec2 skmShadowSunHeightFade{0.0f, 1.0f};
+    Vec3 skmSunColor{1.0f, 1.0f, 1.0f};
+    Vec3 skmSunSpecColor{1.0f, 1.0f, 1.0f};
+    Vec3 skmSkyColor{0.5f, 0.5f, 0.5f};
+    bool skmEnabled = true;
+    bool skmLitPath = true;
+    bool skmFlag69C = false;
+    bool skmExpansionPack = false;
 
-    // BundledMesh snapshot fields (Wave 4D)
-    bool bmEnabled = false;
-    bool bmUseShaderLod = false;
+    // BundledMesh & view snapshot fields
+    void* mainView = nullptr;
+    void* viewDup = nullptr;
     const uint32_t* bmQualityMasksFirst = nullptr;
     uint32_t bmQualityMasksCount = 0;
     EngineTextureRaw* bmEnvTex = nullptr;
+    bool bmEnabled = false;
+    bool bmUseShaderLod = false;
 
-    float globalWindSpeed = 0.0f;
+    // Wind & dynamic light counts/flags (header end)
     uint32_t activeWindAffectorCount = 0;
-    bool tooManyWindAffectors = false;
-    WindAffectorSphere windAffectors[kMaxWindAffectors]{};
-
     uint32_t dynLightCount = 0;
+    bool tooManyWindAffectors = false;
     bool forceAllDynamicLights = false;
-    DynamicLightSphere dynLights[kMaxDynamicLights]{};
 
-    void* transparencyQueue = nullptr;
-    uint8_t** poolEntries = nullptr;
+    // --- Cold 2 KB arrays at the very end (skipped by captureFrameSnapshot header memset) ---
+    WindAffectorSphere windAffectors[kMaxWindAffectors]{};
+    DynamicLightSphere dynLights[kMaxDynamicLights]{};
 };
+static_assert(std::is_trivially_copyable<FrameSnapshot>::value &&
+              std::is_standard_layout<FrameSnapshot>::value,
+              "FrameSnapshot must remain trivially copyable & standard-layout for partial header memset");
 
 struct PendingQueueItem {
     void* queue;
@@ -248,7 +253,8 @@ struct PendingQueueItem {
 };
 
 constexpr uint32_t kPoolChunkSize = 32u;
-constexpr uint32_t kShaderCacheMask = 255u;
+constexpr uint32_t kStaticShaderCacheMask  = 63u; // 64 sets x 2 ways (1 KB)
+constexpr uint32_t kSkinnedShaderCacheMask = 31u; // 32 sets x 2 ways (512 B)
 
 struct ShaderLookupEntry {
     uint32_t key = 0xFFFFFFFFu;
@@ -324,8 +330,8 @@ struct alignas(64) WorkerScratch {
     uint32_t poolCur = 0;
     uint32_t poolEnd = 0;
     uint32_t poolChunkSize = kPoolChunkSize;
-    ShaderLookupEntry staticShaderCache[kShaderCacheMask + 1u][2];
-    ShaderLookupEntry skinnedShaderCache[kShaderCacheMask + 1u][2];
+    ShaderLookupEntry staticShaderCache[kStaticShaderCacheMask + 1u][2];
+    ShaderLookupEntry skinnedShaderCache[kSkinnedShaderCacheMask + 1u][2];
 
     inline uint32_t claimPoolSlot(std::atomic<uint32_t>& nextPoolSlot) {
         if (poolCur == poolEnd) {
@@ -339,7 +345,7 @@ struct alignas(64) WorkerScratch {
     // On a cache miss during parallel execution, records the missing key and returns false so the mesh
     // falls back to main-thread draw while main thread populates g_knownStaticShaders for all future frames.
     inline bool tryLookupStaticShader(uint32_t key, bool allowDirect, void*& outShader) {
-        ShaderLookupEntry* set = staticShaderCache[((key ^ (key >> 16) ^ (key >> 7)) * 2654435761u >> 24) & kShaderCacheMask];
+        ShaderLookupEntry* set = staticShaderCache[((key ^ (key >> 16) ^ (key >> 7)) * 2654435761u >> 24) & kStaticShaderCacheMask];
         if (set[0].key == key) { outShader = set[0].shader; return true; }
         if (set[1].key == key) {
             std::swap(set[0], set[1]);
@@ -366,7 +372,7 @@ struct alignas(64) WorkerScratch {
     }
 
     inline bool tryLookupSkinnedShader(uint32_t key, bool allowDirect, void*& outShader) {
-        ShaderLookupEntry* set = skinnedShaderCache[(key * 2654435761u >> 24) & kShaderCacheMask];
+        ShaderLookupEntry* set = skinnedShaderCache[(key * 2654435761u >> 24) & kSkinnedShaderCacheMask];
         if (set[0].key == key) { outShader = set[0].shader; return true; }
         if (set[1].key == key) {
             std::swap(set[0], set[1]);

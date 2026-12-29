@@ -18,6 +18,7 @@ static inline void copyLightFloats(float* dst, const float* src, uint32_t nFloat
     std::memcpy(dst, src, static_cast<size_t>(nFloats) * sizeof(float));
 }
 
+template <bool Profile>
 static inline void bindCachedTexture(IDirect3DDevice9* dev,
                                      uint32_t st,
                                      IDirect3DBaseTexture9* tex,
@@ -33,13 +34,13 @@ static inline void bindCachedTexture(IDirect3DDevice9* dev,
         g_lastTexValidMask |= stBit;
     }
     if ((g_lastTexValidMask & stBit) && g_lastTex[st] == tex) {
-        ++localTexSkipped;
+        if constexpr (Profile) ++localTexSkipped;
     } else {
         dev->SetTexture(static_cast<DWORD>(st), tex);
         g_lastTex[st] = tex;
         g_lastTexValidMask |= stBit;
         g_directTexTouchedMask |= stBit;
-        ++localTexWrites;
+        if constexpr (Profile) ++localTexWrites;
     }
 }
 
@@ -169,20 +170,19 @@ bool flushPreDrawApply(void* sm, ID3DXEffect* eff) {
     g_effectDirty = true;
     if (g_profileEnabled) {
         ++g_statEffectFallbackOps;
-        if (meta.debugName[0] && g_fallbackNameCounts.size() < 256u) {
-            ++g_fallbackNameCounts[std::string(meta.debugName)];
-        }
+        ++meta.hitCount;
     }
 }
 
-void executeDirectOps(IDirect3DDevice9* dev,
-                      ID3DXEffect* effect,
-                      RenderQueueEntryRaw* entry,
-                      const DirectOp* ops,
-                      uint32_t opCount,
-                      const DirectOpMeta* metas,
-                      uint8_t* globalConstBlk,
-                      bool hasBytesOp) {
+template <bool Profile>
+static void executeDirectOpsImpl(IDirect3DDevice9* dev,
+                                 ID3DXEffect* effect,
+                                 RenderQueueEntryRaw* entry,
+                                 const DirectOp* ops,
+                                 uint32_t opCount,
+                                 const DirectOpMeta* metas,
+                                 uint8_t* globalConstBlk,
+                                 bool hasBytesOp) {
     if (opCount == 0 || !ops) return;
 
     using namespace proffsets::renddx9;
@@ -276,7 +276,7 @@ void executeDirectOps(IDirect3DDevice9* dev,
             }
             dev->SetVertexShaderConstantF(static_cast<UINT>(op.vsReg), g_fusedMatBuf,
                                           static_cast<UINT>(op.vsCount) + op.u.fused.vsCount2);
-            ++localConstWrites;
+            if constexpr (Profile) ++localConstWrites;
             if (op.psReg >= 0) {
                 const float* psSrc = g_fusedMatBuf;
                 alignas(16) float psTmp[16];
@@ -296,7 +296,7 @@ void executeDirectOps(IDirect3DDevice9* dev,
                     }
                 }
                 dev->SetPixelShaderConstantF(static_cast<UINT>(op.psReg), psSrc, op.psCount);
-                ++localConstWrites;
+                if constexpr (Profile) ++localConstWrites;
             }
             if (op.u.fused.psReg2 >= 0) {
                 const float* psSrc2 = dst2;
@@ -312,7 +312,7 @@ void executeDirectOps(IDirect3DDevice9* dev,
                     }
                 }
                 dev->SetPixelShaderConstantF(static_cast<UINT>(op.u.fused.psReg2), psSrc2, op.u.fused.psCount2);
-                ++localConstWrites;
+                if constexpr (Profile) ++localConstWrites;
             }
             break;
         }
@@ -332,7 +332,7 @@ void executeDirectOps(IDirect3DDevice9* dev,
                     src = transposed;
                 }
                 dev->SetVertexShaderConstantF(static_cast<UINT>(op.vsReg), src, op.vsCount);
-                ++localConstWrites;
+                if constexpr (Profile) ++localConstWrites;
             }
             if (op.psReg >= 0) {
                 const float* src = m;
@@ -341,7 +341,7 @@ void executeDirectOps(IDirect3DDevice9* dev,
                     src = transposed;
                 }
                 dev->SetPixelShaderConstantF(static_cast<UINT>(op.psReg), src, op.psCount);
-                ++localConstWrites;
+                if constexpr (Profile) ++localConstWrites;
             }
             break;
         }
@@ -377,7 +377,7 @@ void executeDirectOps(IDirect3DDevice9* dev,
                         src = g_userDataBuf;
                     }
                     dev->SetVertexShaderConstantF(static_cast<UINT>(op.vsReg), src, regs);
-                    ++localConstWrites;
+                    if constexpr (Profile) ++localConstWrites;
                 }
             }
             if (op.psReg >= 0) {
@@ -394,7 +394,7 @@ void executeDirectOps(IDirect3DDevice9* dev,
                         src = g_userDataBuf;
                     }
                     dev->SetPixelShaderConstantF(static_cast<UINT>(op.psReg), src, regs);
-                    ++localConstWrites;
+                    if constexpr (Profile) ++localConstWrites;
                 }
             }
             break;
@@ -406,7 +406,7 @@ void executeDirectOps(IDirect3DDevice9* dev,
                 : static_cast<DWORD>(*reinterpret_cast<const int32_t*>(payload));
             const uint8_t slot = op.u.rs.rsSlot;
             if (g_lastRsValid[slot] && g_lastRsVal[slot] == val) {
-                ++localConstSkipped;
+                if constexpr (Profile) ++localConstSkipped;
                 break;
             }
             if (g_stateManagerPtr && *g_stateManagerPtr) {
@@ -418,7 +418,7 @@ void executeDirectOps(IDirect3DDevice9* dev,
                 g_lastRsVal[slot] = val;
                 g_lastRsValid[slot] = true;
                 g_materialStateDirty = true;
-                ++localConstWrites;
+                if constexpr (Profile) ++localConstWrites;
             }
             break;
         }
@@ -430,7 +430,7 @@ void executeDirectOps(IDirect3DDevice9* dev,
                 uint32_t* c = g_dedupVal[tag];
                 if ((g_dedupValidMask & bit) &&
                     (((d[0] ^ c[0]) | (d[1] ^ c[1]) | (d[2] ^ c[2]) | (d[3] ^ c[3])) == 0u)) {
-                    ++localConstSkipped;
+                    if constexpr (Profile) ++localConstSkipped;
                     break;
                 }
                 c[0] = d[0]; c[1] = d[1]; c[2] = d[2]; c[3] = d[3];
@@ -439,11 +439,11 @@ void executeDirectOps(IDirect3DDevice9* dev,
             const float* v = reinterpret_cast<const float*>(payload);
             if (op.vsReg >= 0) {
                 dev->SetVertexShaderConstantF(static_cast<UINT>(op.vsReg), v, 1);
-                ++localConstWrites;
+                if constexpr (Profile) ++localConstWrites;
             }
             if (op.psReg >= 0) {
                 dev->SetPixelShaderConstantF(static_cast<UINT>(op.psReg), v, 1);
-                ++localConstWrites;
+                if constexpr (Profile) ++localConstWrites;
             }
             break;
         }
@@ -452,11 +452,11 @@ void executeDirectOps(IDirect3DDevice9* dev,
             alignas(16) float tmp[4] = {v[0], v[1], v[2], 0.0f};
             if (op.vsReg >= 0) {
                 dev->SetVertexShaderConstantF(static_cast<UINT>(op.vsReg), tmp, 1);
-                ++localConstWrites;
+                if constexpr (Profile) ++localConstWrites;
             }
             if (op.psReg >= 0) {
                 dev->SetPixelShaderConstantF(static_cast<UINT>(op.psReg), tmp, 1);
-                ++localConstWrites;
+                if constexpr (Profile) ++localConstWrites;
             }
             break;
         }
@@ -468,7 +468,7 @@ void executeDirectOps(IDirect3DDevice9* dev,
                 uint32_t* c = g_dedupVal[tag];
                 if ((g_dedupValidMask & bit) &&
                     (((d[0] ^ c[0]) | (d[1] ^ c[1]) | c[2] | c[3]) == 0u)) {
-                    ++localConstSkipped;
+                    if constexpr (Profile) ++localConstSkipped;
                     break;
                 }
                 c[0] = d[0]; c[1] = d[1]; c[2] = 0u; c[3] = 0u;
@@ -478,11 +478,11 @@ void executeDirectOps(IDirect3DDevice9* dev,
             alignas(16) float tmp[4] = {v[0], v[1], 0.0f, 0.0f};
             if (op.vsReg >= 0) {
                 dev->SetVertexShaderConstantF(static_cast<UINT>(op.vsReg), tmp, 1);
-                ++localConstWrites;
+                if constexpr (Profile) ++localConstWrites;
             }
             if (op.psReg >= 0) {
                 dev->SetPixelShaderConstantF(static_cast<UINT>(op.psReg), tmp, 1);
-                ++localConstWrites;
+                if constexpr (Profile) ++localConstWrites;
             }
             break;
         }
@@ -495,7 +495,7 @@ void executeDirectOps(IDirect3DDevice9* dev,
                 uint32_t* c = g_dedupVal[tag];
                 if ((g_dedupValidMask & bit) &&
                     (((bits ^ c[0]) | (bits ^ c[1]) | (bits ^ c[2]) | (bits ^ c[3])) == 0u)) {
-                    ++localConstSkipped;
+                    if constexpr (Profile) ++localConstSkipped;
                     break;
                 }
                 c[0] = c[1] = c[2] = c[3] = bits;
@@ -505,11 +505,11 @@ void executeDirectOps(IDirect3DDevice9* dev,
             alignas(16) float tmp[4] = {f, f, f, f};
             if (op.vsReg >= 0) {
                 dev->SetVertexShaderConstantF(static_cast<UINT>(op.vsReg), tmp, 1);
-                ++localConstWrites;
+                if constexpr (Profile) ++localConstWrites;
             }
             if (op.psReg >= 0) {
                 dev->SetPixelShaderConstantF(static_cast<UINT>(op.psReg), tmp, 1);
-                ++localConstWrites;
+                if constexpr (Profile) ++localConstWrites;
             }
             break;
         }
@@ -518,11 +518,11 @@ void executeDirectOps(IDirect3DDevice9* dev,
             alignas(16) float tmp[4] = {f, f, f, f};
             if (op.vsReg >= 0) {
                 dev->SetVertexShaderConstantF(static_cast<UINT>(op.vsReg), tmp, 1);
-                ++localConstWrites;
+                if constexpr (Profile) ++localConstWrites;
             }
             if (op.psReg >= 0) {
                 dev->SetPixelShaderConstantF(static_cast<UINT>(op.psReg), tmp, 1);
-                ++localConstWrites;
+                if constexpr (Profile) ++localConstWrites;
             }
             break;
         }
@@ -531,24 +531,24 @@ void executeDirectOps(IDirect3DDevice9* dev,
             alignas(16) float tmp[4] = {f, f, f, f};
             if (op.vsReg >= 0) {
                 dev->SetVertexShaderConstantF(static_cast<UINT>(op.vsReg), tmp, 1);
-                ++localConstWrites;
+                if constexpr (Profile) ++localConstWrites;
             }
             if (op.psReg >= 0) {
                 dev->SetPixelShaderConstantF(static_cast<UINT>(op.psReg), tmp, 1);
-                ++localConstWrites;
+                if constexpr (Profile) ++localConstWrites;
             }
             break;
         }
         case HolderKind::Texture: {
             IDirect3DBaseTexture9* tex = *reinterpret_cast<IDirect3DBaseTexture9* const*>(payload);
-            bindCachedTexture(dev, static_cast<uint32_t>(op.u.samplerStage), tex, localTexWrites, localTexSkipped);
+            bindCachedTexture<Profile>(dev, static_cast<uint32_t>(op.u.samplerStage), tex, localTexWrites, localTexSkipped);
             break;
         }
         case HolderKind::EngineTexture: {
             const uint8_t* engTex = *reinterpret_cast<const uint8_t* const*>(payload);
             if (!engTex) break; // Matches retail raApplyEngineTexture: no-op on null EngineTexture*
             IDirect3DBaseTexture9* tex = *reinterpret_cast<IDirect3DBaseTexture9* const*>(engTex + kEngineTex_BaseTexOff);
-            bindCachedTexture(dev, static_cast<uint32_t>(op.u.samplerStage), tex, localTexWrites, localTexSkipped);
+            bindCachedTexture<Profile>(dev, static_cast<uint32_t>(op.u.samplerStage), tex, localTexWrites, localTexSkipped);
             break;
         }
         case HolderKind::LightRecordPtr: {
@@ -562,7 +562,7 @@ void executeDirectOps(IDirect3DDevice9* dev,
             const uint32_t nFloats = kLightFloats[maxRegs];
             if (g_lastDirectLightsRegs >= maxRegs &&
                 equalLightFloats(g_lastDirectLights, f, nFloats)) {
-                ++localConstSkipped;
+                if constexpr (Profile) ++localConstSkipped;
                 break;
             }
             copyLightFloats(g_lastDirectLights, f, nFloats);
@@ -583,11 +583,11 @@ void executeDirectOps(IDirect3DDevice9* dev,
             }
             if (op.vsReg >= 0) {
                 dev->SetVertexShaderConstantF(static_cast<UINT>(op.vsReg), &regs[0][0], op.vsCount);
-                ++localConstWrites;
+                if constexpr (Profile) ++localConstWrites;
             }
             if (op.psReg >= 0) {
                 dev->SetPixelShaderConstantF(static_cast<UINT>(op.psReg), &regs[0][0], op.psCount);
-                ++localConstWrites;
+                if constexpr (Profile) ++localConstWrites;
             }
             break;
         }
@@ -600,11 +600,26 @@ void executeDirectOps(IDirect3DDevice9* dev,
         }
     }
 
-    if (g_profileEnabled) {
+    if constexpr (Profile) {
         g_statConstWrites += localConstWrites;
         g_statConstSkipped += localConstSkipped;
         g_statTexWrites += localTexWrites;
         g_statTexSkipped += localTexSkipped;
+    }
+}
+
+void executeDirectOps(IDirect3DDevice9* dev,
+                      ID3DXEffect* effect,
+                      RenderQueueEntryRaw* entry,
+                      const DirectOp* ops,
+                      uint32_t opCount,
+                      const DirectOpMeta* metas,
+                      uint8_t* globalConstBlk,
+                      bool hasBytesOp) {
+    if (__builtin_expect(!g_profileEnabled, 1)) {
+        executeDirectOpsImpl<false>(dev, effect, entry, ops, opCount, metas, globalConstBlk, hasBytesOp);
+    } else {
+        executeDirectOpsImpl<true>(dev, effect, entry, ops, opCount, metas, globalConstBlk, hasBytesOp);
     }
 }
 

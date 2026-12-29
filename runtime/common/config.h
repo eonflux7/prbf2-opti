@@ -7,6 +7,8 @@ namespace propti {
 struct Config {
     bool enabled = true;
     bool logEnabled = true;
+    bool profileEnabled = false; // opt-in per-call hot-path QPC/stat profiling (0 = off for max FPS)
+    bool shaderDiag = false;     // opt-in SkinnedMesh shader-map diagnostic hooks (0 = off)
     bool crashDumps = true;      // write pr_opti_crash.log + compact pr_opti_crash.dmp on unhandled crash
     bool allowUnverified = false;// allow hooking non-1.9.0.1 PRBF2.exe / RendDX9.dll binaries
     int statusOverlay = 1;       // 0 = off, 1 = menu + console (default), 2 = always

@@ -61,6 +61,11 @@ struct BannerLine {
     uint32_t badgeColor = kColOk;
     std::string suffix;
     uint32_t suffixColor = kColLabel;
+    std::string full;
+    int wPre = 0;
+    int wBdg = 0;
+    int wSuf = 0;
+    int measuredFontPx = 0;
 };
 
 constexpr size_t kMaxBannerLines = 5;
@@ -144,6 +149,15 @@ void pushLine(std::string prefix, uint32_t prefixColor,
     dst.badgeColor = badgeColor;
     dst.suffix = std::move(suffix);
     dst.suffixColor = suffixColor;
+    dst.full.clear();
+    dst.full.reserve(dst.prefix.size() + dst.badge.size() + dst.suffix.size());
+    dst.full.append(dst.prefix);
+    dst.full.append(dst.badge);
+    dst.full.append(dst.suffix);
+    dst.wPre = 0;
+    dst.wBdg = 0;
+    dst.wSuf = 0;
+    dst.measuredFontPx = 0;
 }
 
 void appendModuleLine(const char* label, const prloader::ModuleStatus& mod) {
@@ -303,6 +317,9 @@ void releaseD3dxResources() {
     }
     g_d3dxDev = nullptr;
     g_d3dxFontPx = 0;
+    for (size_t i = 0; i < kMaxBannerLines; ++i) {
+        g_lines[i].measuredFontPx = 0;
+    }
 }
 
 PR_HOOK_ALIGN void __attribute__((thiscall)) hookStateMgrOnLost(void* self) {
@@ -413,6 +430,7 @@ bool ensureD3dxFont(IDirect3DDevice9* dev, int desiredPx) {
 
 int measureD3dxSegment(ID3DXFont* font, const std::string& text) {
     if (text.empty()) return 0;
+    const int len = static_cast<int>(text.size());
     RECT rc{0, 0, 0, 0};
     // DT_CALCRECT omits trailing space width in GDI/D3DX unless we measure with a sentinel;
     // append '|' and subtract '|' width when trailing space is present so "PR Opti v1.5.3 " keeps its gap.
@@ -421,21 +439,24 @@ int measureD3dxSegment(ID3DXFont* font, const std::string& text) {
         tmp.push_back('|');
         RECT rcWith{0, 0, 0, 0};
         RECT rcBar{0, 0, 0, 0};
-        font->DrawTextA(nullptr, tmp.c_str(), -1, &rcWith, DT_LEFT | DT_SINGLELINE | DT_CALCRECT | DT_NOCLIP, 0);
-        font->DrawTextA(nullptr, "|", -1, &rcBar, DT_LEFT | DT_SINGLELINE | DT_CALCRECT | DT_NOCLIP, 0);
+        font->DrawTextA(nullptr, tmp.c_str(), static_cast<int>(tmp.size()), &rcWith,
+                        DT_LEFT | DT_SINGLELINE | DT_CALCRECT | DT_NOCLIP, 0);
+        font->DrawTextA(nullptr, "|", 1, &rcBar,
+                        DT_LEFT | DT_SINGLELINE | DT_CALCRECT | DT_NOCLIP, 0);
         return std::max(0L, rcWith.right - rcBar.right);
     }
-    font->DrawTextA(nullptr, text.c_str(), -1, &rc, DT_LEFT | DT_SINGLELINE | DT_CALCRECT | DT_NOCLIP, 0);
+    font->DrawTextA(nullptr, text.c_str(), len, &rc, DT_LEFT | DT_SINGLELINE | DT_CALCRECT | DT_NOCLIP, 0);
     return static_cast<int>(rc.right);
 }
 
 void drawD3dxSegment(ID3DXFont* font, ID3DXSprite* sprite, int x, int y, int shadowOff,
                      uint32_t argb, const std::string& text) {
     if (text.empty()) return;
+    const int len = static_cast<int>(text.size());
     RECT rcS{x + shadowOff, y + shadowOff, x + shadowOff + 2000, y + shadowOff + 200};
-    font->DrawTextA(sprite, text.c_str(), -1, &rcS, DT_LEFT | DT_SINGLELINE | DT_NOCLIP, kColShadow);
+    font->DrawTextA(sprite, text.c_str(), len, &rcS, DT_LEFT | DT_SINGLELINE | DT_NOCLIP, kColShadow);
     RECT rc{x, y, x + 2000, y + 200};
-    font->DrawTextA(sprite, text.c_str(), -1, &rc, DT_LEFT | DT_SINGLELINE | DT_NOCLIP, argb);
+    font->DrawTextA(sprite, text.c_str(), len, &rc, DT_LEFT | DT_SINGLELINE | DT_NOCLIP, argb);
 }
 
 bool drawWithD3dx(float vpW, float vpH, bool inGameNow) {
@@ -445,6 +466,16 @@ bool drawWithD3dx(float vpW, float vpH, bool inGameNow) {
     // Resolution-aware crisp em-height: ~14px @ 720p, ~17px @ 900p, ~20px @ 1080p, ~27px @ 1440p, ~40px @ 4K
     const int fontPx = std::clamp(static_cast<int>(std::lround(vpH * 0.0185f)), 13, 42);
     if (!ensureD3dxFont(dev, fontPx)) return false;
+
+    for (size_t i = 0; i < g_lineCount; ++i) {
+        BannerLine& ln = g_lines[i];
+        if (ln.measuredFontPx != fontPx) {
+            ln.wPre = measureD3dxSegment(g_d3dxFont, ln.prefix);
+            ln.wBdg = measureD3dxSegment(g_d3dxFont, ln.badge);
+            ln.wSuf = measureD3dxSegment(g_d3dxFont, ln.suffix);
+            ln.measuredFontPx = fontPx;
+        }
+    }
 
     const int lineStep = static_cast<int>(std::ceil(static_cast<float>(fontPx) * 1.32f));
     const int shadowOff = std::max(1, fontPx / 16);
@@ -463,11 +494,11 @@ bool drawWithD3dx(float vpW, float vpH, bool inGameNow) {
             const int cy = startY + static_cast<int>(i) * lineStep;
             if (!ln.prefix.empty()) {
                 drawD3dxSegment(g_d3dxFont, g_d3dxSprite, cx, cy, shadowOff, ln.prefixColor, ln.prefix);
-                cx += measureD3dxSegment(g_d3dxFont, ln.prefix);
+                cx += ln.wPre;
             }
             if (!ln.badge.empty()) {
                 drawD3dxSegment(g_d3dxFont, g_d3dxSprite, cx, cy, shadowOff, ln.badgeColor, ln.badge);
-                cx += measureD3dxSegment(g_d3dxFont, ln.badge);
+                cx += ln.wBdg;
             }
             if (!ln.suffix.empty()) {
                 drawD3dxSegment(g_d3dxFont, g_d3dxSprite, cx, cy, shadowOff, ln.suffixColor, ln.suffix);
@@ -479,18 +510,15 @@ bool drawWithD3dx(float vpW, float vpH, bool inGameNow) {
         const int startY = static_cast<int>(std::lround(vpH * 0.014f));
         for (size_t i = 0; i < g_lineCount; ++i) {
             const BannerLine& ln = g_lines[i];
-            const int wPre = measureD3dxSegment(g_d3dxFont, ln.prefix);
-            const int wBdg = measureD3dxSegment(g_d3dxFont, ln.badge);
-            const int wSuf = measureD3dxSegment(g_d3dxFont, ln.suffix);
-            int cx = std::max(8, static_cast<int>(std::lround(vpW)) - marginX - (wPre + wBdg + wSuf));
+            int cx = std::max(8, static_cast<int>(std::lround(vpW)) - marginX - (ln.wPre + ln.wBdg + ln.wSuf));
             const int cy = startY + static_cast<int>(i) * lineStep;
             if (!ln.prefix.empty()) {
                 drawD3dxSegment(g_d3dxFont, g_d3dxSprite, cx, cy, shadowOff, ln.prefixColor, ln.prefix);
-                cx += wPre;
+                cx += ln.wPre;
             }
             if (!ln.badge.empty()) {
                 drawD3dxSegment(g_d3dxFont, g_d3dxSprite, cx, cy, shadowOff, ln.badgeColor, ln.badge);
-                cx += wBdg;
+                cx += ln.wBdg;
             }
             if (!ln.suffix.empty()) {
                 drawD3dxSegment(g_d3dxFont, g_d3dxSprite, cx, cy, shadowOff, ln.suffixColor, ln.suffix);
@@ -530,9 +558,8 @@ void drawWithFontPortedFallback(void* writer, float vpW, float vpH, bool inGameN
 
     for (size_t i = 0; i < g_lineCount; ++i) {
         const BannerLine& ln = g_lines[i];
-        std::string full = ln.prefix + ln.badge + ln.suffix;
         propti::VC71String s{};
-        g_strCtor(&s, full.c_str());
+        g_strCtor(&s, ln.full.c_str());
         float x = startX;
         if (inGameNow && fnGetWidth) {
             x = std::max(8.0f, vpW - 12.0f - static_cast<float>(fnGetWidth(font, &s)));

@@ -52,7 +52,8 @@ build_version_res() {
     clean_ver="1,0,0,0"
   fi
 
-  cat > "$rc_file" <<EOF
+  local tmp_rc="$rc_file.tmp"
+  cat > "$tmp_rc" <<EOF
 #include <winver.h>
 VS_VERSION_INFO VERSIONINFO
 FILEVERSION ${clean_ver}
@@ -84,8 +85,94 @@ BEGIN
   END
 END
 EOF
-  i686-w64-mingw32-windres "$rc_file" -O coff -o "$res_file"
+  if [ ! -f "$res_file" ] || [ ! -f "$rc_file" ] || ! cmp -s "$tmp_rc" "$rc_file" || [ "$RT/build.sh" -nt "$res_file" ]; then
+    mv -f "$tmp_rc" "$rc_file"
+    i686-w64-mingw32-windres "$rc_file" -O coff -o "$res_file"
+  else
+    rm -f "$tmp_rc"
+  fi
   printf "%s" "$res_file"
+}
+
+dep_needs_rebuild() {
+  local obj="$1"
+  local dep="$2"
+  shift 2
+  if [ ! -f "$obj" ] || [ ! -f "$dep" ]; then
+    return 0
+  fi
+  local p
+  for p in "$@"; do
+    if [ -f "$p" ] && [ "$p" -nt "$obj" ]; then
+      return 0
+    fi
+  done
+  local deps h
+  deps="$(awk '\''
+    {
+      cont = ($0 ~ /\\$/)
+      sub(/\\$/, " ")
+      line = line " " $0
+      if (cont) next
+      sub(/^[^:]*:[[:space:]]*/, "", line)
+      n = split(line, arr, /[[:space:]]+/)
+      for (i = 1; i <= n; i++) {
+        if (arr[i] != "") print arr[i]
+      }
+      line = ""
+    }
+  '\'' "$dep")"
+  while IFS= read -r h; do
+    [ -n "$h" ] || continue
+    if [ ! -f "$h" ] || [ "$h" -nt "$obj" ]; then
+      return 0
+    fi
+  done <<< "$deps"
+  return 1
+}
+
+needs_link() {
+  local out="$1"
+  shift
+  if [ ! -f "$out" ]; then
+    return 0
+  fi
+  local p
+  for p in "$@"; do
+    if [ -n "$p" ] && [ -f "$p" ] && [ "$p" -nt "$out" ]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+MAX_JOBS="$(nproc 2>/dev/null || echo 4)"
+case "$MAX_JOBS" in
+  ""|*[!0-9]*|0) MAX_JOBS=4 ;;
+esac
+JOB_PIDS=()
+FAILED=0
+
+wait_for_slot() {
+  while [ "${#JOB_PIDS[@]}" -ge "$MAX_JOBS" ]; do
+    if ! wait "${JOB_PIDS[0]}"; then
+      FAILED=1
+    fi
+    JOB_PIDS=("${JOB_PIDS[@]:1}")
+  done
+}
+
+wait_all_jobs() {
+  local pid
+  for pid in "${JOB_PIDS[@]}"; do
+    if ! wait "$pid"; then
+      FAILED=1
+    fi
+  done
+  JOB_PIDS=()
+  if [ "$FAILED" -ne 0 ]; then
+    return 1
+  fi
 }
 
 split_and_strip() {
@@ -167,99 +254,84 @@ ZLIB_SRCS=(
   "$RT/pr_opti/third_party/zlib/zutil.c"
 )
 OBJS=()
-newest_hdr=0
-for h in "$RT/build.sh" "$RT/VERSION" "$OUT/git_sha.txt" "$RT/common/"*.h "$RT/pr_opti/include/"*.h "$RT/pr_opti/src/"*.h "$RT/pr_opti/third_party/zlib/"*.h "$RT/pr_opti/pr_opti.def"; do
-  [ -f "$h" ] || continue
-  hm="$(stat -c %Y "$h")"
-  if [ "$hm" -gt "$newest_hdr" ]; then newest_hdr="$hm"; fi
-done
-zlib_newest_hdr=0
-for h in "$RT/build.sh" "$RT/pr_opti/third_party/zlib/"*.h; do
-  [ -f "$h" ] || continue
-  hm="$(stat -c %Y "$h")"
-  if [ "$hm" -gt "$zlib_newest_hdr" ]; then zlib_newest_hdr="$hm"; fi
-done
-PIDS=()
 for s in "${SRCS[@]}"; do
   base="$(basename "$s" .cpp)"
   obj="$OUT/obj/${base}.o"
+  dep="$OUT/obj/${base}.d"
   OBJS+=("$obj")
-  need=0
-  if [ ! -f "$obj" ] || [ "$s" -nt "$obj" ]; then
-    need=1
-  else
-    om="$(stat -c %Y "$obj")"
-    if [ "$newest_hdr" -gt "$om" ]; then need=1; fi
-  fi
-  if [ "$need" -eq 1 ]; then
-    i686-w64-mingw32-g++ "${CXXFLAGS[@]}" -c "$s" -o "$obj" &
-    PIDS+=($!)
+  if dep_needs_rebuild "$obj" "$dep" "$s" "$RT/build.sh" "$RT/VERSION" "$OUT/git_sha.txt"; then
+    wait_for_slot
+    i686-w64-mingw32-g++ "${CXXFLAGS[@]}" -MMD -MF "$dep" -c "$s" -o "$obj" &
+    JOB_PIDS+=($!)
   fi
 done
 for s in "${ZLIB_SRCS[@]}"; do
   base="$(basename "$s" .c)"
   obj="$OUT/obj/zlib_${base}.o"
+  dep="$OUT/obj/zlib_${base}.d"
   OBJS+=("$obj")
-  need=0
-  if [ ! -f "$obj" ] || [ "$s" -nt "$obj" ]; then
-    need=1
-  else
-    om="$(stat -c %Y "$obj")"
-    if [ "$zlib_newest_hdr" -gt "$om" ]; then need=1; fi
-  fi
-  if [ "$need" -eq 1 ]; then
-    i686-w64-mingw32-gcc -O3 -msse2 -mfpmath=sse -DNO_GZIP -fno-strict-aliasing -fno-asynchronous-unwind-tables -ffunction-sections -fdata-sections -fvisibility=hidden -flto -w "-I${RT}/pr_opti/third_party/zlib" -c "$s" -o "$obj" &
-    PIDS+=($!)
+  if dep_needs_rebuild "$obj" "$dep" "$s" "$RT/build.sh"; then
+    wait_for_slot
+    i686-w64-mingw32-gcc -O3 -g -msse2 -mfpmath=sse -mpreferred-stack-boundary=4 -mincoming-stack-boundary=4 -DNO_GZIP -fno-strict-aliasing -fno-asynchronous-unwind-tables -ffunction-sections -fdata-sections -fvisibility=hidden -flto -w "-I${RT}/pr_opti/third_party/zlib" -MMD -MF "$dep" -c "$s" -o "$obj" &
+    JOB_PIDS+=($!)
   fi
 done
-for pid in "${PIDS[@]}"; do
-  wait "$pid"
-done
+wait_all_jobs
 
 OPTI_RES="$(build_version_res pr_opti "$RUNTIME_VERSION" "PR:BF2 Client CPU & Renderer Optimizer" "pr_opti.dll")"
 OPTI_LINK_EXTRA=()
 [ -n "$OPTI_RES" ] && OPTI_LINK_EXTRA+=("$OPTI_RES")
 
-i686-w64-mingw32-g++ -shared -m32 -O2 -g -flto=auto \
-  -static -static-libgcc -static-libstdc++ \
-  -Wl,--enable-stdcall-fixup -Wl,--kill-at -Wl,--gc-sections \
-  "-Wl,-Map=$OUT/symbols/pr_opti.dll.map" \
-  "${OBJS[@]}" "${OPTI_LINK_EXTRA[@]}" "$RT/pr_opti/pr_opti.def" \
-  -o "$OUT/pr_opti.dll" \
-  -lkernel32 -luser32
-split_and_strip "$OUT/pr_opti.dll"
-i686-w64-mingw32-objdump -p "$OUT/pr_opti.dll" | grep -E "DLL Name:|PrOpti_"
+if needs_link "$OUT/pr_opti.dll" "${OBJS[@]}" "${OPTI_LINK_EXTRA[@]}" "$RT/pr_opti/pr_opti.def" "$RT/build.sh" "$RT/VERSION" "$OUT/git_sha.txt"; then
+  i686-w64-mingw32-g++ -shared -m32 -O2 -g -flto=auto \
+    -msse2 -mfpmath=sse -mpreferred-stack-boundary=4 -mincoming-stack-boundary=4 \
+    -fno-math-errno -fno-exceptions -fno-rtti -fno-asynchronous-unwind-tables \
+    -static -static-libgcc -static-libstdc++ \
+    -Wl,--enable-stdcall-fixup -Wl,--kill-at -Wl,--gc-sections \
+    "-Wl,-Map=$OUT/symbols/pr_opti.dll.map" \
+    "${OBJS[@]}" "${OPTI_LINK_EXTRA[@]}" "$RT/pr_opti/pr_opti.def" \
+    -o "$OUT/pr_opti.dll" \
+    -lkernel32
+  split_and_strip "$OUT/pr_opti.dll"
+  i686-w64-mingw32-objdump -p "$OUT/pr_opti.dll" | grep -E "DLL Name:|PrOpti_"
+fi
 ls -lh "$OUT/pr_opti.dll"
 
 # Build Phase 0 drop-in thread-safe Memory.dll
 MEM_OBJ="$OUT/obj/memory_dll.o"
-if [ ! -f "$MEM_OBJ" ] || [ "$RT/build.sh" -nt "$MEM_OBJ" ] || [ "$RT/VERSION" -nt "$MEM_OBJ" ] || [ "$RT/memory_dll/memory_dll.cpp" -nt "$MEM_OBJ" ] || [ "$RT/memory_dll/Memory.def" -nt "$MEM_OBJ" ]; then
+MEM_DEP="$OUT/obj/memory_dll.d"
+if dep_needs_rebuild "$MEM_OBJ" "$MEM_DEP" "$RT/memory_dll/memory_dll.cpp" "$RT/build.sh" "$RT/VERSION"; then
   i686-w64-mingw32-g++ -O2 -g -msse2 -mfpmath=sse -mstackrealign -fno-math-errno -flto -std=c++17 \
     -fno-exceptions -fno-rtti -fno-asynchronous-unwind-tables \
     -ffunction-sections -fdata-sections -fvisibility=hidden \
     -Wall -Wextra -Wno-unused-parameter \
     -D_WIN32_WINNT=0x0601 -DWIN32_LEAN_AND_MEAN -DNOMINMAX \
+    -MMD -MF "$MEM_DEP" \
     -c "$RT/memory_dll/memory_dll.cpp" -o "$MEM_OBJ"
 fi
 MEM_RES="$(build_version_res Memory "$RUNTIME_VERSION" "PR:BF2 Thread-Safe Slab Memory Allocator" "Memory.dll")"
 MEM_LINK_EXTRA=()
 [ -n "$MEM_RES" ] && MEM_LINK_EXTRA+=("$MEM_RES")
 
-i686-w64-mingw32-g++ -shared -m32 -O2 -g -flto=auto \
-  -fno-exceptions -fno-rtti -fno-asynchronous-unwind-tables \
-  -static -static-libgcc \
-  -Wl,--gc-sections \
-  "-Wl,-Map=$OUT/symbols/Memory.dll.map" \
-  "$MEM_OBJ" "${MEM_LINK_EXTRA[@]}" "$RT/memory_dll/Memory.def" \
-  -o "$OUT/Memory.dll" \
-  -lkernel32
-split_and_strip "$OUT/Memory.dll"
-i686-w64-mingw32-objdump -p "$OUT/Memory.dll" | grep -E "DLL Name:|bf_malloc|bf_free|getSizeOfAllocation"
+if needs_link "$OUT/Memory.dll" "$MEM_OBJ" "${MEM_LINK_EXTRA[@]}" "$RT/memory_dll/Memory.def" "$RT/build.sh" "$RT/VERSION" "$OUT/git_sha.txt"; then
+  i686-w64-mingw32-g++ -shared -m32 -O2 -g -flto=auto \
+    -msse2 -mfpmath=sse -mstackrealign -fno-math-errno \
+    -fno-exceptions -fno-rtti -fno-asynchronous-unwind-tables \
+    -static -static-libgcc \
+    -Wl,--gc-sections \
+    "-Wl,-Map=$OUT/symbols/Memory.dll.map" \
+    "$MEM_OBJ" "${MEM_LINK_EXTRA[@]}" "$RT/memory_dll/Memory.def" \
+    -o "$OUT/Memory.dll" \
+    -lkernel32
+  split_and_strip "$OUT/Memory.dll"
+  i686-w64-mingw32-objdump -p "$OUT/Memory.dll" | grep -E "DLL Name:|bf_malloc|bf_free|getSizeOfAllocation"
+fi
 ls -lh "$OUT/Memory.dll"
 
 # Build standalone zero-overhead d3d9.dll loader shim (auto-loads sibling pr_opti.dll + optional pr_qol.dll in PRBF2.exe)
 LOADER_OBJ="$OUT/obj/d3d9_loader.o"
-if [ ! -f "$LOADER_OBJ" ] || [ "$RT/build.sh" -nt "$LOADER_OBJ" ] || [ "$RT/loader/d3d9_loader.cpp" -nt "$LOADER_OBJ" ] || [ "$RT/loader/d3d9.def" -nt "$LOADER_OBJ" ] || [ "$RT/common/loader_status.h" -nt "$LOADER_OBJ" ] || [ "$RT/VERSION" -nt "$LOADER_OBJ" ] || [ "$OUT/git_sha.txt" -nt "$LOADER_OBJ" ]; then
+LOADER_DEP="$OUT/obj/d3d9_loader.d"
+if dep_needs_rebuild "$LOADER_OBJ" "$LOADER_DEP" "$RT/loader/d3d9_loader.cpp" "$RT/build.sh" "$RT/VERSION" "$OUT/git_sha.txt"; then
   i686-w64-mingw32-g++ -O2 -g -msse2 -mfpmath=sse -mstackrealign -flto -std=c++17 \
     -fno-exceptions -fno-rtti -fno-asynchronous-unwind-tables \
     -ffunction-sections -fdata-sections -fvisibility=hidden \
@@ -268,22 +340,26 @@ if [ ! -f "$LOADER_OBJ" ] || [ "$RT/build.sh" -nt "$LOADER_OBJ" ] || [ "$RT/load
     "-DPR_OPTI_VERSION_STR=\"${RUNTIME_VERSION}\"" \
     "-DPR_OPTI_GIT_SHA_STR=\"${GIT_SHA}\"" \
     "-I${RT}/common" \
+    -MMD -MF "$LOADER_DEP" \
     -c "$RT/loader/d3d9_loader.cpp" -o "$LOADER_OBJ"
 fi
 LOADER_RES="$(build_version_res d3d9 "$RUNTIME_VERSION" "PR:BF2 Direct3D9 Loader Shim (PR Opti / PR QoL)" "d3d9.dll")"
 LOADER_LINK_EXTRA=()
 [ -n "$LOADER_RES" ] && LOADER_LINK_EXTRA+=("$LOADER_RES")
 
-i686-w64-mingw32-g++ -shared -m32 -O2 -g -flto=auto \
-  -fno-exceptions -fno-rtti -fno-asynchronous-unwind-tables \
-  -static -static-libgcc \
-  -Wl,--enable-stdcall-fixup -Wl,--kill-at -Wl,--gc-sections \
-  "-Wl,-Map=$OUT/symbols/d3d9.dll.map" \
-  "$LOADER_OBJ" "${LOADER_LINK_EXTRA[@]}" "$RT/loader/d3d9.def" \
-  -o "$OUT/d3d9.dll" \
-  -lkernel32
-split_and_strip "$OUT/d3d9.dll"
-i686-w64-mingw32-objdump -p "$OUT/d3d9.dll" | grep -E "DLL Name:|Direct3DCreate9"
+if needs_link "$OUT/d3d9.dll" "$LOADER_OBJ" "${LOADER_LINK_EXTRA[@]}" "$RT/loader/d3d9.def" "$RT/build.sh" "$RT/VERSION" "$OUT/git_sha.txt"; then
+  i686-w64-mingw32-g++ -shared -m32 -O2 -g -flto=auto \
+    -msse2 -mfpmath=sse -mstackrealign -fno-math-errno \
+    -fno-exceptions -fno-rtti -fno-asynchronous-unwind-tables \
+    -static -static-libgcc \
+    -Wl,--enable-stdcall-fixup -Wl,--kill-at -Wl,--gc-sections \
+    "-Wl,-Map=$OUT/symbols/d3d9.dll.map" \
+    "$LOADER_OBJ" "${LOADER_LINK_EXTRA[@]}" "$RT/loader/d3d9.def" \
+    -o "$OUT/d3d9.dll" \
+    -lkernel32
+  split_and_strip "$OUT/d3d9.dll"
+  i686-w64-mingw32-objdump -p "$OUT/d3d9.dll" | grep -E "DLL Name:|Direct3DCreate9"
+fi
 ls -lh "$OUT/d3d9.dll"
 
 # Build sibling pr_qol.dll (client-side QoL & verified retail PR bugfixes)
@@ -315,46 +391,36 @@ QOL_SRCS=(
   "$RT/pr_qol/src/ergonomics_qol.cpp"
 )
 QOL_OBJS=()
-qol_newest_hdr=0
-for h in "$RT/build.sh" "$RT/pr_qol/VERSION" "$OUT/git_sha.txt" "$RT/common/"*.h "$RT/pr_opti/include/"*.h "$RT/pr_qol/src/"*.h "$RT/pr_qol/pr_qol.def"; do
-  [ -f "$h" ] || continue
-  hm="$(stat -c %Y "$h")"
-  if [ "$hm" -gt "$qol_newest_hdr" ]; then qol_newest_hdr="$hm"; fi
-done
-QOL_PIDS=()
 for s in "${QOL_SRCS[@]}"; do
   base="$(basename "$s" .cpp)"
   obj="$OUT/obj/qol_${base}.o"
+  dep="$OUT/obj/qol_${base}.d"
   QOL_OBJS+=("$obj")
-  need=0
-  if [ ! -f "$obj" ] || [ "$s" -nt "$obj" ]; then
-    need=1
-  else
-    om="$(stat -c %Y "$obj")"
-    if [ "$qol_newest_hdr" -gt "$om" ]; then need=1; fi
-  fi
-  if [ "$need" -eq 1 ]; then
-    i686-w64-mingw32-g++ "${QOL_CXXFLAGS[@]}" -c "$s" -o "$obj" &
-    QOL_PIDS+=($!)
+  if dep_needs_rebuild "$obj" "$dep" "$s" "$RT/build.sh" "$RT/pr_qol/VERSION" "$OUT/git_sha.txt"; then
+    wait_for_slot
+    i686-w64-mingw32-g++ "${QOL_CXXFLAGS[@]}" -MMD -MF "$dep" -c "$s" -o "$obj" &
+    JOB_PIDS+=($!)
   fi
 done
-for pid in "${QOL_PIDS[@]}"; do
-  wait "$pid"
-done
+wait_all_jobs
 
 QOL_RES="$(build_version_res pr_qol "$QOL_VERSION" "PR:BF2 Client QoL & Retail Bugfix Pack" "pr_qol.dll")"
 QOL_LINK_EXTRA=()
 [ -n "$QOL_RES" ] && QOL_LINK_EXTRA+=("$QOL_RES")
 
-i686-w64-mingw32-g++ -shared -m32 -O2 -g -flto=auto \
-  -static -static-libgcc -static-libstdc++ \
-  -Wl,--enable-stdcall-fixup -Wl,--kill-at -Wl,--gc-sections \
-  "-Wl,-Map=$OUT/symbols/pr_qol.dll.map" \
-  "${QOL_OBJS[@]}" "${QOL_LINK_EXTRA[@]}" "$RT/pr_qol/pr_qol.def" \
-  -o "$OUT/pr_qol.dll" \
-  -lkernel32 -luser32 -lwinmm -lole32 -luuid
-split_and_strip "$OUT/pr_qol.dll"
-i686-w64-mingw32-objdump -p "$OUT/pr_qol.dll" | grep -E "DLL Name:|PrQol_"
+if needs_link "$OUT/pr_qol.dll" "${QOL_OBJS[@]}" "${QOL_LINK_EXTRA[@]}" "$RT/pr_qol/pr_qol.def" "$RT/build.sh" "$RT/pr_qol/VERSION" "$OUT/git_sha.txt"; then
+  i686-w64-mingw32-g++ -shared -m32 -O2 -g -flto=auto \
+    -msse2 -mfpmath=sse -mstackrealign -fno-math-errno \
+    -fno-exceptions -fno-rtti -fno-asynchronous-unwind-tables \
+    -static -static-libgcc -static-libstdc++ \
+    -Wl,--enable-stdcall-fixup -Wl,--kill-at -Wl,--gc-sections \
+    "-Wl,-Map=$OUT/symbols/pr_qol.dll.map" \
+    "${QOL_OBJS[@]}" "${QOL_LINK_EXTRA[@]}" "$RT/pr_qol/pr_qol.def" \
+    -o "$OUT/pr_qol.dll" \
+    -lkernel32 -luser32 -lwinmm -lole32 -luuid
+  split_and_strip "$OUT/pr_qol.dll"
+  i686-w64-mingw32-objdump -p "$OUT/pr_qol.dll" | grep -E "DLL Name:|PrQol_"
+fi
 ls -lh "$OUT/pr_qol.dll"
 ls -lh "$OUT/symbols/"
 '

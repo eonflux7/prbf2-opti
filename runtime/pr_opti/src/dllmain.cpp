@@ -124,10 +124,12 @@ PR_HOOK_ALIGN BOOL CALLBACK initOnceCallback(PINIT_ONCE, PVOID, PVOID*) {
 #define PR_OPTI_GIT_SHA_STR "unknown"
 #endif
 
-    logLine("loaded: version=%s git=%s enabled=%d crash_dumps=%d allow_unverified=%d cull=%d sim=%d light_fast=%d rashader=%d instancing=%d terrain=%d hud_render=%d mt_cull=%d mt_enq=%d mt_ovl=%d mt_og=%d l1_gsi=%d l2a=%d l2b=%d l2c=%d l5=%d l6=%d l7=%d l8=%d l9=%d l10=%d l11=%d l12=%d fast_disc=%d skip_geom_pre=%d snd_occ=%d reclaim_mem=%d def_pool_tex=%d threads=%d",
+    logLine("loaded: version=%s git=%s enabled=%d profile=%d shader_diag=%d crash_dumps=%d allow_unverified=%d cull=%d sim=%d light_fast=%d rashader=%d instancing=%d terrain=%d hud_render=%d mt_cull=%d mt_enq=%d mt_ovl=%d mt_og=%d l1_gsi=%d l2a=%d l2b=%d l2c=%d l5=%d l6=%d l7=%d l8=%d l9=%d l10=%d l11=%d l12=%d fast_disc=%d skip_geom_pre=%d snd_occ=%d reclaim_mem=%d def_pool_tex=%d threads=%d",
             PR_OPTI_VERSION_STR,
             PR_OPTI_GIT_SHA_STR,
             g_cfg.enabled ? 1 : 0,
+            g_cfg.profileEnabled ? 1 : 0,
+            g_cfg.shaderDiag ? 1 : 0,
             g_cfg.crashDumps ? 1 : 0,
             g_cfg.allowUnverified ? 1 : 0,
             g_cfg.optCullPrep ? 1 : 0,

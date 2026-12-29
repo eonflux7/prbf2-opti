@@ -76,7 +76,7 @@ struct InstDeclCache {
 // Dynamic D3DPOOL_DEFAULT ring-buffer vertex buffer for per-instance float4 streams.
 // Must be released on onLostDevice / onResetDevice / level reset / shutdown.
 struct InstanceBufferRing {
-    static constexpr uint32_t kCapacityBytes = 16u * 1024u * 1024u; // 16 MB (~131K 128B instances)
+    static constexpr uint32_t kCapacityBytes = 4u * 1024u * 1024u; // 4 MB (~32K 128B instances)
 
     IDirect3DVertexBuffer9* vb = nullptr;
     IDirect3DDevice9* ownerDev = nullptr;

@@ -46,6 +46,8 @@ void applyKeyValue(Config& cfg, const std::string& rawKey, const std::string& ra
 
     if (k == "enabled" || k == "enable") cfg.enabled = parseBool(v);
     else if (k == "log") cfg.logEnabled = parseBool(v);
+    else if (k == "profile" || k == "profile_enabled") cfg.profileEnabled = parseBool(v);
+    else if (k == "shader_diag") cfg.shaderDiag = parseBool(v);
     else if (k == "crash_dumps" || k == "crash_dump") cfg.crashDumps = parseBool(v);
     else if (k == "allow_unverified") cfg.allowUnverified = parseBool(v);
     else if (k == "status_overlay") {

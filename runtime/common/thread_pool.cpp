@@ -50,17 +50,46 @@ struct ThreadPool::Impl {
         std::atomic<bool> mainWaiting{false};
     } done;
 
-    // (e) Worker thread IDs in one cache line (for re-entrancy guard without TLS).
+    // (e) Worker thread IDs in one cache line (fallback if TlsAlloc fails).
     alignas(64) std::atomic<uint32_t> workerTids_[kMaxWorkerThreads] = {};
 
     // Cold lifecycle & timer calibration state
     alignas(64) std::vector<HANDLE> threads;
+    DWORD tlsIdx = TLS_OUT_OF_INDEXES;
     int64_t qpcFreq = 1;
     int64_t workerSpinTicks = 0;
     int64_t mainSpinTicks = 0;
     uint64_t tscWorkerSpin = 0;
     uint64_t tscMainSpin = 0;
     bool useTsc = false;
+
+    static inline void* fastTlsGetValue(DWORD idx) noexcept {
+#if defined(_M_IX86) || defined(__i386__)
+        if (idx < 64u) {
+            void* val;
+            // Windows x86-32 ABI: fs:[0x18] = NtCurrentTeb(), TEB::TlsSlots[0..63] at +0xE10.
+            __asm__ volatile(
+                "movl %%fs:0x18, %0\n\t"
+                "movl 0xE10(%0, %1, 4), %0"
+                : "=&r"(val)
+                : "r"(idx)
+            );
+            return val;
+        }
+#endif
+        return TlsGetValue(idx);
+    }
+
+    static inline uint32_t fastCurrentThreadId() noexcept {
+#if defined(_M_IX86) || defined(__i386__)
+        uint32_t tid;
+        // Windows x86-32 ABI: fs:[0x24] = TEB::ClientId.UniqueThread.
+        __asm__ volatile("movl %%fs:0x24, %0" : "=r"(tid));
+        return tid;
+#else
+        return static_cast<uint32_t>(GetCurrentThreadId());
+#endif
+    }
 
     struct WorkerStartArg {
         Impl* impl;
@@ -157,7 +186,13 @@ PR_HOOK_ALIGN DWORD WINAPI ThreadPool::Impl::workerMain(LPVOID raw) {
     Impl* impl = arg->impl;
     uint32_t idx = arg->idx;
     delete arg;
+    if (impl->tlsIdx != TLS_OUT_OF_INDEXES) {
+        TlsSetValue(impl->tlsIdx, impl);
+    }
     impl->runWorker(idx);
+    if (impl->tlsIdx != TLS_OUT_OF_INDEXES) {
+        TlsSetValue(impl->tlsIdx, nullptr);
+    }
     return 0;
 }
 #endif
@@ -172,6 +207,7 @@ void ThreadPool::start(uint32_t numWorkers) {
 
 #ifdef _WIN32
     impl_ = new Impl();
+    impl_->tlsIdx = TlsAlloc();
     impl_->qpcFreq = qpcFreq();
     // Keep workers warm across tight intra-frame barriers (cullPrep -> enqueue -> OverGrowth)
     // to avoid Wine CV wake latency, while still parking before the long flushWorld + Present tail.
@@ -189,6 +225,9 @@ void ThreadPool::start(uint32_t numWorkers) {
         impl_->useTsc = false;
     }
 
+    const bool needTidFallback = (impl_->tlsIdx == TLS_OUT_OF_INDEXES);
+    const DWORD createFlags = STACK_SIZE_PARAM_IS_A_RESERVATION | (needTidFallback ? CREATE_SUSPENDED : 0u);
+    constexpr SIZE_T kWorkerStackReserve = 256u * 1024u;
     const uint32_t cappedWorkers = std::min(numWorkers, kMaxWorkerThreads);
     workerCount_ = cappedWorkers;
     impl_->threads.reserve(cappedWorkers);
@@ -197,17 +236,24 @@ void ThreadPool::start(uint32_t numWorkers) {
         const uint32_t workerIdx = slot + 1u;
         auto* arg = new Impl::WorkerStartArg{impl_, workerIdx};
         DWORD tid = 0;
-        HANDLE h = CreateThread(nullptr, 0, &Impl::workerMain, arg, CREATE_SUSPENDED, &tid);
+        HANDLE h = CreateThread(nullptr, kWorkerStackReserve, &Impl::workerMain, arg, createFlags, &tid);
         if (h) {
-            impl_->workerTids_[slot].store(tid, std::memory_order_release);
+            if (needTidFallback) {
+                impl_->workerTids_[slot].store(tid, std::memory_order_release);
+            }
             impl_->threads.push_back(h);
-            ResumeThread(h);
+            if (needTidFallback) {
+                ResumeThread(h);
+            }
         } else {
             delete arg;
         }
     }
     workerCount_ = static_cast<uint32_t>(impl_->threads.size());
     if (workerCount_ == 0) {
+        if (impl_->tlsIdx != TLS_OUT_OF_INDEXES) {
+            TlsFree(impl_->tlsIdx);
+        }
         delete impl_;
         impl_ = nullptr;
     }
@@ -235,6 +281,11 @@ void ThreadPool::stop() {
     }
 #endif
     if (allExited) {
+#ifdef _WIN32
+        if (impl_->tlsIdx != TLS_OUT_OF_INDEXES) {
+            TlsFree(impl_->tlsIdx);
+        }
+#endif
         delete impl_;
     }
     impl_ = nullptr;
@@ -249,11 +300,18 @@ void ThreadPool::parallelFor(uint32_t count, uint32_t minGrain, SliceFn fn, void
     }
 
 #ifdef _WIN32
-    const uint32_t selfTid = GetCurrentThreadId();
-    for (uint32_t i = 0; i < workerCount_; ++i) {
-        if (impl_->workerTids_[i].load(std::memory_order_relaxed) == selfTid) {
+    if (impl_->tlsIdx != TLS_OUT_OF_INDEXES) {
+        if (Impl::fastTlsGetValue(impl_->tlsIdx) == impl_) {
             fn(0, count, 0, userCtx);
             return;
+        }
+    } else {
+        const uint32_t selfTid = Impl::fastCurrentThreadId();
+        for (uint32_t i = 0; i < workerCount_; ++i) {
+            if (impl_->workerTids_[i].load(std::memory_order_relaxed) == selfTid) {
+                fn(0, count, 0, userCtx);
+                return;
+            }
         }
     }
 

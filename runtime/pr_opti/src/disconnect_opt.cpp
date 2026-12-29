@@ -169,31 +169,70 @@ PR_HOOK_ALIGN void __fastcall hookObjTmplDeleteAll(void* self, void* /*edx*/,
         return;
     }
 
-    // Pre-scan m_globalTemplateList once to validate integrity and detect bulk-clear eligibility.
+    // Pre-scan m_globalTemplateList once to validate integrity, detect bulk-clear eligibility,
+    // and record flagged templates in a packed bitset so selective pass 2 skips getFlags().
     const uint32_t maxIters = (initialSize <= UINT32_MAX - 64u) ? (initialSize + 64u) : UINT32_MAX;
     uint32_t nodeCount = 0u;
     uint32_t flaggedCount = 0u;
     bool allFlagged = true;
 
+    struct PageRangeCache {
+        uintptr_t base = 0u;
+        uintptr_t end  = 0u;
+
+        inline bool check(const void* ptr, size_t len) noexcept {
+            if (!ptr) return false;
+            if (len == 0u) return true;
+            const uintptr_t p = reinterpret_cast<uintptr_t>(ptr);
+            if (p >= base && p < end && len <= (end - p)) return true;
+            MEMORY_BASIC_INFORMATION mbi{};
+            if (VirtualQuery(ptr, &mbi, sizeof(mbi)) == 0) return false;
+            if (mbi.State != MEM_COMMIT) return false;
+            if (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) return false;
+            const uintptr_t rbase = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+            if (p < rbase) return false;
+            const uintptr_t offset = p - rbase;
+            if (offset >= mbi.RegionSize || len > (mbi.RegionSize - offset)) return false;
+            if (mbi.RegionSize <= UINTPTR_MAX - rbase) {
+                base = rbase;
+                end  = rbase + mbi.RegionSize;
+            }
+            return true;
+        }
+    };
+    PageRangeCache nodeCache;
+    PageRangeCache tmplCache;
+    PageRangeCache vtCache;
+
+    std::vector<uint64_t> flaggedBits;
+    if (initialSize > 0u && initialSize <= (1u << 24)) {
+        flaggedBits.reserve((initialSize + 63u) >> 6u);
+    }
+
     ObjListNode* cur = listHead->next;
     while (cur != listHead) {
-        if (nodeCount >= maxIters || !cur || !isReadable(cur, sizeof(ObjListNode))) {
+        if (nodeCount >= maxIters || !cur || !nodeCache.check(cur, sizeof(ObjListNode))) {
             g_origDeleteAll(self, onlyRuntimeCreated);
             return;
         }
-        ++nodeCount;
+        const uint32_t idx = nodeCount++;
+        const uint32_t wordIdx = idx >> 6u;
+        if (wordIdx >= flaggedBits.size()) {
+            flaggedBits.push_back(0u);
+        }
         void* tmpl = cur->val;
-        if (!tmpl || !isReadable(tmpl, sizeof(void*))) {
+        if (!tmpl || !tmplCache.check(tmpl, sizeof(void*))) {
             allFlagged = false;
         } else {
             void** vt = vtblOf(tmpl);
-            if (!vt || !isReadable(&vt[kTmplSlotGetFlags], sizeof(void*))) {
+            if (!vt || !vtCache.check(&vt[kTmplSlotGetFlags], sizeof(void*))) {
                 g_origDeleteAll(self, onlyRuntimeCreated);
                 return;
             }
             auto getFlags = reinterpret_cast<FnTmplGetFlags>(vt[kTmplSlotGetFlags]);
             if ((getFlags(tmpl) & kFlagRuntimeCreated) != 0u) {
                 ++flaggedCount;
+                flaggedBits[wordIdx] |= (uint64_t{1} << (idx & 63u));
             } else {
                 allFlagged = false;
             }
@@ -239,16 +278,14 @@ PR_HOOK_ALIGN void __fastcall hookObjTmplDeleteAll(void* self, void* /*edx*/,
         // Selective O(N) path: unlink in O(1) instead of retail's O(N^2) std::list::remove.
         toRelease.reserve(flaggedCount);
 
+        uint32_t idx = 0u;
         cur = listHead->next;
         while (cur != listHead) {
             ObjListNode* next = cur->next;
             void* tmpl = cur->val;
-            bool remove = false;
-            if (tmpl && isReadable(tmpl, sizeof(void*))) {
-                void** vt = vtblOf(tmpl);
-                auto getFlags = reinterpret_cast<FnTmplGetFlags>(vt[kTmplSlotGetFlags]);
-                remove = (getFlags(tmpl) & kFlagRuntimeCreated) != 0u;
-            }
+            const bool remove = (idx < nodeCount) &&
+                                ((flaggedBits[idx >> 6u] & (uint64_t{1} << (idx & 63u))) != 0u);
+            ++idx;
             if (remove) {
                 if (tmpl == *activeTmplPtr) {
                     *activeTmplPtr = nullptr;

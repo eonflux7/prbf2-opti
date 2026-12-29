@@ -37,6 +37,7 @@ bool g_l10bApplied = false;
 bool g_l11Applied = false;
 bool g_l12Applied = false;
 bool g_shaderDiagApplied = false;
+bool g_shaderDiagEnabled = false;
 bool g_d3dx24LaaApplied = false;
 
 std::atomic<uint32_t> g_l12Posted{0};
@@ -163,12 +164,8 @@ bool applySkipFirstShaderReload(uintptr_t rendBase, LoadOptLogFn logFn) {
 // ---------------------------------------------------------------------------
 // L2b: Eliminate shipped .cfx double-read in EffectManager::compileEffect.
 // ---------------------------------------------------------------------------
-bool endsWithCfx(const VC71String* path) {
-    if (!path || !isReadable(path, sizeof(VC71String)) || path->capacity > 65536u) return false;
-    if (path->size < 4 || path->size > 4096) return false;
-    const char* p = path->c_str();
-    if (!p || !isReadable(p, path->size)) return false;
-    size_t n = path->size;
+bool endsWithCfx(const char* p, size_t n) noexcept {
+    if (!p || n < 4u || n > 4096u) return false;
     return p[n - 4] == '.' &&
            std::tolower(static_cast<unsigned char>(p[n - 3])) == 'c' &&
            std::tolower(static_cast<unsigned char>(p[n - 2])) == 'f' &&
@@ -229,7 +226,7 @@ PR_HOOK_ALIGN uint32_t __fastcall hookCompileEffectReadFile(void* thisPtr, void*
     const bool hasView = readVc71StringView(path, p, n);
     const ShaderFamily fam = hasView ? classifyShaderPath(p, n) : ShaderFamily::Other;
 
-    if (endsWithCfx(path)) {
+    if (hasView && endsWithCfx(p, n)) {
         if (outBuf) *outBuf = nullptr;
         g_cfxDoubleReadSkips.fetch_add(1, std::memory_order_relaxed);
         switch (fam) {
@@ -2117,10 +2114,31 @@ PR_HOOK_ALIGN void __stdcall throttledPostShaderLoadEvent(float percent) {
 PR_HOOK_ALIGN uint8_t __attribute__((thiscall)) hookRendererPresent(void* self, uint32_t mode) {
     if (mode == 2u && g_rendBase && self) {
         void* cb = nullptr;
+        static uintptr_t s_cachedBase = 0u;
+        static bool s_slotReadable = false;
+        static void* s_lastLoadStat = nullptr;
+        static bool s_lastStatReadable = false;
         auto** loadStatSlot = reinterpret_cast<void**>(g_rendBase + proffsets::renddx9::kGlobal_RendLoadStat);
-        if (isReadable(loadStatSlot, sizeof(void*)) && *loadStatSlot &&
-            isReadable(*loadStatSlot, sizeof(void*))) {
-            cb = *reinterpret_cast<void**>(*loadStatSlot);
+        if (s_cachedBase != g_rendBase) {
+            s_cachedBase = g_rendBase;
+            s_slotReadable = isReadable(loadStatSlot, sizeof(void*));
+            s_lastLoadStat = nullptr;
+            s_lastStatReadable = false;
+        }
+        if (s_slotReadable) {
+            void* ls = *loadStatSlot;
+            if (!ls) {
+                s_lastLoadStat = nullptr;
+                s_lastStatReadable = false;
+            } else {
+                if (ls != s_lastLoadStat) {
+                    s_lastLoadStat = ls;
+                    s_lastStatReadable = isReadable(ls, sizeof(void*));
+                }
+                if (s_lastStatReadable) {
+                    cb = *reinterpret_cast<void**>(ls);
+                }
+            }
         }
         const uint8_t spinIfBusy = *reinterpret_cast<const uint8_t*>(static_cast<const uint8_t*>(self) + 0x3AD);
         if (cb != nullptr && spinIfBusy == 0u) {
@@ -2216,6 +2234,7 @@ void installLoadOptHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg,
     g_exeBase = reinterpret_cast<uintptr_t>(exeMod);
     g_rendBase = reinterpret_cast<uintptr_t>(rendMod);
     g_loadLogFn = logFn;
+    g_shaderDiagEnabled = cfg.shaderDiag;
     uintptr_t rendBase = g_rendBase;
 
     if (cfg.optFastGameSpy && g_exeBase) {
@@ -2244,14 +2263,14 @@ void installLoadOptHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg,
             installThrottleShaderLoadUi(rendBase, logFn);
         }
         installD3dx24LaaFix(rendBase, logFn);
-        if (cfg.logEnabled) {
+        if (cfg.shaderDiag) {
             installShaderDiagHooks(rendBase, logFn);
         }
     }
 }
 
 void diagCheckSkinnedShaderLookup(uint32_t bits, const char* caller) {
-    if (!g_rendBase || !g_loadLogFn) return;
+    if (!g_shaderDiagEnabled || !g_rendBase || !g_loadLogFn) return;
     const auto* smMap = reinterpret_cast<const TechMapRaw*>(
         g_rendBase + proffsets::renddx9::kGlobal_SM_TechniquesMap);
     if (!techMapContainsKey(smMap, bits)) {

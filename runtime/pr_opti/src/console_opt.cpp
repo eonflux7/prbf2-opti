@@ -109,7 +109,7 @@ struct FlatCoIndex {
 };
 
 bool g_installed = false;
-bool g_logEnabled = false;
+bool g_profileEnabled = false;
 void* g_indexedMgr = nullptr;
 void* g_indexedMapHead = nullptr;
 void* g_indexedMapRoot = nullptr;
@@ -118,15 +118,6 @@ void* g_indexedMapRight = nullptr;
 uint32_t g_indexedMapSize = 0xFFFFFFFFu;
 uint32_t g_indexRebuilds = 0;
 FlatCoIndex g_coIndex;
-
-inline uint64_t hashLower(const char* p, size_t n) {
-    uint64_t h = kFnv1a64Offset;
-    for (size_t i = 0; i < n; ++i) {
-        h ^= toLowerAscii(static_cast<unsigned char>(p[i]));
-        h *= kFnv1a64Prime;
-    }
-    return h;
-}
 
 inline uint64_t hashLowerConcat(const char* a, size_t na, const char* b, size_t nb) {
     uint64_t h = kFnv1a64Offset;
@@ -189,8 +180,8 @@ void ensureFrameInit(ScratchFrame& f) {
 
 inline void assignVc71(VC71String& dst, const char* data, size_t len) {
     // In VC7.1 std::string the buffer is exclusively owned (never refcounted/COW).
-    // Safe for both SSO (capacity < 16) and grown heap buffers (capacity >= 16).
-    if (len < dst.capacity && dst.capacity <= 65536u) {
+    // Safe for both SSO (capacity < 16, 15 chars + NUL) and grown heap buffers (capacity >= 16).
+    if (len <= dst.capacity && dst.capacity <= 65536u) {
         char* outBuf = (dst.capacity < 16u) ? dst.bx.buf : const_cast<char*>(dst.bx.ptr);
         if (outBuf) {
             if (len > 0) std::memcpy(outBuf, data, len);
@@ -238,6 +229,14 @@ bool ensureConsoleObjIndex() {
     auto* mb = reinterpret_cast<uint8_t*>(mgr);
     void* head = *reinterpret_cast<void**>(mb + proffsets::exe::kConsoleObjects_MapHeadOff);
     uint32_t mapSize = *reinterpret_cast<uint32_t*>(mb + proffsets::exe::kConsoleObjects_MapSizeOff);
+    if (mgr == g_indexedMgr && head == g_indexedMapHead && mapSize == g_indexedMapSize) {
+        if (!head) return false;
+        auto* hLinks = reinterpret_cast<void* const*>(head);
+        if (hLinks[0] == g_indexedMapLeft && hLinks[1] == g_indexedMapRoot &&
+            hLinks[2] == g_indexedMapRight) {
+            return true;
+        }
+    }
     void* curLeft = nullptr;
     void* curRoot = nullptr;
     void* curRight = nullptr;
@@ -246,10 +245,6 @@ bool ensureConsoleObjIndex() {
         curLeft = hLinks[0];
         curRoot = hLinks[1];
         curRight = hLinks[2];
-    }
-    if (mgr == g_indexedMgr && head == g_indexedMapHead && mapSize == g_indexedMapSize &&
-        curLeft == g_indexedMapLeft && curRoot == g_indexedMapRoot && curRight == g_indexedMapRight) {
-        return true;
     }
     if (!head || mapSize > 200000u) return false;
     const auto* mapHead = reinterpret_cast<const Vc71MapHead*>(
@@ -300,7 +295,7 @@ bool ensureConsoleObjIndex() {
         for (size_t i = 0; i < n; ++i) {
             lowerBuf[i] = static_cast<char>(toLowerAscii(ks[i]));
         }
-        const uint64_t h = hashLower(lowerBuf, n);
+        const uint64_t h = fnv1a64(lowerBuf, n);
         const uint32_t tag = static_cast<uint32_t>(h ^ (h >> 32));
         size_t idx = static_cast<size_t>(h) & mask;
         uint32_t entryIdx = kCoEmptySlot;
@@ -727,6 +722,73 @@ CtrlResult tryHandleControlFlow(
     return doneSkip();
 }
 
+inline bool startsWithCI(const char* p, size_t n, const char* lit, size_t litLen) noexcept {
+    if (n < litLen) return false;
+    for (size_t i = 0u; i < litLen; ++i) {
+        if (static_cast<char>(toLowerAscii(static_cast<unsigned char>(p[i]))) != lit[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline bool isAbsoluteVirtualSoundPath(const char* ap, size_t an,
+                                        const char* cd, size_t cdLen) noexcept {
+    while (an > 0u) {
+        if (ap[0] == '/' || ap[0] == '\\') {
+            ++ap;
+            --an;
+        } else if (an >= 2u && ap[0] == '.' && (ap[1] == '/' || ap[1] == '\\')) {
+            ap += 2;
+            an -= 2;
+        } else {
+            break;
+        }
+    }
+    auto hasTopPrefix = [&](const char* name, size_t nameLen) noexcept {
+        return an > nameLen && startsWithCI(ap, an, name, nameLen) &&
+               (ap[nameLen] == '/' || ap[nameLen] == '\\');
+    };
+    if (hasTopPrefix("objects", 7u) ||
+        hasTopPrefix("common", 6u) ||
+        hasTopPrefix("menu", 4u) ||
+        hasTopPrefix("sound", 5u) ||
+        hasTopPrefix("levels", 6u)) {
+        return true;
+    }
+    if (cd && cdLen > 0u) {
+        while (cdLen > 0u) {
+            if (cd[0] == '/' || cd[0] == '\\') {
+                ++cd;
+                --cdLen;
+            } else if (cdLen >= 2u && cd[0] == '.' && (cd[1] == '/' || cd[1] == '\\')) {
+                cd += 2;
+                cdLen -= 2;
+            } else {
+                break;
+            }
+        }
+        while (cdLen > 0u && (cd[cdLen - 1u] == '/' || cd[cdLen - 1u] == '\\')) {
+            --cdLen;
+        }
+        if (cdLen > 0u && an > cdLen && (ap[cdLen] == '/' || ap[cdLen] == '\\')) {
+            bool match = true;
+            for (size_t i = 0u; i < cdLen; ++i) {
+                unsigned char ca = toLowerAscii(static_cast<unsigned char>(ap[i]));
+                unsigned char cb = toLowerAscii(static_cast<unsigned char>(cd[i]));
+                if (ca == '\\') ca = '/';
+                if (cb == '\\') cb = '/';
+                if (ca != cb) {
+                    match = false;
+                    break;
+                }
+            }
+            if (match) return true;
+        }
+    }
+    return false;
+}
+
 // Try to execute a single trimmed line via the zero-alloc fast path (level is normal).
 // Returns true if handled completely; false means caller must fall back to handleCommand/executeLine.
 bool tryFastDispatchLine(
@@ -870,7 +932,8 @@ bool tryFastDispatchLine(
                     selfBytes + proffsets::exe::kOldConsole_CurDirOff);
                 if (curDir->size > 0 && curDir->size < 256u) {
                     const char* cd = curDir->c_str();
-                    if (cd && curDir->size + an + 2u < 512u) {
+                    if (cd && !isAbsoluteVirtualSoundPath(ap, an, cd, curDir->size) &&
+                        curDir->size + an + 2u < 512u) {
                         char joined[512];
                         std::memcpy(joined, cd, curDir->size);
                         size_t pos = curDir->size;
@@ -917,9 +980,9 @@ PR_HOOK_ALIGN void __fastcall hookExecuteLine(
     if (!cmd || outputToConsole || addToHistory || g_recDepth >= kMaxRecDepth) {
         ++g_fbFlag;
         ++g_fallbacks;
-        const int64_t t0 = g_logEnabled ? qpcNow() : 0;
+        const int64_t t0 = g_profileEnabled ? qpcNow() : 0;
         g_origExecLine(self, cmd, out, outputToConsole, outputError, addToHistory, suppressEcho, fullAccess);
-        if (g_logEnabled) g_fbTicks += qpcNow() - t0;
+        if (g_profileEnabled) g_fbTicks += qpcNow() - t0;
         return;
     }
 
@@ -927,9 +990,9 @@ PR_HOOK_ALIGN void __fastcall hookExecuteLine(
     if (*reinterpret_cast<void**>(selfBytes + proffsets::exe::kOldConsole_CompilerOff) != nullptr) {
         ++g_fbComp;
         ++g_fallbacks;
-        const int64_t t0 = g_logEnabled ? qpcNow() : 0;
+        const int64_t t0 = g_profileEnabled ? qpcNow() : 0;
         g_origExecLine(self, cmd, out, outputToConsole, outputError, addToHistory, suppressEcho, fullAccess);
-        if (g_logEnabled) g_fbTicks += qpcNow() - t0;
+        if (g_profileEnabled) g_fbTicks += qpcNow() - t0;
         return;
     }
     auto cmdHook = reinterpret_cast<FnCmdHook>(
@@ -1011,10 +1074,10 @@ PR_HOOK_ALIGN void __fastcall hookExecuteLine(
                                      lb[proffsets::exe::kConsoleLevel_ExecutingOff] == 0);
 
             if (*remDepth == 0 && *noExec == 0 && !whileRec && !ifSkipping) {
-                const int64_t t0 = g_logEnabled ? qpcNow() : 0;
+                const int64_t t0 = g_profileEnabled ? qpcNow() : 0;
                 if (tryFastDispatchLine(self, lp, len, out, outputError, fullAccess, frame,
                                         redirectChecked, hasRedirect)) {
-                    if (g_logEnabled) g_fastTicks += qpcNow() - t0;
+                    if (g_profileEnabled) g_fastTicks += qpcNow() - t0;
                     continue;
                 }
             } else {
@@ -1042,7 +1105,7 @@ PR_HOOK_ALIGN void __fastcall hookExecuteLine(
         // Fall back to retail for this single line.
         // Fast fallback: invoke OldConsole::handleCommand directly (skips executeLine's 2 istringstreams!).
         ++g_fallbacks;
-        const int64_t t0 = g_logEnabled ? qpcNow() : 0;
+        const int64_t t0 = g_profileEnabled ? qpcNow() : 0;
         if (canDirectHandleCmd && g_fnHandleCmd && !hasRedirect &&
             (redirectChecked || std::memchr(lp, '>', len) == nullptr) &&
             !startsWithRcon(lp, len)) {
@@ -1077,7 +1140,7 @@ PR_HOOK_ALIGN void __fastcall hookExecuteLine(
             }
             g_origExecLine(self, &frame.singleLine, out, outputToConsole, outputError, addToHistory, suppressEcho, fullAccess);
         }
-        if (g_logEnabled) g_fbTicks += qpcNow() - t0;
+        if (g_profileEnabled) g_fbTicks += qpcNow() - t0;
     }
 }
 
@@ -1096,7 +1159,7 @@ void invalidateConsoleCache() {
 void installConsoleOptHooks(HMODULE exeMod, const Config& cfg, ConsoleOptLogFn logFn) {
     if (!cfg.optFastConsole || !exeMod || g_installed) return;
 
-    g_logEnabled = cfg.logEnabled;
+    g_profileEnabled = cfg.profileEnabled;
     g_exeBase = reinterpret_cast<uintptr_t>(exeMod);
     void** conGlobal = reinterpret_cast<void**>(g_exeBase + proffsets::exe::kGlobal_OldConsole);
     if (!isReadable(conGlobal, sizeof(void*)) || !*conGlobal || !isReadable(*conGlobal, sizeof(void*))) {

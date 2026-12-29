@@ -287,8 +287,10 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookObjectDrawerEnqueue(ObjectDrawe
                 void* pgeom = cfieldAt<void*>(cur[4], 0x38);
                 if (pgeom) {
                     _mm_prefetch(static_cast<const char*>(pgeom), _MM_HINT_T0);
+                    _mm_prefetch(static_cast<const char*>(pgeom) + 0x26C, _MM_HINT_T0);
                     _mm_prefetch(static_cast<const char*>(pgeom) + 0x280, _MM_HINT_T0);
                     _mm_prefetch(static_cast<const char*>(pgeom) + 0x308, _MM_HINT_T0);
+                    _mm_prefetch(static_cast<const char*>(pgeom) + 0x340, _MM_HINT_T0);
                 }
             }
             void* obj = *cur;

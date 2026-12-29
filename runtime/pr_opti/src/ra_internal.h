@@ -142,6 +142,7 @@ static_assert(alignof(DirectOp) == 4, "DirectOp alignment must be 4 bytes");
 struct DirectOpMeta {
     D3DXHANDLE fallbackHandle = nullptr; // used only when kind == EffectFallback
     char debugName[48]{};                // bounded copy of bp.desc.Name for telemetry / InstProbe
+    mutable uint64_t hitCount = 0;       // per-op fallback execution count (aggregated in logRaShaderStats)
 };
 
 // ---------------------------------------------------------------------------
@@ -601,7 +602,6 @@ extern uint64_t g_statWalkDefEntries;
 extern uint64_t g_statWalkDefShaderSwitches;
 extern uint64_t g_statWalkDefTmplSkipped;
 extern int64_t  g_ticksWalkDef;
-extern std::unordered_map<std::string, uint64_t> g_fallbackNameCounts;
 extern std::vector<std::string> g_compiledPlanSummary;
 
 // Instancing state (defined in ra_instancing.cpp)
@@ -734,6 +734,8 @@ uint32_t executeInstancedWalkNear(RaShaderRaw* shader,
                                   IDirect3DVertexShader9* callOrigVs,
                                   uint32_t callVbBaseOffset,
                                   uint8_t* globalConstBlk);
+
+void shrinkInstancingScratch() noexcept;
 
 // ---------------------------------------------------------------------------
 // Opt-in InstProbe (compiled out completely unless PR_OPTI_WITH_INST_PROBE)

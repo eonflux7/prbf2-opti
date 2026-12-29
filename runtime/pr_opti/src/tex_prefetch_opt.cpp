@@ -202,18 +202,61 @@ inline void wakeReadyWaitersLocked() noexcept {
     }
 }
 
-inline void wakeSpaceWaitersLocked() noexcept {
+inline void wakeSpaceWaitersLocked(bool /*wakeAll*/ = true) noexcept {
     if (g_spaceWaiters.load(std::memory_order_relaxed) > 0u) {
+        // Variable-size reservations can stall smaller waiters if only a single larger waiter is woken.
         WakeAllConditionVariable(&g_cvSpace);
     }
 }
 
-void releaseInflightBytesLocked(size_t n) noexcept {
+void releaseInflightBytesLocked(size_t n, bool wakeAll = false) noexcept {
     if (n == 0u) return;
     if (g_inflightBytes >= n) g_inflightBytes -= n;
     else g_inflightBytes = 0u;
-    wakeSpaceWaitersLocked();
+    wakeSpaceWaitersLocked(wakeAll);
 }
+
+struct PageRangeCache {
+    uintptr_t base = 0u;
+    uintptr_t end  = 0u;
+
+    inline bool isReadable(const void* ptr, size_t len) noexcept {
+        if (!ptr) return false;
+        if (len == 0u) return true;
+        const uintptr_t p = reinterpret_cast<uintptr_t>(ptr);
+        if (p >= base && p < end && len <= (end - p)) return true;
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(ptr, &mbi, sizeof(mbi)) == 0) return false;
+        if (mbi.State != MEM_COMMIT) return false;
+        if (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) return false;
+        const uintptr_t rbase = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+        if (p < rbase) return false;
+        const uintptr_t offset = p - rbase;
+        if (offset >= mbi.RegionSize || len > (mbi.RegionSize - offset)) return false;
+        if (mbi.RegionSize <= UINTPTR_MAX - rbase) {
+            base = rbase;
+            end  = rbase + mbi.RegionSize;
+        }
+        return true;
+    }
+
+    inline bool readStringView(const VC71String* s, const char*& outPtr, size_t& outLen,
+                               PageRangeCache& strCache) noexcept {
+        outPtr = nullptr;
+        outLen = 0u;
+        if (!s || !isReadable(s, sizeof(VC71String))) return false;
+        const uint32_t sz = s->size;
+        const uint32_t cap = s->capacity;
+        if (cap > 65536u || sz > cap) return false;
+        if (sz == 0u) return true;
+        const char* p = s->c_str();
+        if (!p) return false;
+        if (cap >= 16u && !strCache.isReadable(p, sz)) return false;
+        outPtr = p;
+        outLen = sz;
+        return true;
+    }
+};
 
 void drainProbeReaders() noexcept {
     uint32_t spins = 0u;
@@ -229,8 +272,6 @@ PR_HOOK_ALIGN DWORD WINAPI prefetchWorkerProc(LPVOID /*param*/) {
     uint32_t localBatchSeq = 0u;
 
     RawBuffer compBuf;
-    compBuf.reserveDiscard(256u * 1024u);
-    compBuf.clear();
 
     z_stream zs{};
     bool zsOk = (inflateInit2(&zs, -MAX_WBITS) == Z_OK);
@@ -369,6 +410,8 @@ PR_HOOK_ALIGN DWORD WINAPI prefetchWorkerProc(LPVOID /*param*/) {
             LeaveCriticalSection(&g_cs);
         }
 
+        compBuf.reset();
+
         EnterCriticalSection(&g_cs);
         if (g_workersRunning > 0) --g_workersRunning;
         if (g_workersRunning == 0) WakeAllConditionVariable(&g_cvDone);
@@ -479,7 +522,7 @@ void runPrefetchScope(ArchiveSnapshot* snap, const std::vector<uint32_t>& pendin
     // Bump g_batchSeq BEFORE clearing g_slots so any waiter waking from SleepConditionVariableCS
     // sees a sequence mismatch and never dereferences a cleared/dangling PrefetchSlot.
     g_batchSeq.fetch_add(1u, std::memory_order_release);
-    wakeSpaceWaitersLocked();
+    wakeSpaceWaitersLocked(true);
     wakeReadyWaitersLocked();
     WakeAllConditionVariable(&g_cvWork);
     while (g_workersRunning > 0) {
@@ -493,7 +536,7 @@ void runPrefetchScope(ArchiveSnapshot* snap, const std::vector<uint32_t>& pendin
             slot.trackedBytes = 0u;
         }
     }
-    releaseInflightBytesLocked(unusedBytes);
+    releaseInflightBytesLocked(unusedBytes, true);
     g_slots.clear();
     g_jobs.clear();
     g_pathToJobSlots.clear();
@@ -582,11 +625,14 @@ PR_HOOK_ALIGN void __fastcall hookGeomLoadUsed(void* gtm, void* /*edx*/) {
     char normBase[1024];
     char cand[1056];
 
+    PageRangeCache nodeCache;
+    PageRangeCache objCache;
+    PageRangeCache strCache;
     walkVc71Tree(tmplMap, 65536u, [&](Vc71TreeNode* node) {
         auto* nb = reinterpret_cast<uint8_t*>(node);
-        if (!isReadable(nb, 0x2C)) return;
+        if (!nodeCache.isReadable(nb, 0x2C)) return;
         void* gt = *reinterpret_cast<void**>(nb + 0x28);
-        if (!gt || !isReadable(gt, 0x50)) return;
+        if (!gt || !objCache.isReadable(gt, 0x50)) return;
         auto* gb = reinterpret_cast<uint8_t*>(gt);
         if (gb[0x04] == 0 || gb[0x4C] != 0) return; // !isUsed || isLoaded
 
@@ -596,8 +642,8 @@ PR_HOOK_ALIGN void __fastcall hookGeomLoadUsed(void* gtm, void* /*edx*/) {
         size_t gNameLen = 0u;
         const char* gPathPtr = nullptr;
         size_t gPathLen = 0u;
-        if (!readVc71StringView(nameStr, gNamePtr, gNameLen) || gNameLen == 0u) return;
-        if (!readVc71StringView(pathStr, gPathPtr, gPathLen) || gPathLen == 0u) return;
+        if (!objCache.readStringView(nameStr, gNamePtr, gNameLen, strCache) || gNameLen == 0u) return;
+        if (!objCache.readStringView(pathStr, gPathPtr, gPathLen, strCache) || gPathLen == 0u) return;
 
         const size_t totalRaw = gPathLen + 1u + meshSubdirLen + 1u + gNameLen;
         if (totalRaw >= sizeof(rawBase)) return;
@@ -662,12 +708,15 @@ void collectTexSweepPending(ArchiveSnapshot* snap, void* texMgr, bool pass2, std
     char cand[512];
     char sufCand[656];
 
+    PageRangeCache nodeCache;
+    PageRangeCache texCache;
+    PageRangeCache strCache;
     walkVc71Tree(texMap, 65536u, [&](Vc71TreeNode* node) {
         auto* nb = reinterpret_cast<uint8_t*>(node);
-        if (!isReadable(nb, 0x2C)) return;
+        if (!nodeCache.isReadable(nb, 0x2C)) return;
         const auto* keyStr = reinterpret_cast<const VC71String*>(nb + 0x0C);
         void* tex = *reinterpret_cast<void**>(nb + 0x28);
-        if (!tex || !isReadable(tex, 0x80)) return;
+        if (!tex || !texCache.isReadable(tex, 0x80)) return;
         auto* tb = reinterpret_cast<uint8_t*>(tex);
 
         if (!pass2) {
@@ -680,7 +729,7 @@ void collectTexSweepPending(ArchiveSnapshot* snap, void* texMgr, bool pass2, std
 
         const char* keyPtr = nullptr;
         size_t keyLen = 0u;
-        if (!readVc71StringView(keyStr, keyPtr, keyLen) || keyLen == 0u) return;
+        if (!nodeCache.readStringView(keyStr, keyPtr, keyLen, strCache) || keyLen == 0u) return;
 
         size_t normLen = 0u;
         if (!normalizeSlashLower(keyPtr, keyLen, cand, sizeof(cand) - 4u, normLen) || normLen == 0u) return;
@@ -806,7 +855,7 @@ void shutdownTexPrefetch() {
         g_startedWorkers = 0;
         g_workersStarted = false;
     }
-    wakeSpaceWaitersLocked();
+    wakeSpaceWaitersLocked(true);
     wakeReadyWaitersLocked();
     WakeAllConditionVariable(&g_cvWork);
     LeaveCriticalSection(&g_cs);

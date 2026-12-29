@@ -22,6 +22,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <string_view>
 
 #include "overlap_opt.h"
 #include "pr_offsets.h"
@@ -258,25 +259,45 @@ inline uint64_t calcMipChainBytes(uint32_t w, uint32_t h, uint32_t levels, uint3
     return total;
 }
 
-bool containsSubstr(const char* haystack, size_t len, const char* needle) noexcept {
-    const size_t nlen = std::strlen(needle);
+inline bool containsSubstr(const char* haystack, size_t len, std::string_view needle) noexcept {
+    const size_t nlen = needle.size();
     if (nlen == 0u || len < nlen) return false;
     for (size_t i = 0u; i + nlen <= len; ++i) {
-        if (std::memcmp(haystack + i, needle, nlen) == 0) return true;
+        if (std::memcmp(haystack + i, needle.data(), nlen) == 0) return true;
     }
     return false;
 }
 
-bool endsWithSubstr(const char* str, size_t len, const char* suffix) noexcept {
-    const size_t slen = std::strlen(suffix);
+inline bool endsWithSubstr(const char* str, size_t len, std::string_view suffix) noexcept {
+    const size_t slen = suffix.size();
     if (slen == 0u || len < slen) return false;
-    return std::memcmp(str + (len - slen), suffix, slen) == 0;
+    return std::memcmp(str + (len - slen), suffix.data(), slen) == 0;
 }
 
-bool isPathEligibleForDefaultPool(const VC71String* pathStr, bool requireNonEmpty) noexcept {
+inline bool readVc71StringViewFast(const VC71String* s, bool headerValidated,
+                                   const char*& outPtr, size_t& outLen) noexcept {
+    outPtr = nullptr;
+    outLen = 0u;
+    if (!s) return false;
+    if (!headerValidated && !isReadable(s, sizeof(VC71String))) return false;
+    const uint32_t sz = s->size;
+    const uint32_t cap = s->capacity;
+    if (cap > 65536u || sz > cap) return false;
+    if (sz == 0u) return true;
+    const char* p = s->c_str();
+    if (!p) return false;
+    // Inline SSO buffer (cap < 16) lives inside the already-validated VC71String header.
+    if (cap >= 16u && !isReadable(p, sz)) return false;
+    outPtr = p;
+    outLen = sz;
+    return true;
+}
+
+bool isPathEligibleForDefaultPool(const VC71String* pathStr, bool requireNonEmpty,
+                                  bool headerValidated = false) noexcept {
     const char* raw = nullptr;
     size_t rawLen = 0u;
-    if (!readVc71StringView(pathStr, raw, rawLen)) return false;
+    if (!readVc71StringViewFast(pathStr, headerValidated, raw, rawLen)) return false;
     if (rawLen == 0u) return !requireNonEmpty;
 
     char norm[512];
@@ -285,14 +306,14 @@ bool isPathEligibleForDefaultPool(const VC71String* pathStr, bool requireNonEmpt
 
     // TextureManager::getTexture / reupload usually passes extensionless keys (loadTextureFromFile
     // appends ".dds" internally), so accept extensionless and ".dds" while rejecting raster formats.
-    static constexpr const char* kBlockedExts[] = {
+    static constexpr std::string_view kBlockedExts[] = {
         ".png", ".jpg", ".jpeg", ".tga", ".bmp", ".gif",
     };
-    for (const char* ext : kBlockedExts) {
+    for (std::string_view ext : kBlockedExts) {
         if (endsWithSubstr(norm, len, ext)) return false;
     }
 
-    static constexpr const char* kBlockedSubstrings[] = {
+    static constexpr std::string_view kBlockedSubstrings[] = {
         "levels/",
         "menu/",
         "fonts/",
@@ -311,13 +332,15 @@ bool isPathEligibleForDefaultPool(const VC71String* pathStr, bool requireNonEmpt
         "sky/",
         "editor",
     };
-    for (const char* pat : kBlockedSubstrings) {
+    for (std::string_view pat : kBlockedSubstrings) {
         if (containsSubstr(norm, len, pat)) return false;
     }
     return true;
 }
 
 bool isTextureEligibleForDefaultPool(const VC71String* fileName, const void* existingTex) noexcept {
+    static_assert(kTex_NameOff + sizeof(VC71String) <= 0x78u,
+                  "existingTex readability check must cover Texture::m_name");
     if (!existingTex || !isReadable(existingTex, 0x78u)) return false;
     const auto* texBytes = static_cast<const uint8_t*>(existingTex);
 
@@ -329,9 +352,10 @@ bool isTextureEligibleForDefaultPool(const VC71String* fileName, const void* exi
     const uint32_t pool = *reinterpret_cast<const uint32_t*>(texBytes + kTex_PoolOff);
     if (pool > 1u) return false;
 
-    if (!isPathEligibleForDefaultPool(fileName, true)) return false;
+    if (!isPathEligibleForDefaultPool(fileName, true, false)) return false;
+    // texName resides inside [existingTex, existingTex + 0x78), already validated above.
     const auto* texName = reinterpret_cast<const VC71String*>(texBytes + kTex_NameOff);
-    if (!isPathEligibleForDefaultPool(texName, false)) return false;
+    if (!isPathEligibleForDefaultPool(texName, false, true)) return false;
 
     return true;
 }

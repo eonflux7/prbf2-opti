@@ -160,11 +160,27 @@ struct FlatLooseCache {
     std::vector<char>  keyArena;
     std::vector<char>  valArena;
 
-    void clear() noexcept {
-        slots.clear();
-        entries.clear();
-        keyArena.clear();
-        valArena.clear();
+    template <typename T>
+    static void releaseIfOversized(std::vector<T>& v) noexcept {
+        if (v.capacity() * sizeof(T) > 256u * 1024u) {
+            std::vector<T>().swap(v);
+        } else {
+            v.clear();
+        }
+    }
+
+    void clear(bool releaseOversized = false) noexcept {
+        if (releaseOversized) {
+            releaseIfOversized(slots);
+            releaseIfOversized(entries);
+            releaseIfOversized(keyArena);
+            releaseIfOversized(valArena);
+        } else {
+            slots.clear();
+            entries.clear();
+            keyArena.clear();
+            valArena.clear();
+        }
     }
 
     static uint32_t tagOf(uint64_t h) noexcept {
@@ -306,7 +322,7 @@ bool normalizeVirtualPath(const char* raw, size_t len, NormPathBuf& out, bool& c
     canUseArchive = true;
     out.data = out.stack;
     out.len = 0u;
-    if (!raw || len == 0u || len > 4096u || !isReadable(raw, len)) return false;
+    if (!raw || len == 0u || len > 4096u) return false;
 
     size_t cap = sizeof(out.stack);
     if (len >= cap) {
@@ -455,10 +471,10 @@ void growSnapshotTable(ArchiveSnapshot& snap) {
     }
 }
 
-void clearLooseCaches() {
+void clearLooseCaches(bool releaseOversized = false) {
     EnterCriticalSection(&g_looseCs);
-    g_looseCache.clear();
-    g_looseOnlyCache.clear();
+    g_looseCache.clear(releaseOversized);
+    g_looseOnlyCache.clear(releaseOversized);
     ++g_looseEpoch;
     LeaveCriticalSection(&g_looseCs);
 }
@@ -476,7 +492,7 @@ void rebuildIndexLocked(void* fileMgr) {
 
     releaseSnapshotInternal(g_snapshot);
     g_snapshot = nullptr;
-    clearLooseCaches();
+    clearLooseCaches(true);
     g_indexDirty.store(false, std::memory_order_release);
     g_rebuilds.fetch_add(1, std::memory_order_relaxed);
 
@@ -579,11 +595,42 @@ void rebuildIndexLocked(void* fileMgr) {
             const uint16_t zipId = static_cast<uint16_t>(snap->archives.size());
             snap->archives.push_back(std::move(zinfo));
 
+            struct RangeCache {
+                uintptr_t base = 0u;
+                uintptr_t end  = 0u;
+
+                inline bool check(const void* ptr, size_t len) noexcept {
+                    if (!ptr) return false;
+                    if (len == 0u) return true;
+                    const uintptr_t p = reinterpret_cast<uintptr_t>(ptr);
+                    if (p >= base && p < end && len <= (end - p)) return true;
+                    MEMORY_BASIC_INFORMATION mbi{};
+                    if (VirtualQuery(ptr, &mbi, sizeof(mbi)) == 0) return false;
+                    if (mbi.State != MEM_COMMIT) return false;
+                    if (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) return false;
+                    const uintptr_t rbase = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+                    if (p < rbase) return false;
+                    const uintptr_t offset = p - rbase;
+                    if (offset >= mbi.RegionSize || len > (mbi.RegionSize - offset)) return false;
+                    if (mbi.RegionSize <= UINTPTR_MAX - rbase) {
+                        base = rbase;
+                        end  = rbase + mbi.RegionSize;
+                    }
+                    return true;
+                }
+            };
+            RangeCache nodeCache;
+            RangeCache strCache;
             walkVc71Tree(entriesMap, 250000u, [&](Vc71TreeNode* entNode) {
                 const auto* entStr = reinterpret_cast<const VC71String*>(reinterpret_cast<uint8_t*>(entNode) + 0x0C);
-                const char* entPtr = nullptr;
-                size_t entLen = 0u;
-                if (!readVc71StringView(entStr, entPtr, entLen) || entLen == 0u) return;
+                if (!nodeCache.check(entStr, sizeof(VC71String))) return;
+                const uint32_t sz = entStr->size;
+                const uint32_t cap = entStr->capacity;
+                if (sz == 0u || cap > 65536u || sz > cap) return;
+                const char* entPtr = entStr->c_str();
+                if (!entPtr) return;
+                if (cap >= 16u && !strCache.check(entPtr, sz)) return;
+                const size_t entLen = sz;
 
                 const size_t maxFull = normMountLen + entLen + 1u;
                 char* fullBuf = fullStack;
@@ -670,7 +717,7 @@ void invalidateAll(bool invalidatePrefetch = true) {
     releaseSnapshotInternal(g_snapshot);
     g_snapshot = nullptr;
     g_indexDirty.store(true, std::memory_order_release);
-    clearLooseCaches();
+    clearLooseCaches(true);
     if (invalidatePrefetch) {
         invalidatePrefetchCdCache();
     }

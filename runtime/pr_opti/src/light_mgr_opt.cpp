@@ -60,6 +60,7 @@ FnSampleShadowMap g_origSampleShadow = nullptr;
 FnSampleShadowMap g_origSampleShadowIO = nullptr;
 
 bool g_logEnabled = false;
+bool g_profileEnabled = false;
 uint64_t g_statSphereFastSkips = 0;
 uint64_t g_statSpherePrefilterSkips = 0;
 uint64_t g_statSphereFullCalls = 0;
@@ -214,7 +215,7 @@ inline float bilinearLerp(float a, float b, float c, float d, float fx, float fz
 // Fast inline bilinear sampler for LightManager::sampleSimpleShadowMap (+0x2C4)
 // Eliminates 8x CRT std::floor() + 4x virtual texel calls per query.
 PR_HOOK_ALIGN float __attribute__((thiscall)) hookSampleSimpleShadowMap(void* self, float x, float z) {
-    if (g_logEnabled) g_statSampleShadowCalls.fetch_add(1u, std::memory_order_relaxed);
+    if (g_profileEnabled) g_statSampleShadowCalls.fetch_add(1u, std::memory_order_relaxed);
     const auto* lm = static_cast<const uint8_t*>(self);
     using namespace proffsets::renddx9;
     const uint8_t* map = *reinterpret_cast<const uint8_t* const*>(lm + kLightMgr_ShadowMapBytesOff);
@@ -254,7 +255,7 @@ PR_HOOK_ALIGN float __attribute__((thiscall)) hookSampleSimpleShadowMap(void* se
 
 // Fast inline bilinear sampler for LightManager::sampleSimpleShadowMapIO (+0x2C8)
 PR_HOOK_ALIGN float __attribute__((thiscall)) hookSampleSimpleShadowMapIO(void* self, float x, float z) {
-    if (g_logEnabled) g_statSampleShadowIOCalls.fetch_add(1u, std::memory_order_relaxed);
+    if (g_profileEnabled) g_statSampleShadowIOCalls.fetch_add(1u, std::memory_order_relaxed);
     const auto* lm = static_cast<const uint8_t*>(self);
     using namespace proffsets::renddx9;
     const uint32_t* words = *reinterpret_cast<const uint32_t* const*>(lm + kLightMgr_ShadowIoWordsOff);
@@ -393,6 +394,7 @@ void initLightManagerOpt(HMODULE rendMod, const Config& cfg, LogFn logFn) {
     g_rendBase = reinterpret_cast<uint8_t*>(rendMod);
     g_enabled = cfg.optLightFast && (rendMod != nullptr);
     g_logEnabled = cfg.logEnabled;
+    g_profileEnabled = cfg.profileEnabled;
     g_lightMgrAttached = !g_enabled;
     g_vtblMismatchLogged = false;
     g_updateDone = false;
