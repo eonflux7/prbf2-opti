@@ -2865,9 +2865,9 @@ impl ManagerApp {
                 }
             }
 
-            // Load-time L1-L11
+            // Load-time, disconnect & 32-bit VA
             {
-                const KEYS: [&str; 11] = [
+                const KEYS: [&str; 13] = [
                     "fast_gamespy_check",
                     "skip_first_shader_reload",
                     "single_read_cfx",
@@ -2878,6 +2878,8 @@ impl ManagerApp {
                     "fast_cpu_probe",
                     "shader_fx_cache",
                     "fast_ui_tex_load",
+                    "fast_disconnect",
+                    "default_pool_textures",
                     "deferred_shaders",
                 ];
                 let vals = [
@@ -2891,9 +2893,11 @@ impl ManagerApp {
                     self.ini_cfg.fast_cpu_probe,
                     self.ini_cfg.shader_fx_cache,
                     self.ini_cfg.fast_ui_tex_load,
+                    self.ini_cfg.fast_disconnect,
+                    self.ini_cfg.default_pool_textures,
                     self.ini_cfg.deferred_shaders,
                 ];
-                let visible: Vec<usize> = (0..11)
+                let visible: Vec<usize> = (0..13)
                     .filter(|&i| matches_setting(&q, s.opti_load[i], EN.opti_load[i], KEYS[i]))
                     .collect();
                 if !visible.is_empty() {
@@ -2923,6 +2927,8 @@ impl ManagerApp {
                                 7 => &mut self.ini_cfg.fast_cpu_probe,
                                 8 => &mut self.ini_cfg.shader_fx_cache,
                                 9 => &mut self.ini_cfg.fast_ui_tex_load,
+                                10 => &mut self.ini_cfg.fast_disconnect,
+                                11 => &mut self.ini_cfg.default_pool_textures,
                                 _ => &mut self.ini_cfg.deferred_shaders,
                             };
                             changed |= setting_toggle(ui, val, st.title, st.desc, KEYS[idx]);

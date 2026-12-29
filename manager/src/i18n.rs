@@ -196,7 +196,7 @@ pub struct Strings {
     pub opti_tier1: [SettingText; 7],
     pub opti_tier2_bools: [SettingText; 4],
     pub opti_threads: SettingText,
-    pub opti_load: [SettingText; 11],
+    pub opti_load: [SettingText; 13],
 
     // QoL sections & warnings
     pub qol_master_disabled: &'static str,
@@ -549,8 +549,8 @@ pub const EN: Strings = Strings {
     opti_sec_tier1_sub: "Zero threading overhead",
     opti_sec_tier2: "Tier 2 — Worker-Thread Parallelization",
     opti_sec_tier2_sub: "Physical-core-aware worker pool",
-    opti_sec_load: "Load-Time Optimizations",
-    opti_sec_load_sub: "~80s -> ~20s map loads",
+    opti_sec_load: "Load-Time, Disconnect & 32-Bit Memory",
+    opti_sec_load_sub: "~80s -> ~19s loads · <1s disconnect · OOM relief",
     opti_general: [
         SettingText { title: "Enable PR Opti runtime hooks", desc: "Master switch for all CPU, renderer, and load-time hooks in pr_opti.dll." },
         SettingText { title: "Write startup & shutdown stats to pr_opti.log", desc: "Logs active hooks, hardware/overlay census, and load timings (rotates per session)." },
@@ -594,6 +594,8 @@ pub const EN: Strings = Strings {
         SettingText { title: "Fast startup CPU frequency probe", desc: "Shortens the 1000ms startup CPU MHz Sleep probe to 20ms (~1.0s saved)." },
         SettingText { title: "Persistent binary .fx shader cache", desc: "Caches compiled D3DX .fx shaders on disk to cut startup black screen by ~4.4s." },
         SettingText { title: "Fast Swiff/UI texture loader", desc: "Skips unnecessary CPU mipmap generation and dithering on UI textures (~1.2s saved)." },
+        SettingText { title: "Fast disconnect & level unload", desc: "Replaces retail's O(N²) template teardown (~10s) and 3s network thread wait with <1s disconnect." },
+        SettingText { title: "D3DPOOL_DEFAULT static world textures (OOM relief)", desc: "Moves static 2D .dds textures out of 32-bit managed RAM mirrors (~700-980 MB saved); disable if exclusive-fullscreen Alt-Tab reloads or overlays misbehave." },
         SettingText { title: "Lazy deferred shader compile (opt-in)", desc: "Off by default to prevent mid-match shader compilation hitches." },
     ],
 
@@ -909,8 +911,8 @@ pub const PT: Strings = Strings {
     opti_sec_tier1_sub: "Zero sobrecarga de threads",
     opti_sec_tier2: "Nível 2 — Paralelização com Worker Threads",
     opti_sec_tier2_sub: "Pool otimizado para núcleos físicos",
-    opti_sec_load: "Otimizações de Carregamento",
-    opti_sec_load_sub: "Carregamento de mapas de ~80s para ~20s",
+    opti_sec_load: "Carregamento, Desconexão e Memória 32-bit",
+    opti_sec_load_sub: "Mapas ~80s -> ~19s · desconexão <1s · alívio OOM",
     opti_general: [
         SettingText { title: "Ativar hooks de runtime do PR Opti", desc: "Chave geral para todos os hooks de CPU, renderizador e carregamento do pr_opti.dll." },
         SettingText { title: "Gravar estatísticas em pr_opti.log", desc: "Registra hooks ativos, censo de hardware/overlays e tempos de carregamento (rotaciona por sessão)." },
@@ -954,6 +956,8 @@ pub const PT: Strings = Strings {
         SettingText { title: "Sondagem rápida de frequência da CPU no boot", desc: "Reduz o Sleep de 1000ms da detecção de MHz na inicialização para 20ms (~1,0s economizado)." },
         SettingText { title: "Cache binário persistente de shaders .fx", desc: "Salva shaders D3DX .fx compilados em disco para reduzir ~4,4s da tela preta inicial." },
         SettingText { title: "Carregador rápido de texturas Swiff/UI", desc: "Pula geração desnecessária de mipmaps e dithering por CPU na UI (~1,2s economizado)." },
+        SettingText { title: "Desconexão rápida e descarregamento de mapa", desc: "Substitui a limpeza O(N²) de templates (~10s) e a espera de 3s da thread de rede por desconexão em <1s." },
+        SettingText { title: "Texturas estáticas em D3DPOOL_DEFAULT (alívio de OOM)", desc: "Move texturas 2D .dds estáticas para fora do espelho de RAM 32-bit (~700-980 MB livres); desative se houver problemas em Alt-Tab tela cheia ou overlays." },
         SettingText { title: "Compilação tardia de shaders sob demanda (opcional)", desc: "Desligado por padrão para evitar engasgos durante a partida." },
     ],
 
@@ -1269,8 +1273,8 @@ pub const RU: Strings = Strings {
     opti_sec_tier1_sub: "Нулевые накладные расходы на потоки",
     opti_sec_tier2: "Уровень 2 — Многопоточность (Worker Pool)",
     opti_sec_tier2_sub: "Пул потоков с учётом физических ядер",
-    opti_sec_load: "Ускорение загрузки карт и игры",
-    opti_sec_load_sub: "Загрузка карт с ~80 с до ~20 с",
+    opti_sec_load: "Загрузка, выход с сервера и память 32-бит",
+    opti_sec_load_sub: "Загрузка ~80 с -> ~19 с · выход <1 с · защита от OOM",
     opti_general: [
         SettingText { title: "Включить runtime-хуки PR Opti", desc: "Главный переключатель всех оптимизаций CPU, рендера и загрузки в pr_opti.dll." },
         SettingText { title: "Писать статистику запуска и работы в pr_opti.log", desc: "Логирует активные хуки, железо/оверлеи и время загрузки (ротация каждый запуск)." },
@@ -1314,6 +1318,8 @@ pub const RU: Strings = Strings {
         SettingText { title: "Быстрый замер частоты CPU при запуске", desc: "Сокращает стартовую паузу Sleep(1000мс) замера МГц до 20мс (~1,0 с экономии)." },
         SettingText { title: "Постоянный бинарный кэш шейдеров .fx", desc: "Кэширует скомпилированные D3DX .fx на диске, сокращая чёрный экран на ~4,4 с." },
         SettingText { title: "Быстрый загрузчик UI-текстур Swiff", desc: "Пропускает лишнюю генерацию мипмапов и дизеринг на CPU для UI (~1,2 с экономии)." },
+        SettingText { title: "Быстрый выход с сервера и выгрузка карты", desc: "Устраняет квадратичную очистку шаблонов (~10 с) и 3-секундное ожидание сетевого потока (выход <1 с)." },
+        SettingText { title: "Статические текстуры в D3DPOOL_DEFAULT (защита от OOM)", desc: "Убирает 32-битные копии статических 2D .dds из ОЗУ (~700–980 МБ экономии); отключите при проблемах Alt-Tab в полном экране или с оверлеями." },
         SettingText { title: "Отложенная ленивая компиляция шейдеров (опция)", desc: "Отключено по умолчанию во избежание фризов в середине матча." },
     ],
 
