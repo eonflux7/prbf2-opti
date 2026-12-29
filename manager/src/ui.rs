@@ -28,7 +28,7 @@ use crate::support::{
 };
 use crate::updater::{
     can_self_update_in_place, fetch_manifest, relaunch_manager, self_update_manager,
-    source_allows_file_urls, stage_payload,
+    source_allows_file_urls, stage_payload, write_update_cache,
 };
 use crate::wine::{
     apply_d3d9_override, check_d3d9_override, discover_wine_prefixes, WineOverrideStatus,
@@ -894,6 +894,13 @@ impl ManagerApp {
                         "Loaded release manifest v{} ({})",
                         m.version, m.released_at
                     ));
+                    if matches!(
+                        self.prefs.source_kind,
+                        SourceKind::GitHub | SourceKind::CustomManifestUrl
+                    ) {
+                        let game_dir = self.game_dir_path();
+                        write_update_cache(&game_dir, &m);
+                    }
                     self.manifest = Some(m);
                     self.manifest_error = None;
                     self.refresh_local_state();
@@ -2644,12 +2651,23 @@ impl ManagerApp {
 
         // Master switches
         {
-            const KEYS: [&str; 3] = ["enabled", "log", "crash_dumps"];
-            let vals = [self.ini_cfg.enabled, self.ini_cfg.log, self.ini_cfg.crash_dumps];
-            let visible: Vec<usize> = (0..3)
+            const KEYS: [&str; 4] = ["enabled", "log", "crash_dumps", "check_updates"];
+            let vals = [
+                self.ini_cfg.enabled,
+                self.ini_cfg.log,
+                self.ini_cfg.crash_dumps,
+                self.ini_cfg.check_updates,
+            ];
+            let visible: Vec<usize> = (0..4)
                 .filter(|&i| matches_setting(&q, s.opti_general[i], EN.opti_general[i], KEYS[i]))
                 .collect();
-            if !visible.is_empty() {
+            let show_overlay = matches_setting(
+                &q,
+                s.opti_status_overlay,
+                EN.opti_status_overlay,
+                "status_overlay",
+            );
+            if !visible.is_empty() || show_overlay {
                 any_shown = true;
                 let on_count = vals.iter().filter(|&&v| v).count();
                 let sub = format!(
@@ -2660,17 +2678,65 @@ impl ManagerApp {
                     s.opti_sec_general_sub
                 );
                 section_box(ui, s.opti_sec_general, Some(&sub), |_| {}, |ui| {
-                    for (pos, &idx) in visible.iter().enumerate() {
-                        if pos > 0 {
+                    let mut n = 0usize;
+                    for &idx in &visible {
+                        if n > 0 {
                             row_spacer(ui);
                         }
                         let st = s.opti_general[idx];
                         let val = match idx {
                             0 => &mut self.ini_cfg.enabled,
                             1 => &mut self.ini_cfg.log,
-                            _ => &mut self.ini_cfg.crash_dumps,
+                            2 => &mut self.ini_cfg.crash_dumps,
+                            _ => &mut self.ini_cfg.check_updates,
                         };
                         changed |= setting_toggle(ui, val, st.title, st.desc, KEYS[idx]);
+                        n += 1;
+                    }
+                    if show_overlay {
+                        if n > 0 {
+                            row_spacer(ui);
+                        }
+                        let ov_label = match self.ini_cfg.status_overlay {
+                            0 => s.combo_overlay_off,
+                            2 => s.combo_overlay_always,
+                            _ => s.combo_overlay_menu,
+                        };
+                        setting_row_with_control(
+                            ui,
+                            s.opti_status_overlay.title,
+                            s.opti_status_overlay.desc,
+                            "status_overlay",
+                            RIGHT_CONTROL_W,
+                            |ui| {
+                                egui::ComboBox::from_id_salt("opti_status_overlay_combo")
+                                    .width(RIGHT_CONTROL_W)
+                                    .selected_text(ov_label)
+                                    .show_ui(ui, |ui| {
+                                        changed |= ui
+                                            .selectable_value(
+                                                &mut self.ini_cfg.status_overlay,
+                                                1,
+                                                s.combo_overlay_menu,
+                                            )
+                                            .changed();
+                                        changed |= ui
+                                            .selectable_value(
+                                                &mut self.ini_cfg.status_overlay,
+                                                2,
+                                                s.combo_overlay_always,
+                                            )
+                                            .changed();
+                                        changed |= ui
+                                            .selectable_value(
+                                                &mut self.ini_cfg.status_overlay,
+                                                0,
+                                                s.combo_overlay_off,
+                                            )
+                                            .changed();
+                                    });
+                            },
+                        );
                     }
                 });
                 ui.add_space(10.0);
@@ -3048,11 +3114,17 @@ impl ManagerApp {
 
         // General box shown in All view
         if show_all {
-            const KEYS: [&str; 3] = ["enabled", "log", "crash_dumps"];
-            let vis: Vec<usize> = (0..3)
+            const KEYS: [&str; 4] = ["enabled", "log", "crash_dumps", "check_updates"];
+            let vis: Vec<usize> = (0..4)
                 .filter(|&i| matches_setting(&q, s.qol_general[i], EN.qol_general[i], KEYS[i]))
                 .collect();
-            if !vis.is_empty() {
+            let show_overlay = matches_setting(
+                &q,
+                s.opti_status_overlay,
+                EN.opti_status_overlay,
+                "status_overlay",
+            );
+            if !vis.is_empty() || show_overlay {
                 any_shown = true;
                 section_box(
                     ui,
@@ -3060,17 +3132,65 @@ impl ManagerApp {
                     Some(s.qol_sec_general_sub),
                     |_| {},
                     |ui| {
-                        for (pos, &idx) in vis.iter().enumerate() {
-                            if pos > 0 {
+                        let mut n = 0usize;
+                        for &idx in &vis {
+                            if n > 0 {
                                 row_spacer(ui);
                             }
                             let st = s.qol_general[idx];
                             let val = match idx {
                                 0 => &mut self.qol_cfg.enabled,
                                 1 => &mut self.qol_cfg.log,
-                                _ => &mut self.qol_cfg.crash_dumps,
+                                2 => &mut self.qol_cfg.crash_dumps,
+                                _ => &mut self.qol_cfg.check_updates,
                             };
                             changed |= setting_toggle(ui, val, st.title, st.desc, KEYS[idx]);
+                            n += 1;
+                        }
+                        if show_overlay {
+                            if n > 0 {
+                                row_spacer(ui);
+                            }
+                            let ov_label = match self.qol_cfg.status_overlay {
+                                0 => s.combo_overlay_off,
+                                2 => s.combo_overlay_always,
+                                _ => s.combo_overlay_menu,
+                            };
+                            setting_row_with_control(
+                                ui,
+                                s.opti_status_overlay.title,
+                                s.opti_status_overlay.desc,
+                                "status_overlay",
+                                RIGHT_CONTROL_W,
+                                |ui| {
+                                    egui::ComboBox::from_id_salt("qol_status_overlay_combo")
+                                        .width(RIGHT_CONTROL_W)
+                                        .selected_text(ov_label)
+                                        .show_ui(ui, |ui| {
+                                            changed |= ui
+                                                .selectable_value(
+                                                    &mut self.qol_cfg.status_overlay,
+                                                    1,
+                                                    s.combo_overlay_menu,
+                                                )
+                                                .changed();
+                                            changed |= ui
+                                                .selectable_value(
+                                                    &mut self.qol_cfg.status_overlay,
+                                                    2,
+                                                    s.combo_overlay_always,
+                                                )
+                                                .changed();
+                                            changed |= ui
+                                                .selectable_value(
+                                                    &mut self.qol_cfg.status_overlay,
+                                                    0,
+                                                    s.combo_overlay_off,
+                                                )
+                                                .changed();
+                                        });
+                                },
+                            );
                         }
                     },
                 );

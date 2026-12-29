@@ -7,6 +7,8 @@ pub struct PrOptiConfig {
     pub log: bool,
     pub crash_dumps: bool,
     pub allow_unverified: bool,
+    pub status_overlay: i32, // 0 = off, 1 = menu + console (default), 2 = always
+    pub check_updates: bool,
 
     // Tier 1 (Single-threaded algorithmic fixes)
     pub cull: bool,
@@ -62,6 +64,8 @@ impl PrOptiConfig {
             log: true,
             crash_dumps: true,
             allow_unverified: false,
+            status_overlay: 1,
+            check_updates: true,
             cull: true,
             sim: true,
             light_fast: true,
@@ -154,6 +158,15 @@ impl PrOptiConfig {
                 "log" => cfg.log = parse_bool(v),
                 "crash_dumps" | "crash_dump" => cfg.crash_dumps = parse_bool(v),
                 "allow_unverified" => cfg.allow_unverified = parse_bool(v),
+                "status_overlay" => {
+                    cfg.status_overlay = match v.to_ascii_lowercase().as_str() {
+                        "0" | "off" | "false" | "no" | "none" | "disabled" => 0,
+                        "1" | "menu" | "default" | "true" | "on" => 1,
+                        "2" | "always" => 2,
+                        _ => cfg.status_overlay,
+                    };
+                }
+                "check_updates" | "update_check" => cfg.check_updates = parse_bool(v),
                 "cull" | "cull_prep" | "1a" => cfg.cull = parse_bool(v),
                 "sim" | "sim_opt" | "w5" => cfg.sim = parse_bool(v),
                 "light_fast" | "1b_light" => cfg.light_fast = parse_bool(v),
@@ -198,8 +211,15 @@ impl PrOptiConfig {
         out.push_str("# Changes take effect on next game launch. PR_OPTI_FLAGS env var overrides this file.\n\n");
         out.push_str(&format!("enabled={}\n", b(self.enabled)));
         out.push_str(&format!("log={}\n", b(self.log)));
+        let overlay_str = match self.status_overlay {
+            0 => "off",
+            2 => "always",
+            _ => "menu",
+        };
         out.push_str(&format!("crash_dumps={}\n", b(self.crash_dumps)));
-        out.push_str(&format!("allow_unverified={}\n\n", b(self.allow_unverified)));
+        out.push_str(&format!("allow_unverified={}\n", b(self.allow_unverified)));
+        out.push_str(&format!("status_overlay={}\n", overlay_str));
+        out.push_str(&format!("check_updates={}\n\n", b(self.check_updates)));
 
         out.push_str("# Tier 1: Single-threaded CPU optimizations\n");
         out.push_str(&format!("cull={}\n", b(self.cull)));
@@ -265,6 +285,8 @@ mod tests {
         cfg.instancing = false;
         cfg.terrain = false;
         cfg.hud_render = false;
+        cfg.status_overlay = 2;
+        cfg.check_updates = false;
         cfg.threads = 6;
         cfg.deferred_shaders = true;
         cfg.shader_fx_cache = false;

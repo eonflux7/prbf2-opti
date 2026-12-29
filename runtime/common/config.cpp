@@ -48,6 +48,17 @@ void applyKeyValue(Config& cfg, const std::string& rawKey, const std::string& ra
     else if (k == "log") cfg.logEnabled = parseBool(v);
     else if (k == "crash_dumps" || k == "crash_dump") cfg.crashDumps = parseBool(v);
     else if (k == "allow_unverified") cfg.allowUnverified = parseBool(v);
+    else if (k == "status_overlay") {
+        std::string lv = lower(trim(v));
+        if (lv == "0" || lv == "off" || lv == "false" || lv == "no" || lv == "none" || lv == "disabled") {
+            cfg.statusOverlay = 0;
+        } else if (lv == "1" || lv == "menu" || lv == "default" || lv == "true" || lv == "on") {
+            cfg.statusOverlay = 1;
+        } else if (lv == "2" || lv == "always") {
+            cfg.statusOverlay = 2;
+        }
+    }
+    else if (k == "check_updates" || k == "update_check") cfg.checkUpdates = parseBool(v);
     else if (k == "cull" || k == "cull_prep" || k == "1a") cfg.optCullPrep = parseBool(v);
     else if (k == "sim" || k == "sim_opt" || k == "w5") cfg.optSimOpt = parseBool(v);
     else if (k == "light_fast" || k == "1b_light") cfg.optLightFast = parseBool(v);

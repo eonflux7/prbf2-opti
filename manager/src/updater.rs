@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use crate::constants::{
     github_latest_manifest_url, APP_NAME, APP_VERSION, MANAGED_DLLS, OPTIONAL_DLLS,
+    UPDATE_CACHE_FILE_NAME,
 };
 use crate::hash::sha256_bytes;
 use crate::installer::StagedPayload;
@@ -133,6 +134,38 @@ pub fn fetch_manifest(source: &UpdateSource) -> Result<ReleaseManifest, String> 
             fetch_manifest_url(&url)
         }
         UpdateSource::ManifestUrl(url) => fetch_manifest_url(url),
+    }
+}
+
+/// Write the lightweight `.pr_opti_update_cache.json` shared with `d3d9.dll`'s
+/// in-game status banner so `PRBF2.exe` can skip redundant GitHub requests.
+/// Best-effort: silently ignored if `game_dir` is missing or not writable.
+pub fn write_update_cache(game_dir: &Path, manifest: &ReleaseManifest) {
+    if !game_dir.is_dir() {
+        return;
+    }
+    let checked_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if checked_at == 0 {
+        return;
+    }
+    let ver = manifest.version.trim();
+    let qol_ver = manifest.qol_version.trim();
+    if ver.is_empty() && qol_ver.is_empty() {
+        return;
+    }
+    let payload = serde_json::json!({
+        "checked_at": checked_at,
+        "version": ver,
+        "qol_version": qol_ver,
+    });
+    if let Ok(text) = serde_json::to_string_pretty(&payload) {
+        let _ = crate::platform::write_atomic(
+            &game_dir.join(UPDATE_CACHE_FILE_NAME),
+            format!("{text}\n").as_bytes(),
+        );
     }
 }
 

@@ -77,9 +77,17 @@ std::string sha256File(const char* filePath);
 // Inspects an in-memory PE module (and optionally hashes its backing file on disk).
 ModuleFingerprint inspectModule(HMODULE mod, bool computeHash = false);
 
+struct BinaryVerifyResult {
+    bool allowed = true;  // true if verified or allowUnverified override is active
+    bool exeOk = true;    // true if PRBF2.exe hash matched retail (or unreadable)
+    bool rendOk = true;   // true if RendDX9.dll hash matched retail (or unreadable)
+};
+
 // Verifies PRBF2.exe and RendDX9.dll against known retail PR:BF2 hashes and logs fingerprints.
-// Returns true if verified (or if allowUnverified is true, or if files could not be read).
-// Returns false if a known hash mismatch occurred and allowUnverified is false.
+// Returns granular verification flags so callers can safely report which module mismatched.
+BinaryVerifyResult verifyRetailBinariesDetailed(HMODULE exeMod, HMODULE rendMod, bool allowUnverified, LogFn logFn);
+
+// Convenience wrapper returning verifyRetailBinariesDetailed(...).allowed.
 bool verifyRetailBinaries(HMODULE exeMod, HMODULE rendMod, bool allowUnverified, LogFn logFn);
 
 // Checks whether the loaded Memory.dll is our thread-safe replacement.

@@ -459,6 +459,30 @@ constexpr uintptr_t kRenderer_DrawHudOff        = 0x6B1; // uint8_t m_drawHud (c
 constexpr uintptr_t kGlobal_RenderEntryPool     = 0x23DE08;
 constexpr uintptr_t kGlobal_RenderQueues        = 0x23E408;
 
+// DebugTextWriter & MainConsole RVAs (verified in retail RendDX9.dll)
+constexpr uintptr_t kGlobal_MainConsole            = 0x244ACC; // 0x10244ACC (Console*, slot +0xA4 = getConsoleActive)
+constexpr uintptr_t kGlobal_DebugTextWriter        = 0x247C50; // 0x10247C50 (DebugTextWriter*)
+constexpr uintptr_t kGlobal_DebugTextWriterManager = 0x247C58; // 0x10247C58 (DebugTextWriterManager*)
+constexpr uintptr_t kVtable_DebugTextWriterManager = 0x20CD80; // 0x1020CD80
+constexpr uintptr_t kFn_DebugTextWriterMgr_Draw    = 0x09C7C0; // 0x1009C7C0 (slot 6, +0x18)
+constexpr uintptr_t kIat_Rend_Vc71Str_CtorCStr     = 0x1DB19C; // 0x101DB19C (MSVCP71!basic_string(const char*))
+constexpr uintptr_t kIat_Rend_Vc71Str_Dtor         = 0x1DB190; // 0x101DB190 (MSVCP71!~basic_string())
+constexpr int       kSlot_DebugTextWriterMgr_Draw  = 0x18 / 4;
+constexpr int       kSlot_DebugTextWriter_QueueCol = 0x30 / 4; // __thiscall void(int x, int y, uint32_t argb, const VC71String*, int align)
+constexpr int       kSlot_DebugTextWriter_Clear    = 0x48 / 4; // __thiscall void()
+constexpr int       kSlot_RendererBase_GetViewDup  = 0x50 / 4; // __thiscall IRenderView*()
+constexpr int       kSlot_RenderView_GetViewport   = 0x14 / 4; // __thiscall const float*() -> [x, y, w, h]
+constexpr int       kSlot_Console_GetActive        = 0xA4 / 4; // __thiscall bool()
+constexpr uintptr_t kDebugTextWriter_FontOff       = 0x08;     // FontPorted* m_font
+constexpr uintptr_t kDebugTextWriter_ActiveOff     = 0x2C;     // uint8_t m_active
+constexpr uintptr_t kDebugTextWriter_FontLoadedOff = 0x2D;     // uint8_t m_fontLoaded
+constexpr uintptr_t kFontPorted_ScaleXOff          = 0x08;     // float m_scaleX
+constexpr uintptr_t kFontPorted_ScaleYOff          = 0x0C;     // float m_scaleY
+constexpr int       kSlot_FontPorted_DrawColoured  = 0x14 / 4; // __thiscall void(float x, float y, const VC71String*, uint32_t argb)
+constexpr int       kSlot_FontPorted_GetHeight     = 0x1C / 4; // __thiscall int()
+constexpr int       kSlot_FontPorted_GetTextWidth  = 0x24 / 4; // __thiscall int(const VC71String*)
+constexpr int       kSlot_FontPorted_SetScale      = 0x28 / 4; // __thiscall void(float x, float y)
+
 constexpr uintptr_t kGlobal_Undergrowth         = 0x24B8F0;
 constexpr uintptr_t kGlobal_StaticMeshRenderer  = 0x24B8F8;
 constexpr uintptr_t kGlobal_SkinnedMeshRenderer = 0x24B8FC;

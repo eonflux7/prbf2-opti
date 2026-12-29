@@ -88,6 +88,17 @@ void applyKeyValue(QolConfig& cfg, const std::string& rawKey, const std::string&
     else if (k == "log") cfg.logEnabled = parseBool(v);
     else if (k == "crash_dumps" || k == "crash_dump") cfg.crashDumps = parseBool(v);
     else if (k == "allow_unverified") cfg.allowUnverified = parseBool(v);
+    else if (k == "status_overlay") {
+        std::string l = toLower(trim(v));
+        if (l == "0" || l == "off" || l == "false" || l == "no" || l == "none" || l == "disabled") {
+            cfg.statusOverlay = 0;
+        } else if (l == "1" || l == "menu" || l == "default" || l == "true" || l == "on") {
+            cfg.statusOverlay = 1;
+        } else if (l == "2" || l == "always") {
+            cfg.statusOverlay = 2;
+        }
+    }
+    else if (k == "check_updates" || k == "update_check") cfg.checkUpdates = parseBool(v);
     else if (k == "raw_input") cfg.rawInput = parseBool(v);
     else if (k == "hardware_cursor") {
         std::string l = toLower(trim(v));

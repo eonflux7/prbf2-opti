@@ -7,6 +7,8 @@ pub struct PrQolConfig {
     pub log: bool,
     pub crash_dumps: bool,
     pub allow_unverified: bool,
+    pub status_overlay: i32, // 0 = off, 1 = menu + console (default), 2 = always
+    pub check_updates: bool,
 
     // Phase 1: Input modernization
     pub raw_input: bool,
@@ -97,6 +99,8 @@ impl PrQolConfig {
             log: true,
             crash_dumps: true,
             allow_unverified: false,
+            status_overlay: 1,
+            check_updates: true,
             raw_input: true,
             hardware_cursor: -1,
             kbd_overflow_fix: true,
@@ -234,6 +238,15 @@ impl PrQolConfig {
                 "log" => cfg.log = parse_bool(v),
                 "crash_dumps" | "crash_dump" => cfg.crash_dumps = parse_bool(v),
                 "allow_unverified" => cfg.allow_unverified = parse_bool(v),
+                "status_overlay" => {
+                    cfg.status_overlay = match v.to_ascii_lowercase().as_str() {
+                        "0" | "off" | "false" | "no" | "none" | "disabled" => 0,
+                        "1" | "menu" | "default" | "true" | "on" => 1,
+                        "2" | "always" => 2,
+                        _ => cfg.status_overlay,
+                    };
+                }
+                "check_updates" | "update_check" => cfg.check_updates = parse_bool(v),
                 "raw_input" => cfg.raw_input = parse_bool(v),
                 "hardware_cursor" => {
                     let l = v.to_ascii_lowercase();
@@ -402,8 +415,15 @@ impl PrQolConfig {
         out.push_str("# Changes take effect on next game launch. PR_QOL_FLAGS env var overrides this file.\n\n");
         out.push_str(&format!("enabled = {}\n", b(self.enabled)));
         out.push_str(&format!("log = {}\n", b(self.log)));
+        let overlay_str = match self.status_overlay {
+            0 => "off",
+            2 => "always",
+            _ => "menu",
+        };
         out.push_str(&format!("crash_dumps = {}\n", b(self.crash_dumps)));
-        out.push_str(&format!("allow_unverified = {}\n\n", b(self.allow_unverified)));
+        out.push_str(&format!("allow_unverified = {}\n", b(self.allow_unverified)));
+        out.push_str(&format!("status_overlay = {}\n", overlay_str));
+        out.push_str(&format!("check_updates = {}\n\n", b(self.check_updates)));
 
         out.push_str("; Phase 1: Input modernization\n");
         out.push_str(&format!("raw_input = {}\n", b(self.raw_input)));

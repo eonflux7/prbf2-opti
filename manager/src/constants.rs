@@ -8,6 +8,7 @@ pub const DEFAULT_GITHUB_REPO: &str = "eonflux7/prbf2-opti";
 
 pub const MANIFEST_ASSET_NAME: &str = "manifest.json";
 pub const STATE_FILE_NAME: &str = ".pr_opti_state.json";
+pub const UPDATE_CACHE_FILE_NAME: &str = ".pr_opti_update_cache.json";
 pub const BACKUP_DIR_NAME: &str = ".pr_opti_backup";
 pub const MEMORY_BACKUP_NAME: &str = "Memory.dll.stock";
 pub const OPENAL_BACKUP_NAME: &str = "BF2OpenAL.dll.stock";

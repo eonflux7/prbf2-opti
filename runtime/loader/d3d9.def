@@ -11,3 +11,6 @@ EXPORTS
     D3DPERF_SetRegion
     DebugSetMute
     Direct3D9EnableMaximizedWindowedModeShim
+    PrLoader_GetStatus
+    PrLoader_ReportModuleStatus
+    PrLoader_ReportOverlayPrefs

@@ -932,7 +932,8 @@ bool queryFileStamp(const std::string& path, uint64_t& outSize, uint64_t& outWri
 
 } // namespace
 
-bool verifyRetailBinaries(HMODULE exeMod, HMODULE rendMod, bool allowUnverified, LogFn logFn) {
+BinaryVerifyResult verifyRetailBinariesDetailed(HMODULE exeMod, HMODULE rendMod, bool allowUnverified, LogFn logFn) {
+    BinaryVerifyResult res{};
     auto exeFp = inspectModule(exeMod, false);
     auto rendFp = inspectModule(rendMod, false);
 
@@ -1023,22 +1024,31 @@ bool verifyRetailBinaries(HMODULE exeMod, HMODULE rendMod, bool allowUnverified,
         }
     }
 
+    res.exeOk = exeOk;
+    res.rendOk = rendOk;
     if (exeOk && rendOk) {
-        return true;
+        res.allowed = true;
+        return res;
     }
 
     if (allowUnverified) {
         if (logFn) {
             logFn("WARN: unverified PRBF2.exe / RendDX9.dll binary; continuing because allow_unverified=1");
         }
-        return true;
+        res.allowed = true;
+        return res;
     }
 
     if (logFn) {
         logFn("WARN: unverified PRBF2.exe / RendDX9.dll binary (game updated or non-retail build). "
               "Standing down safely to avoid crashes; update PR Opti/QoL or set allow_unverified=1 to override.");
     }
-    return false;
+    res.allowed = false;
+    return res;
+}
+
+bool verifyRetailBinaries(HMODULE exeMod, HMODULE rendMod, bool allowUnverified, LogFn logFn) {
+    return verifyRetailBinariesDetailed(exeMod, rendMod, allowUnverified, logFn).allowed;
 }
 
 bool isThreadSafeMemoryDll(HMODULE memMod, std::string& outStatus) {

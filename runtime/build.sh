@@ -117,6 +117,7 @@ fi
 SRCS=(
   "$RT/common/config.cpp"
   "$RT/common/diag.cpp"
+  "$RT/common/status_overlay.cpp"
   "$RT/common/thread_pool.cpp"
   "$RT/pr_opti/src/dllmain.cpp"
   "$RT/pr_opti/src/console_opt.cpp"
@@ -256,7 +257,7 @@ ls -lh "$OUT/Memory.dll"
 
 # Build standalone zero-overhead d3d9.dll loader shim (auto-loads sibling pr_opti.dll + optional pr_qol.dll in PRBF2.exe)
 LOADER_OBJ="$OUT/obj/d3d9_loader.o"
-if [ ! -f "$LOADER_OBJ" ] || [ "$RT/build.sh" -nt "$LOADER_OBJ" ] || [ "$RT/loader/d3d9_loader.cpp" -nt "$LOADER_OBJ" ] || [ "$RT/loader/d3d9.def" -nt "$LOADER_OBJ" ] || [ "$RT/VERSION" -nt "$LOADER_OBJ" ] || [ "$OUT/git_sha.txt" -nt "$LOADER_OBJ" ]; then
+if [ ! -f "$LOADER_OBJ" ] || [ "$RT/build.sh" -nt "$LOADER_OBJ" ] || [ "$RT/loader/d3d9_loader.cpp" -nt "$LOADER_OBJ" ] || [ "$RT/loader/d3d9.def" -nt "$LOADER_OBJ" ] || [ "$RT/common/loader_status.h" -nt "$LOADER_OBJ" ] || [ "$RT/VERSION" -nt "$LOADER_OBJ" ] || [ "$OUT/git_sha.txt" -nt "$LOADER_OBJ" ]; then
   i686-w64-mingw32-g++ -O2 -g -msse2 -mfpmath=sse -mstackrealign -flto -std=c++17 \
     -fno-exceptions -fno-rtti -fno-asynchronous-unwind-tables \
     -ffunction-sections -fdata-sections -fvisibility=hidden \
@@ -264,6 +265,7 @@ if [ ! -f "$LOADER_OBJ" ] || [ "$RT/build.sh" -nt "$LOADER_OBJ" ] || [ "$RT/load
     -D_WIN32_WINNT=0x0601 -DWIN32_LEAN_AND_MEAN -DNOMINMAX \
     "-DPR_OPTI_VERSION_STR=\"${RUNTIME_VERSION}\"" \
     "-DPR_OPTI_GIT_SHA_STR=\"${GIT_SHA}\"" \
+    "-I${RT}/common" \
     -c "$RT/loader/d3d9_loader.cpp" -o "$LOADER_OBJ"
 fi
 LOADER_RES="$(build_version_res d3d9 "$RUNTIME_VERSION" "PR:BF2 Direct3D9 Loader Shim (PR Opti / PR QoL)" "d3d9.dll")"
@@ -297,6 +299,7 @@ QOL_CXXFLAGS=(
 )
 QOL_SRCS=(
   "$RT/common/diag.cpp"
+  "$RT/common/status_overlay.cpp"
   "$RT/pr_qol/src/dllmain.cpp"
   "$RT/pr_qol/src/qol_config.cpp"
   "$RT/pr_qol/src/window_hook.cpp"

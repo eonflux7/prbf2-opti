@@ -30,6 +30,8 @@
 #include <cwchar>
 #include <cwctype>
 
+#include "loader_status.h"
+
 #ifndef PR_OPTI_VERSION_STR
 #define PR_OPTI_VERSION_STR "1.5.3"
 #endif
@@ -50,9 +52,13 @@ INIT_ONCE g_logInitOnce = INIT_ONCE_STATIC_INIT;
 INIT_ONCE g_realInitOnce = INIT_ONCE_STATIC_INIT;
 INIT_ONCE g_optInitOnce = INIT_ONCE_STATIC_INIT;
 INIT_ONCE g_qolInitOnce = INIT_ONCE_STATIC_INIT;
+INIT_ONCE g_statusInitOnce = INIT_ONCE_STATIC_INIT;
+INIT_ONCE g_updateInitOnce = INIT_ONCE_STATIC_INIT;
 SRWLOCK g_logLock = SRWLOCK_INIT;
+SRWLOCK g_statusLock = SRWLOCK_INIT;
 wchar_t g_logPathW[kPathCap] = {};
 std::atomic<bool> g_gpuLogged{false};
+prloader::LoaderStatus g_status{};
 
 using FnDirect3DCreate9 = IDirect3D9*(WINAPI*)(UINT);
 using FnDirect3DCreate9Ex = HRESULT(WINAPI*)(UINT, IDirect3D9Ex**);
@@ -664,15 +670,653 @@ bool ensureRealD3D9() {
     return pDirect3DCreate9 != nullptr;
 }
 
-void loadSiblingDll(const char* dllName, const wchar_t* dllNameW,
+void copyStrTrunc(char* dst, size_t dstCap, const char* src) {
+    if (!dst || dstCap == 0) return;
+    if (!src) {
+        dst[0] = '\0';
+        return;
+    }
+    size_t i = 0;
+    while (i + 1 < dstCap && src[i] != '\0') {
+        dst[i] = src[i];
+        ++i;
+    }
+    dst[i] = '\0';
+}
+
+BOOL CALLBACK initStatusCallback(PINIT_ONCE, PVOID, PVOID*) {
+    std::memset(&g_status, 0, sizeof(g_status));
+    g_status.structSize = static_cast<uint32_t>(sizeof(g_status));
+    g_status.abiVersion = prloader::kLoaderStatusAbiVersion;
+    copyStrTrunc(g_status.loaderVersion, sizeof(g_status.loaderVersion), PR_OPTI_VERSION_STR);
+    g_status.overlayMode = prloader::kOverlayMenu;
+    g_status.checkUpdates = 1;
+
+    // Optional env-var overrides (useful for headless/CI/testing)
+    wchar_t ovEnv[32] = {};
+    if (getEnvW(L"PR_OPTI_STATUS_OVERLAY", ovEnv, 32)) {
+        if (equalsIgnoreCaseW(ovEnv, L"0") || equalsIgnoreCaseW(ovEnv, L"off") ||
+            equalsIgnoreCaseW(ovEnv, L"false") || equalsIgnoreCaseW(ovEnv, L"none")) {
+            g_status.overlayOffRequested = 1;
+            g_status.overlayMode = prloader::kOverlayOff;
+        } else if (equalsIgnoreCaseW(ovEnv, L"2") || equalsIgnoreCaseW(ovEnv, L"always")) {
+            g_status.overlayAlwaysRequested = 1;
+            g_status.overlayMode = prloader::kOverlayAlways;
+        }
+    }
+    wchar_t updEnv[16] = {};
+    if (getEnvW(L"PR_OPTI_CHECK_UPDATES", updEnv, 16) &&
+        (equalsIgnoreCaseW(updEnv, L"0") || equalsIgnoreCaseW(updEnv, L"false") || equalsIgnoreCaseW(updEnv, L"off"))) {
+        g_status.checkUpdates = 0;
+    }
+    return TRUE;
+}
+
+void ensureStatusInit() {
+    InitOnceExecuteOnce(&g_statusInitOnce, initStatusCallback, nullptr, nullptr);
+}
+
+void reportModuleStatusInternal(int32_t moduleId, int32_t state, const char* version, const char* detail) {
+    ensureStatusInit();
+    AcquireSRWLockExclusive(&g_statusLock);
+    prloader::ModuleStatus* slot = (moduleId == prloader::kModOpti) ? &g_status.opti
+                                 : (moduleId == prloader::kModQol)  ? &g_status.qol
+                                 : nullptr;
+    if (slot) {
+        if (version) {
+            copyStrTrunc(slot->version, sizeof(slot->version), version);
+        }
+        if (detail) {
+            copyStrTrunc(slot->detail, sizeof(slot->detail), detail);
+        }
+        InterlockedExchange(&slot->state, static_cast<LONG>(state));
+        InterlockedIncrement(&g_status.statusSeq);
+    }
+    ReleaseSRWLockExclusive(&g_statusLock);
+}
+
+void reportOverlayPrefsInternal(int32_t overlayMode, int32_t checkUpdates) {
+    ensureStatusInit();
+    AcquireSRWLockExclusive(&g_statusLock);
+    if (overlayMode == prloader::kOverlayOff) {
+        g_status.overlayOffRequested = 1;
+    } else if (overlayMode == prloader::kOverlayAlways) {
+        g_status.overlayAlwaysRequested = 1;
+    }
+    const LONG mergedMode = g_status.overlayOffRequested ? prloader::kOverlayOff
+                          : (g_status.overlayAlwaysRequested ? prloader::kOverlayAlways
+                                                             : prloader::kOverlayMenu);
+    InterlockedExchange(&g_status.overlayMode, mergedMode);
+    if (checkUpdates == 0) {
+        InterlockedExchange(&g_status.checkUpdates, 0);
+    }
+    InterlockedIncrement(&g_status.statusSeq);
+    ReleaseSRWLockExclusive(&g_statusLock);
+}
+
+// ---------------------------------------------------------------------------
+// Cached 24h async WinHTTP update check (dynamically loads winhttp.dll only
+// on the background thread so d3d9.dll stays minimal with zero startup cost)
+// ---------------------------------------------------------------------------
+int64_t currentUnixSeconds() {
+    FILETIME ft{};
+    GetSystemTimeAsFileTime(&ft);
+    const uint64_t ticks = (static_cast<uint64_t>(ft.dwHighDateTime) << 32) |
+                           static_cast<uint64_t>(ft.dwLowDateTime);
+    constexpr uint64_t kEpochDiff = 116444736000000000ULL;
+    if (ticks < kEpochDiff) return 0;
+    return static_cast<int64_t>((ticks - kEpochDiff) / 10000000ULL);
+}
+
+// Semantic version comparator matching manager/src/manifest.rs::compare_versions
+// Returns <0 if a<b, 0 if a==b, >0 if a>b.
+int compareVersionStrings(const char* a, const char* b) {
+    if (!a) a = "";
+    if (!b) b = "";
+    while (*a == ' ' || *a == '\t') ++a;
+    while (*b == ' ' || *b == '\t') ++b;
+    if (*a == 'v' || *a == 'V') ++a;
+    if (*b == 'v' || *b == 'V') ++b;
+
+    struct ParsedVer {
+        uint64_t nums[8];
+        int count;
+        char pre[64];
+    };
+    auto parse = [](const char* s) -> ParsedVer {
+        ParsedVer p{};
+        size_t preLen = 0;
+        const char* dash = std::strchr(s, '-');
+        const char* cur = s;
+        const char* coreEnd = dash ? dash : (s + std::strlen(s));
+        while (cur < coreEnd && p.count < 8) {
+            const char* dot = cur;
+            while (dot < coreEnd && *dot != '.') ++dot;
+            uint64_t val = 0;
+            const char* q = cur;
+            while (q < dot && *q >= '0' && *q <= '9') {
+                val = val * 10u + static_cast<uint64_t>(*q - '0');
+                ++q;
+            }
+            p.nums[p.count++] = val;
+            while (q < dot && preLen + 1 < sizeof(p.pre)) {
+                p.pre[preLen++] = *q++;
+            }
+            cur = (dot < coreEnd) ? (dot + 1) : coreEnd;
+        }
+        if (dash && dash[1] != '\0') {
+            if (preLen > 0 && preLen + 1 < sizeof(p.pre)) {
+                p.pre[preLen++] = '-';
+            }
+            const char* q = dash + 1;
+            while (*q && *q != ' ' && *q != '\t' && *q != '\r' && *q != '\n' &&
+                   preLen + 1 < sizeof(p.pre)) {
+                p.pre[preLen++] = *q++;
+            }
+        }
+        p.pre[preLen] = '\0';
+        return p;
+    };
+
+    const ParsedVer pa = parse(a);
+    const ParsedVer pb = parse(b);
+    const int n = (pa.count > pb.count) ? pa.count : pb.count;
+    for (int i = 0; i < n; ++i) {
+        const uint64_t av = (i < pa.count) ? pa.nums[i] : 0u;
+        const uint64_t bv = (i < pb.count) ? pb.nums[i] : 0u;
+        if (av < bv) return -1;
+        if (av > bv) return 1;
+    }
+    const bool aStable = (pa.pre[0] == '\0');
+    const bool bStable = (pb.pre[0] == '\0');
+    if (aStable != bStable) return aStable ? 1 : -1;
+    const int c = std::strcmp(pa.pre, pb.pre);
+    return (c < 0) ? -1 : (c > 0 ? 1 : 0);
+}
+
+// Extract a top-level (brace depth == 1) string or integer field from a JSON object.
+bool jsonExtractTopString(const char* json, size_t len, const char* key, char* out, size_t outCap) {
+    if (!json || !key || !out || outCap == 0) return false;
+    out[0] = '\0';
+    const size_t keyLen = std::strlen(key);
+    int depth = 0;
+    size_t i = 0;
+    while (i < len) {
+        const char c = json[i];
+        if (c == '{') {
+            ++depth;
+            ++i;
+            continue;
+        }
+        if (c == '}') {
+            if (depth > 0) --depth;
+            ++i;
+            continue;
+        }
+        if (c == '"') {
+            const size_t start = i + 1;
+            ++i;
+            while (i < len) {
+                if (json[i] == '\\' && i + 1 < len) {
+                    i += 2;
+                    continue;
+                }
+                if (json[i] == '"') break;
+                ++i;
+            }
+            const size_t end = i;
+            if (i < len) ++i; // consume closing quote
+            if (depth == 1 && (end - start) == keyLen && std::memcmp(json + start, key, keyLen) == 0) {
+                size_t j = i;
+                while (j < len && (json[j] == ' ' || json[j] == '\t' || json[j] == '\r' || json[j] == '\n')) ++j;
+                if (j < len && json[j] == ':') {
+                    ++j;
+                    while (j < len && (json[j] == ' ' || json[j] == '\t' || json[j] == '\r' || json[j] == '\n')) ++j;
+                    if (j < len && json[j] == '"') {
+                        ++j;
+                        size_t o = 0;
+                        while (j < len && json[j] != '"') {
+                            if (json[j] == '\\' && j + 1 < len) ++j;
+                            if (o + 1 < outCap) out[o++] = json[j];
+                            ++j;
+                        }
+                        out[o] = '\0';
+                        return true;
+                    }
+                }
+            }
+            continue;
+        }
+        ++i;
+    }
+    return false;
+}
+
+bool jsonExtractTopInt64(const char* json, size_t len, const char* key, int64_t& outVal) {
+    if (!json || !key) return false;
+    const size_t keyLen = std::strlen(key);
+    int depth = 0;
+    size_t i = 0;
+    while (i < len) {
+        const char c = json[i];
+        if (c == '{') { ++depth; ++i; continue; }
+        if (c == '}') { if (depth > 0) --depth; ++i; continue; }
+        if (c == '"') {
+            const size_t start = i + 1;
+            ++i;
+            while (i < len) {
+                if (json[i] == '\\' && i + 1 < len) { i += 2; continue; }
+                if (json[i] == '"') break;
+                ++i;
+            }
+            const size_t end = i;
+            if (i < len) ++i;
+            if (depth == 1 && (end - start) == keyLen && std::memcmp(json + start, key, keyLen) == 0) {
+                size_t j = i;
+                while (j < len && (json[j] == ' ' || json[j] == '\t' || json[j] == '\r' || json[j] == '\n')) ++j;
+                if (j < len && json[j] == ':') {
+                    ++j;
+                    while (j < len && (json[j] == ' ' || json[j] == '\t' || json[j] == '\r' || json[j] == '\n')) ++j;
+                    if (j < len && (json[j] == '-' || (json[j] >= '0' && json[j] <= '9'))) {
+                        char numBuf[32] = {};
+                        size_t k = 0;
+                        while (j < len && k + 1 < sizeof(numBuf) &&
+                               (json[j] == '-' || (json[j] >= '0' && json[j] <= '9'))) {
+                            numBuf[k++] = json[j++];
+                        }
+                        numBuf[k] = '\0';
+                        char* endPtr = nullptr;
+                        long long v = std::strtoll(numBuf, &endPtr, 10);
+                        if (endPtr && endPtr != numBuf) {
+                            outVal = static_cast<int64_t>(v);
+                            return true;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        ++i;
+    }
+    return false;
+}
+
+struct UpdateCacheData {
+    bool valid = false;
+    int64_t checkedAt = 0;
+    char version[32] = {};
+    char qolVersion[32] = {};
+};
+
+UpdateCacheData readUpdateCacheFile(const wchar_t* path) {
+    UpdateCacheData out{};
+    if (!path || !path[0]) return out;
+    std::FILE* fp = _wfopen(path, L"rb");
+    if (!fp) return out;
+    char buf[4096] = {};
+    const size_t n = std::fread(buf, 1, sizeof(buf) - 1, fp);
+    std::fclose(fp);
+    if (n == 0) return out;
+    buf[n] = '\0';
+
+    int64_t ts = 0;
+    if (!jsonExtractTopInt64(buf, n, "checked_at", ts) || ts <= 0) return out;
+    char ver[32] = {};
+    char qolVer[32] = {};
+    jsonExtractTopString(buf, n, "version", ver, sizeof(ver));
+    jsonExtractTopString(buf, n, "qol_version", qolVer, sizeof(qolVer));
+    if (ver[0] == '\0' && qolVer[0] == '\0') return out;
+
+    out.valid = true;
+    out.checkedAt = ts;
+    copyStrTrunc(out.version, sizeof(out.version), ver);
+    copyStrTrunc(out.qolVersion, sizeof(out.qolVersion), qolVer);
+    return out;
+}
+
+bool writeUpdateCacheFile(const wchar_t* path, int64_t checkedAt, const char* ver, const char* qolVer) {
+    if (!path || !path[0]) return false;
+    std::FILE* fp = _wfopen(path, L"wb");
+    if (!fp) return false;
+    std::fprintf(fp,
+                 "{\n  \"checked_at\": %lld,\n  \"version\": \"%s\",\n  \"qol_version\": \"%s\"\n}\n",
+                 static_cast<long long>(checkedAt),
+                 ver ? ver : "",
+                 qolVer ? qolVer : "");
+    std::fclose(fp);
+    return true;
+}
+
+// Minimal WinHTTP definitions for dynamic loading without linking winhttp.lib
+using HINTERNET_DYN = void*;
+constexpr DWORD kWinHttpAccessAutoProxy    = 4;
+constexpr DWORD kWinHttpAccessDefaultProxy = 0;
+constexpr DWORD kWinHttpFlagSecure         = 0x00800000u;
+constexpr DWORD kWinHttpQueryStatusCode    = 19u;
+constexpr DWORD kWinHttpQueryFlagNumber    = 0x20000000u;
+
+struct WinHttpUrlComponents {
+    DWORD   dwStructSize;
+    LPWSTR  lpszScheme;
+    DWORD   dwSchemeLength;
+    int     nScheme;
+    LPWSTR  lpszHostName;
+    DWORD   dwHostNameLength;
+    WORD    nPort;
+    LPWSTR  lpszUserName;
+    DWORD   dwUserNameLength;
+    LPWSTR  lpszPassword;
+    DWORD   dwPasswordLength;
+    LPWSTR  lpszUrlPath;
+    DWORD   dwUrlPathLength;
+    LPWSTR  lpszExtraInfo;
+    DWORD   dwExtraInfoLength;
+};
+
+using FnWinHttpOpen = HINTERNET_DYN (WINAPI*)(LPCWSTR, DWORD, LPCWSTR, LPCWSTR, DWORD);
+using FnWinHttpSetTimeouts = BOOL (WINAPI*)(HINTERNET_DYN, int, int, int, int);
+using FnWinHttpCrackUrl = BOOL (WINAPI*)(LPCWSTR, DWORD, DWORD, WinHttpUrlComponents*);
+using FnWinHttpConnect = HINTERNET_DYN (WINAPI*)(HINTERNET_DYN, LPCWSTR, WORD, DWORD);
+using FnWinHttpOpenRequest = HINTERNET_DYN (WINAPI*)(HINTERNET_DYN, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR*, DWORD);
+using FnWinHttpSendRequest = BOOL (WINAPI*)(HINTERNET_DYN, LPCWSTR, DWORD, LPVOID, DWORD, DWORD, DWORD_PTR);
+using FnWinHttpReceiveResponse = BOOL (WINAPI*)(HINTERNET_DYN, LPVOID);
+using FnWinHttpQueryHeaders = BOOL (WINAPI*)(HINTERNET_DYN, DWORD, LPCWSTR, LPVOID, LPDWORD, LPDWORD);
+using FnWinHttpReadData = BOOL (WINAPI*)(HINTERNET_DYN, LPVOID, DWORD, LPDWORD);
+using FnWinHttpCloseHandle = BOOL (WINAPI*)(HINTERNET_DYN);
+
+bool fetchManifestHttps(const wchar_t* urlW, char* outBuf, size_t outCap, size_t& outLen) {
+    outLen = 0;
+    if (!urlW || !urlW[0] || !outBuf || outCap < 16) return false;
+
+    HMODULE hWinHttp = LoadLibraryW(L"winhttp.dll");
+    if (!hWinHttp) return false;
+
+    auto pOpen = reinterpret_cast<FnWinHttpOpen>(reinterpret_cast<void*>(GetProcAddress(hWinHttp, "WinHttpOpen")));
+    auto pSetTimeouts = reinterpret_cast<FnWinHttpSetTimeouts>(reinterpret_cast<void*>(GetProcAddress(hWinHttp, "WinHttpSetTimeouts")));
+    auto pCrackUrl = reinterpret_cast<FnWinHttpCrackUrl>(reinterpret_cast<void*>(GetProcAddress(hWinHttp, "WinHttpCrackUrl")));
+    auto pConnect = reinterpret_cast<FnWinHttpConnect>(reinterpret_cast<void*>(GetProcAddress(hWinHttp, "WinHttpConnect")));
+    auto pOpenReq = reinterpret_cast<FnWinHttpOpenRequest>(reinterpret_cast<void*>(GetProcAddress(hWinHttp, "WinHttpOpenRequest")));
+    auto pSendReq = reinterpret_cast<FnWinHttpSendRequest>(reinterpret_cast<void*>(GetProcAddress(hWinHttp, "WinHttpSendRequest")));
+    auto pRecvResp = reinterpret_cast<FnWinHttpReceiveResponse>(reinterpret_cast<void*>(GetProcAddress(hWinHttp, "WinHttpReceiveResponse")));
+    auto pQueryHdrs = reinterpret_cast<FnWinHttpQueryHeaders>(reinterpret_cast<void*>(GetProcAddress(hWinHttp, "WinHttpQueryHeaders")));
+    auto pReadData = reinterpret_cast<FnWinHttpReadData>(reinterpret_cast<void*>(GetProcAddress(hWinHttp, "WinHttpReadData")));
+    auto pClose = reinterpret_cast<FnWinHttpCloseHandle>(reinterpret_cast<void*>(GetProcAddress(hWinHttp, "WinHttpCloseHandle")));
+
+    if (!pOpen || !pCrackUrl || !pConnect || !pOpenReq || !pSendReq ||
+        !pRecvResp || !pQueryHdrs || !pReadData || !pClose) {
+        FreeLibrary(hWinHttp);
+        return false;
+    }
+
+    wchar_t scheme[16] = {};
+    wchar_t host[256] = {};
+    wchar_t path[512] = {};
+    wchar_t extra[256] = {};
+    WinHttpUrlComponents uc{};
+    uc.dwStructSize = sizeof(uc);
+    uc.lpszScheme = scheme;
+    uc.dwSchemeLength = 16;
+    uc.lpszHostName = host;
+    uc.dwHostNameLength = 256;
+    uc.lpszUrlPath = path;
+    uc.dwUrlPathLength = 512;
+    uc.lpszExtraInfo = extra;
+    uc.dwExtraInfoLength = 256;
+
+    if (!pCrackUrl(urlW, 0, 0, &uc) || !equalsIgnoreCaseW(scheme, L"https") || host[0] == L'\0') {
+        FreeLibrary(hWinHttp);
+        return false;
+    }
+
+    wchar_t fullPath[768] = {};
+    if (extra[0] != L'\0') {
+        std::swprintf(fullPath, 768, L"%ls%ls", path[0] ? path : L"/", extra);
+    } else {
+        std::swprintf(fullPath, 768, L"%ls", path[0] ? path : L"/");
+    }
+
+    wchar_t ua[96] = {};
+    std::swprintf(ua, 96, L"PR-Opti-Loader/%hs", PR_OPTI_VERSION_STR);
+    HINTERNET_DYN hSession = pOpen(ua, kWinHttpAccessAutoProxy, nullptr, nullptr, 0);
+    if (!hSession) {
+        hSession = pOpen(ua, kWinHttpAccessDefaultProxy, nullptr, nullptr, 0);
+    }
+    if (!hSession) {
+        FreeLibrary(hWinHttp);
+        return false;
+    }
+    if (pSetTimeouts) {
+        pSetTimeouts(hSession, 3000, 3000, 3000, 3000);
+    }
+
+    bool ok = false;
+    HINTERNET_DYN hConnect = pConnect(hSession, host, uc.nPort ? uc.nPort : 443, 0);
+    HINTERNET_DYN hReq = hConnect
+        ? pOpenReq(hConnect, L"GET", fullPath, nullptr, nullptr, nullptr, kWinHttpFlagSecure)
+        : nullptr;
+    if (hReq && pSendReq(hReq, nullptr, 0, nullptr, 0, 0, 0) && pRecvResp(hReq, nullptr)) {
+        DWORD statusCode = 0;
+        DWORD statusSize = sizeof(statusCode);
+        if (pQueryHdrs(hReq, kWinHttpQueryStatusCode | kWinHttpQueryFlagNumber,
+                       nullptr, &statusCode, &statusSize, nullptr) && statusCode == 200u) {
+            while (outLen + 1 < outCap) {
+                DWORD avail = static_cast<DWORD>(outCap - 1 - outLen);
+                if (avail > 8192u) avail = 8192u;
+                DWORD got = 0;
+                if (!pReadData(hReq, outBuf + outLen, avail, &got)) {
+                    outLen = 0;
+                    break;
+                }
+                if (got == 0) {
+                    ok = (outLen > 0);
+                    break;
+                }
+                outLen += got;
+            }
+            outBuf[outLen] = '\0';
+        }
+    }
+
+    if (hReq) pClose(hReq);
+    if (hConnect) pClose(hConnect);
+    pClose(hSession);
+    FreeLibrary(hWinHttp);
+    return ok;
+}
+
+bool isValidRepoSlugW(const wchar_t* s) {
+    if (!s || !s[0]) return false;
+    int slashes = 0;
+    size_t len = 0;
+    for (const wchar_t* p = s; *p; ++p) {
+        ++len;
+        if (len > 120) return false;
+        const wchar_t c = *p;
+        if (c == L'/') {
+            ++slashes;
+        } else if (!((c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') ||
+                     (c >= L'0' && c <= L'9') || c == L'-' || c == L'_' || c == L'.')) {
+            return false;
+        }
+    }
+    return slashes == 1 && s[0] != L'/' && s[len - 1] != L'/';
+}
+
+DWORD WINAPI updateCheckThreadProc(LPVOID) {
+    InterlockedExchange(&g_status.updateState, prloader::kUpdateChecking);
+
+    const int64_t nowSec = currentUnixSeconds();
+    int64_t ttlSecs = 86400; // 24 hours
+    wchar_t ttlEnv[32] = {};
+    if (getEnvW(L"PR_OPTI_UPDATE_TTL_SECS", ttlEnv, 32)) {
+        long v = std::wcstol(ttlEnv, nullptr, 10);
+        if (v >= 0 && v <= 86400 * 30) ttlSecs = v;
+    }
+
+    wchar_t modDir[kPathCap] = {};
+    wchar_t gameCachePath[kPathCap] = {};
+    wchar_t ladCacheDir[kPathCap] = {};
+    wchar_t ladCachePath[kPathCap] = {};
+    const bool haveModDir = getModuleDirW(g_selfModule, modDir, kPathCap);
+    if (haveModDir) {
+        joinPathW(gameCachePath, kPathCap, modDir, L".pr_opti_update_cache.json");
+    }
+    wchar_t lad[kPathCap] = {};
+    if (getEnvW(L"LOCALAPPDATA", lad, kPathCap) &&
+        joinPathW(ladCacheDir, kPathCap, lad, L"PROpti")) {
+        joinPathW(ladCachePath, kPathCap, ladCacheDir, L"update_cache.json");
+    }
+
+    UpdateCacheData c1 = readUpdateCacheFile(gameCachePath);
+    UpdateCacheData c2 = readUpdateCacheFile(ladCachePath);
+    UpdateCacheData best{};
+    if (c1.valid && (!c2.valid || c1.checkedAt >= c2.checkedAt)) {
+        best = c1;
+    } else if (c2.valid) {
+        best = c2;
+    }
+
+    char remoteOptiVer[32] = {};
+    char remoteQolVer[32] = {};
+    bool fromCache = false;
+    bool haveRemote = false;
+
+    if (best.valid && nowSec > 0 &&
+        best.checkedAt <= nowSec + 3600 &&
+        (nowSec - best.checkedAt) < ttlSecs) {
+        copyStrTrunc(remoteOptiVer, sizeof(remoteOptiVer), best.version);
+        copyStrTrunc(remoteQolVer, sizeof(remoteQolVer), best.qolVersion);
+        fromCache = true;
+        haveRemote = true;
+    } else {
+        wchar_t urlW[512] = {};
+        wchar_t envUrl[512] = {};
+        wchar_t envRepo[160] = {};
+        if (getEnvW(L"PR_OPTI_MANIFEST_URL", envUrl, 512)) {
+            std::swprintf(urlW, 512, L"%ls", envUrl);
+        } else if (getEnvW(L"PR_OPTI_REPO", envRepo, 160) && isValidRepoSlugW(envRepo)) {
+            std::swprintf(urlW, 512, L"https://github.com/%ls/releases/latest/download/manifest.json", envRepo);
+        } else {
+            std::swprintf(urlW, 512, L"https://github.com/eonflux7/prbf2-opti/releases/latest/download/manifest.json");
+        }
+
+        // Stack-safe heap allocation via HeapAlloc (d3d9.dll avoids libstdc++)
+        constexpr size_t kBufCap = 262144u;
+        char* body = static_cast<char*>(HeapAlloc(GetProcessHeap(), 0, kBufCap));
+        if (body) {
+            size_t bodyLen = 0;
+            if (fetchManifestHttps(urlW, body, kBufCap, bodyLen) && bodyLen > 0) {
+                jsonExtractTopString(body, bodyLen, "version", remoteOptiVer, sizeof(remoteOptiVer));
+                jsonExtractTopString(body, bodyLen, "qol_version", remoteQolVer, sizeof(remoteQolVer));
+                if (remoteOptiVer[0] != '\0' || remoteQolVer[0] != '\0') {
+                    haveRemote = true;
+                    if (nowSec > 0) {
+                        bool saved = false;
+                        if (gameCachePath[0] != L'\0') {
+                            saved = writeUpdateCacheFile(gameCachePath, nowSec, remoteOptiVer, remoteQolVer);
+                        }
+                        if (!saved && ladCacheDir[0] != L'\0' && ladCachePath[0] != L'\0' &&
+                            ensureDirRecursiveW(ladCacheDir)) {
+                            writeUpdateCacheFile(ladCachePath, nowSec, remoteOptiVer, remoteQolVer);
+                        }
+                    }
+                }
+            }
+            HeapFree(GetProcessHeap(), 0, body);
+        }
+    }
+
+    if (!haveRemote) {
+        InterlockedExchange(&g_status.updateState, prloader::kUpdateFailed);
+        loaderLog("update check: failed/offline (skipped cleanly)");
+        return 0;
+    }
+
+    // Snapshot installed versions under lock
+    LONG optiState = prloader::kModNotPresent;
+    LONG qolState = prloader::kModNotPresent;
+    char instOptiVer[32] = {};
+    char instQolVer[32] = {};
+    AcquireSRWLockShared(&g_statusLock);
+    optiState = g_status.opti.state;
+    qolState = g_status.qol.state;
+    copyStrTrunc(instOptiVer, sizeof(instOptiVer),
+                 g_status.opti.version[0] ? g_status.opti.version : g_status.loaderVersion);
+    copyStrTrunc(instQolVer, sizeof(instQolVer), g_status.qol.version);
+    ReleaseSRWLockShared(&g_statusLock);
+
+    const bool optiPresent = (optiState != prloader::kModNotPresent);
+    const bool qolPresent = (qolState != prloader::kModNotPresent);
+
+    const bool optiOutdated = optiPresent && remoteOptiVer[0] != '\0' && instOptiVer[0] != '\0' &&
+                              compareVersionStrings(remoteOptiVer, instOptiVer) > 0;
+    const bool qolOutdated = qolPresent && remoteQolVer[0] != '\0' && instQolVer[0] != '\0' &&
+                             compareVersionStrings(remoteQolVer, instQolVer) > 0;
+
+    if (optiOutdated || qolOutdated) {
+        AcquireSRWLockExclusive(&g_statusLock);
+        copyStrTrunc(g_status.latestOptiVersion, sizeof(g_status.latestOptiVersion),
+                     optiOutdated ? remoteOptiVer : "");
+        copyStrTrunc(g_status.latestQolVersion, sizeof(g_status.latestQolVersion),
+                     qolOutdated ? remoteQolVer : "");
+        InterlockedIncrement(&g_status.updateSeq);
+        InterlockedExchange(&g_status.updateState, prloader::kUpdateAvailable);
+        ReleaseSRWLockExclusive(&g_statusLock);
+        loaderLog("update check (%s): UPDATE AVAILABLE (opti %s->%s, qol %s->%s)",
+                  fromCache ? "cache" : "remote",
+                  optiPresent ? instOptiVer : "none", optiOutdated ? remoteOptiVer : "ok",
+                  qolPresent ? instQolVer : "none", qolOutdated ? remoteQolVer : "ok");
+    } else {
+        InterlockedExchange(&g_status.updateState, prloader::kUpdateUpToDate);
+        loaderLog("update check (%s): up to date (opti=%s/%s, qol=%s/%s)",
+                  fromCache ? "cache" : "remote",
+                  optiPresent ? instOptiVer : "none", remoteOptiVer[0] ? remoteOptiVer : "-",
+                  qolPresent ? instQolVer : "none", remoteQolVer[0] ? remoteQolVer : "-");
+    }
+    return 0;
+}
+
+BOOL CALLBACK startUpdateCheckCallback(PINIT_ONCE, PVOID, PVOID*) {
+    if (!isTargetGameProcess()) return TRUE;
+    ensureStatusInit();
+
+    wchar_t benchOut[16] = {};
+    if (getEnvW(L"PRBENCH_OUT_DIR", benchOut, 16)) {
+        return TRUE;
+    }
+    if (InterlockedCompareExchange(&g_status.checkUpdates, 0, 0) == 0) {
+        loaderLog("update check: disabled by config");
+        return TRUE;
+    }
+    const LONG optiState = InterlockedCompareExchange(&g_status.opti.state, 0, 0);
+    const LONG qolState = InterlockedCompareExchange(&g_status.qol.state, 0, 0);
+    if (optiState == prloader::kModNotPresent && qolState == prloader::kModNotPresent) {
+        return TRUE;
+    }
+
+    HANDLE hThread = CreateThread(nullptr, 0, updateCheckThreadProc, nullptr, 0, nullptr);
+    if (hThread) {
+        SetThreadPriority(hThread, THREAD_PRIORITY_BELOW_NORMAL);
+        CloseHandle(hThread);
+    }
+    return TRUE;
+}
+
+void ensureUpdateCheckStarted() {
+    InitOnceExecuteOnce(&g_updateInitOnce, startUpdateCheckCallback, nullptr, nullptr);
+}
+
+void loadSiblingDll(int32_t moduleId, const char* dllName, const wchar_t* dllNameW,
                     const char* disableEnv, const wchar_t* disableEnvW,
                     const wchar_t* pathEnvW, const char* initExport, HMODULE& outHandle) {
     if (!isTargetGameProcess()) return;
     ensureLogInit();
+    ensureStatusInit();
 
     wchar_t disabled[16] = {};
     if (getEnvW(disableEnvW, disabled, 16) && disabled[0] == L'1' && disabled[1] == L'\0') {
         loaderLog("%s: skipped (%s=1)", dllName, disableEnv);
+        reportModuleStatusInternal(moduleId, prloader::kModDisabled, "", "disabled by env");
         return;
     }
 
@@ -697,8 +1341,13 @@ void loadSiblingDll(const char* dllName, const wchar_t* dllNameW,
 
     HMODULE m = LoadLibraryW(dllPathW);
     if (!m) {
+        const DWORD err = GetLastError();
         loaderLog("ERROR: LoadLibraryW(\"%s\") failed (err=%lu — check antivirus quarantine or 32-bit DLL integrity)",
-                  dllPathUtf8, static_cast<unsigned long>(GetLastError()));
+                  dllPathUtf8, static_cast<unsigned long>(err));
+        char detail[128] = {};
+        std::snprintf(detail, sizeof(detail), "load failed err=%lu (see d3d9_loader.log)",
+                      static_cast<unsigned long>(err));
+        reportModuleStatusInternal(moduleId, prloader::kModError, "", detail);
         return;
     }
     if (m == g_selfModule) {
@@ -710,13 +1359,19 @@ void loadSiblingDll(const char* dllName, const wchar_t* dllNameW,
     if (pInit) {
         int rc = pInit();
         loaderLog("%s: loaded at %p, %s() -> %d", dllName, outHandle, initExport, rc);
+        // Backfill status for older DLLs that don't call PrLoader_ReportModuleStatus directly
+        const prloader::ModuleStatus* slot = (moduleId == prloader::kModOpti) ? &g_status.opti : &g_status.qol;
+        if (InterlockedCompareExchange(const_cast<volatile LONG*>(&slot->state), 0, 0) == prloader::kModNotPresent) {
+            reportModuleStatusInternal(moduleId, rc ? prloader::kModOk : prloader::kModDisabled, "", "");
+        }
     } else {
         loaderLog("ERROR: %s loaded at %p but missing %s export", dllName, outHandle, initExport);
+        reportModuleStatusInternal(moduleId, prloader::kModError, "", "missing init export");
     }
 }
 
 BOOL CALLBACK initOptDllCallback(PINIT_ONCE, PVOID, PVOID*) {
-    loadSiblingDll("pr_opti.dll", L"pr_opti.dll", "PR_OPTI_DISABLE", L"PR_OPTI_DISABLE",
+    loadSiblingDll(prloader::kModOpti, "pr_opti.dll", L"pr_opti.dll", "PR_OPTI_DISABLE", L"PR_OPTI_DISABLE",
                    L"PR_OPTI_DLL", "PrOpti_Init", g_optDll);
     return TRUE;
 }
@@ -726,7 +1381,7 @@ void ensureOptDllLoaded() {
 }
 
 BOOL CALLBACK initQolDllCallback(PINIT_ONCE, PVOID, PVOID*) {
-    loadSiblingDll("pr_qol.dll", L"pr_qol.dll", "PR_QOL_DISABLE", L"PR_QOL_DISABLE",
+    loadSiblingDll(prloader::kModQol, "pr_qol.dll", L"pr_qol.dll", "PR_QOL_DISABLE", L"PR_QOL_DISABLE",
                    L"PR_QOL_DLL", "PrQol_Init", g_qolDll);
     return TRUE;
 }
@@ -765,6 +1420,7 @@ IDirect3D9* WINAPI Direct3DCreate9(UINT SDKVersion) {
     if (!ensureRealD3D9()) return nullptr;
     ensureOptDllLoaded();
     ensureQolDllLoaded();
+    ensureUpdateCheckStarted();
     IDirect3D9* d3d = pDirect3DCreate9(SDKVersion);
     if (d3d) {
         logGpuAdapterOnce(d3d);
@@ -778,6 +1434,7 @@ HRESULT WINAPI Direct3DCreate9Ex(UINT SDKVersion, IDirect3D9Ex** ppD3D) {
     if (!ensureRealD3D9() || !pDirect3DCreate9Ex) return D3DERR_NOTAVAILABLE;
     ensureOptDllLoaded();
     ensureQolDllLoaded();
+    ensureUpdateCheckStarted();
     HRESULT hr = pDirect3DCreate9Ex(SDKVersion, ppD3D);
     if (SUCCEEDED(hr) && ppD3D && *ppD3D) {
         logGpuAdapterOnce(*ppD3D);
@@ -827,6 +1484,19 @@ void WINAPI DebugSetMute() {
 int WINAPI Direct3D9EnableMaximizedWindowedModeShim(UINT a) {
     if (ensureRealD3D9() && pEnableMaxWinShim) return pEnableMaxWinShim(a);
     return 0;
+}
+
+prloader::LoaderStatus* WINAPI PrLoader_GetStatus() {
+    ensureStatusInit();
+    return &g_status;
+}
+
+void WINAPI PrLoader_ReportModuleStatus(int32_t moduleId, int32_t state, const char* version, const char* detail) {
+    reportModuleStatusInternal(moduleId, state, version, detail);
+}
+
+void WINAPI PrLoader_ReportOverlayPrefs(int32_t overlayMode, int32_t checkUpdates) {
+    reportOverlayPrefsInternal(overlayMode, checkUpdates);
 }
 
 } // extern "C"

@@ -17,6 +17,7 @@
 #include "net_qol.h"
 #include "precision_qol.h"
 #include "qol_config.h"
+#include "status_overlay.h"
 #include "window_hook.h"
 
 namespace {
@@ -27,8 +28,15 @@ std::atomic<bool> g_initialized{false};
 std::atomic<bool> g_statsLogged{false};
 std::atomic<bool> g_shutdownDone{false};
 prdiag::LogSink g_log;
+bool g_trackingInitMismatches = false;
+int g_initHookMismatches = 0;
 
 void logLine(const char* fmt, ...) {
+    if (g_trackingInitMismatches && fmt) {
+        if (std::strstr(fmt, "mismatch") != nullptr) {
+            ++g_initHookMismatches;
+        }
+    }
     va_list ap;
     va_start(ap, fmt);
     g_log.writev(fmt, ap, false);
@@ -118,18 +126,43 @@ void initOnce() {
     logLine("modules: exe=%p RendDX9=%p rhooks=%p self=%p", exeMod, rendMod, rhooksMod, g_self);
     prdiag::logEnvironmentCensus(&logLine, g_self);
 
+    const auto overlayMode = static_cast<prloader::OverlayMode>(g_cfg.statusOverlay);
+
     if (!g_cfg.enabled) {
         logLine("disabled by config; standing down");
+        prstatus::reportToLoader(prloader::kModQol, prloader::kModDisabled,
+                                 PR_QOL_VERSION_STR, "", overlayMode, g_cfg.checkUpdates);
+        if (rendMod && overlayMode != prloader::kOverlayOff) {
+            auto binRes = prdiag::verifyRetailBinariesDetailed(exeMod, rendMod, true, nullptr);
+            prstatus::installStatusOverlay(prloader::kModQol, exeMod, rendMod,
+                                           binRes.exeOk, binRes.rendOk,
+                                           overlayMode, prloader::kModDisabled,
+                                           PR_QOL_VERSION_STR, "", &logLine);
+        }
         return;
     }
 
     prdiag::installCrashHandler("pr_qol", PR_QOL_VERSION_STR, PR_OPTI_GIT_SHA_STR,
                                 g_log.dir.c_str(), &g_log, g_cfg.crashDumps);
 
-    if (!prdiag::verifyRetailBinaries(exeMod, rendMod, g_cfg.allowUnverified, &logLine)) {
+    const auto binRes = prdiag::verifyRetailBinariesDetailed(exeMod, rendMod, g_cfg.allowUnverified, &logLine);
+    if (!binRes.allowed) {
         g_cfg.enabled = false;
+        const char* errDetail = (!binRes.exeOk && !binRes.rendOk)
+                                    ? "unsupported PRBF2/RendDX9 - update needed"
+                                    : (!binRes.exeOk ? "unsupported PRBF2.exe - update needed"
+                                                     : "unsupported RendDX9.dll - update needed");
+        prstatus::reportToLoader(prloader::kModQol, prloader::kModError,
+                                 PR_QOL_VERSION_STR, errDetail, overlayMode, g_cfg.checkUpdates);
+        prstatus::installStatusOverlay(prloader::kModQol, exeMod, rendMod,
+                                       binRes.exeOk, binRes.rendOk,
+                                       overlayMode, prloader::kModError,
+                                       PR_QOL_VERSION_STR, errDetail, &logLine);
         return;
     }
+
+    g_initHookMismatches = 0;
+    g_trackingInitMismatches = true;
 
     uintptr_t exeBase = reinterpret_cast<uintptr_t>(exeMod);
     uintptr_t rendBase = reinterpret_cast<uintptr_t>(rendMod);
@@ -162,6 +195,29 @@ void initOnce() {
 
     // Phase 5: Alt-Tab & opt-in ergonomics
     prqol::installErgonomicsQol(exeBase, rendBase, g_cfg, &logLine);
+
+    g_trackingInitMismatches = false;
+
+    prloader::ModuleState modState = prloader::kModOk;
+    std::string detail;
+    if (!binRes.exeOk || !binRes.rendOk) {
+        modState = prloader::kModWarn;
+        detail = "unverified binary";
+    } else if (g_initHookMismatches > 0) {
+        modState = prloader::kModWarn;
+        char buf[96];
+        std::snprintf(buf, sizeof(buf), "%d hook%s skipped - see pr_qol.log",
+                      g_initHookMismatches, g_initHookMismatches == 1 ? "" : "s");
+        detail = buf;
+    }
+
+    prstatus::reportToLoader(prloader::kModQol, modState,
+                             PR_QOL_VERSION_STR, detail.c_str(),
+                             overlayMode, g_cfg.checkUpdates);
+    prstatus::installStatusOverlay(prloader::kModQol, exeMod, rendMod,
+                                   binRes.exeOk, binRes.rendOk,
+                                   overlayMode, modState,
+                                   PR_QOL_VERSION_STR, detail.c_str(), &logLine);
 }
 
 void logAllStatsOnce() {
@@ -180,6 +236,9 @@ void logAllStatsOnce() {
 void shutdownOnce(bool underLoaderLock) {
     if (!g_initialized.load(std::memory_order_acquire)) return;
     if (g_shutdownDone.exchange(true, std::memory_order_acq_rel)) return;
+    if (!underLoaderLock) {
+        prstatus::shutdownStatusOverlay();
+    }
     logAllStatsOnce();
     prqol::shutdownInputQol();
     prqol::shutdownAudioQol();

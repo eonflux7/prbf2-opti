@@ -11,7 +11,7 @@ use crate::constants::{
     DLL_PR_QOL, INI_FILE_NAME, KNOWN_GAME_VERSIONS, LOADER_LOG_FILE_NAME,
     LOADER_LOG_PREV_FILE_NAME, LOG_FILE_NAME, LOG_PREV_FILE_NAME, MEMORY_BACKUP_NAME,
     OPENAL_BACKUP_NAME, OPENAL_SOFT_VERSION, QOL_INI_FILE_NAME, QOL_LOG_FILE_NAME,
-    QOL_LOG_PREV_FILE_NAME, STATE_FILE_NAME,
+    QOL_LOG_PREV_FILE_NAME, STATE_FILE_NAME, UPDATE_CACHE_FILE_NAME,
 };
 use crate::qol_ini::PrQolConfig;
 use crate::detect::{
@@ -1117,6 +1117,10 @@ pub fn uninstall_components(
         let state_path = game_dir.join(STATE_FILE_NAME);
         if state_path.is_file() {
             remove_file_safe(&state_path)?;
+        }
+        let cache_path = game_dir.join(UPDATE_CACHE_FILE_NAME);
+        if cache_path.is_file() {
+            let _ = remove_file_safe(&cache_path);
         }
     } else if let Some(mut st) = state {
         st.version = st

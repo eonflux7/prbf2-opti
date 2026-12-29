@@ -188,7 +188,11 @@ pub struct Strings {
     pub opti_sec_tier2_sub: &'static str,
     pub opti_sec_load: &'static str,
     pub opti_sec_load_sub: &'static str,
-    pub opti_general: [SettingText; 3],
+    pub opti_general: [SettingText; 4],
+    pub opti_status_overlay: SettingText,
+    pub combo_overlay_off: &'static str,
+    pub combo_overlay_menu: &'static str,
+    pub combo_overlay_always: &'static str,
     pub opti_tier1: [SettingText; 7],
     pub opti_tier2_bools: [SettingText; 4],
     pub opti_threads: SettingText,
@@ -198,7 +202,7 @@ pub struct Strings {
     pub qol_master_disabled: &'static str,
     pub qol_sec_general: &'static str,
     pub qol_sec_general_sub: &'static str,
-    pub qol_general: [SettingText; 3],
+    pub qol_general: [SettingText; 4],
 
     pub qol_sec_graphics: &'static str,
     pub qol_sec_graphics_sub: &'static str,
@@ -551,7 +555,15 @@ pub const EN: Strings = Strings {
         SettingText { title: "Enable PR Opti runtime hooks", desc: "Master switch for all CPU, renderer, and load-time hooks in pr_opti.dll." },
         SettingText { title: "Write startup & shutdown stats to pr_opti.log", desc: "Logs active hooks, hardware/overlay census, and load timings (rotates per session)." },
         SettingText { title: "Write crash report & minidump on unexpected crash", desc: "Captures pr_opti_crash.log + compact pr_opti_crash.dmp on CTD for troubleshooting." },
+        SettingText { title: "Check for updates in-game (cached 24h)", desc: "Runs one silent background check per day so the main-menu banner can alert you to new releases." },
     ],
+    opti_status_overlay: SettingText {
+        title: "In-game status & update banner",
+        desc: "Shows loaded versions, warnings/errors, and available updates in the bottom-left corner (zero gameplay cost).",
+    },
+    combo_overlay_off: "Off",
+    combo_overlay_menu: "Main Menu & Console",
+    combo_overlay_always: "Always",
     opti_tier1: [
         SettingText { title: "Occluder culling prep & flat plane arena", desc: "Flattens occluder plane storage for faster cache-friendly visibility tests." },
         SettingText { title: "Flat ObjectMgr / PhysicsNode / FrameInterp updates", desc: "Replaces pointer-chasing traversal in simulation and frame interpolation loops." },
@@ -592,6 +604,7 @@ pub const EN: Strings = Strings {
         SettingText { title: "Enable PR QoL hooks", desc: "Master switch for all Graphics, Audio, Input, Network, and Bugfix hooks." },
         SettingText { title: "Write hook status & telemetry to pr_qol.log", desc: "Records detected modules, OpenAL parity stats, and active fixes (rotates per session)." },
         SettingText { title: "Write crash report & minidump on unexpected crash", desc: "Captures pr_opti_crash.log + compact pr_opti_crash.dmp on CTD for troubleshooting." },
+        SettingText { title: "Check for updates in-game (cached 24h)", desc: "Runs one silent background check per day so the main-menu banner can alert you to new releases." },
     ],
 
     qol_sec_graphics: "Graphics & Visual Fidelity",
@@ -902,7 +915,15 @@ pub const PT: Strings = Strings {
         SettingText { title: "Ativar hooks de runtime do PR Opti", desc: "Chave geral para todos os hooks de CPU, renderizador e carregamento do pr_opti.dll." },
         SettingText { title: "Gravar estatísticas em pr_opti.log", desc: "Registra hooks ativos, censo de hardware/overlays e tempos de carregamento (rotaciona por sessão)." },
         SettingText { title: "Gravar relatório de crash e minidump em CTD", desc: "Captura pr_opti_crash.log + pr_opti_crash.dmp compacto em caso de fechamento inesperado." },
+        SettingText { title: "Verificar atualizações no jogo (cache de 24h)", desc: "Faz uma verificação silenciosa por dia em segundo plano para avisar no menu principal sobre novas versões." },
     ],
+    opti_status_overlay: SettingText {
+        title: "Indicador de status e atualizações no jogo",
+        desc: "Mostra versões carregadas, avisos/erros e atualizações disponíveis no canto inferior esquerdo (custo zero em partida).",
+    },
+    combo_overlay_off: "Desligado",
+    combo_overlay_menu: "Menu Principal e Console",
+    combo_overlay_always: "Sempre",
     opti_tier1: [
         SettingText { title: "Preparo de oclusão e arena plana de planos", desc: "Achata o armazenamento de planos de oclusão para testes de visibilidade mais rápidos em cache." },
         SettingText { title: "Atualizações planas de ObjectMgr / PhysicsNode / FrameInterp", desc: "Substitui travessias de ponteiros encadeados nos loops de simulação e interpolação." },
@@ -943,6 +964,7 @@ pub const PT: Strings = Strings {
         SettingText { title: "Ativar hooks do PR QoL", desc: "Chave geral para todos os hooks de Gráficos, Áudio, Entrada, Rede e Correções." },
         SettingText { title: "Gravar status e telemetria em pr_qol.log", desc: "Registra módulos detectados, estatísticas do OpenAL e correções ativas (rotaciona por sessão)." },
         SettingText { title: "Gravar relatório de crash e minidump em CTD", desc: "Captura pr_opti_crash.log + pr_opti_crash.dmp compacto em caso de crash." },
+        SettingText { title: "Verificar atualizações no jogo (cache de 24h)", desc: "Faz uma verificação silenciosa por dia em segundo plano para avisar no menu principal sobre novas versões." },
     ],
 
     qol_sec_graphics: "Gráficos e Fidelidade Visual",
@@ -1253,7 +1275,15 @@ pub const RU: Strings = Strings {
         SettingText { title: "Включить runtime-хуки PR Opti", desc: "Главный переключатель всех оптимизаций CPU, рендера и загрузки в pr_opti.dll." },
         SettingText { title: "Писать статистику запуска и работы в pr_opti.log", desc: "Логирует активные хуки, железо/оверлеи и время загрузки (ротация каждый запуск)." },
         SettingText { title: "Создавать краш-репорт и минидамп при вылете", desc: "Сохраняет pr_opti_crash.log и компактный pr_opti_crash.dmp при CTD для диагностики." },
+        SettingText { title: "Проверять обновления в игре (кэш 24 ч)", desc: "Выполняет одну тихую фоновую проверку в сутки для уведомления о новых версиях в главном меню." },
     ],
+    opti_status_overlay: SettingText {
+        title: "Индикатор статуса и обновлений в игре",
+        desc: "Показывает загруженные версии, предупреждения/ошибки и наличие обновлений в левом нижнем углу (ноль нагрузки в бою).",
+    },
+    combo_overlay_off: "Выкл",
+    combo_overlay_menu: "Главное меню и консоль",
+    combo_overlay_always: "Всегда",
     opti_tier1: [
         SettingText { title: "Подготовка окклюдеров и плоская арена плоскостей", desc: "Укладывает плоскости окклюзии в линейную память для быстрого кэшируемого отсечения." },
         SettingText { title: "Плоские проходы ObjectMgr / PhysicsNode / FrameInterp", desc: "Заменяет обход связных списков линейным в циклах симуляции и интерполяции." },
@@ -1294,6 +1324,7 @@ pub const RU: Strings = Strings {
         SettingText { title: "Включить хуки PR QoL", desc: "Главный переключатель всех улучшений графики, звука, управления, сети и фиксов." },
         SettingText { title: "Писать статус хуков и телеметрию в pr_qol.log", desc: "Записывает найденные модули, статистику OpenAL и активные фиксы (ротация каждый запуск)." },
         SettingText { title: "Создавать краш-репорт и минидамп при вылете", desc: "Сохраняет pr_opti_crash.log + компактный pr_opti_crash.dmp при CTD." },
+        SettingText { title: "Проверять обновления в игре (кэш 24 ч)", desc: "Выполняет одну тихую фоновую проверку в сутки для уведомления о новых версиях в главном меню." },
     ],
 
     qol_sec_graphics: "Графика и визуальное качество",

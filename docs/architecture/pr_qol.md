@@ -122,4 +122,4 @@ Targeted binary fixes for verified defects in unmodified retail `PRBF2.exe` / `R
 
 ## 3. Complete `pr_qol.ini` Reference
 
-See [`runtime/pr_qol/pr_qol.ini`](../../runtime/pr_qol/pr_qol.ini) for the shipped template with all **54 configurable keys** and default values.
+See [`runtime/pr_qol/pr_qol.ini`](../../runtime/pr_qol/pr_qol.ini) for the shipped template with all **61 configurable keys** (including `status_overlay` and `check_updates` for the main-menu status/update banner) and default values.

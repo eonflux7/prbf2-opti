@@ -9,6 +9,8 @@ struct QolConfig {
     bool logEnabled = true;
     bool crashDumps = true;      // write pr_opti_crash.log + compact pr_opti_crash.dmp on unhandled crash
     bool allowUnverified = false;// allow hooking non-1.9.0.1 PRBF2.exe / RendDX9.dll binaries
+    int statusOverlay = 1;       // 0 = off, 1 = menu + console (default), 2 = always
+    bool checkUpdates = true;    // 1 = cached 24h async GitHub manifest check in d3d9.dll loader
 
     // Phase 1: Input
     bool rawInput = true;

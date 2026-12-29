@@ -25,6 +25,7 @@
 #include "pr_patch.h"
 #include "ra_shader_opt.h"
 #include "sim_opt.h"
+#include "status_overlay.h"
 #include "terrain_opt.h"
 #include "tex_prefetch_opt.h"
 #include "thread_pool.h"
@@ -40,6 +41,8 @@ prdiag::LogSink g_log;
 std::atomic<bool> g_statsLogged{false};
 std::atomic<uint32_t> g_levelResetCount{0};
 std::atomic<uint32_t> g_deviceResetCount{0};
+bool g_trackingInitMismatches = false;
+int g_initHookMismatches = 0;
 
 using FnStateMgrOnLostDevice = void (__attribute__((thiscall)) *)(void* self);
 FnStateMgrOnLostDevice g_origStateMgrOnLostDevice = nullptr;
@@ -64,6 +67,11 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookStateMgrOnResetDevice(void* sel
 bool installStateMgrResetVtableHook(HMODULE rendMod);
 
 void logLine(const char* fmt, ...) {
+    if (g_trackingInitMismatches && fmt) {
+        if (std::strstr(fmt, "mismatch") != nullptr) {
+            ++g_initHookMismatches;
+        }
+    }
     va_list ap;
     va_start(ap, fmt);
     g_log.writev(fmt, ap, false);
@@ -147,16 +155,38 @@ PR_HOOK_ALIGN BOOL CALLBACK initOnceCallback(PINIT_ONCE, PVOID, PVOID*) {
     logLine("modules: exe=%p RendDX9=%p Memory=%p self=%p", exeMod, rendMod, memMod, g_self);
     prdiag::logEnvironmentCensus(&logLine, g_self);
 
+    const auto overlayMode = static_cast<prloader::OverlayMode>(g_cfg.statusOverlay);
+
     if (!g_cfg.enabled) {
         logLine("disabled by config; standing down");
+        prstatus::reportToLoader(prloader::kModOpti, prloader::kModDisabled,
+                                 PR_OPTI_VERSION_STR, "", overlayMode, g_cfg.checkUpdates);
+        if (rendMod && overlayMode != prloader::kOverlayOff) {
+            auto binRes = prdiag::verifyRetailBinariesDetailed(exeMod, rendMod, true, nullptr);
+            prstatus::installStatusOverlay(prloader::kModOpti, exeMod, rendMod,
+                                           binRes.exeOk, binRes.rendOk,
+                                           overlayMode, prloader::kModDisabled,
+                                           PR_OPTI_VERSION_STR, "", &logLine);
+        }
         return TRUE;
     }
 
     prdiag::installCrashHandler("pr_opti", PR_OPTI_VERSION_STR, PR_OPTI_GIT_SHA_STR,
                                 g_log.dir.c_str(), &g_log, g_cfg.crashDumps);
 
-    if (!prdiag::verifyRetailBinaries(exeMod, rendMod, g_cfg.allowUnverified, &logLine)) {
+    const auto binRes = prdiag::verifyRetailBinariesDetailed(exeMod, rendMod, g_cfg.allowUnverified, &logLine);
+    if (!binRes.allowed) {
         g_cfg.enabled = false;
+        const char* errDetail = (!binRes.exeOk && !binRes.rendOk)
+                                    ? "unsupported PRBF2/RendDX9 - update needed"
+                                    : (!binRes.exeOk ? "unsupported PRBF2.exe - update needed"
+                                                     : "unsupported RendDX9.dll - update needed");
+        prstatus::reportToLoader(prloader::kModOpti, prloader::kModError,
+                                 PR_OPTI_VERSION_STR, errDetail, overlayMode, g_cfg.checkUpdates);
+        prstatus::installStatusOverlay(prloader::kModOpti, exeMod, rendMod,
+                                       binRes.exeOk, binRes.rendOk,
+                                       overlayMode, prloader::kModError,
+                                       PR_OPTI_VERSION_STR, errDetail, &logLine);
         return TRUE;
     }
 
@@ -171,6 +201,7 @@ PR_HOOK_ALIGN BOOL CALLBACK initOnceCallback(PINIT_ONCE, PVOID, PVOID*) {
             safeMem = true;
         }
     }
+    bool warnMtDisabled = false;
     if (!safeMem && (g_cfg.mtCullPrep || g_cfg.mtEnqueue || g_cfg.mtOverlap || g_cfg.mtOverGrowth)) {
         logLine("WARN: stock or unverified Memory.dll could not be hooked; automatically disabling Tier 2 multithreading "
                 "(mt_cull/mt_enqueue/mt_overlap/mt_overgrowth -> 0) to prevent ChunkPools crash.");
@@ -178,7 +209,11 @@ PR_HOOK_ALIGN BOOL CALLBACK initOnceCallback(PINIT_ONCE, PVOID, PVOID*) {
         g_cfg.mtEnqueue = false;
         g_cfg.mtOverlap = false;
         g_cfg.mtOverGrowth = false;
+        warnMtDisabled = true;
     }
+
+    g_initHookMismatches = 0;
+    g_trackingInitMismatches = true;
 
     // Load-time optimizations (install early, before SwiffHost::init / level load)
     propti::installLoadOptHooks(exeMod, rendMod, g_cfg, g_log.dir.c_str(), &logLine);
@@ -228,6 +263,8 @@ PR_HOOK_ALIGN BOOL CALLBACK initOnceCallback(PINIT_ONCE, PVOID, PVOID*) {
         }
     }
 
+    g_trackingInitMismatches = false;
+
     // Load-order safety: if pr_qol.dll initialized before pr_opti.dll, query whether
     // pr_qol wants frame-interpolator guards active in our fast paths (default: off / retail).
     if (HMODULE qolMod = GetModuleHandleA("pr_qol.dll")) {
@@ -240,6 +277,33 @@ PR_HOOK_ALIGN BOOL CALLBACK initOnceCallback(PINIT_ONCE, PVOID, PVOID*) {
             logLine("frame_interp_guards: enabled via pr_qol bridge (pre-loaded)");
         }
     }
+
+    prloader::ModuleState modState = prloader::kModOk;
+    std::string detail;
+    if (!rendMod) {
+        modState = prloader::kModError;
+        detail = "RendDX9.dll not loaded";
+    } else if (warnMtDisabled) {
+        modState = prloader::kModWarn;
+        detail = "MT off: Memory.dll";
+    } else if (!binRes.exeOk || !binRes.rendOk) {
+        modState = prloader::kModWarn;
+        detail = "unverified binary";
+    } else if (g_initHookMismatches > 0) {
+        modState = prloader::kModWarn;
+        char buf[96];
+        std::snprintf(buf, sizeof(buf), "%d hook%s skipped - see pr_opti.log",
+                      g_initHookMismatches, g_initHookMismatches == 1 ? "" : "s");
+        detail = buf;
+    }
+
+    prstatus::reportToLoader(prloader::kModOpti, modState,
+                             PR_OPTI_VERSION_STR, detail.c_str(),
+                             overlayMode, g_cfg.checkUpdates);
+    prstatus::installStatusOverlay(prloader::kModOpti, exeMod, rendMod,
+                                   binRes.exeOk, binRes.rendOk,
+                                   overlayMode, modState,
+                                   PR_OPTI_VERSION_STR, detail.c_str(), &logLine);
     return TRUE;
 }
 
@@ -275,6 +339,7 @@ void initOnce() {
 
 void shutdownOnce() {
     if (g_shutdownDone.exchange(true, std::memory_order_acq_rel)) return;
+    prstatus::shutdownStatusOverlay();
     propti::shutdownOverlapHooks();
     g_pool.stop();
     propti::shutdownFrameOpt();
