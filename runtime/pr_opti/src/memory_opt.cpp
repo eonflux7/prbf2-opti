@@ -892,15 +892,35 @@ bool installRuntimeMemoryAllocator(HMODULE memMod, HMODULE selfMod, LogFn logFn)
     // CRITICAL ORDER: hook bf_free and getSizeOfAllocation BEFORE bf_malloc so no
     // post-hook allocation (bit 0 == 1) can ever reach unhooked stock bf_free/getSize.
     if (!patchAtomic8Jump(fnFree, kFreePrologue, freePatch, logFn, "Memory.dll!bf_free")) {
+        g_origBfFree = nullptr;
+        g_origGetSize = nullptr;
+        g_origBfMalloc = nullptr;
+        VirtualFree(stubPage, 0, MEM_RELEASE);
         return false;
     }
     if (!patchAtomic8Jump(fnGetSize, kGetSizePrologue, getSizePatch, logFn, "Memory.dll!getSizeOfAllocation")) {
+        if (patchAtomic8Jump(fnFree, freePatch, kFreePrologue, logFn, "Memory.dll!bf_free rollback")) {
+            g_origBfFree = nullptr;
+            g_origGetSize = nullptr;
+            g_origBfMalloc = nullptr;
+            VirtualFree(stubPage, 0, MEM_RELEASE);
+        }
         return false;
     }
     // Enable DLL_THREAD_DETACH cleanup right before publishing bf_malloc.
     g_hooksActive.store(true, std::memory_order_release);
     if (!patchAtomic8Jump(fnMalloc, kMallocPrologue, mallocPatch, logFn, "Memory.dll!bf_malloc")) {
         g_hooksActive.store(false, std::memory_order_release);
+        const bool rbGetSize = patchAtomic8Jump(fnGetSize, getSizePatch, kGetSizePrologue,
+                                                logFn, "Memory.dll!getSizeOfAllocation rollback");
+        const bool rbFree = patchAtomic8Jump(fnFree, freePatch, kFreePrologue,
+                                             logFn, "Memory.dll!bf_free rollback");
+        if (rbGetSize && rbFree) {
+            g_origBfFree = nullptr;
+            g_origGetSize = nullptr;
+            g_origBfMalloc = nullptr;
+            VirtualFree(stubPage, 0, MEM_RELEASE);
+        }
         return false;
     }
     if (logFn) {

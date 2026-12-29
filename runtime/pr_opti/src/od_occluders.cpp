@@ -8,6 +8,8 @@ namespace propti::od {
 
 std::vector<OccluderPlaneSoA4> g_flatPlanesSoA;
 std::vector<OccluderRange> g_flatRanges;
+void* g_lastOccRenderView = nullptr;
+ObjectDrawerRaw* g_lastOccObjectDrawer = nullptr;
 uint64_t g_statBuildCalls = 0;
 uint64_t g_statOccludersBuilt = 0;
 uint64_t g_statCullCalls = 0;
@@ -311,6 +313,8 @@ void reserveOccluderArenas() {
 void resetOdOccluders() {
     g_flatPlanesSoA.clear();
     g_flatRanges.clear();
+    g_lastOccRenderView = nullptr;
+    g_lastOccObjectDrawer = nullptr;
 }
 
 // ---------------------------------------------------------------------------
@@ -322,8 +326,10 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookBuildOccluders(ObjectDrawerRaw*
     ++g_statBuildCalls;
     g_flatPlanesSoA.clear();
     g_flatRanges.clear();
+    g_lastOccRenderView = nullptr;
+    g_lastOccObjectDrawer = nullptr;
 
-    if (!self || !self->renderView || !objects || objects->empty()) {
+    if (!self || !self->byte60 || !self->renderView || !objects || objects->empty()) {
         if (g_logEnabled) g_ticksBuildOcc += (qpcNow() - t0);
         return;
     }
@@ -426,7 +432,10 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookBuildOccluders(ObjectDrawerRaw*
             for (size_t eIdx = 0; eIdx < edgeCount; ++eIdx) {
                 const StaticMeshOccluderEdgeRaw& edge = edges[eIdx];
                 if (static_cast<uint32_t>(edge.marks[0]) + edge.marks[1] != 1u) continue;
-                if (edge.points[0] >= pointCount || edge.points[1] >= pointCount) continue;
+                if (edge.points[0] >= pointCount || edge.points[1] >= pointCount) {
+                    occluderValid = false;
+                    break;
+                }
 
                 const Vec3& a = points[edge.points[0]];
                 const Vec3& b = points[edge.points[1]];
@@ -466,6 +475,10 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookBuildOccluders(ObjectDrawerRaw*
         }
     }
 
+    if (!g_flatRanges.empty()) {
+        g_lastOccRenderView = self->renderView;
+        g_lastOccObjectDrawer = self;
+    }
     g_statOccludersBuilt += g_flatRanges.size();
     if (g_logEnabled) g_ticksBuildOcc += (qpcNow() - t0);
 }
@@ -606,8 +619,11 @@ PR_HOOK_ALIGN bool __attribute__((thiscall)) hookIsBoundsOccluded(ObjectDrawerRa
 
 namespace propti {
 
-bool objectDrawerHasOccluders() {
-    return !od::g_flatRanges.empty();
+bool objectDrawerHasOccluders(void* renderView) {
+    if (od::g_flatRanges.empty()) return false;
+    if (!od::g_lastOccObjectDrawer || od::g_lastOccObjectDrawer->byte60 == 0) return false;
+    if (renderView != nullptr && renderView != od::g_lastOccRenderView) return false;
+    return true;
 }
 
 bool objectDrawerIsSphereBoxOccluded(const float worldMat[16], const float boxMin[3], const float boxMax[3], float radius) {

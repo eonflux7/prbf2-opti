@@ -26,6 +26,7 @@ namespace {
 uintptr_t g_exeBase = 0;
 uintptr_t g_rendBase = 0;
 LoadOptLogFn g_loadLogFn = nullptr;
+LoadOptLogFn g_l10LogFn = nullptr;
 bool g_gsiPatched = false;
 bool g_l2aApplied = false;
 bool g_l2bApplied = false;
@@ -862,7 +863,52 @@ struct DeferredEffectCompilerShim {
     DWORD createFlags;
     std::vector<RecordedParam> params;
 
-    PR_HOOK_ALIGN static HRESULT __stdcall vStubNotImpl(void*) { return E_NOTIMPL; }
+    static void logUnimplSlot(int arity, const char* retKind) noexcept {
+        static std::atomic<uint32_t> sLogCount{0u};
+        const uint32_t n = sLogCount.fetch_add(1u, std::memory_order_relaxed);
+        LoadOptLogFn fn = g_l10LogFn ? g_l10LogFn : g_loadLogFn;
+        if (fn && n < 16u) {
+            fn("WARN L10a DeferredEffectCompilerShim: unimplemented slot called (arity=%d ret=%s)",
+               arity, retKind);
+        }
+    }
+
+    PR_HOOK_ALIGN static HRESULT __stdcall vStubNotImpl0(void*) {
+        logUnimplSlot(0, "E_NOTIMPL");
+        return E_NOTIMPL;
+    }
+    PR_HOOK_ALIGN static HRESULT __stdcall vStubNotImpl1(void*, void*) {
+        logUnimplSlot(1, "E_NOTIMPL");
+        return E_NOTIMPL;
+    }
+    PR_HOOK_ALIGN static HRESULT __stdcall vStubNotImpl2(void*, void*, void*) {
+        logUnimplSlot(2, "E_NOTIMPL");
+        return E_NOTIMPL;
+    }
+    PR_HOOK_ALIGN static HRESULT __stdcall vStubNotImpl3(void*, void*, void*, void*) {
+        logUnimplSlot(3, "E_NOTIMPL");
+        return E_NOTIMPL;
+    }
+    PR_HOOK_ALIGN static HRESULT __stdcall vStubNotImpl4(void*, void*, void*, void*, void*) {
+        logUnimplSlot(4, "E_NOTIMPL");
+        return E_NOTIMPL;
+    }
+    PR_HOOK_ALIGN static HRESULT __stdcall vStubNotImpl5(void*, void*, void*, void*, void*, void*) {
+        logUnimplSlot(5, "E_NOTIMPL");
+        return E_NOTIMPL;
+    }
+    PR_HOOK_ALIGN static HRESULT __stdcall vStubNotImpl6(void*, void*, void*, void*, void*, void*, void*) {
+        logUnimplSlot(6, "E_NOTIMPL");
+        return E_NOTIMPL;
+    }
+    PR_HOOK_ALIGN static const char* __stdcall vStubNull1(void*, void*) {
+        logUnimplSlot(1, "NULL");
+        return nullptr;
+    }
+    PR_HOOK_ALIGN static const char* __stdcall vStubNull2(void*, void*, void*) {
+        logUnimplSlot(2, "NULL");
+        return nullptr;
+    }
 
     PR_HOOK_ALIGN static HRESULT __stdcall vQueryInterface(void* self, const void*, void** ppv) {
         if (!ppv) return E_POINTER;
@@ -1030,16 +1076,78 @@ struct DeferredEffectCompilerShim {
     static INIT_ONCE sVtableOnce;
 
     PR_HOOK_ALIGN static BOOL CALLBACK initVtableOnce(PINIT_ONCE, PVOID, PVOID*) {
+        // Default unmapped trailing slots (61..63) to 0-arg stub.
         for (int i = 0; i < 64; ++i) {
-            sVtable[i] = reinterpret_cast<void*>(&vStubNotImpl);
+            sVtable[i] = reinterpret_cast<void*>(&vStubNotImpl0);
         }
-        sVtable[0x00 / 4] = reinterpret_cast<void*>(&vQueryInterface);
-        sVtable[0x04 / 4] = reinterpret_cast<void*>(&vAddRef);
-        sVtable[0x08 / 4] = reinterpret_cast<void*>(&vRelease);
-        sVtable[0x24 / 4] = reinterpret_cast<void*>(&vGetParameterByName);
-        sVtable[0x68 / 4] = reinterpret_cast<void*>(&vSetInt);
-        sVtable[0xE4 / 4] = reinterpret_cast<void*>(&vSetLiteral);
-        sVtable[0xEC / 4] = reinterpret_cast<void*>(&vCompileEffect);
+        // ID3DXBaseEffect / ID3DXEffectCompiler exact x86-32 __stdcall slot arities (excluding `this`),
+        // verified against mingw-w64 d3dx9effect.h.
+        // 0..2: IUnknown
+        sVtable[0]  = reinterpret_cast<void*>(&vQueryInterface);
+        sVtable[1]  = reinterpret_cast<void*>(&vAddRef);
+        sVtable[2]  = reinterpret_cast<void*>(&vRelease);
+        // 3..7: Get*Desc
+        sVtable[3]  = reinterpret_cast<void*>(&vStubNotImpl1); // GetDesc(desc)
+        sVtable[4]  = reinterpret_cast<void*>(&vStubNotImpl2); // GetParameterDesc(param, desc)
+        sVtable[5]  = reinterpret_cast<void*>(&vStubNotImpl2); // GetTechniqueDesc(tech, desc)
+        sVtable[6]  = reinterpret_cast<void*>(&vStubNotImpl2); // GetPassDesc(pass, desc)
+        sVtable[7]  = reinterpret_cast<void*>(&vStubNotImpl2); // GetFunctionDesc(shader, desc)
+        // 8..19: Get* handle lookups (return nullptr on miss, never E_NOTIMPL)
+        sVtable[8]  = reinterpret_cast<void*>(&vStubNull2);    // GetParameter(param, index)
+        sVtable[9]  = reinterpret_cast<void*>(&vGetParameterByName); // GetParameterByName(param, name)
+        sVtable[10] = reinterpret_cast<void*>(&vStubNull2);    // GetParameterBySemantic(param, semantic)
+        sVtable[11] = reinterpret_cast<void*>(&vStubNull2);    // GetParameterElement(param, index)
+        sVtable[12] = reinterpret_cast<void*>(&vStubNull1);    // GetTechnique(index)
+        sVtable[13] = reinterpret_cast<void*>(&vStubNull1);    // GetTechniqueByName(name)
+        sVtable[14] = reinterpret_cast<void*>(&vStubNull2);    // GetPass(tech, index)
+        sVtable[15] = reinterpret_cast<void*>(&vStubNull2);    // GetPassByName(tech, name)
+        sVtable[16] = reinterpret_cast<void*>(&vStubNull1);    // GetFunction(index)
+        sVtable[17] = reinterpret_cast<void*>(&vStubNull1);    // GetFunctionByName(name)
+        sVtable[18] = reinterpret_cast<void*>(&vStubNull2);    // GetAnnotation(obj, index)
+        sVtable[19] = reinterpret_cast<void*>(&vStubNull2);    // GetAnnotationByName(obj, name)
+        // 20..56: Set/Get parameter accessors
+        sVtable[20] = reinterpret_cast<void*>(&vStubNotImpl3); // SetValue(param, data, bytes)
+        sVtable[21] = reinterpret_cast<void*>(&vStubNotImpl3); // GetValue(param, data, bytes)
+        sVtable[22] = reinterpret_cast<void*>(&vStubNotImpl2); // SetBool(param, b)
+        sVtable[23] = reinterpret_cast<void*>(&vStubNotImpl2); // GetBool(param, b)
+        sVtable[24] = reinterpret_cast<void*>(&vStubNotImpl3); // SetBoolArray(param, b, count)
+        sVtable[25] = reinterpret_cast<void*>(&vStubNotImpl3); // GetBoolArray(param, b, count)
+        sVtable[26] = reinterpret_cast<void*>(&vSetInt);       // SetInt(param, n)
+        sVtable[27] = reinterpret_cast<void*>(&vStubNotImpl2); // GetInt(param, n)
+        sVtable[28] = reinterpret_cast<void*>(&vStubNotImpl3); // SetIntArray(param, n, count)
+        sVtable[29] = reinterpret_cast<void*>(&vStubNotImpl3); // GetIntArray(param, n, count)
+        sVtable[30] = reinterpret_cast<void*>(&vStubNotImpl2); // SetFloat(param, f)
+        sVtable[31] = reinterpret_cast<void*>(&vStubNotImpl2); // GetFloat(param, f)
+        sVtable[32] = reinterpret_cast<void*>(&vStubNotImpl3); // SetFloatArray(param, f, count)
+        sVtable[33] = reinterpret_cast<void*>(&vStubNotImpl3); // GetFloatArray(param, f, count)
+        sVtable[34] = reinterpret_cast<void*>(&vStubNotImpl2); // SetVector(param, vec)
+        sVtable[35] = reinterpret_cast<void*>(&vStubNotImpl2); // GetVector(param, vec)
+        sVtable[36] = reinterpret_cast<void*>(&vStubNotImpl3); // SetVectorArray(param, vec, count)
+        sVtable[37] = reinterpret_cast<void*>(&vStubNotImpl3); // GetVectorArray(param, vec, count)
+        sVtable[38] = reinterpret_cast<void*>(&vStubNotImpl2); // SetMatrix(param, mat)
+        sVtable[39] = reinterpret_cast<void*>(&vStubNotImpl2); // GetMatrix(param, mat)
+        sVtable[40] = reinterpret_cast<void*>(&vStubNotImpl3); // SetMatrixArray(param, mat, count)
+        sVtable[41] = reinterpret_cast<void*>(&vStubNotImpl3); // GetMatrixArray(param, mat, count)
+        sVtable[42] = reinterpret_cast<void*>(&vStubNotImpl3); // SetMatrixPointerArray(param, mat, count)
+        sVtable[43] = reinterpret_cast<void*>(&vStubNotImpl3); // GetMatrixPointerArray(param, mat, count)
+        sVtable[44] = reinterpret_cast<void*>(&vStubNotImpl2); // SetMatrixTranspose(param, mat)
+        sVtable[45] = reinterpret_cast<void*>(&vStubNotImpl2); // GetMatrixTranspose(param, mat)
+        sVtable[46] = reinterpret_cast<void*>(&vStubNotImpl3); // SetMatrixTransposeArray(param, mat, count)
+        sVtable[47] = reinterpret_cast<void*>(&vStubNotImpl3); // GetMatrixTransposeArray(param, mat, count)
+        sVtable[48] = reinterpret_cast<void*>(&vStubNotImpl3); // SetMatrixTransposePointerArray(param, mat, count)
+        sVtable[49] = reinterpret_cast<void*>(&vStubNotImpl3); // GetMatrixTransposePointerArray(param, mat, count)
+        sVtable[50] = reinterpret_cast<void*>(&vStubNotImpl2); // SetString(param, str)
+        sVtable[51] = reinterpret_cast<void*>(&vStubNotImpl2); // GetString(param, str)
+        sVtable[52] = reinterpret_cast<void*>(&vStubNotImpl2); // SetTexture(param, tex)
+        sVtable[53] = reinterpret_cast<void*>(&vStubNotImpl2); // GetTexture(param, tex)
+        sVtable[54] = reinterpret_cast<void*>(&vStubNotImpl2); // GetPixelShader(param, shader)
+        sVtable[55] = reinterpret_cast<void*>(&vStubNotImpl2); // GetVertexShader(param, shader)
+        sVtable[56] = reinterpret_cast<void*>(&vStubNotImpl3); // SetArrayRange(param, start, end)
+        // 57..60: ID3DXEffectCompiler
+        sVtable[57] = reinterpret_cast<void*>(&vSetLiteral);   // SetLiteral(param, literal)
+        sVtable[58] = reinterpret_cast<void*>(&vStubNotImpl2); // GetLiteral(param, literal)
+        sVtable[59] = reinterpret_cast<void*>(&vCompileEffect);// CompileEffect(flags, effect, err)
+        sVtable[60] = reinterpret_cast<void*>(&vStubNotImpl6); // CompileShader(fn, target, flags, sh, err, ct)
         return TRUE;
     }
 
@@ -1079,7 +1187,6 @@ PR_HOOK_ALIGN HRESULT __stdcall hookDiceCreateEffectCompiler(
     return S_OK;
 }
 
-LoadOptLogFn g_l10LogFn = nullptr;
 std::atomic<uint32_t> g_l10DiagLogs{0};
 
 // Site 10B: Cached ShaderManager::loadEffectFromFile -> D3DXCreateEffect (RendDX9+0x01E459).
@@ -1392,6 +1499,7 @@ using FnCrtRealloc = void*(__cdecl*)(void*, size_t);
 using FnCrtFree    = void(__cdecl*)(void*);
 using FnCrtStrdup  = char*(__cdecl*)(const char*);
 using FnWinHeapAlloc    = LPVOID(WINAPI*)(HANDLE, DWORD, SIZE_T);
+using FnWinHeapReAlloc  = LPVOID(WINAPI*)(HANDLE, DWORD, LPVOID, SIZE_T);
 using FnWinHeapFree     = BOOL(WINAPI*)(HANDLE, DWORD, LPVOID);
 using FnWinVirtualAlloc = LPVOID(WINAPI*)(LPVOID, SIZE_T, DWORD, DWORD);
 using FnWinVirtualFree  = BOOL(WINAPI*)(LPVOID, SIZE_T, DWORD);
@@ -1431,6 +1539,7 @@ FnCrtMalloc       g_origD3dx24OpNewArr = nullptr;
 FnCrtFree         g_origD3dx24OpDeleteArr = nullptr;
 FnCrtStrdup       g_origD3dx24Strdup = nullptr;
 FnWinHeapAlloc    g_origD3dx24HeapAlloc = nullptr;
+FnWinHeapReAlloc  g_origD3dx24HeapReAlloc = nullptr;
 FnWinHeapFree     g_origD3dx24HeapFree = nullptr;
 FnWinVirtualAlloc g_origD3dx24VirtualAlloc = nullptr;
 FnWinVirtualFree  g_origD3dx24VirtualFree = nullptr;
@@ -1498,12 +1607,10 @@ bool freeD3dx24CrtLow(void* p) noexcept {
     auto it = g_d3dx24Tracker->crtAllocs.find(p);
     if (it != g_d3dx24Tracker->crtAllocs.end()) {
         g_d3dx24Tracker->crtAllocs.erase(it);
+        HeapFree(g_d3dx24LowHeap, 0, p);
         owned = true;
     }
     ReleaseSRWLockExclusive(&g_d3dx24Lock);
-    if (owned) {
-        HeapFree(g_d3dx24LowHeap, 0, p);
-    }
     return owned;
 }
 
@@ -1571,29 +1678,36 @@ PR_HOOK_ALIGN void* __cdecl hookD3dx24Realloc(void* p, size_t sz) {
     }
     if (g_d3dx24LowHeap && g_d3dx24Tracker) {
         bool owned = false;
-        size_t oldSz = 0u;
+        void* np = nullptr;
         AcquireSRWLockExclusive(&g_d3dx24Lock);
         auto it = g_d3dx24Tracker->crtAllocs.find(p);
         if (it != g_d3dx24Tracker->crtAllocs.end()) {
             owned = true;
-            oldSz = it->second;
-        }
-        ReleaseSRWLockExclusive(&g_d3dx24Lock);
-        if (owned) {
-            void* np = HeapReAlloc(g_d3dx24LowHeap, 0, p, sz);
+            const size_t oldSz = it->second;
+            np = HeapReAlloc(g_d3dx24LowHeap, 0, p, sz);
             if (!np) {
                 // Allocate fresh in low heap if in-place grow failed.
                 np = HeapAlloc(g_d3dx24LowHeap, 0, sz);
-                if (!np) return nullptr;
-                std::memcpy(np, p, oldSz < sz ? oldSz : sz);
-                HeapFree(g_d3dx24LowHeap, 0, p);
+                if (np) {
+                    std::memcpy(np, p, oldSz < sz ? oldSz : sz);
+                    HeapFree(g_d3dx24LowHeap, 0, p);
+                }
             }
-            if (!isBelow2Gb(np, sz)) g_d3dx24HighSeen.fetch_add(1, std::memory_order_relaxed);
-            AcquireSRWLockExclusive(&g_d3dx24Lock);
-            if (np != p) g_d3dx24Tracker->crtAllocs.erase(p);
-            g_d3dx24Tracker->crtAllocs[np] = sz;
-            ReleaseSRWLockExclusive(&g_d3dx24Lock);
-            g_d3dx24LowMallocs.fetch_add(1, std::memory_order_relaxed);
+            if (np) {
+                if (np != p) {
+                    g_d3dx24Tracker->crtAllocs.erase(it);
+                    g_d3dx24Tracker->crtAllocs[np] = sz;
+                } else {
+                    it->second = sz;
+                }
+            }
+        }
+        ReleaseSRWLockExclusive(&g_d3dx24Lock);
+        if (owned) {
+            if (np) {
+                if (!isBelow2Gb(np, sz)) g_d3dx24HighSeen.fetch_add(1, std::memory_order_relaxed);
+                g_d3dx24LowMallocs.fetch_add(1, std::memory_order_relaxed);
+            }
             return np;
         }
     }
@@ -1620,19 +1734,56 @@ PR_HOOK_ALIGN LPVOID WINAPI hookD3dx24HeapAlloc(HANDLE hHeap, DWORD dwFlags, SIZ
                                  : HeapAlloc(hHeap, dwFlags, dwBytes);
 }
 
+PR_HOOK_ALIGN LPVOID WINAPI hookD3dx24HeapReAlloc(HANDLE hHeap, DWORD dwFlags, LPVOID lpMem, SIZE_T dwBytes) {
+    if (!lpMem) {
+        return hookD3dx24HeapAlloc(hHeap, dwFlags, dwBytes);
+    }
+    if (g_d3dx24LowHeap && g_d3dx24Tracker && hHeap == g_d3dx24LowHeap) {
+        bool owned = false;
+        LPVOID np = nullptr;
+        AcquireSRWLockExclusive(&g_d3dx24Lock);
+        auto it = g_d3dx24Tracker->heapAllocs.find(lpMem);
+        if (it != g_d3dx24Tracker->heapAllocs.end()) {
+            owned = true;
+            // Mask off HEAP_GENERATE_EXCEPTIONS while holding g_d3dx24Lock so an SEH
+            // exception cannot unwind past ReleaseSRWLockExclusive and deadlock the lock.
+            np = HeapReAlloc(g_d3dx24LowHeap, dwFlags & ~HEAP_GENERATE_EXCEPTIONS, lpMem, dwBytes);
+            if (np && np != lpMem) {
+                g_d3dx24Tracker->heapAllocs.erase(it);
+                g_d3dx24Tracker->heapAllocs.insert(np);
+            }
+        }
+        ReleaseSRWLockExclusive(&g_d3dx24Lock);
+        if (owned) {
+            if (np) {
+                if (!isBelow2Gb(np, dwBytes)) g_d3dx24HighSeen.fetch_add(1, std::memory_order_relaxed);
+                g_d3dx24LowHeapAllocs.fetch_add(1, std::memory_order_relaxed);
+            }
+            return np;
+        }
+        // Fallback if pointer was allocated from real process heap before IAT patch.
+        return g_origD3dx24HeapReAlloc ? g_origD3dx24HeapReAlloc(GetProcessHeap(), dwFlags, lpMem, dwBytes)
+                                       : HeapReAlloc(GetProcessHeap(), dwFlags, lpMem, dwBytes);
+    }
+    return g_origD3dx24HeapReAlloc ? g_origD3dx24HeapReAlloc(hHeap, dwFlags, lpMem, dwBytes)
+                                   : HeapReAlloc(hHeap, dwFlags, lpMem, dwBytes);
+}
+
 PR_HOOK_ALIGN BOOL WINAPI hookD3dx24HeapFree(HANDLE hHeap, DWORD dwFlags, LPVOID lpMem) {
     if (!lpMem) return TRUE;
     if (g_d3dx24LowHeap && g_d3dx24Tracker && hHeap == g_d3dx24LowHeap) {
         bool owned = false;
+        BOOL ok = FALSE;
         AcquireSRWLockExclusive(&g_d3dx24Lock);
         auto it = g_d3dx24Tracker->heapAllocs.find(lpMem);
         if (it != g_d3dx24Tracker->heapAllocs.end()) {
             g_d3dx24Tracker->heapAllocs.erase(it);
+            ok = HeapFree(g_d3dx24LowHeap, dwFlags & ~HEAP_GENERATE_EXCEPTIONS, lpMem);
             owned = true;
         }
         ReleaseSRWLockExclusive(&g_d3dx24Lock);
         if (owned) {
-            return HeapFree(g_d3dx24LowHeap, dwFlags, lpMem);
+            return ok;
         }
         // Fallback if pointer was allocated from real process heap before IAT patch.
         return HeapFree(GetProcessHeap(), dwFlags, lpMem);
@@ -1717,13 +1868,20 @@ PR_HOOK_ALIGN BOOL WINAPI hookD3dx24VirtualFree(LPVOID lpAddress, SIZE_T dwSize,
                     size_t count = 0u;
                     AcquireSRWLockExclusive(&g_d3dx24VaLock);
                     count = g_d3dx24VaSlotCount[start];
-                    g_d3dx24VaSlotCount[start] = 0u;
                     if (count > 0u && start + count <= kD3dx24VaPoolSlots) {
-                        vaSetBits(start, count, false);
+                        g_d3dx24VaSlotCount[start] = 0u;
+                    } else {
+                        count = 0u;
                     }
                     ReleaseSRWLockExclusive(&g_d3dx24VaLock);
                     if (count > 0u) {
-                        VirtualFree(lpAddress, count * kD3dx24VaSlotBytes, MEM_DECOMMIT);
+                        // Decommit BEFORE clearing bitmap bits so a concurrent VirtualAlloc
+                        // cannot reallocate and commit this range out from under MEM_DECOMMIT.
+                        if (VirtualFree(lpAddress, count * kD3dx24VaSlotBytes, MEM_DECOMMIT)) {
+                            AcquireSRWLockExclusive(&g_d3dx24VaLock);
+                            vaSetBits(start, count, false);
+                            ReleaseSRWLockExclusive(&g_d3dx24VaLock);
+                        }
                         return TRUE;
                     }
                 }
@@ -1825,6 +1983,9 @@ int patchD3dx24Iat(HMODULE mod) {
                 } else if (g_d3dx24LowHeap && std::strcmp(fnName, "HeapAlloc") == 0) {
                     replacement = reinterpret_cast<void*>(&hookD3dx24HeapAlloc);
                     origOut = reinterpret_cast<void**>(&g_origD3dx24HeapAlloc);
+                } else if (g_d3dx24LowHeap && std::strcmp(fnName, "HeapReAlloc") == 0) {
+                    replacement = reinterpret_cast<void*>(&hookD3dx24HeapReAlloc);
+                    origOut = reinterpret_cast<void**>(&g_origD3dx24HeapReAlloc);
                 } else if (g_d3dx24LowHeap && std::strcmp(fnName, "HeapFree") == 0) {
                     replacement = reinterpret_cast<void*>(&hookD3dx24HeapFree);
                     origOut = reinterpret_cast<void**>(&g_origD3dx24HeapFree);

@@ -248,6 +248,7 @@ constexpr uintptr_t kFn_FileMgr_AddPath         = 0x29B1C0;
 constexpr uintptr_t kFn_FileMgr_RemovePath      = 0x29B220;
 constexpr uintptr_t kFn_FileMgr_RemoveAllPaths  = 0x29B2B0;
 constexpr uintptr_t kFileMgr_ArchivesOff        = 0x08;     // VC7.1 std::map (+0x0C _Myhead, +0x10 _Mysize)
+constexpr uintptr_t kFileMgr_FileResolveModeOff = 0x68;     // int m_fileResolveMode (verified PRBF2.exe getFileResolveMode +0xA8: mov eax,[ecx+0x68])
 constexpr uintptr_t kFileMgr_LastFromArchiveOff = 0x6C;     // bool m_isLastFileOpenedFromArchive
 constexpr uintptr_t kZipArchive_FilenameOff     = 0x0C;     // VC7.1 std::string m_filename (disk path)
 constexpr uintptr_t kZipArchive_EntriesOff      = 0x60;     // VC7.1 std::map (+0x64 _Myhead, +0x68 _Mysize)
@@ -746,6 +747,7 @@ constexpr int kSlot_Undergrowth_Update          = 0x24 / 4;
 constexpr uintptr_t kPatch_Undergrowth_LightRadius = 0x14A65B; // mov ecx,[ebp-0xd8] -> [ebp-0xd4] (aabb+0x18 origin rad -> +0x1c center rad)
 
 constexpr int kSlot_LightMgr_Update             = 0x10 / 4;
+constexpr uintptr_t kFn_LightMgr_Update         = 0x160F20; // LightManager::update(double) (slot +0x10)
 constexpr int kSlot_LightMgr_ShadowMaps         = 0x19C / 4;
 constexpr int kSlot_LightMgr_SampleShadow       = 0x2C4 / 4;
 constexpr int kSlot_LightMgr_SampleShadowIO     = 0x2C8 / 4;

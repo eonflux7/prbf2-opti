@@ -365,6 +365,27 @@ void writeCrashFileW(const wchar_t* pathW, const char* data, size_t len) noexcep
     CloseHandle(h);
 }
 
+void appendRawFileW(const wchar_t* pathW, const char* data, size_t len, bool flush = false) noexcept {
+    if (!pathW || pathW[0] == L'\0' || !data || len == 0) return;
+    HANDLE h = CreateFileW(pathW, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    LARGE_INTEGER zero{};
+    if (!SetFilePointerEx(h, zero, nullptr, FILE_END)) {
+        CloseHandle(h);
+        return;
+    }
+    size_t done = 0;
+    while (done < len) {
+        DWORD chunk = static_cast<DWORD>(std::min<size_t>(len - done, 65536u));
+        DWORD written = 0;
+        if (!WriteFile(h, data + done, chunk, &written, nullptr) || written == 0) break;
+        done += written;
+    }
+    if (flush) FlushFileBuffers(h);
+    CloseHandle(h);
+}
+
 void captureCrashReport(EXCEPTION_POINTERS* ep, const char* sourceTag) noexcept {
     if (g_crash.handled.exchange(true, std::memory_order_acq_rel)) return;
 
@@ -512,6 +533,10 @@ void captureCrashReport(EXCEPTION_POINTERS* ep, const char* sourceTag) noexcept 
         CloseHandle(snap);
     }
 
+    // Write pr_opti_crash.log BEFORE invoking dbghelp.dll / MiniDumpWriteDump so
+    // loader-lock, stack-overflow, or VA-exhaustion failures never lose the crash log.
+    writeCrashFileW(crashLogPathW, g_crashReportBuf, g_crashReportLen);
+
     bool dmpOk = false;
     static wchar_t dmpPathW[MAX_PATH * 2 + 32]{};
     static char dmpPathUtf8[MAX_PATH * 2 + 32]{};
@@ -521,11 +546,14 @@ void captureCrashReport(EXCEPTION_POINTERS* ep, const char* sourceTag) noexcept 
         std::snprintf(dmpPathUtf8, sizeof(dmpPathUtf8),
                       "%s\\pr_opti_crash.dmp", g_crash.logDirUtf8);
         dmpOk = tryWriteMinidump(dmpPathW, ep);
+        const size_t prevLen = g_crashReportLen;
         crashAppendFmt("\nMinidump:   %s (%s)\n", dmpOk ? dmpPathUtf8 : "failed/unavailable",
                        dmpOk ? "ok" : "skipped");
+        if (g_crashReportLen > prevLen) {
+            appendRawFileW(crashLogPathW, g_crashReportBuf + prevLen,
+                           g_crashReportLen - prevLen, true);
+        }
     }
-
-    writeCrashFileW(crashLogPathW, g_crashReportBuf, g_crashReportLen);
 
     if (g_crash.sink) {
         g_crash.sink->writeForceNoBlock(
@@ -666,7 +694,8 @@ std::wstring utf8ToWide(const char* utf8) {
 }
 
 std::string wideToUtf8(const wchar_t* wide, size_t len) {
-    if (!wide || !wide[0]) return {};
+    if (!wide || len == 0) return {};
+    if (len == static_cast<size_t>(-1) && !wide[0]) return {};
     const int srcLen = (len == static_cast<size_t>(-1)) ? -1 : static_cast<int>(len);
     int needed = WideCharToMultiByte(CP_UTF8, 0, wide, srcLen, nullptr, 0, nullptr, nullptr);
     if (needed <= 0) return {};
@@ -711,17 +740,29 @@ void LogSink::init(const char* preferredDir, const char* fileName, const char* t
     tag = tagName ? tagName : "pr";
     enabled = enableLog;
     fallbackUsed = false;
+    pathW[0] = L'\0';
+
+    auto storePathW = [&]() {
+        std::wstring wp = utf8ToWide(path.c_str());
+        if (!wp.empty() && wp.size() < MAX_PATH) {
+            std::memcpy(pathW, wp.c_str(), (wp.size() + 1) * sizeof(wchar_t));
+        } else {
+            pathW[0] = L'\0';
+        }
+    };
 
     std::string benchOut = getEnvUtf8(L"PRBENCH_OUT_DIR");
     if (!benchOut.empty()) {
         dir = benchOut;
         path = dir + "\\" + fileName;
+        storePathW();
         return;
     }
 
     std::string pref = (preferredDir && preferredDir[0]) ? std::string(preferredDir) : ".";
     if (tryInitLogFileInDir(pref, fileName, true, path)) {
         dir = pref;
+        storePathW();
         return;
     }
 
@@ -732,6 +773,7 @@ void LogSink::init(const char* preferredDir, const char* fileName, const char* t
         if (tryInitLogFileInDir(fbDir, fileName, true, path)) {
             dir = fbDir;
             fallbackUsed = true;
+            storePathW();
             return;
         }
     }
@@ -742,26 +784,68 @@ void LogSink::init(const char* preferredDir, const char* fileName, const char* t
         if (tryInitLogFileInDir(fbDir, fileName, true, path)) {
             dir = fbDir;
             fallbackUsed = true;
+            storePathW();
             return;
         }
     }
 
     dir = pref;
     path = pref + "\\" + fileName;
+    storePathW();
 }
 
-void LogSink::writev(const char* fmt, va_list ap, bool forceWrite, bool nonBlocking) {
-    if ((!enabled && !forceWrite) || path.empty()) return;
+void LogSink::writeRawv(const char* fmt, va_list ap, bool forceWrite) noexcept {
+    if (!fmt || (!enabled && !forceWrite) || pathW[0] == L'\0') return;
+    if (!TryAcquireSRWLockExclusive(&lock)) {
+        return;
+    }
+
     SYSTEMTIME st{};
     GetLocalTime(&st);
 
-    const bool useTry = nonBlocking || detaching.load(std::memory_order_acquire);
-    if (useTry) {
-        if (!TryAcquireSRWLockExclusive(&lock)) {
-            return;
+    char buf[2048];
+    int prefixLen = std::snprintf(buf, sizeof(buf),
+                                  "%04u-%02u-%02u %02u:%02u:%02u.%03u [%s] ",
+                                  st.wYear, st.wMonth, st.wDay,
+                                  st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
+                                  tag.c_str());
+    size_t len = 0;
+    if (prefixLen > 0) {
+        len = std::min(static_cast<size_t>(prefixLen), sizeof(buf) - 2u);
+        if (len + 2u < sizeof(buf)) {
+            int msgLen = std::vsnprintf(buf + len, sizeof(buf) - len - 1u, fmt, ap);
+            if (msgLen > 0) {
+                const size_t avail = sizeof(buf) - len - 2u;
+                len += std::min(static_cast<size_t>(msgLen), avail);
+            }
         }
-    } else {
-        AcquireSRWLockExclusive(&lock);
+        buf[len++] = '\n';
+        buf[len] = '\0';
+    }
+    if (len > 0) {
+        appendRawFileW(pathW, buf, len, false);
+    }
+    ReleaseSRWLockExclusive(&lock);
+}
+
+void LogSink::writev(const char* fmt, va_list ap, bool forceWrite, bool nonBlocking) {
+    if (!fmt || (!enabled && !forceWrite)) return;
+
+    // Never allocate heap memory or acquire CRT stdio locks during crash/detach/non-blocking writes.
+    if (nonBlocking || detaching.load(std::memory_order_acquire)) {
+        writeRawv(fmt, ap, forceWrite);
+        return;
+    }
+    if (path.empty()) return;
+
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+
+    AcquireSRWLockExclusive(&lock);
+    if (detaching.load(std::memory_order_acquire)) {
+        ReleaseSRWLockExclusive(&lock);
+        writeRawv(fmt, ap, forceWrite);
+        return;
     }
 
     std::FILE* fp = fopenUtf8(path.c_str(), L"ab");
@@ -794,10 +878,10 @@ void LogSink::writeForce(const char* fmt, ...) {
 }
 
 void LogSink::writeForceNoBlock(const char* fmt, ...) {
-    if (path.empty()) return;
+    if (pathW[0] == L'\0') return;
     va_list ap;
     va_start(ap, fmt);
-    writev(fmt, ap, true, true);
+    writeRawv(fmt, ap, true);
     va_end(ap);
 }
 

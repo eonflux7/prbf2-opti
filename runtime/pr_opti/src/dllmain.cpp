@@ -64,6 +64,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookStateMgrOnResetDevice(void* sel
     if (g_origStateMgrOnResetDevice) {
         g_origStateMgrOnResetDevice(self);
     }
+    prstatus::onDeviceReset();
 }
 
 bool installStateMgrResetVtableHook(HMODULE rendMod);
@@ -250,7 +251,7 @@ PR_HOOK_ALIGN BOOL CALLBACK initOnceCallback(PINIT_ONCE, PVOID, PVOID*) {
         if (g_cfg.optCullPrep) {
             propti::installObjectDrawerHooks(exeMod, rendMod, g_cfg, &g_pool, &logLine);
         }
-        if (g_cfg.optCullPrep || g_cfg.mtOverlap || g_cfg.optSkipGeomPreload) {
+        if (g_cfg.optCullPrep || g_cfg.mtOverlap || g_cfg.optSkipGeomPreload || g_cfg.mtEnqueue) {
             propti::installFrameOptHooks(exeMod, rendMod, g_cfg, &logLine);
         }
         if (g_cfg.optSimOpt) {
@@ -350,8 +351,16 @@ void initOnce() {
     InitOnceExecuteOnce(&g_initOnce, initOnceCallback, nullptr, nullptr);
 }
 
-void shutdownOnce() {
+void shutdownOnce(bool inDllMain) {
     if (g_shutdownDone.exchange(true, std::memory_order_acq_rel)) return;
+    if (inDllMain) {
+        // Under OS loader lock (DllMain DLL_PROCESS_DETACH): never call g_pool.stop()
+        // (WaitForSingleObject deadlocks because DLL_THREAD_DETACH needs the loader lock),
+        // never call COM Release(), and flush stats via the heap/CRT-free raw Win32 path.
+        g_log.setDetaching(true);
+        logAllStatsOnce();
+        return;
+    }
     prstatus::shutdownStatusOverlay();
     propti::shutdownOverlapHooks();
     g_pool.stop();
@@ -407,6 +416,7 @@ void notifyDeviceLost() {
     resetHudOptCaches();
     resetLightManagerCaches();
     resetTexVaOptCaches();
+    prstatus::onDeviceLost();
 }
 
 void notifyDeviceReset() {
@@ -419,9 +429,11 @@ void notifyDeviceReset() {
     resetRaShaderCaches();
     resetTerrainCaches();
     resetEnqueueCaches();
+    resetObjectDrawerCaches();
     resetOverGrowthCaches();
     resetHudOptCaches();
     resetLightManagerCaches();
+    resetTexVaOptCaches();
 }
 
 } // namespace propti
@@ -434,7 +446,7 @@ PR_HOOK_ALIGN __declspec(dllexport) int WINAPI PrOpti_Init() {
 }
 
 PR_HOOK_ALIGN __declspec(dllexport) void WINAPI PrOpti_Shutdown() {
-    shutdownOnce();
+    shutdownOnce(false);
 }
 
 PR_HOOK_ALIGN __declspec(dllexport) int WINAPI PrOpti_Version() {
@@ -458,12 +470,7 @@ PR_HOOK_ALIGN BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lp
     } else if (fdwReason == DLL_THREAD_DETACH) {
         propti::onMemoryOptThreadDetach();
     } else if (fdwReason == DLL_PROCESS_DETACH) {
-        if (lpvReserved == nullptr) {
-            shutdownOnce();
-        } else {
-            g_log.setDetaching(true);
-            logAllStatsOnce();
-        }
+        shutdownOnce(true);
     }
     return TRUE;
 }

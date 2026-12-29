@@ -90,6 +90,14 @@ std::atomic<uint32_t> g_l10LoadedEntries{0};
 
 void storeFxCacheEntryLocked(const Hash128& key, std::vector<IncludeDep>&& deps,
                              const void* blobPtr, DWORD blobSize, bool allowOverwrite) {
+    if (!blobPtr || blobSize < 8u || blobSize > 16u * 1024u * 1024u || deps.size() > 64u) {
+        return;
+    }
+    for (const auto& dep : deps) {
+        if (dep.name.empty() || dep.name.size() > 512u) {
+            return;
+        }
+    }
     auto existing = g_fxCache.find(key);
     if (existing != g_fxCache.end()) {
         if (!allowOverwrite) return;

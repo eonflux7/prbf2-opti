@@ -248,6 +248,24 @@ static PR_HOOK_ALIGN void __attribute__((thiscall)) hookRaShaderApplyInstance(Ra
     g_origApplyInstance(self, entry);
 }
 
+static inline void reapplyTemplateDirectOps(IDirect3DDevice9* dev,
+                                            ID3DXEffect* eff,
+                                            const PassPlan* plan,
+                                            RenderQueueEntryRaw* entry,
+                                            uint8_t* globalConstBlk) {
+    if (!plan->directTemplateOps.empty()) {
+        // hasBytesOp=false: unaligned template Bytes fallbacks (if any) were already committed
+        // by flushTemplateDirectOps(); skipping the pre-pass avoids a second CommitChanges()
+        // that would clobber the directConstOps uploaded just before this restore.
+        executeDirectOps(dev, eff, entry,
+                         plan->directTemplateOps.data(),
+                         static_cast<uint32_t>(plan->directTemplateOps.size()),
+                         plan->directTemplateMetas.data(),
+                         globalConstBlk, /*hasBytesOp=*/false);
+    }
+    g_templateDirectDirty = false;
+}
+
 static PR_HOOK_ALIGN void __attribute__((thiscall)) hookRaShaderDraw(RaShaderRaw* self, RenderQueueEntryRaw* entry) {
     if (!(g_activePlan && g_activePlan->canBypass && g_activePlan->shader == self && entry &&
           g_stateManagerPtr && *g_stateManagerPtr && g_stateMgrPreDraw)) {
@@ -304,6 +322,9 @@ static PR_HOOK_ALIGN void __attribute__((thiscall)) hookRaShaderDraw(RaShaderRaw
                      static_cast<uint32_t>(g_activePlan->directConstOps.size()),
                      g_activePlan->directConstMetas.data(),
                      globalConstBlk, g_activePlan->hasConstBytesOp);
+    if (__builtin_expect(g_activePlan->hasConstBytesOp && g_templateDirectDirty, 0)) {
+        reapplyTemplateDirectOps(self->device, self->effect, g_activePlan, entry, globalConstBlk);
+    }
 
     const int startIndex = dip.startIndexBase + static_cast<int>(entry->tail10C);
     self->device->DrawIndexedPrimitive(dip.primType, dip.baseVertex,
@@ -346,6 +367,9 @@ void emitNonInstancedDirectLoop(IDirect3DDevice9* dev,
 
         flushTemplateDirectOps(dev, eff, plan, e, globalConstBlk);
         executeDirectOps(dev, eff, e, constOps, constCount, constMetas, globalConstBlk, hasConstBytes);
+        if (__builtin_expect(hasConstBytes && g_templateDirectDirty, 0)) {
+            reapplyTemplateDirectOps(dev, eff, plan, e, globalConstBlk);
+        }
 
         const int startIndex = dip.startIndexBase + static_cast<int>(e->tail10C);
         dev->DrawIndexedPrimitive(dip.primType, dip.baseVertex,
@@ -374,6 +398,9 @@ void emitNonInstancedDirectLoop(IDirect3DDevice9* dev,
             }
         }
         executeDirectOps(dev, eff, e, constOps, constCount, constMetas, globalConstBlk, hasConstBytes);
+        if (__builtin_expect(hasConstBytes && g_templateDirectDirty, 0)) {
+            reapplyTemplateDirectOps(dev, eff, plan, e, globalConstBlk);
+        }
 
         const int startIndex = dip.startIndexBase + static_cast<int>(e->tail10C);
         dev->DrawIndexedPrimitive(dip.primType, dip.baseVertex,
@@ -910,11 +937,23 @@ static PR_HOOK_ALIGN void __attribute__((thiscall)) hookRenderQueueDrawWalkDefau
                                     if (flushPreDrawApply(sm, eff)) {
                                         flushTemplateDirectOps(dev, eff, plan, fe, globalConstBlk);
                                     }
+                                } else if (transparentPass && !transparentStatesReady) {
+                                    applyTransparentPassStates(sm);
+                                    transparentStatesReady = true;
+                                    ++runPreDrawSkip;
+                                    ++runCommitSkip;
                                 } else {
                                     ++runPreDrawSkip;
                                     ++runCommitSkip;
                                 }
                                 executeDirectOps(dev, eff, fe, constOps, constCount, constMetas, globalConstBlk, hasConstBytes);
+                                if (__builtin_expect(hasConstBytes && g_templateDirectDirty, 0)) {
+                                    reapplyTemplateDirectOps(dev, eff, plan, fe, globalConstBlk);
+                                    if (transparentPass) {
+                                        transparentStatesReady = false;
+                                        g_materialStateDirty = true;
+                                    }
+                                }
                                 const int startIndex = dip.startIndexBase + static_cast<int>(fe->tail10C);
                                 dev->DrawIndexedPrimitive(dip.primType, dip.baseVertex,
                                                           static_cast<UINT>(dip.minIndex), static_cast<UINT>(dip.numVertices),
@@ -1136,9 +1175,14 @@ void resetRaShaderCaches() {
     g_instDeclCache.releaseAll();
     g_instVbRing.release();
     g_instCapsChecked = false;
+    g_instCapsOk = false;
+    g_instMaxStreams = 0;
+    g_inWalkNearBucket = false;
     g_activePlan = nullptr;
     g_pendingShader = nullptr;
     g_cachedMat = CachedMaterialDip{};
+    std::memset(g_lastTex, 0, sizeof(g_lastTex));
+    g_compiledPlanSummary.clear();
     resetAllPassCaches();
 }
 

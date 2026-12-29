@@ -306,21 +306,20 @@ void releaseD3dxResources() {
 }
 
 PR_HOOK_ALIGN void __attribute__((thiscall)) hookStateMgrOnLost(void* self) {
-    g_d3dxDeviceLost = true;
-    if (g_d3dxSprite) g_d3dxSprite->OnLostDevice();
-    if (g_d3dxFont) g_d3dxFont->OnLostDevice();
+    onDeviceLost();
     if (g_origOnLost) g_origOnLost(self);
 }
 
 PR_HOOK_ALIGN void __attribute__((thiscall)) hookStateMgrOnReset(void* self) {
     if (g_origOnReset) g_origOnReset(self);
-    if (g_d3dxSprite) g_d3dxSprite->OnResetDevice();
-    if (g_d3dxFont) g_d3dxFont->OnResetDevice();
-    g_d3dxDeviceLost = false;
+    onDeviceReset();
 }
 
 void installDeviceLifecycleHooks() {
     if (g_lostSlot || !g_rendBase) return;
+    static_assert(proffsets::renddx9::kVtableSlot_StateMgr_OnResetDevice ==
+                      proffsets::renddx9::kVtableSlot_StateMgr_OnLostDevice + 4,
+                  "StateManager OnResetDevice vtable slot must immediately follow OnLostDevice");
     auto* lostSlot = reinterpret_cast<uintptr_t*>(g_rendBase + proffsets::renddx9::kVtableSlot_StateMgr_OnLostDevice);
     auto* resetSlot = reinterpret_cast<uintptr_t*>(g_rendBase + proffsets::renddx9::kVtableSlot_StateMgr_OnResetDevice);
     {
@@ -328,8 +327,11 @@ void installDeviceLifecycleHooks() {
         if (!guard.ok()) return;
         g_origOnLost = reinterpret_cast<FnStateMgrDeviceEvent>(*lostSlot);
         g_origOnReset = reinterpret_cast<FnStateMgrDeviceEvent>(*resetSlot);
-        *lostSlot = reinterpret_cast<uintptr_t>(&hookStateMgrOnLost);
-        *resetSlot = reinterpret_cast<uintptr_t>(&hookStateMgrOnReset);
+        std::atomic_thread_fence(std::memory_order_release);
+        InterlockedExchangePointer(reinterpret_cast<void* volatile*>(lostSlot),
+                                   reinterpret_cast<void*>(&hookStateMgrOnLost));
+        InterlockedExchangePointer(reinterpret_cast<void* volatile*>(resetSlot),
+                                   reinterpret_cast<void*>(&hookStateMgrOnReset));
         g_lostSlot = lostSlot;
         g_resetSlot = resetSlot;
     }
@@ -338,16 +340,20 @@ void installDeviceLifecycleHooks() {
 void restoreDeviceLifecycleHooks() {
     if (g_lostSlot && g_origOnLost) {
         propti::ScopedProtect guard(g_lostSlot, sizeof(uintptr_t), PAGE_READWRITE);
-        if (guard.ok() && *g_lostSlot == reinterpret_cast<uintptr_t>(&hookStateMgrOnLost)) {
-            *g_lostSlot = reinterpret_cast<uintptr_t>(g_origOnLost);
+        if (guard.ok()) {
+            InterlockedCompareExchangePointer(reinterpret_cast<void* volatile*>(g_lostSlot),
+                                              reinterpret_cast<void*>(g_origOnLost),
+                                              reinterpret_cast<void*>(&hookStateMgrOnLost));
         }
         g_lostSlot = nullptr;
         g_origOnLost = nullptr;
     }
     if (g_resetSlot && g_origOnReset) {
         propti::ScopedProtect guard(g_resetSlot, sizeof(uintptr_t), PAGE_READWRITE);
-        if (guard.ok() && *g_resetSlot == reinterpret_cast<uintptr_t>(&hookStateMgrOnReset)) {
-            *g_resetSlot = reinterpret_cast<uintptr_t>(g_origOnReset);
+        if (guard.ok()) {
+            InterlockedCompareExchangePointer(reinterpret_cast<void* volatile*>(g_resetSlot),
+                                              reinterpret_cast<void*>(g_origOnReset),
+                                              reinterpret_cast<void*>(&hookStateMgrOnReset));
         }
         g_resetSlot = nullptr;
         g_origOnReset = nullptr;
@@ -665,6 +671,17 @@ void installStatusOverlay(prloader::ModuleId moduleId,
         g_loaderStatus = &g_fallbackStatus;
     }
 
+    auto releaseOwnership = [&]() {
+        if (loaderSt) {
+            InterlockedCompareExchange(&loaderSt->overlayOwner, 0, ownerTag);
+        }
+        if (g_fallbackOwnerEvent) {
+            CloseHandle(g_fallbackOwnerEvent);
+            g_fallbackOwnerEvent = nullptr;
+        }
+        g_loaderStatus = nullptr;
+    };
+
     const uintptr_t rendBase = reinterpret_cast<uintptr_t>(rendMod);
     auto* ctorSlot = reinterpret_cast<FnVc71StrCtorCStr*>(
         rendBase + proffsets::renddx9::kIat_Rend_Vc71Str_CtorCStr);
@@ -672,6 +689,7 @@ void installStatusOverlay(prloader::ModuleId moduleId,
         rendBase + proffsets::renddx9::kIat_Rend_Vc71Str_Dtor);
     if (!*ctorSlot || !*dtorSlot) {
         if (logFn) logFn("status_overlay: RendDX9 MSVCP71 string IAT slots unavailable; skipped");
+        releaseOwnership();
         return;
     }
 
@@ -683,6 +701,7 @@ void installStatusOverlay(prloader::ModuleId moduleId,
             logFn("status_overlay: DebugTextWriterManager::draw vtable mismatch (got 0x%08lX, expected 0x%08lX); skipped",
                   static_cast<unsigned long>(actualDraw), static_cast<unsigned long>(expectedDraw));
         }
+        releaseOwnership();
         return;
     }
 
@@ -702,9 +721,12 @@ void installStatusOverlay(prloader::ModuleId moduleId,
             g_vtableSlot = nullptr;
             g_origDraw = nullptr;
             if (logFn) logFn("status_overlay: VirtualProtect failed on DebugTextWriterManager vtable");
+            releaseOwnership();
             return;
         }
-        *g_vtableSlot = reinterpret_cast<uintptr_t>(&hookDebugTextWriterMgrDraw);
+        std::atomic_thread_fence(std::memory_order_release);
+        InterlockedExchangePointer(reinterpret_cast<void* volatile*>(g_vtableSlot),
+                                   reinterpret_cast<void*>(&hookDebugTextWriterMgrDraw));
     }
 
     g_hookInstalled = true;
@@ -716,13 +738,37 @@ void installStatusOverlay(prloader::ModuleId moduleId,
     }
 }
 
+void onDeviceLost() {
+    if (g_d3dxDeviceLost) return;
+    g_d3dxDeviceLost = true;
+    if (g_d3dxSprite) g_d3dxSprite->OnLostDevice();
+    if (g_d3dxFont) g_d3dxFont->OnLostDevice();
+}
+
+void onDeviceReset() {
+    if (!g_d3dxDeviceLost) return;
+    bool resetOk = true;
+    if (g_d3dxSprite && FAILED(g_d3dxSprite->OnResetDevice())) {
+        resetOk = false;
+    }
+    if (g_d3dxFont && FAILED(g_d3dxFont->OnResetDevice())) {
+        resetOk = false;
+    }
+    if (!resetOk) {
+        releaseD3dxResources();
+    }
+    g_d3dxDeviceLost = false;
+}
+
 void shutdownStatusOverlay() {
     restoreDeviceLifecycleHooks();
     releaseD3dxResources();
     if (g_hookInstalled && g_vtableSlot && g_origDraw) {
         propti::ScopedProtect guard(g_vtableSlot, sizeof(uintptr_t), PAGE_READWRITE);
         if (guard.ok()) {
-            *g_vtableSlot = reinterpret_cast<uintptr_t>(g_origDraw);
+            InterlockedCompareExchangePointer(reinterpret_cast<void* volatile*>(g_vtableSlot),
+                                              reinterpret_cast<void*>(g_origDraw),
+                                              reinterpret_cast<void*>(&hookDebugTextWriterMgrDraw));
         }
         g_hookInstalled = false;
         g_vtableSlot = nullptr;

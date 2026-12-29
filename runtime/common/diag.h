@@ -41,6 +41,7 @@ struct LogSink {
     SRWLOCK lock = SRWLOCK_INIT;
     std::string dir;
     std::string path;
+    wchar_t pathW[MAX_PATH]{};
     std::string tag;
     bool enabled = true;
     bool fallbackUsed = false;
@@ -50,9 +51,13 @@ struct LogSink {
     // is set), and falling back to %LOCALAPPDATA%\PROpti\logs\ (then %TEMP%\PROpti\logs\) if preferredDir is not writable.
     void init(const char* preferredDir, const char* fileName, const char* tagName, bool enableLog);
 
-    // Marks the sink as detaching during ExitProcess (uses non-blocking TryAcquireSRWLockExclusive
-    // so DLL_PROCESS_DETACH stats flushes can never deadlock on a terminated thread's lock).
+    // Marks the sink as detaching during ExitProcess / DllMain detach (uses non-blocking
+    // TryAcquireSRWLockExclusive + raw Win32 CreateFileW/SetFilePointerEx/WriteFile with zero
+    // heap allocations and zero CRT stdio locks).
     void setDetaching(bool v = true) noexcept { detaching.store(v, std::memory_order_release); }
+
+    // Heap-free, CRT-lock-free raw Win32 append path for crash logging and DllMain detach.
+    void writeRawv(const char* fmt, va_list ap, bool forceWrite = false) noexcept;
 
     // Always formats with local timestamp + tag and flushes immediately.
     void writev(const char* fmt, va_list ap, bool forceWrite = false, bool nonBlocking = false);

@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstring>
 
+#include "pr_math_sse.h"
 #include "pr_offsets.h"
 #include "pr_patch.h"
 #include "pr_vc71.h"
@@ -437,14 +438,15 @@ PR_HOOK_ALIGN float __attribute__((thiscall)) hookBfSoundEvaluate(
         }
     }
 
-    // 2.0 m quantized endpoints + distance bucket.
-    const int32_t lx = static_cast<int32_t>(std::floor(listenerPos->x * 0.5f));
-    const int32_t ly = static_cast<int32_t>(std::floor(listenerPos->y * 0.5f));
-    const int32_t lz = static_cast<int32_t>(std::floor(listenerPos->z * 0.5f));
-    const int32_t sx = static_cast<int32_t>(std::floor(argPos->x * 0.5f));
-    const int32_t sy = static_cast<int32_t>(std::floor(argPos->y * 0.5f));
-    const int32_t sz = static_cast<int32_t>(std::floor(argPos->z * 0.5f));
-    const uint32_t distBucket = static_cast<uint32_t>(distSq * (1.0f / 64.0f));
+    // 2.0 m quantized endpoints + distance bucket (guarded floor + clamped uint32 cast avoid float-to-int UB).
+    const int32_t lx = fastFloorIntGuarded(listenerPos->x * 0.5f);
+    const int32_t ly = fastFloorIntGuarded(listenerPos->y * 0.5f);
+    const int32_t lz = fastFloorIntGuarded(listenerPos->z * 0.5f);
+    const int32_t sx = fastFloorIntGuarded(argPos->x * 0.5f);
+    const int32_t sy = fastFloorIntGuarded(argPos->y * 0.5f);
+    const int32_t sz = fastFloorIntGuarded(argPos->z * 0.5f);
+    const float distScaled = std::min(distSq * (1.0f / 64.0f), 4294967040.0f);
+    const uint32_t distBucket = (distScaled > 0.0f) ? static_cast<uint32_t>(distScaled) : 0u;
     const uint64_t key = mixOccKey(lx, ly, lz, sx, sy, sz, distBucket);
     const uint32_t setIdx = static_cast<uint32_t>(key) & (kOccCacheSets - 1u);
 
@@ -466,8 +468,27 @@ PR_HOOK_ALIGN float __attribute__((thiscall)) hookBfSoundEvaluate(
 
     g_statOccMiss.fetch_add(1u, std::memory_order_relaxed);
     if (g_sndEvalBudgetUsed >= kMaxFreshEvalsPerTick) {
-        g_statOccBudgetDefer.fetch_add(1u, std::memory_order_relaxed);
-        return static_cast<float>(ud & 0xFFFFu) * (1.0f / 65535.0f);
+        if (retailCacheOn) {
+            g_statOccBudgetDefer.fetch_add(1u, std::memory_order_relaxed);
+            return static_cast<float>(ud & 0xFFFFu) * (1.0f / 65535.0f);
+        }
+        // retailCacheOn is false so `ud` was not read; preserve a stale cached value for this key
+        // if available, otherwise fall back to retail rather than returning 0.0f (unobstructed).
+        for (uint32_t w = 0u; w < kOccCacheWays; ++w) {
+            if (set[w].tick != 0u && set[w].key == key) {
+                g_statOccBudgetDefer.fetch_add(1u, std::memory_order_relaxed);
+                return set[w].obstruction;
+            }
+        }
+        const float occ = g_origBfSoundEvaluate(selfPlus0x10, sound, argPos);
+        uint32_t victim = 0u;
+        if (set[0].tick != 0u && (set[1].tick == 0u || set[1].tick < set[0].tick)) {
+            victim = 1u;
+        }
+        set[victim].key = key;
+        set[victim].tick = g_sndEvalTick;
+        set[victim].obstruction = occ;
+        return occ;
     }
 
     ++g_sndEvalBudgetUsed;
@@ -495,7 +516,6 @@ struct PsmJobCtx {
     float dt;
 };
 PsmJobCtx g_psmJob{};
-std::atomic<bool> g_psmInFlight{false};
 
 struct SoundJobCtx {
     bool valid = false;
@@ -508,7 +528,6 @@ struct SoundJobCtx {
 };
 SoundJobCtx g_pendingSound{};
 SoundJobCtx g_activeSound{};
-std::atomic<bool> g_soundInFlight{false};
 
 uint64_t g_renderFrameSeq = 0;
 uint64_t g_lastSoundFrameSeq = 0;
@@ -517,32 +536,31 @@ bool g_enqueueBarrierActive = false;
 bool g_renderEndBarrierActive = false;
 
 // Telemetry
-double   g_qpcToUs = 1.0;
 uint64_t g_statPsmAsync = 0;
-uint64_t g_statPsmJoinWaits = 0;
-int64_t  g_ticksPsmJoinWait = 0;
-int64_t  g_maxTicksPsmJoinWait = 0;
-std::atomic<uint32_t> g_usPsmWorker{0};
-std::atomic<uint32_t> g_maxUsPsmWorker{0};
+std::atomic<uint64_t> g_statPsmJoinWaits{0};
+std::atomic<int64_t>  g_ticksPsmJoinWait{0};
+std::atomic<int64_t>  g_maxTicksPsmJoinWait{0};
+std::atomic<int64_t>  g_ticksPsmWorker{0};
+std::atomic<int64_t>  g_maxTicksPsmWorker{0};
 
 uint64_t g_statSoundAsync = 0;
 uint64_t g_statSoundSync = 0;
-uint64_t g_statSoundJoinWaits = 0;
+std::atomic<uint64_t> g_statSoundJoinWaits{0};
 uint64_t g_statSoundDrawBypass = 0;
 uint64_t g_statSoundDrawJoin = 0;
 std::atomic<uint64_t> g_statOmSoundJoins{0};
 std::atomic<uint64_t> g_statOmPsmJoins{0};
-int64_t  g_ticksSoundJoinWait = 0;
-int64_t  g_maxTicksSoundJoinWait = 0;
-std::atomic<uint32_t> g_usSoundWorker{0};
-std::atomic<uint32_t> g_maxUsSoundWorker{0};
+std::atomic<int64_t>  g_ticksSoundJoinWait{0};
+std::atomic<int64_t>  g_maxTicksSoundJoinWait{0};
+std::atomic<int64_t>  g_ticksSoundWorker{0};
+std::atomic<int64_t>  g_maxTicksSoundWorker{0};
 
-inline void recordWorkerUs(int64_t dtTicks, std::atomic<uint32_t>& totalUs, std::atomic<uint32_t>& maxUs) noexcept {
+inline void recordWorkerTicks(int64_t dtTicks, std::atomic<int64_t>& totalTicks, std::atomic<int64_t>& maxTicks) noexcept {
     if (dtTicks <= 0) return;
-    const uint32_t us = static_cast<uint32_t>(static_cast<double>(dtTicks) * g_qpcToUs);
-    totalUs.fetch_add(us, std::memory_order_relaxed);
-    uint32_t cur = maxUs.load(std::memory_order_relaxed);
-    while (us > cur && !maxUs.compare_exchange_weak(cur, us, std::memory_order_relaxed, std::memory_order_relaxed)) {}
+    totalTicks.store(totalTicks.load(std::memory_order_relaxed) + dtTicks, std::memory_order_relaxed);
+    if (dtTicks > maxTicks.load(std::memory_order_relaxed)) {
+        maxTicks.store(dtTicks, std::memory_order_relaxed);
+    }
 }
 
 void runPsmJob(void* raw) {
@@ -550,7 +568,7 @@ void runPsmJob(void* raw) {
     if (g_logEnabled) {
         const int64_t t0 = qpcNow();
         g_origPsmUpdate(job->self, job->dt);
-        recordWorkerUs(qpcNow() - t0, g_usPsmWorker, g_maxUsPsmWorker);
+        recordWorkerTicks(qpcNow() - t0, g_ticksPsmWorker, g_maxTicksPsmWorker);
     } else {
         g_origPsmUpdate(job->self, job->dt);
     }
@@ -564,43 +582,37 @@ void runSoundJob(void* raw) {
     if (g_logEnabled) {
         const int64_t t0 = qpcNow();
         g_origSoundUpdateDemo(job->self, job->steps, &job->listener, &job->velocity, job->windActive);
-        recordWorkerUs(qpcNow() - t0, g_usSoundWorker, g_maxUsSoundWorker);
+        recordWorkerTicks(qpcNow() - t0, g_ticksSoundWorker, g_maxTicksSoundWorker);
     } else {
         g_origSoundUpdateDemo(job->self, job->steps, &job->listener, &job->velocity, job->windActive);
     }
 }
 
-inline int64_t joinLaneIfNeeded(AsyncLane& lane, std::atomic<bool>& inFlight, uint64_t& joinWaits,
-                                int64_t& ticksWait, int64_t& maxTicksWait) {
-    if (!inFlight.load(std::memory_order_acquire)) return 0;
+inline int64_t joinLaneIfNeeded(AsyncLane& lane, std::atomic<uint64_t>& joinWaits,
+                                std::atomic<int64_t>& ticksWait, std::atomic<int64_t>& maxTicksWait) {
     if (!lane.active() || lane.isSameThread()) return 0;
-    if (!lane.isBusy()) {
-        inFlight.store(false, std::memory_order_release);
-        return 0;
-    }
+    if (!lane.isBusy()) return 0;
     const int64_t t0 = qpcNow();
     const int res = lane.join();
-    if (res < 0) return 0;
-    int64_t dt = 0;
-    if (res > 0) {
-        ++joinWaits;
-        dt = qpcNow() - t0;
-        if (g_logEnabled) {
-            ticksWait += dt;
-            if (dt > maxTicksWait) maxTicksWait = dt;
-        }
+    if (res <= 0) return 0;
+    joinWaits.fetch_add(1u, std::memory_order_relaxed);
+    const int64_t dt = qpcNow() - t0;
+    if (g_logEnabled) {
+        ticksWait.fetch_add(dt, std::memory_order_relaxed);
+        int64_t cur = maxTicksWait.load(std::memory_order_relaxed);
+        while (dt > cur &&
+               !maxTicksWait.compare_exchange_weak(cur, dt, std::memory_order_relaxed, std::memory_order_relaxed)) {}
     }
-    inFlight.store(false, std::memory_order_release);
     return dt;
 }
 
 inline int64_t joinPsmIfNeeded() {
-    return joinLaneIfNeeded(g_psmLane, g_psmInFlight, g_statPsmJoinWaits,
+    return joinLaneIfNeeded(g_psmLane, g_statPsmJoinWaits,
                             g_ticksPsmJoinWait, g_maxTicksPsmJoinWait);
 }
 
 inline int64_t joinSoundIfNeeded() {
-    return joinLaneIfNeeded(g_soundLane, g_soundInFlight, g_statSoundJoinWaits,
+    return joinLaneIfNeeded(g_soundLane, g_statSoundJoinWaits,
                             g_ticksSoundJoinWait, g_maxTicksSoundJoinWait);
 }
 
@@ -609,14 +621,14 @@ inline int64_t joinSoundIfNeeded() {
 // probes, ParticleMgr, etc.) from racing with g_soundLane's BF2Audio occlusion raycasts (PRBF2.exe
 // 0x007DF5F7) or g_psmLane's particle queries. Lane worker threads pass through via isSameThread().
 inline void guardObjectManagerScratch() noexcept {
-    if (__builtin_expect(g_soundInFlight.load(std::memory_order_acquire), 0)) {
+    if (__builtin_expect(g_soundLane.isBusy(), 0)) {
         if (!g_soundLane.isSameThread()) {
             if (joinSoundIfNeeded() > 0 && g_logEnabled) {
                 g_statOmSoundJoins.fetch_add(1u, std::memory_order_relaxed);
             }
         }
     }
-    if (__builtin_expect(g_psmInFlight.load(std::memory_order_acquire), 0)) {
+    if (__builtin_expect(g_psmLane.isBusy(), 0)) {
         if (!g_psmLane.isSameThread()) {
             if (joinPsmIfNeeded() > 0 && g_logEnabled) {
                 g_statOmPsmJoins.fetch_add(1u, std::memory_order_relaxed);
@@ -672,7 +684,6 @@ void launchPendingSoundAsync() {
     g_activeSound = g_pendingSound;
     g_pendingSound.valid = false;
     g_stage2LaunchedThisFrame = true;
-    g_soundInFlight.store(true, std::memory_order_release);
     g_soundLane.submit(&runSoundJob, &g_activeSound);
     ++g_statSoundAsync;
 }
@@ -756,7 +767,6 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookPsmUpdate(void* self, float dt)
     if (g_psmLane.active() && g_enqueueBarrierActive && g_renderEndBarrierActive) {
         g_psmJob.self = self;
         g_psmJob.dt = dt;
-        g_psmInFlight.store(true, std::memory_order_release);
         g_psmLane.submit(&runPsmJob, &g_psmJob);
         ++g_statPsmAsync;
     } else {
@@ -973,7 +983,6 @@ bool installOverlapHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Log
 
     g_logEnabled = cfg.logEnabled;
     const int64_t freq = qpcFreq();
-    g_qpcToUs = (freq > 0) ? (1000000.0 / static_cast<double>(freq)) : 1.0;
     g_sndEvalAutoRollQpc = std::max<int64_t>(1, (freq * 25) / 1000);
     g_exeBase = reinterpret_cast<uint8_t*>(exeMod);
     g_rendBase = reinterpret_cast<uint8_t*>(rendMod);
@@ -1237,7 +1246,7 @@ void joinOverlapPsm() {
 }
 
 void joinOverlapSound() {
-    if (__builtin_expect(g_soundInFlight.load(std::memory_order_acquire), 0)) {
+    if (__builtin_expect(g_soundLane.isBusy(), 0)) {
         joinSoundIfNeeded();
     }
 }
@@ -1260,8 +1269,6 @@ void shutdownOverlapHooks() {
     g_enabled = false;
     g_psmLane.stop();
     g_soundLane.stop();
-    g_psmInFlight.store(false, std::memory_order_release);
-    g_soundInFlight.store(false, std::memory_order_release);
     g_pendingSound = SoundJobCtx{};
 }
 
@@ -1269,27 +1276,35 @@ void logOverlapStats(LogFn logFn) {
     if (!logFn || (!g_enabled && !g_occEvalHooked)) return;
     if (g_enabled) {
         const double toMs = 1000.0 / static_cast<double>(qpcFreq());
+        const uint64_t psmWaits = g_statPsmJoinWaits.load(std::memory_order_relaxed);
+        const int64_t  psmWaitTicks = g_ticksPsmJoinWait.load(std::memory_order_relaxed);
+        const int64_t  psmMaxWaitTicks = g_maxTicksPsmJoinWait.load(std::memory_order_relaxed);
         const double psmAvgWorker = g_statPsmAsync
-            ? (static_cast<double>(g_usPsmWorker.load(std::memory_order_relaxed)) * 0.001 / g_statPsmAsync) : 0.0;
-        const double psmMaxWorker = static_cast<double>(g_maxUsPsmWorker.load(std::memory_order_relaxed)) * 0.001;
-        const double psmAvgWait   = g_statPsmJoinWaits
-            ? (g_ticksPsmJoinWait * toMs / g_statPsmJoinWaits) : 0.0;
+            ? (static_cast<double>(g_ticksPsmWorker.load(std::memory_order_relaxed)) * toMs / static_cast<double>(g_statPsmAsync)) : 0.0;
+        const double psmMaxWorker = static_cast<double>(g_maxTicksPsmWorker.load(std::memory_order_relaxed)) * toMs;
+        const double psmAvgWait   = psmWaits
+            ? (static_cast<double>(psmWaitTicks) * toMs / static_cast<double>(psmWaits)) : 0.0;
+
+        const uint64_t sndWaits = g_statSoundJoinWaits.load(std::memory_order_relaxed);
+        const int64_t  sndWaitTicks = g_ticksSoundJoinWait.load(std::memory_order_relaxed);
+        const int64_t  sndMaxWaitTicks = g_maxTicksSoundJoinWait.load(std::memory_order_relaxed);
         const double sndAvgWorker = g_statSoundAsync
-            ? (static_cast<double>(g_usSoundWorker.load(std::memory_order_relaxed)) * 0.001 / g_statSoundAsync) : 0.0;
-        const double sndMaxWorker = static_cast<double>(g_maxUsSoundWorker.load(std::memory_order_relaxed)) * 0.001;
-        const double sndAvgWait   = g_statSoundJoinWaits
-            ? (g_ticksSoundJoinWait * toMs / g_statSoundJoinWaits) : 0.0;
+            ? (static_cast<double>(g_ticksSoundWorker.load(std::memory_order_relaxed)) * toMs / static_cast<double>(g_statSoundAsync)) : 0.0;
+        const double sndMaxWorker = static_cast<double>(g_maxTicksSoundWorker.load(std::memory_order_relaxed)) * toMs;
+        const double sndAvgWait   = sndWaits
+            ? (static_cast<double>(sndWaitTicks) * toMs / static_cast<double>(sndWaits)) : 0.0;
+
         logFn("overlap stats: psmAsync=%llu (worker=%.3fms maxW=%.2fms wait=%.3fms/w maxWait=%.2fms waits=%llu) "
               "soundAsync=%llu sync=%llu (worker=%.3fms maxW=%.2fms wait=%.3fms/w maxWait=%.2fms waits=%llu "
               "drawBypass=%llu drawJoin=%llu omJoin[snd=%llu psm=%llu] roomHook=%d(hit=%llu miss=%llu))",
               static_cast<unsigned long long>(g_statPsmAsync), psmAvgWorker, psmMaxWorker,
-              psmAvgWait, g_maxTicksPsmJoinWait * toMs,
-              static_cast<unsigned long long>(g_statPsmJoinWaits),
+              psmAvgWait, static_cast<double>(psmMaxWaitTicks) * toMs,
+              static_cast<unsigned long long>(psmWaits),
               static_cast<unsigned long long>(g_statSoundAsync),
               static_cast<unsigned long long>(g_statSoundSync),
               sndAvgWorker, sndMaxWorker,
-              sndAvgWait, g_maxTicksSoundJoinWait * toMs,
-              static_cast<unsigned long long>(g_statSoundJoinWaits),
+              sndAvgWait, static_cast<double>(sndMaxWaitTicks) * toMs,
+              static_cast<unsigned long long>(sndWaits),
               static_cast<unsigned long long>(g_statSoundDrawBypass),
               static_cast<unsigned long long>(g_statSoundDrawJoin),
               static_cast<unsigned long long>(g_statOmSoundJoins.load(std::memory_order_relaxed)),

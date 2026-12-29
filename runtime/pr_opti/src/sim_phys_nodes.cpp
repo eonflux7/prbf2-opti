@@ -93,6 +93,7 @@ std::vector<EbMeta> g_compactMetaBuf;
 std::vector<uint32_t> g_nonEbIndices;
 std::vector<PendingMidAdd> g_pendingMidAdds;
 uint32_t g_pendingMidAddSeq = 0;
+uint32_t g_sweepPhase = 0u;
 bool g_flatDirty = true;
 bool g_nonEbDirty = false;
 uint32_t g_flatLiveCount = 0;
@@ -385,13 +386,47 @@ inline void insertSortedFlatEntry(uint32_t id, void* obj) {
     }
 }
 
+inline void erasePendingMidAdd(uint32_t id) {
+    if (g_pendingMidAdds.empty()) return;
+    g_pendingMidAdds.erase(
+        std::remove_if(g_pendingMidAdds.begin(), g_pendingMidAdds.end(),
+                       [id](const PendingMidAdd& pa) { return pa.id == id; }),
+        g_pendingMidAdds.end());
+}
+
 PR_HOOK_ALIGN void __attribute__((thiscall)) hookAddObjectToUpdate(void* objMgr, void* obj) {
     const uint32_t before = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(objMgr) + 0x50);
     g_origAddToUpdate(objMgr, obj);
     if (!obj || objMgr != g_trackedObjMgr || g_flatDirty) return;
     const uint32_t after = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(objMgr) + 0x50);
     if (after != before + 1u) {
-        if (after != before) g_flatDirty = true;
+        if (after == before) {
+            // Same-ID overwrite (m_updateObjects[id] = obj): refresh matching flat entry if pointer changed.
+            const uint32_t id = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(obj) + 0x10);
+            auto it = std::lower_bound(g_flatUpdate.begin(), g_flatUpdate.end(), id,
+                                       [](const HotUpdateEntry& e, uint32_t key) { return e.id < key; });
+            if (it != g_flatUpdate.end() && it->id == id) {
+                if (it->obj != obj) {
+                    erasePendingMidAdd(id);
+                    const uint32_t reuseMetaIdx = it->metaIdx;
+                    const bool wasLive = (it->obj != nullptr);
+                    const bool wasNonEb = (wasLive && !it->isEb);
+                    if (!wasLive) {
+                        ++g_flatLiveCount;
+                        if (g_flatTombstones > 0) --g_flatTombstones;
+                    }
+                    HotUpdateEntry ne = buildFlatEntry(id, obj, reuseMetaIdx);
+                    *it = ne;
+                    if (wasNonEb != (ne.isEb == 0u)) {
+                        g_nonEbDirty = true;
+                    }
+                }
+            } else {
+                g_flatDirty = true;
+            }
+        } else {
+            g_flatDirty = true;
+        }
         return;
     }
 
@@ -415,14 +450,6 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookAddObjectToUpdate(void* objMgr,
     }
 
     insertSortedFlatEntry(id, obj);
-}
-
-inline void erasePendingMidAdd(uint32_t id) {
-    if (g_pendingMidAdds.empty()) return;
-    g_pendingMidAdds.erase(
-        std::remove_if(g_pendingMidAdds.begin(), g_pendingMidAdds.end(),
-                       [id](const PendingMidAdd& pa) { return pa.id == id; }),
-        g_pendingMidAdds.end());
 }
 
 PR_HOOK_ALIGN void __attribute__((thiscall)) hookRemoveObjectFromUpdate(void* objMgr, void* obj) {
@@ -492,7 +519,6 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookUpdateObjects(void* objMgr, flo
 
     uint32_t& clientUpdateTick = *reinterpret_cast<uint32_t*>(om + 0x13C);
     const bool is2HzSweep = (tick >= clientUpdateTick);
-    static uint32_t g_sweepPhase = 0u;
     const uint32_t curSweepBucket = g_sweepPhase & 7u;
 
     using FnGetU32    = uint32_t (__attribute__((thiscall)) *)(void*);
@@ -538,12 +564,14 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookUpdateObjects(void* objMgr, flo
         }
     };
 
+    // Freeze upper bound so mid-loop tail inserts don't double-tick newly spawned objects on the same tick.
     // Index loop tolerates O(1) push_back reallocation if handleUpdate spawns a new object.
     // For type != 0, iterate only g_nonEbIndices (~17% non-EB objects) since EffectBundles only transition 0 <-> 10
     // (ObjectManager::updateObjects is only called for type 0/1/2; occupied vehicles run via performHandleUpdate).
     if (type == 0u) {
-        for (size_t i = 0; i < g_flatUpdate.size(); ++i) {
-            if (i + 4 < g_flatUpdate.size()) {
+        const size_t n = g_flatUpdate.size();
+        for (size_t i = 0; i < n; ++i) {
+            if (i + 4 < n) {
                 const HotUpdateEntry& pe = g_flatUpdate[i + 4];
                 if (pe.obj) {
                     __builtin_prefetch(pe.obj, 0, 1);
@@ -591,8 +619,9 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookUpdateObjects(void* objMgr, flo
             rebuildNonEbIndices();
             g_nonEbDirty = false;
         }
-        for (size_t k = 0; k < g_nonEbIndices.size(); ++k) {
-            if (k + 4 < g_nonEbIndices.size()) {
+        const size_t nNonEb = g_nonEbIndices.size();
+        for (size_t k = 0; k < nNonEb; ++k) {
+            if (k + 4 < nNonEb) {
                 const uint32_t pIdx = g_nonEbIndices[k + 4];
                 if (pIdx < g_flatUpdate.size()) {
                     void* prefObj = g_flatUpdate[pIdx].obj;
@@ -617,7 +646,8 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookUpdateObjects(void* objMgr, flo
     }
 
     if (is2HzSweep) {
-        clientUpdateTick = tick + 15u;
+        // 8 staggered buckets × 2 ticks = 16 ticks (~0.53s at 30 Hz), preserving retail ~2 Hz distant cadence.
+        clientUpdateTick = tick + 2u;
         ++g_sweepPhase;
     }
 
@@ -878,7 +908,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookPhysUpdate(void* mgr, float dt,
             ++skipped;
             continue;
         }
-        if (reinterpret_cast<FnGetBool>(nVt[0x18 / 4])(node) != 1u) {
+        if (reinterpret_cast<FnGetBool>(nVt[0x18 / 4])(node) == 0u) {
             ++skipped;
             continue;
         }
@@ -975,6 +1005,7 @@ void resetSimPhysNodeCaches() {
     g_nonEbIndices.clear();
     g_pendingMidAdds.clear();
     g_pendingMidAddSeq = 0;
+    g_sweepPhase = 0u;
     g_flatLiveCount = 0;
     g_flatTombstones = 0;
     g_flatDirty = true;

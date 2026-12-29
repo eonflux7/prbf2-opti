@@ -5,6 +5,7 @@
 #endif
 #include <windows.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -290,6 +291,7 @@ inline bool patchDetourWithTrampoline(uint8_t* site, const uint8_t* expected, si
         return false;
     }
     if (outOrig) *outOrig = tramp;
+    std::atomic_thread_fence(std::memory_order_release);
     writeRel32Instr(site, 0xE9, len, newTarget);
     guard.flushCode();
     return true;

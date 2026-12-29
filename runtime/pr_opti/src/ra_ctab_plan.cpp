@@ -742,7 +742,12 @@ static void buildInstancingPlan(PassPlan& plan,
                     plan.instStmPsFixup.lightsPsReg = op.psReg;
                     plan.instStmPsFixup.lightsPsCount = op.psCount;
                 } else if (isLeaf) {
-                    plan.instBatchSharedOps.push_back(op);
+                    if (op.psCount > 0) {
+                        DirectOp sharedOp = op;
+                        sharedOp.vsReg = -1;
+                        sharedOp.vsCount = 0;
+                        plan.instBatchSharedOps.push_back(sharedOp);
+                    }
                 } else {
                     return;
                 }

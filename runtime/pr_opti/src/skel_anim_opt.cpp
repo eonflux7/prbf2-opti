@@ -123,6 +123,8 @@ struct SkelTlsScratch {
 
 using FnSkelExecAnims = void (__attribute__((thiscall)) *)(SkeletonRaw*);
 FnSkelExecAnims g_origSkelExecAnims = nullptr;
+// Serializes fallback calls into retail's non-thread-safe global g_boneStaging[256].
+SRWLOCK g_origSkelFallbackLock = SRWLOCK_INIT;
 
 std::atomic<DWORD> g_skelTlsIndex{TLS_OUT_OF_INDEXES};
 INIT_ONCE g_skelTlsOnce = INIT_ONCE_STATIC_INIT;
@@ -537,19 +539,26 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookSkeletonExecuteAnimations(Skele
         ? static_cast<size_t>(skel->pending.last - skel->pending.first)
         : 0u;
 
-    if (boneCount <= 0 || pendingCount == 0u) {
+    SkeletonBoneRaw* const bones = skel->bones;
+    if (boneCount <= 0 || pendingCount == 0u || !bones) {
         if (skel->pending.first) skel->pending.last = skel->pending.first;
         return;
     }
 
     if (pendingCount > kSkelMaxPreppedStages) {
-        if (g_origSkelExecAnims) g_origSkelExecAnims(skel);
+        if (g_origSkelExecAnims) {
+            SrwExclusiveGuard lk(g_origSkelFallbackLock);
+            g_origSkelExecAnims(skel);
+        }
         return;
     }
 
     SkelTlsScratch* const scratch = acquireSkelTlsScratch();
     if (!scratch) {
-        if (g_origSkelExecAnims) g_origSkelExecAnims(skel);
+        if (g_origSkelExecAnims) {
+            SrwExclusiveGuard lk(g_origSkelFallbackLock);
+            g_origSkelExecAnims(skel);
+        }
         return;
     }
     BoneStagingSlot* const stagingBase = scratch->boneStaging;
@@ -590,8 +599,6 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookSkeletonExecuteAnimations(Skele
     // Keep m_pendingStages capacity warm (like ELF) instead of freeing/reallocating every frame!
     skel->pending.last = skel->pending.first;
 
-    SkeletonBoneRaw* bones = skel->bones;
-    if (!bones) return;
     const float baseWeight = skel->baseWeight;
 
     const bool logStats = g_logEnabled;

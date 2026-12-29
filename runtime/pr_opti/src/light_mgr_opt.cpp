@@ -4,7 +4,6 @@
 #include <cmath>
 #include <cstdint>
 
-#include "object_drawer_opt.h"
 #include "pr_math_sse.h"
 #include "pr_offsets.h"
 #include "pr_patch.h"
@@ -35,21 +34,26 @@ using FnGatherLightsForSphere = void (__attribute__((thiscall)) *)(
     uint32_t forbidden,
     int occlusionTest);
 
+using FnLightMgrUpdate = void (__attribute__((thiscall)) *)(void* self, double time);
+
 using FnSampleShadowMap = float (__attribute__((thiscall)) *)(void* self, float x, float z);
 
 uint8_t* g_rendBase = nullptr;
 bool g_enabled = false;
 bool g_vtblMismatchLogged = false;
+bool g_updateDone = false;
 bool g_sphereDone = false;
 bool g_gatherDone = false;
 bool g_shadowDone = false;
 bool g_shadowIODone = false;
+bool g_updateAttached = false;
 bool g_sphereAttached = false;
 bool g_gatherAttached = false;
 bool g_shadowAttached = false;
 bool g_shadowIOAttached = false;
 bool g_ugRadFixed = false;
 LogFn g_logFn = nullptr;
+FnLightMgrUpdate g_origUpdate = nullptr;
 FnGatherLightsForSphere g_origGatherSphere = nullptr;
 FnGatherLightsForGeometry g_origGather = nullptr;
 FnSampleShadowMap g_origSampleShadow = nullptr;
@@ -65,9 +69,9 @@ uint64_t g_statFullCalls = 0;
 alignas(64) std::atomic<uint32_t> g_statSampleShadowCalls{0};
 alignas(64) std::atomic<uint32_t> g_statSampleShadowIOCalls{0};
 
-// 100% lossless per-frame cached bounding-sphere pre-filter over LightManager::visibleLights.
-// Avoids allocating temp vectors, sorting, and running ObjectManager::testRay when zero visible
-// lights even overlap the queried sphere/geometry bounding sphere.
+// 100% lossless bounding-sphere pre-filter over LightManager::visibleLights, rebuilt directly
+// on every LightManager::update (+0x10) call. Avoids allocating temp vectors, sorting, and
+// running ObjectManager::testRay when zero visible lights overlap the queried sphere/geometry.
 constexpr size_t kMaxCachedVisLights = 64u;
 struct CachedVisLight {
     float x;
@@ -77,31 +81,28 @@ struct CachedVisLight {
 };
 CachedVisLight g_visLightCache[kMaxCachedVisLights]{};
 size_t g_cacheCount = 0u;
-uint32_t g_cacheVisFrame = 0xFFFFFFFFu;
+bool g_cacheValid = false;
+void* g_cacheMgr = nullptr;
 void* const* g_cacheFirst = nullptr;
 void* const* g_cacheLast = nullptr;
 void* g_cacheFirstLight = nullptr;
 void* g_cacheLastLight = nullptr;
 
-inline bool refreshVisLightCache(const VC71Vector<void*>* visLights) {
-    if (!visLights || !visLights->first || visLights->last <= visLights->first) return false;
+inline void clearVisLightCache() noexcept {
+    g_cacheValid = false;
+    g_cacheCount = 0u;
+    g_cacheMgr = nullptr;
+    g_cacheFirst = nullptr;
+    g_cacheLast = nullptr;
+    g_cacheFirstLight = nullptr;
+    g_cacheLastLight = nullptr;
+}
+
+inline bool rebuildVisLightCache(void* mgr, const VC71Vector<void*>* visLights) {
+    clearVisLightCache();
+    if (!mgr || !visLights || !visLights->first || visLights->last <= visLights->first) return false;
     const size_t count = static_cast<size_t>(visLights->last - visLights->first);
     if (count == 0u || count > kMaxCachedVisLights) return false;
-
-    float cx = 0.0f, cy = 0.0f, cz = 0.0f;
-    uint32_t visFrame = 0u;
-    objectDrawerGetLastCamera(cx, cy, cz, visFrame);
-    void* const firstLight = visLights->first[0];
-    void* const lastLight = visLights->first[count - 1u];
-
-    if (g_cacheCount == count &&
-        g_cacheVisFrame == visFrame &&
-        g_cacheFirst == visLights->first &&
-        g_cacheLast == visLights->last &&
-        g_cacheFirstLight == firstLight &&
-        g_cacheLastLight == lastLight) {
-        return true;
-    }
 
     using FnGetFloat = float (__attribute__((thiscall)) *)(void*);
     using FnGetVec3Ptr = const Vec3* (__attribute__((thiscall)) *)(void*);
@@ -119,13 +120,37 @@ inline bool refreshVisLightCache(const VC71Vector<void*>* visLights) {
         g_visLightCache[i] = CachedVisLight{p->x, p->y, p->z, r};
     }
 
+    g_cacheMgr = mgr;
     g_cacheCount = count;
-    g_cacheVisFrame = visFrame;
     g_cacheFirst = visLights->first;
     g_cacheLast = visLights->last;
-    g_cacheFirstLight = firstLight;
-    g_cacheLastLight = lastLight;
+    g_cacheFirstLight = visLights->first[0];
+    g_cacheLastLight = visLights->first[count - 1u];
+    g_cacheValid = true;
     return true;
+}
+
+inline bool isVisLightCacheFresh(void* mgr, const VC71Vector<void*>* visLights) noexcept {
+    if (!g_updateAttached || !g_cacheValid || !mgr || mgr != g_cacheMgr) return false;
+    if (!visLights || !visLights->first || visLights->last <= visLights->first) return false;
+    const size_t count = static_cast<size_t>(visLights->last - visLights->first);
+    return count == g_cacheCount &&
+           visLights->first == g_cacheFirst &&
+           visLights->last == g_cacheLast &&
+           visLights->first[0] == g_cacheFirstLight &&
+           visLights->first[count - 1u] == g_cacheLastLight;
+}
+
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookLightMgrUpdate(void* self, double time) {
+    clearVisLightCache();
+    if (g_origUpdate) {
+        g_origUpdate(self, time);
+    }
+    if (self) {
+        const auto* visLights = reinterpret_cast<const VC71Vector<void*>*>(
+            static_cast<const uint8_t*>(self) + proffsets::renddx9::kLightMgr_VisibleLightsOff);
+        rebuildVisLightCache(self, visLights);
+    }
 }
 
 inline bool anyCachedLightOverlapsSphere(float px, float py, float pz, float radius) noexcept {
@@ -275,25 +300,31 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookGatherLightsForGeometry(
     uint32_t forbidden,
     int occlusionTest) {
     // LightManager::visibleLights sits at +0x1D0 (VC71Vector<LightSource*>).
-    // When empty, no point lights are in the frustum; clear out and skip all geometry/frustum work.
-    auto* visLights = reinterpret_cast<const VC71Vector<void*>*>(
-        static_cast<const uint8_t*>(self) + proffsets::renddx9::kLightMgr_VisibleLightsOff);
-    if (!visLights->first || visLights->first == visLights->last) {
-        if (out) out->last = out->first;
-        if (g_logEnabled) ++g_statFastSkips;
-        return;
-    }
-    if (geometry && refreshVisLightCache(visLights)) {
-        void** gvtbl = *reinterpret_cast<void***>(geometry);
-        if (gvtbl) {
-            using FnGetMat = const float* (__attribute__((thiscall)) *)(void*);
-            using FnGetRad = float (__attribute__((thiscall)) *)(void*);
-            const float* mat = reinterpret_cast<FnGetMat>(gvtbl[0x48 / 4])(geometry);
-            const float r = reinterpret_cast<FnGetRad>(gvtbl[0x44 / 4])(geometry);
-            if (mat && std::isfinite(r) && !anyCachedLightOverlapsSphere(mat[12], mat[13], mat[14], r)) {
-                if (out) out->last = out->first;
-                if (g_logEnabled) ++g_statGeomPrefilterSkips;
+    // After lazy first-call init flag (0x2395B4) clears, skip when visibleLights is empty or
+    // no cached visible light overlaps the geometry bounding sphere. Match retail lm_gatherLights:
+    // append without clearing out.
+    if (self && g_rendBase) {
+        const uint8_t initFlag = *reinterpret_cast<const uint8_t*>(
+            g_rendBase + proffsets::renddx9::kFlag_LightMgr_SphereInit);
+        if (initFlag == 0u) {
+            const auto* visLights = reinterpret_cast<const VC71Vector<void*>*>(
+                static_cast<const uint8_t*>(self) + proffsets::renddx9::kLightMgr_VisibleLightsOff);
+            if (!visLights->first || visLights->first == visLights->last) {
+                if (g_logEnabled) ++g_statFastSkips;
                 return;
+            }
+            if (geometry && isVisLightCacheFresh(self, visLights)) {
+                void** gvtbl = *reinterpret_cast<void***>(geometry);
+                if (gvtbl) {
+                    using FnGetMat = const float* (__attribute__((thiscall)) *)(void*);
+                    using FnGetRad = float (__attribute__((thiscall)) *)(void*);
+                    const float* mat = reinterpret_cast<FnGetMat>(gvtbl[0x48 / 4])(geometry);
+                    const float r = reinterpret_cast<FnGetRad>(gvtbl[0x44 / 4])(geometry);
+                    if (mat && std::isfinite(r) && !anyCachedLightOverlapsSphere(mat[12], mat[13], mat[14], r)) {
+                        if (g_logEnabled) ++g_statGeomPrefilterSkips;
+                        return;
+                    }
+                }
             }
         }
     }
@@ -319,11 +350,11 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookGatherLightsForSphere(
         if (initFlag == 0u) {
             const auto* visLights = reinterpret_cast<const VC71Vector<void*>*>(
                 static_cast<const uint8_t*>(self) + proffsets::renddx9::kLightMgr_VisibleLightsOff);
-            if (visLights->first == visLights->last) {
+            if (!visLights->first || visLights->first == visLights->last) {
                 if (g_logEnabled) ++g_statSphereFastSkips;
                 return;
             }
-            if (pos && std::isfinite(radius) && refreshVisLightCache(visLights) &&
+            if (pos && std::isfinite(radius) && isVisLightCacheFresh(self, visLights) &&
                 !anyCachedLightOverlapsSphere(pos[0], pos[1], pos[2], radius)) {
                 if (g_logEnabled) ++g_statSpherePrefilterSkips;
                 return;
@@ -364,15 +395,18 @@ void initLightManagerOpt(HMODULE rendMod, const Config& cfg, LogFn logFn) {
     g_logEnabled = cfg.logEnabled;
     g_lightMgrAttached = !g_enabled;
     g_vtblMismatchLogged = false;
+    g_updateDone = false;
     g_sphereDone = false;
     g_gatherDone = false;
     g_shadowDone = false;
     g_shadowIODone = false;
+    g_updateAttached = false;
     g_sphereAttached = false;
     g_gatherAttached = false;
     g_shadowAttached = false;
     g_shadowIOAttached = false;
     g_ugRadFixed = false;
+    clearVisLightCache();
     g_logFn = logFn;
     if (g_enabled) {
         // Fix retail DICE bug in UndergrowthSystem::render (RendDX9+0x14A65B):
@@ -396,7 +430,7 @@ void tryAttachLightManagerHook() {
         g_lightMgrAttached = true;
         return;
     }
-    if (g_sphereDone && g_gatherDone && g_shadowDone && g_shadowIODone) {
+    if (g_updateDone && g_sphereDone && g_gatherDone && g_shadowDone && g_shadowIODone) {
         g_lightMgrAttached = true;
         return;
     }
@@ -420,6 +454,14 @@ void tryAttachLightManagerHook() {
 
     using namespace proffsets::renddx9;
     bool newlyTried = false;
+    if (!g_updateDone) {
+        newlyTried = true;
+        patchVtblSlotExpected(vtbl, kSlot_LightMgr_Update,
+                              g_rendBase + kFn_LightMgr_Update,
+                              reinterpret_cast<void*>(&hookLightMgrUpdate),
+                              reinterpret_cast<void**>(&g_origUpdate), "LightMgr::update", g_updateAttached);
+        g_updateDone = true;
+    }
     if (!g_sphereDone) {
         newlyTried = true;
         patchVtblSlotExpected(vtbl, kSlot_LightMgr_GatherForSphere,
@@ -456,23 +498,18 @@ void tryAttachLightManagerHook() {
     }
 
     const int shadowHooks = (g_shadowAttached ? 1 : 0) + (g_shadowIOAttached ? 1 : 0);
-    const bool anyAttached = g_sphereAttached || g_gatherAttached || g_shadowAttached || g_shadowIOAttached;
+    const bool anyAttached = g_updateAttached || g_sphereAttached || g_gatherAttached || g_shadowAttached || g_shadowIOAttached;
     g_lightMgrAttached = true;
 
     if (newlyTried && anyAttached && g_logFn) {
-        g_logFn("LightManager Phase 1B/4C/T2 hooks installed (mgr=%p sphere=%d gather=%d origGather=%p shadowHooks=%d/2)",
-                mgr, g_sphereAttached ? 1 : 0, g_gatherAttached ? 1 : 0,
+        g_logFn("LightManager Phase 1B/4C/T2 hooks installed (mgr=%p update=%d sphere=%d gather=%d origGather=%p shadowHooks=%d/2)",
+                mgr, g_updateAttached ? 1 : 0, g_sphereAttached ? 1 : 0, g_gatherAttached ? 1 : 0,
                 reinterpret_cast<void*>(g_origGather), shadowHooks);
     }
 }
 
 void resetLightManagerCaches() {
-    g_cacheCount = 0u;
-    g_cacheVisFrame = 0xFFFFFFFFu;
-    g_cacheFirst = nullptr;
-    g_cacheLast = nullptr;
-    g_cacheFirstLight = nullptr;
-    g_cacheLastLight = nullptr;
+    clearVisLightCache();
 }
 
 void logLightManagerStats(LogFn logFn) {

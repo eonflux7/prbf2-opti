@@ -339,19 +339,34 @@ void interruptibleSelectSleep(const VC71Vector<void*>* sockVec,
         return;
     }
 
-    const uint32_t sliceMs = kSelectSliceUs / 1000u;
-    const uint32_t maxSlices = (maxTotalMs + sliceMs - 1u) / sliceMs;
-    for (uint32_t slice = 0u; slice < maxSlices; ++slice) {
+    const int64_t freq = qpcFreq();
+    const int64_t budgetTicks = (freq * static_cast<int64_t>(maxTotalMs)) / 1000;
+    const int64_t deadline = qpcNow() + budgetTicks;
+    const int64_t sliceTicks = (freq * static_cast<int64_t>(kSelectSliceUs)) / 1000000;
+    for (;;) {
         if (*stopFlag != 0u) {
             g_statEarlyWakes.fetch_add(1u, std::memory_order_relaxed);
             return;
+        }
+        const int64_t remainingTicks = deadline - qpcNow();
+        if (remainingTicks <= 0) {
+            return;
+        }
+        int32_t sliceUs = static_cast<int32_t>(kSelectSliceUs);
+        if (remainingTicks < sliceTicks) {
+            const int64_t remUs = static_cast<int64_t>(
+                (static_cast<double>(remainingTicks) * 1000000.0) / static_cast<double>(freq));
+            if (remUs <= 0) {
+                return;
+            }
+            sliceUs = static_cast<int32_t>(remUs);
         }
 
         WinFdSet readfds;
         readfds.fd_count = sockCount;
         std::memcpy(readfds.fd_array, sockets, sockCount * sizeof(uintptr_t));
 
-        WinTimeVal tv{0, static_cast<int32_t>(kSelectSliceUs)};
+        WinTimeVal tv{0, sliceUs};
         const int rc = g_fnSelect(0, &readfds, nullptr, nullptr, &tv);
         if (rc != 0) {
             return;

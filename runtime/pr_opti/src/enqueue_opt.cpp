@@ -164,6 +164,49 @@ inline bool isStaticMeshEligibleForFastPath(uint8_t* sm,
     return true;
 }
 
+namespace {
+
+// Generation-stamped pointer set prevents the same StaticMesh*/SkinnedMesh* from being
+// pushed twice across visibleSet + drawSet or external batches (which would let two
+// workers mutate the same geometry concurrently).
+struct SeenBatchSlot {
+    void* ptr = nullptr;
+    uint32_t gen = 0;
+};
+std::vector<SeenBatchSlot> g_seenBatch;
+uint32_t g_seenBatchGen = 0u;
+
+uint32_t beginSeenBatch() {
+    if (g_seenBatch.empty()) {
+        g_seenBatch.resize(16384u);
+    }
+    if (++g_seenBatchGen == 0u) {
+        std::fill(g_seenBatch.begin(), g_seenBatch.end(), SeenBatchSlot{});
+        g_seenBatchGen = 1u;
+    }
+    return g_seenBatchGen;
+}
+
+inline bool markBatchGeomUnique(void* g, uint32_t seenGen, size_t activeCount) {
+    if (activeCount + 1u >= (g_seenBatch.size() >> 1)) {
+        return false; // table nearly full -> send to main-thread fallback safely
+    }
+    const size_t mask = g_seenBatch.size() - 1u;
+    size_t h = (reinterpret_cast<uintptr_t>(g) * 2654435761u >> 4) & mask;
+    for (;;) {
+        SeenBatchSlot& sl = g_seenBatch[h];
+        if (sl.gen != seenGen) {
+            sl.ptr = g;
+            sl.gen = seenGen;
+            return true;
+        }
+        if (sl.ptr == g) return false;
+        h = (h + 1u) & mask;
+    }
+}
+
+} // namespace
+
 PR_HOOK_ALIGN void __attribute__((thiscall)) hookObjectDrawerEnqueue(ObjectDrawerRaw* self, float time) {
     onEnqueueBeginOverlapHook();
     if (!self || !self->updateVisibleHasRun || !self->byte0E) {
@@ -227,36 +270,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookObjectDrawerEnqueue(ObjectDrawe
     g_skinnedBatch.clear();
     g_mainFallback.clear();
 
-    // Generation-stamped pointer set prevents the same StaticMesh*/SkinnedMesh* from being
-    // pushed twice across visibleSet + drawSet (which would let two workers mutate it concurrently).
-    struct SeenBatchSlot {
-        void* ptr = nullptr;
-        uint32_t gen = 0;
-    };
-    static std::vector<SeenBatchSlot> s_seenBatch(16384u);
-    static uint32_t s_seenBatchGen = 0u;
-    if (++s_seenBatchGen == 0u) {
-        std::fill(s_seenBatch.begin(), s_seenBatch.end(), SeenBatchSlot{});
-        s_seenBatchGen = 1u;
-    }
-    const uint32_t seenGen = s_seenBatchGen;
-    auto markBatchGeomUnique = [&](void* g) -> bool {
-        if (g_staticBatch.size() + g_skinnedBatch.size() + 1u >= (s_seenBatch.size() >> 1)) {
-            return false; // table nearly full -> send to main-thread fallback safely
-        }
-        const size_t mask = s_seenBatch.size() - 1u;
-        size_t h = (reinterpret_cast<uintptr_t>(g) * 2654435761u >> 4) & mask;
-        for (;;) {
-            SeenBatchSlot& sl = s_seenBatch[h];
-            if (sl.gen != seenGen) {
-                sl.ptr = g;
-                sl.gen = seenGen;
-                return true;
-            }
-            if (sl.ptr == g) return false;
-            h = (h + 1u) & mask;
-        }
-    };
+    const uint32_t seenGen = beginSeenBatch();
 
     uint32_t maxPooledEntries = 0;
     uint32_t probesThisFrame = 0;
@@ -290,7 +304,8 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookObjectDrawerEnqueue(ObjectDrawe
                 if (vptr == g_vtableStaticMesh) {
                     uint8_t* sm = static_cast<uint8_t*>(geom);
                     uint32_t matCount = 0;
-                    if (isStaticMeshEligibleForFastPath(sm, snap, matCount) && markBatchGeomUnique(sm)) {
+                    if (isStaticMeshEligibleForFastPath(sm, snap, matCount) &&
+                        markBatchGeomUnique(sm, seenGen, g_staticBatch.size() + g_skinnedBatch.size())) {
                         maxPooledEntries += matCount;
                         g_staticBatch.push_back(sm);
                     } else {
@@ -299,7 +314,8 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookObjectDrawerEnqueue(ObjectDrawe
                 } else if (vptr == g_vtableSkinnedMesh) {
                     uint8_t* skm = static_cast<uint8_t*>(geom);
                     bool queuedFastSkinned = false;
-                    if (allowSkinnedFast && markBatchGeomUnique(skm)) {
+                    if (allowSkinnedFast &&
+                        markBatchGeomUnique(skm, seenGen, g_staticBatch.size() + g_skinnedBatch.size())) {
                         const Mat4* xform = cfieldAt<const Mat4*>(skm, 0x5C);
                         const auto* skMatVec = cfieldAt<const VC71Vector<uint8_t>*>(skm, 0x38);
                         if (cfieldAt<float>(skm, 0x510) >= 0.0000099999997f &&
@@ -604,8 +620,13 @@ bool enqueueStaticMeshBatchImpl(void* const* geometries, uint32_t count, void* r
         }
     }
 
+    if (!renderView || (renderView != snap.mainView && renderView != snap.viewDup)) {
+        return false;
+    }
+
     g_staticBatch.clear();
     g_mainFallback.clear();
+    const uint32_t seenGen = beginSeenBatch();
     uint32_t maxStaticEntries = 0;
 
     for (uint32_t i = 0; i < count; ++i) {
@@ -623,7 +644,8 @@ bool enqueueStaticMeshBatchImpl(void* const* geometries, uint32_t count, void* r
             uint32_t matCount = 0;
             bool windOk = true;
             bool lmOk = true;
-            if (isStaticMeshEligibleForFastPath(sm, snap, matCount, &windOk, &lmOk)) {
+            if (isStaticMeshEligibleForFastPath(sm, snap, matCount, &windOk, &lmOk) &&
+                markBatchGeomUnique(sm, seenGen, g_staticBatch.size())) {
                 maxStaticEntries += matCount;
                 g_staticBatch.push_back(sm);
             } else {

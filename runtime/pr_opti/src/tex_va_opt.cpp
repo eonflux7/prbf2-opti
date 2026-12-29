@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <cstring>
 
+#include "overlap_opt.h"
 #include "pr_offsets.h"
 #include "pr_patch.h"
 #include "pr_vc71.h"
@@ -132,6 +133,7 @@ inline int32_t comDeviceCreateTexture(void* dev, uint32_t w, uint32_t h, uint32_
 uint8_t* g_rendBase = nullptr;
 bool g_psmHooked = false;
 bool g_va2Hooked = false;
+bool g_stagingHooked = false;
 
 FnPsmVoid g_origPsmPreLoadLevel = nullptr;
 FnPsmVoid g_fnPsmUnloadLevel = nullptr;
@@ -291,6 +293,7 @@ bool isPathEligibleForDefaultPool(const VC71String* pathStr, bool requireNonEmpt
     }
 
     static constexpr const char* kBlockedSubstrings[] = {
+        "levels/",
         "menu/",
         "fonts/",
         "hud/",
@@ -337,6 +340,7 @@ bool isTextureEligibleForDefaultPool(const VC71String* fileName, const void* exi
 // VA1b: ParticleSystemManager::preLoadLevel leak guard
 // ---------------------------------------------------------------------------
 PR_HOOK_ALIGN void __attribute__((thiscall)) hookPsmPreLoadLevel(void* psm) {
+    propti::joinOverlapPsm();
     if (psm && isReadable(static_cast<uint8_t*>(psm) + 0x8C92, 1u)) {
         const uint8_t loaded = *(static_cast<uint8_t*>(psm) + 0x8C92);
         if (loaded != 0u && g_fnPsmUnloadLevel) {
@@ -357,17 +361,22 @@ PR_HOOK_ALIGN void* __attribute__((thiscall)) hookLoadTexFromFile(
     if (!g_origLoadTexFromFile) return nullptr;
 
     const DWORD tid = GetCurrentThreadId();
-    const DWORD prevTid = g_eligibleTid.load(std::memory_order_relaxed);
-    const bool eligible = (prevTid == 0u) && isTextureEligibleForDefaultPool(fileName, existingTex);
-
-    if (!eligible) {
+    if (!isTextureEligibleForDefaultPool(fileName, existingTex)) {
         if (existingTex) {
             g_statDefaultPoolSkipped.fetch_add(1u, std::memory_order_relaxed);
         }
         return g_origLoadTexFromFile(texMgr, fileName, existingTex, flag1, flag2);
     }
 
-    g_eligibleTid.store(tid, std::memory_order_relaxed);
+    DWORD expected = 0u;
+    if (!g_eligibleTid.compare_exchange_strong(
+            expected, tid, std::memory_order_relaxed, std::memory_order_relaxed)) {
+        if (existingTex) {
+            g_statDefaultPoolSkipped.fetch_add(1u, std::memory_order_relaxed);
+        }
+        return g_origLoadTexFromFile(texMgr, fileName, existingTex, flag1, flag2);
+    }
+
     void* res = g_origLoadTexFromFile(texMgr, fileName, existingTex, flag1, flag2);
     g_eligibleTid.store(0u, std::memory_order_relaxed);
     return res;
@@ -496,26 +505,19 @@ PR_HOOK_ALIGN void* __attribute__((thiscall)) hookCreateStagingSurface(
     }
 
     AcquireSRWLockExclusive(&g_stagingLock);
-    int lruUnlockedIdx = -1;
-    uint64_t lruTime = ~0ull;
     for (uint32_t i = 0u; i < kMaxStagingSlots; ++i) {
         StagingSlot& s = g_stagingSlots[i];
-        if (!s.surf) continue;
+        if (!s.surf || s.width != w || s.height != h || s.format != fmt) continue;
+        // Cache owns 1 ref; only reuse surfaces not currently locked by a caller.
         const uint32_t rc = comAddRef(s.surf) - 1u;
         comRelease(s.surf);
         if (rc == 1u) {
-            if (s.width == w && s.height == h && s.format == fmt) {
-                s.lastUse = ++g_stagingClock;
-                comAddRef(s.surf);
-                void* out = s.surf;
-                ReleaseSRWLockExclusive(&g_stagingLock);
-                g_statStagingHits.fetch_add(1u, std::memory_order_relaxed);
-                return out;
-            }
-            if (s.lastUse < lruTime) {
-                lruTime = s.lastUse;
-                lruUnlockedIdx = static_cast<int>(i);
-            }
+            s.lastUse = ++g_stagingClock;
+            comAddRef(s.surf);
+            void* out = s.surf;
+            ReleaseSRWLockExclusive(&g_stagingLock);
+            g_statStagingHits.fetch_add(1u, std::memory_order_relaxed);
+            return out;
         }
     }
     ReleaseSRWLockExclusive(&g_stagingLock);
@@ -547,7 +549,7 @@ PR_HOOK_ALIGN void* __attribute__((thiscall)) hookCreateStagingSurface(
     const int32_t surfHr = comTexGetSurfaceLevel(tmpTex, 0u, &surf);
     comRelease(tmpTex);
     if (surfHr != kS_OK || !surf) {
-        return nullptr;
+        return g_origCreateStagingSurf ? g_origCreateStagingSurf(self, dstSurf, w, h, fmt) : nullptr;
     }
 
     uint32_t evicted = 0u;
@@ -560,19 +562,33 @@ PR_HOOK_ALIGN void* __attribute__((thiscall)) hookCreateStagingSurface(
             break;
         }
     }
-    if (dstIdx < 0 && lruUnlockedIdx >= 0 && g_stagingSlots[lruUnlockedIdx].surf) {
-        StagingSlot& s = g_stagingSlots[lruUnlockedIdx];
-        const uint32_t rc = comAddRef(s.surf) - 1u;
-        comRelease(s.surf);
-        if (rc == 1u) {
+    if (dstIdx < 0) {
+        // Recompute LRU unlocked slot under the current lock (never reuse a pre-unlock index).
+        int lruUnlockedIdx = -1;
+        uint64_t lruTime = ~0ull;
+        for (uint32_t i = 0u; i < kMaxStagingSlots; ++i) {
+            StagingSlot& s = g_stagingSlots[i];
+            if (!s.surf) continue;
+            const uint32_t rc = comAddRef(s.surf) - 1u;
             comRelease(s.surf);
-            g_stagingTotalBytes = (g_stagingTotalBytes >= s.bytes) ? (g_stagingTotalBytes - s.bytes) : 0u;
-            s = StagingSlot{};
-            dstIdx = lruUnlockedIdx;
-            ++evicted;
+            if (rc == 1u && s.lastUse < lruTime) {
+                lruTime = s.lastUse;
+                lruUnlockedIdx = static_cast<int>(i);
+            }
+        }
+        if (lruUnlockedIdx >= 0) {
+            StagingSlot& s = g_stagingSlots[lruUnlockedIdx];
+            const uint32_t afterBytes = (g_stagingTotalBytes >= s.bytes) ? (g_stagingTotalBytes - s.bytes) : 0u;
+            if (bytes <= kMaxStagingCacheBytes - afterBytes) {
+                comRelease(s.surf);
+                g_stagingTotalBytes = afterBytes;
+                s = StagingSlot{};
+                dstIdx = lruUnlockedIdx;
+                ++evicted;
+            }
         }
     }
-    if (dstIdx >= 0 && g_stagingTotalBytes + bytes <= kMaxStagingCacheBytes) {
+    if (dstIdx >= 0 && bytes <= kMaxStagingCacheBytes - g_stagingTotalBytes) {
         comAddRef(surf); // cache holds 1 ref; caller receives 1 ref (total == 2)
         g_stagingSlots[dstIdx] = StagingSlot{surf, w, h, fmt, bytes, ++g_stagingClock};
         g_stagingTotalBytes += bytes;
@@ -639,32 +655,45 @@ void installTexVaOptHooks(HMODULE /*exeMod*/, HMODULE rendMod, const Config& cfg
             g_rendBase + kFn_CreateStagingSurface);
 
         // Install staging cache & create2D hook before enabling loadTextureFromFile eligibility.
-        bool ok = true;
-        ok &= patchRel32CallRva(g_rendBase, kCallSite_TexLock_CreateStage, kFn_CreateStagingSurface,
-                                reinterpret_cast<const void*>(&hookCreateStagingSurface),
-                                nullptr, logFn, "textureLock->createStagingSurface");
-        ok &= patchRel32CallRva(g_rendBase, kCallSite_LoadFile_Create2D,
-                                proffsets::renddx9::kFn_TexMgr_Create2DOrVol,
-                                reinterpret_cast<const void*>(&hookCreate2DFromFile),
-                                nullptr, logFn, "loadTextureFromFile->create2D");
-        if (ok) {
+        const bool stageOk = patchRel32CallRva(g_rendBase, kCallSite_TexLock_CreateStage, kFn_CreateStagingSurface,
+                                               reinterpret_cast<const void*>(&hookCreateStagingSurface),
+                                               nullptr, logFn, "textureLock->createStagingSurface");
+        if (stageOk) {
+            g_stagingHooked = true;
+        }
+        const bool createOk = patchRel32CallRva(g_rendBase, kCallSite_LoadFile_Create2D,
+                                                proffsets::renddx9::kFn_TexMgr_Create2DOrVol,
+                                                reinterpret_cast<const void*>(&hookCreate2DFromFile),
+                                                nullptr, logFn, "loadTextureFromFile->create2D");
+        if (stageOk && createOk) {
             const uintptr_t loadSites[5] = {
                 kCallSite_TexMgr_Load1, kCallSite_TexMgr_Load2, kCallSite_TexMgr_Load3,
                 kCallSite_TexMgr_Load4, kCallSite_TexMgr_Load5
             };
+            int loadPatched = 0;
+            int loadFailed = 0;
             for (uintptr_t rva : loadSites) {
-                patchRel32CallRva(g_rendBase, rva, proffsets::renddx9::kFn_TexMgr_LoadFromFile,
-                                  reinterpret_cast<const void*>(&hookLoadTexFromFile),
-                                  nullptr, logFn, "TexMgr->loadTextureFromFile");
+                if (patchRel32CallRva(g_rendBase, rva, proffsets::renddx9::kFn_TexMgr_LoadFromFile,
+                                      reinterpret_cast<const void*>(&hookLoadTexFromFile),
+                                      nullptr, logFn, "TexMgr->loadTextureFromFile")) {
+                    ++loadPatched;
+                } else {
+                    ++loadFailed;
+                }
             }
-            g_va2Hooked = true;
-            if (logFn) logFn("tex_va_opt: installed VA2 selective D3DPOOL_DEFAULT 2D DDS + staging cache (cap=12MB, slots=32)");
+            if (loadFailed == 0) {
+                g_va2Hooked = true;
+                if (logFn) logFn("tex_va_opt: installed VA2 selective D3DPOOL_DEFAULT 2D DDS + staging cache (cap=12MB, slots=32)");
+            } else if (logFn) {
+                logFn("WARN tex_va_opt: VA2 partial hook install (%d/5 loadTextureFromFile sites patched, %d failed)",
+                      loadPatched, loadFailed);
+            }
         }
     }
 }
 
 void resetTexVaOptCaches() {
-    if (!g_va2Hooked) return;
+    if (!g_stagingHooked && !g_va2Hooked) return;
     AcquireSRWLockExclusive(&g_stagingLock);
     const uint32_t freed = flushAllStagingLocked();
     ReleaseSRWLockExclusive(&g_stagingLock);
@@ -674,7 +703,7 @@ void resetTexVaOptCaches() {
 }
 
 void logTexVaOptStats(LogFn logFn) {
-    if (!logFn || (!g_psmHooked && !g_va2Hooked)) return;
+    if (!logFn || (!g_psmHooked && !g_va2Hooked && !g_stagingHooked)) return;
     const double bytesMB = static_cast<double>(g_statDefaultPoolBytes.load(std::memory_order_relaxed)) / (1024.0 * 1024.0);
     logFn("tex_va_opt: psmLeaksPrevented=%llu defaultPool(ok=%llu fallback=%llu skipped=%llu bytesMB=%.2f) "
           "staging(hits=%llu misses=%llu freed=%llu)",

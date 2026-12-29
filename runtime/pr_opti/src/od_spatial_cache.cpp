@@ -1,4 +1,5 @@
 #include "od_internal.h"
+#include "overlap_opt.h"
 
 namespace propti::od {
 
@@ -35,6 +36,13 @@ FnBinTreeGetFrust g_origBinTreeGetFrust = nullptr;
 
 std::vector<void*> g_btFrustVisScratch;
 std::vector<void*> g_btFrustAllScratch;
+bool g_btFrustInUse = false;
+
+struct ScopedBoolGuard {
+    bool& flag;
+    explicit ScopedBoolGuard(bool& f) : flag(f) { flag = true; }
+    ~ScopedBoolGuard() { flag = false; }
+};
 
 inline QuadMirror* findOrAllocQuadMirrorLocked(void* culler) {
     QuadMirror* emptySlot = nullptr;
@@ -127,7 +135,7 @@ inline void* markLeafTombstone(FlatBinCache& cache, uint32_t encoded) {
     return nullptr;
 }
 
-inline FlatBinLeaf makeFlatBinLeaf(void* obj) {
+inline FlatBinLeaf makeFlatBinLeaf(void* obj, float nodeRadius) {
     FlatBinLeaf leaf{};
     leaf.obj = obj;
     if (obj) {
@@ -135,6 +143,7 @@ inline FlatBinLeaf makeFlatBinLeaf(void* obj) {
         leaf.geom = objectGeometry(obj);
         leaf.pos = fastObjectAbsolutePosition(obj, flags);
         leaf.visRad = fastObjectVisualBoundingRadius(obj, flags);
+        leaf.cullerRadius = !(nodeRadius <= leaf.visRad) ? nodeRadius : leaf.visRad;
         void* tmpl = objectTemplate(obj);
         leaf.cullScale = tmpl ? fastTmplCullRadiusScale(tmpl) : 1.0f;
         uint32_t bits = 0u;
@@ -146,6 +155,8 @@ inline FlatBinLeaf makeFlatBinLeaf(void* obj) {
         if (g_fnObjGetAbsPos && vt[0x68 / 4] == g_fnObjGetAbsPos) bits |= 2u;
         if (g_fnObjGetVisRad && vt[0x90 / 4] == g_fnObjGetVisRad) bits |= 4u;
         leaf.bits = bits;
+    } else {
+        leaf.cullerRadius = nodeRadius;
     }
     return leaf;
 }
@@ -169,7 +180,7 @@ bool buildFlatBinRec(BinTreeNodeRaw* raw, FlatBinCache& cache, uint32_t depth, u
         cache.nodes[idx].leafEnd = static_cast<uint32_t>(cache.leaves.size());
     } else {
         const uint32_t leafIdx = static_cast<uint32_t>(cache.leaves.size());
-        cache.leaves.push_back(makeFlatBinLeaf(raw->object));
+        cache.leaves.push_back(makeFlatBinLeaf(raw->object, raw->radius));
         cache.cullerObjToLeaf.insertOrAssign(raw, leafIdx);
         cache.nodes[idx].leafEnd = static_cast<uint32_t>(cache.leaves.size());
     }
@@ -257,8 +268,10 @@ PR_HOOK_ALIGN void* __attribute__((thiscall)) hookBinTreeCreateObject(void* self
                 if (cache->cachedRoot != curRoot || cache->extraLeaves.size() >= kMaxFlatExtraLeaves) {
                     invalidateFlatCache(self, false);
                 } else {
+                    const auto* node = reinterpret_cast<const BinTreeNodeRaw*>(ret);
+                    const float cullerRad = node ? node->radius : radius;
                     const uint32_t eIdx = static_cast<uint32_t>(cache->extraLeaves.size());
-                    cache->extraLeaves.push_back(makeFlatBinLeaf(obj));
+                    cache->extraLeaves.push_back(makeFlatBinLeaf(obj, cullerRad));
                     if (uint32_t* existing = cache->cullerObjToLeaf.find(ret)) {
                         markLeafTombstone(*cache, *existing);
                         *existing = kExtraLeafBit | eIdx;
@@ -343,8 +356,9 @@ PR_HOOK_ALIGN void* __attribute__((thiscall)) hookBinTreeUpdateObject(void* self
                     if (cache->cullerObjToLeaf.erase(ret, &prevEnc)) {
                         markLeafTombstone(*cache, prevEnc);
                     }
+                    const float cullerRad = !(node->radius <= radius) ? node->radius : radius;
                     const uint32_t eIdx = static_cast<uint32_t>(cache->extraLeaves.size());
-                    cache->extraLeaves.push_back(makeFlatBinLeaf(obj));
+                    cache->extraLeaves.push_back(makeFlatBinLeaf(obj, cullerRad));
                     cache->cullerObjToLeaf.insertOrAssign(ret, kExtraLeafBit | eIdx);
                 }
             }
@@ -372,10 +386,12 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookBinTreeGetObjectsFrustum(void* 
                                                                           VC71Vector<void*>* visible,
                                                                           VC71Vector<void*>* allVisible,
                                                                           void* predicator) {
-    if (!self || !frustum || !g_ptrVecResize) {
+    propti::joinOverlapPsm();
+    if (!self || !frustum || !g_ptrVecResize || g_btFrustInUse) {
         g_origBinTreeGetFrust(self, frustum, visible, allVisible, predicator);
         return;
     }
+    ScopedBoolGuard reentrancyGuard(g_btFrustInUse);
     FlatBinCache* cache = ensureFlatBinTree(self);
     if (!cache) {
         g_origBinTreeGetFrust(self, frustum, visible, allVisible, predicator);
@@ -445,8 +461,9 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookBinTreeGetObjectsFrustum(void* 
         float visRad = 0.0f;
         bool hasPos = false, hasRad = false;
         resolveLeafBounds(leaf, flags, true, true, pos, visRad, hasPos, hasRad);
+        const float testRad = !(leaf.cullerRadius <= visRad) ? leaf.cullerRadius : visRad;
         bool inside = false;
-        if (!frustumTestNodeSSE<true>(frustumSse, pos.x, pos.y, pos.z, visRad, inside)) continue;
+        if (!frustumTestNodeSSE<true>(frustumSse, pos.x, pos.y, pos.z, testRad, inside)) continue;
         if (inside) g_btFrustVisScratch.push_back(obj);
         else g_btFrustAllScratch.push_back(obj);
     }

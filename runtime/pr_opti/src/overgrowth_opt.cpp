@@ -586,11 +586,28 @@ void updateOverGrowthFast(OverGrowthRaw* self, void* view,
                 ensureCachedLodGeom(self, static_cast<int32_t>(gi));
             }
         }
-        // Budget dirty-cell rebuilds nearest-first (max 4 cells/frame; keep old low-LOD buffer on deferred far cells).
+        // Budget dirty-cell rebuilds: prioritize zoom-out cells (growing low-LOD sets) nearest-first
+        // and allow up to 12/frame when zoom-out cells are pending (fast-pack only beyond 4/frame)
+        // so sniper/TOW scope unzoom doesn't pop trees out for 2-4 frames.
         constexpr uint32_t kMaxDirtyRebuildsPerFrame = 4u;
+        constexpr uint32_t kMaxDirtyRebuildsZoomOut = 12u;
+        uint32_t zoomOutCount = 0u;
+        for (uint32_t di = 0; di < dirtyCount; ++di) {
+            const LowLodJob& job = *g_fastRebJobs[di].job;
+            if (job.newInsts.size() > job.cell->lowLodInsts.size()) {
+                ++zoomOutCount;
+            }
+        }
+        const uint32_t cap = (zoomOutCount > 0u)
+            ? std::min<uint32_t>(kMaxDirtyRebuildsZoomOut,
+                                 std::max<uint32_t>(kMaxDirtyRebuildsPerFrame, zoomOutCount))
+            : kMaxDirtyRebuildsPerFrame;
         if (dirtyCount > kMaxDirtyRebuildsPerFrame) {
             std::sort(g_fastRebJobs.begin(), g_fastRebJobs.begin() + dirtyCount,
                       [&camPos](const OgFastRebuildJob& a, const OgFastRebuildJob& b) {
+                          const bool aZoomOut = a.job->newInsts.size() > a.job->cell->lowLodInsts.size();
+                          const bool bZoomOut = b.job->newInsts.size() > b.job->cell->lowLodInsts.size();
+                          if (aZoomOut != bZoomOut) return aZoomOut;
                           const float ha = a.job->cell->size * 0.5f;
                           const float hb = b.job->cell->size * 0.5f;
                           const float dax = a.job->cell->pos.x + ha - camPos.x;
@@ -599,7 +616,9 @@ void updateOverGrowthFast(OverGrowthRaw* self, void* view,
                           const float dbz = b.job->cell->pos.z + hb - camPos.z;
                           return (dax * dax + daz * daz) < (dbx * dbx + dbz * dbz);
                       });
-            dirtyCount = kMaxDirtyRebuildsPerFrame;
+        }
+        if (dirtyCount > cap) {
+            dirtyCount = cap;
         }
         if (g_geomStamp.size() < typeCount) {
             g_geomStamp.assign(typeCount, 0u);
@@ -611,6 +630,7 @@ void updateOverGrowthFast(OverGrowthRaw* self, void* view,
         }
         const uint32_t geomGen = g_geomStampGen;
 
+        uint32_t retailPlanned = 0u;
         g_fastPackIndices.clear();
         for (uint32_t di = 0; di < dirtyCount; ++di) {
             OgFastRebuildJob& rj = g_fastRebJobs[di];
@@ -619,20 +639,26 @@ void updateOverGrowthFast(OverGrowthRaw* self, void* view,
             const size_t cellCap = cell->lowLodInsts.first
                 ? static_cast<size_t>(cell->lowLodInsts.end - cell->lowLodInsts.first)
                 : 0u;
+            const auto& newInsts = job.newInsts;
             if (!cell->batches[0] || !cell->batches[1]) {
+                if (retailPlanned >= kMaxDirtyRebuildsPerFrame) { rj.useRetail = 2u; continue; }
                 rj.useRetail = 1u;
+                ++retailPlanned;
                 ++g_statFbBatchNull;
                 continue;
             }
             if (job.invalidGeom) {
+                if (retailPlanned >= kMaxDirtyRebuildsPerFrame) { rj.useRetail = 2u; continue; }
                 rj.useRetail = 1u;
+                ++retailPlanned;
                 ++g_statFbOther;
                 continue;
             }
-            const auto& newInsts = job.newInsts;
             if (newInsts.size() > cellCap) {
                 // Never reallocate VC7.1 vectors with MinGW's heap; let retail grow capacity.
+                if (retailPlanned >= kMaxDirtyRebuildsPerFrame) { rj.useRetail = 2u; continue; }
                 rj.useRetail = 1u;
+                ++retailPlanned;
                 ++g_statFbCap;
                 continue;
             }
@@ -646,8 +672,13 @@ void updateOverGrowthFast(OverGrowthRaw* self, void* view,
                 const uint32_t ug = static_cast<uint32_t>(gIdx);
                 if (ug < typeCount && g_geomStamp[ug] == geomGen) continue;
                 if (!ensureCachedLodGeom(self, gIdx)) {
-                    rj.useRetail = 1u;
-                    ++g_statFbGeom;
+                    if (retailPlanned >= kMaxDirtyRebuildsPerFrame) {
+                        rj.useRetail = 2u;
+                    } else {
+                        rj.useRetail = 1u;
+                        ++retailPlanned;
+                        ++g_statFbGeom;
+                    }
                     break;
                 }
                 if (ug < typeCount) g_geomStamp[ug] = geomGen;
@@ -671,8 +702,10 @@ void updateOverGrowthFast(OverGrowthRaw* self, void* view,
             }
         }
 
+        uint32_t retailExecuted = 0u;
         for (uint32_t di = 0; di < dirtyCount; ++di) {
             OgFastRebuildJob& rj = g_fastRebJobs[di];
+            if (rj.useRetail == 2u) continue;
             LowLodJob& job = *rj.job;
             OverGrowthCellRaw* cell = job.cell;
             OverGrowthPatchRaw* patch = job.patch;
@@ -712,6 +745,8 @@ void updateOverGrowthFast(OverGrowthRaw* self, void* view,
                 ++g_statFbOverflow;
             }
             if (!okFast) {
+                if (retailExecuted >= kMaxDirtyRebuildsPerFrame) continue;
+                ++retailExecuted;
                 reinterpret_cast<FnUpdateCellLowLod>(vtblOf(self)[0x3C / 4])(
                     self, cell, &patch->instances, job.patchChanged);
                 cell->lastPatch = patch;
@@ -745,7 +780,7 @@ void updateOverGrowthFast(OverGrowthRaw* self, void* view,
         ? static_cast<const FrustumRaw*>(reinterpret_cast<FnGetPtr>(vtblOf(view)[0x74 / 4])(view))
         : nullptr;
     const bool checkFrust = (frustum != nullptr);
-    const bool hasOccluders = objectDrawerHasOccluders();
+    const bool hasOccluders = objectDrawerHasOccluders(view);
     const bool hasNearFade = (self->nearFadeDistance != 0.0f);
     const float invNearFade = hasNearFade ? (1.0f / self->nearFadeDistance) : 0.0f;
 
@@ -1047,7 +1082,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookOverGrowthRender(OverGrowthRaw*
     cullCtx.camPos = camPos;
     std::memcpy(cullCtx.frustumPlanes.planes, frustum->planes, sizeof(cullCtx.frustumPlanes.planes));
     cullCtx.drawObjInsts = g_drawObjInstsPtr ? (*g_drawObjInstsPtr != 0) : true;
-    cullCtx.hasOccluders = objectDrawerHasOccluders();
+    cullCtx.hasOccluders = objectDrawerHasOccluders(view);
     cullCtx.instantCloseSwitch = instantCloseSwitch;
     cullCtx.useLodTimer = useLodTimer;
     cullCtx.invCloseDistFade = invCloseDistFade;

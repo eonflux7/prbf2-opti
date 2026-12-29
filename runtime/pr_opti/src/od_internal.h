@@ -310,8 +310,9 @@ struct FlatBinLeaf {
     float cullScale;     // +0x14
     void* geom;          // +0x18 (guards cached visRad against wreck geometry swaps)
     uint32_t bits;       // +0x1C (bit0=isPcoOrSoldier, bit1=fastPos, bit2=fastRad)
+    float cullerRadius;  // +0x20 (max(visRad, BinTreeNodeRaw::radius), NaN-preserving)
 };
-static_assert(sizeof(FlatBinLeaf) == 32, "FlatBinLeaf must be 32 bytes");
+static_assert(sizeof(FlatBinLeaf) == 36, "FlatBinLeaf must be 36 bytes");
 
 constexpr uint32_t kMaxFlatExtraLeaves = 512u;
 constexpr uint32_t kMaxFlatTombstones  = 1024u;

@@ -556,6 +556,7 @@ int resolveResourceSlotLocked(int& id, const char* name) {
 extern "C" {
 
 void* __cdecl mem_bf_malloc(unsigned int size, int /*unused*/) {
+    if (!g_initialized.load(std::memory_order_acquire)) ensureInit();
     if (size == 0) size = 1;
 
     if (size <= kMaxSmallPayload) {
@@ -578,7 +579,6 @@ void* __cdecl mem_bf_malloc(unsigned int size, int /*unused*/) {
         }
     }
 
-    if (!g_initialized.load(std::memory_order_acquire)) ensureInit();
     if (size > std::numeric_limits<uint32_t>::max() - kHeaderSize) return nullptr;
 
     // Large allocation (or VirtualAlloc fallback) -> dedicated LFH Win32 heap

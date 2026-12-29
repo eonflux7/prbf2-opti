@@ -206,11 +206,17 @@ void executeDirectOps(IDirect3DDevice9* dev,
             const uint32_t byteSize = static_cast<uint32_t>(last - first);
             const bool needTranspose = (op.vsReg >= 0 && op.vsTranspose) || (op.psReg >= 0 && op.psTranspose);
             if ((byteSize & 15u) != 0u || (needTranspose && (byteSize & 63u) != 0u)) {
-                executeFallbackOp(effect, op, metas, holder);
-                didBytesFallback = true;
+                if (metas) {
+                    executeFallbackOp(effect, op, metas, holder);
+                    didBytesFallback = true;
+                }
             }
         }
         if (didBytesFallback && effect) {
+            // CommitChanges() flushes effect state and may clobber template registers/textures
+            // uploaded earlier by flushTemplateDirectOps(). resetDirectCachesAfterPreDraw() sets
+            // g_templateDirectDirty = true so callers re-upload directTemplateOps (with
+            // hasBytesOp=false) right after this call returns.
             effect->CommitChanges();
             g_effectDirty = false;
             resetDirectCachesAfterPreDraw();

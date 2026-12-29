@@ -255,7 +255,8 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookGeomStreamTick(void* renderer) 
 } // namespace frame
 
 bool installFrameOptHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, LogFn logFn) {
-    if ((!cfg.optCullPrep && !cfg.mtOverlap && !cfg.optSkipGeomPreload) || !exeMod || !rendMod) return false;
+    const bool needGeomStream = (cfg.optCullPrep || cfg.mtOverlap || cfg.optSkipGeomPreload);
+    if ((!needGeomStream && !cfg.mtEnqueue) || !exeMod || !rendMod) return false;
 
     frame::g_logEnabled = cfg.logEnabled;
     frame::g_geomStreamCadenceEnabled = cfg.optCullPrep;
@@ -280,24 +281,39 @@ bool installFrameOptHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Lo
     frame::g_origGeomStreamTick =
         reinterpret_cast<frame::FnGeomStreamTick>(rendBase + proffsets::renddx9::kFn_GeomStreamTick);
 
-    const int geomStreamOk = patchRel32CallRva(
-        rendBase,
-        proffsets::renddx9::kCallSite_GeomStreamTick,
-        proffsets::renddx9::kFn_GeomStreamTick,
-        reinterpret_cast<const void*>(&frame::hookGeomStreamTick),
-        nullptr,
-        logFn,
-        "Renderer::geomStreamTick") ? 1 : 0;
-    if (geomStreamOk) {
-        setRenderEndBarrierActive(true);
+    int geomStreamOk = 0;
+    if (needGeomStream) {
+        geomStreamOk = patchRel32CallRva(
+            rendBase,
+            proffsets::renddx9::kCallSite_GeomStreamTick,
+            proffsets::renddx9::kFn_GeomStreamTick,
+            reinterpret_cast<const void*>(&frame::hookGeomStreamTick),
+            nullptr,
+            logFn,
+            "Renderer::geomStreamTick") ? 1 : 0;
+        if (geomStreamOk) {
+            setRenderEndBarrierActive(true);
+        }
     }
 
     if (!cfg.optCullPrep) {
-        if (logFn) {
-            logFn("frame_opt geomStreamTick barrier hook installed: %d/1 (cull=0 skip_geom_preload=%d)",
-                  geomStreamOk, frame::g_skipGeomPreload ? 1 : 0);
+        int okSkel = 0;
+        if (cfg.mtEnqueue) {
+            frame::initInterpSkel(exeBase);
+            okSkel = patchRel32CallRva(
+                exeBase,
+                proffsets::exe::kCallSite_Skel_ExecAnims,
+                proffsets::exe::kFn_Skel_ExecuteAnimations,
+                reinterpret_cast<const void*>(&frame::hookSkeletonExecuteAnimations),
+                nullptr,
+                logFn,
+                "Skeleton::executeAnimations") ? 1 : 0;
         }
-        return geomStreamOk > 0;
+        if (logFn) {
+            logFn("frame_opt minimal hooks installed: geomStreamTick=%d/1 skelExec=%d/1 (cull=0 mt_enqueue=%d skip_geom_preload=%d)",
+                  geomStreamOk, okSkel, cfg.mtEnqueue ? 1 : 0, frame::g_skipGeomPreload ? 1 : 0);
+        }
+        return (geomStreamOk + okSkel) > 0;
     }
 
     frame::g_psmGlobalPtr          = reinterpret_cast<void**>(rendBase + proffsets::renddx9::kGlobal_ParticleManager);

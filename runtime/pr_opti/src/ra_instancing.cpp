@@ -329,19 +329,37 @@ bool buildInstancedVs(IDirect3DDevice9* dev,
             const bool isDst = (!noDst && p == 0);
             const bool isRel = (pt & D3DVS_ADDRMODE_RELATIVE) != 0;
 
-            if (rt == D3DSPR_CONST && !isDst && rn < 256u && cToR[rn] >= 0) {
+            if (rt == D3DSPR_CONST && !isDst && rn < 256u) {
                 if (matRows > 1u && srcOrdinal == 1u) {
-                    for (uint32_t s = 1; s < matRows; ++s) {
-                        if (rn + s >= 256u || cToR[rn + s] != cToR[rn] + static_cast<int16_t>(s)) {
+                    bool anyMapped = false;
+                    for (uint32_t s = 0; s < matRows; ++s) {
+                        if (rn + s < 256u && cToR[rn + s] >= 0) {
+                            anyMapped = true;
+                            break;
+                        }
+                    }
+                    if (anyMapped) {
+                        if (cToR[rn] < 0) {
                             out.release();
                             out.attempted = true;
                             return false;
                         }
+                        for (uint32_t s = 1; s < matRows; ++s) {
+                            if (rn + s >= 256u || cToR[rn + s] != cToR[rn] + static_cast<int16_t>(s)) {
+                                out.release();
+                                out.attempted = true;
+                                return false;
+                            }
+                        }
+                        pt = (pt & ~(D3DSP_REGTYPE_MASK | D3DSP_REGTYPE_MASK2 | D3DSP_REGNUM_MASK)) |
+                             (static_cast<DWORD>(D3DSPR_TEMP) << D3DSP_REGTYPE_SHIFT) |
+                             static_cast<DWORD>(cToR[rn]);
                     }
+                } else if (cToR[rn] >= 0) {
+                    pt = (pt & ~(D3DSP_REGTYPE_MASK | D3DSP_REGTYPE_MASK2 | D3DSP_REGNUM_MASK)) |
+                         (static_cast<DWORD>(D3DSPR_TEMP) << D3DSP_REGTYPE_SHIFT) |
+                         static_cast<DWORD>(cToR[rn]);
                 }
-                pt = (pt & ~(D3DSP_REGTYPE_MASK | D3DSP_REGTYPE_MASK2 | D3DSP_REGNUM_MASK)) |
-                     (static_cast<DWORD>(D3DSPR_TEMP) << D3DSP_REGTYPE_SHIFT) |
-                     static_cast<DWORD>(cToR[rn]);
             }
             dst.push_back(pt);
 
@@ -400,6 +418,7 @@ void InstDeclCache::invalidateForVs(IDirect3DVertexShader9* deadVs) {
     for (size_t i = 0; i < entries.size(); ++i) {
         if (entries[i].instVs == deadVs) {
             if (entries[i].instDecl) entries[i].instDecl->Release();
+            if (entries[i].origDecl) entries[i].origDecl->Release();
             removedAny = true;
         } else {
             if (writeIdx != i) entries[writeIdx] = entries[i];
@@ -504,6 +523,7 @@ IDirect3DVertexDeclaration9* InstDeclCache::getOrCreate(IDirect3DDevice9* dev,
         return nullptr;
     }
 
+    origDecl->AddRef();
     entries.push_back(Entry{origDecl, prog.instVs, created, instStream});
     if (hashIdx.empty() || (entries.size() * 10u) >= (hashIdx.size() * 6u)) {
         rebuildHash(hashIdx.empty() ? 512u : hashIdx.size() * 2u);
@@ -527,6 +547,7 @@ IDirect3DVertexDeclaration9* InstDeclCache::getOrCreate(IDirect3DDevice9* dev,
 void InstDeclCache::releaseAll() {
     for (auto& e : entries) {
         if (e.instDecl) e.instDecl->Release();
+        if (e.origDecl) e.origDecl->Release();
     }
     entries.clear();
     hashIdx.clear();
@@ -619,6 +640,8 @@ static inline uint64_t fastMixU64(uint64_t h, uint64_t v) noexcept {
     return h ^ (h >> 33);
 }
 
+// Non-pointlight PS_Leaf (rashaderleaf.fx) reads only Lights[0].color (f[6..9]);
+// Lights[0].dir is consumed solely in VS_Leaf (promoted to Stream N per instance).
 static inline uint64_t mixLightPsFields(uint64_t h, const float* f, uint16_t psCount) noexcept {
     if (!f) return fastMixU64(h, 0ULL);
     uint64_t lo, hi;

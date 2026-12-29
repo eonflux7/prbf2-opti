@@ -48,7 +48,7 @@ bool buildInstancedVs(IDirect3DDevice9* dev,
 // Cached extended IDirect3DVertexDeclaration9 combining origDecl + Stream N per-instance float4s.
 struct InstDeclCache {
     struct Entry {
-        IDirect3DVertexDeclaration9* origDecl = nullptr;
+        IDirect3DVertexDeclaration9* origDecl = nullptr; // AddRef'd while cached (prevents ABA pointer reuse)
         IDirect3DVertexShader9* instVs = nullptr;
         IDirect3DVertexDeclaration9* instDecl = nullptr;
         uint8_t instStream = 0;

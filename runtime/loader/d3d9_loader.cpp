@@ -1294,6 +1294,17 @@ BOOL CALLBACK startUpdateCheckCallback(PINIT_ONCE, PVOID, PVOID*) {
         return TRUE;
     }
 
+    // Pin d3d9.dll in memory before launching the background WinHTTP thread so
+    // FreeLibrary can never unmap code while the update check is in flight.
+    HMODULE pinnedMod = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                            reinterpret_cast<LPCWSTR>(&updateCheckThreadProc),
+                            &pinnedMod)) {
+        loaderLog("update check: failed to pin d3d9.dll (err=%lu); skipping background check",
+                  static_cast<unsigned long>(GetLastError()));
+        return TRUE;
+    }
+
     HANDLE hThread = CreateThread(nullptr, 0, updateCheckThreadProc, nullptr, 0, nullptr);
     if (hThread) {
         SetThreadPriority(hThread, THREAD_PRIORITY_BELOW_NORMAL);
@@ -1398,16 +1409,11 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
         DisableThreadLibraryCalls(hinstDLL);
     } else if (fdwReason == DLL_PROCESS_DETACH) {
         if (lpvReserved == nullptr) {
-            if (g_qolDll) {
-                auto pShutdown = reinterpret_cast<FnPrOptiShutdown>(reinterpret_cast<void*>(GetProcAddress(g_qolDll, "PrQol_Shutdown")));
-                if (pShutdown) pShutdown();
-                g_qolDll = nullptr;
-            }
-            if (g_optDll) {
-                auto pShutdown = reinterpret_cast<FnPrOptiShutdown>(reinterpret_cast<void*>(GetProcAddress(g_optDll, "PrOpti_Shutdown")));
-                if (pShutdown) pShutdown();
-                g_optDll = nullptr;
-            }
+            // Do not call PrQol_Shutdown / PrOpti_Shutdown under the OS loader lock
+            // (they may wait on worker threads or release COM objects). Each sibling DLL
+            // handles its own safe non-blocking detach stats flush in DllMain.
+            g_qolDll = nullptr;
+            g_optDll = nullptr;
         }
     }
     return TRUE;

@@ -1075,8 +1075,10 @@ bool installHudOptHooks(HMODULE exeMod, const Config& cfg, HudOptLogFn logFn) {
 }
 
 void resetHudOptCaches() {
+    ++g_ref2CloseGen;
     g_cachedQuadDrawer = nullptr;
     g_containers.clear();
+    g_texCache.perRef2.clear();
 }
 
 void logHudOptStats(HudOptLogFn logFn) {
