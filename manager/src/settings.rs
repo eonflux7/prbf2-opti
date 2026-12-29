@@ -107,11 +107,17 @@ fn prefs_path() -> Option<PathBuf> {
 }
 
 impl AppPreferences {
+    #[allow(dead_code)]
     pub fn from_json_str(text: &str) -> (Self, bool) {
-        let mut prefs: Self = match serde_json::from_str(text) {
-            Ok(p) => p,
-            Err(_) => return (Self::default(), false),
-        };
+        match Self::parse_json_str(text) {
+            Ok(pair) => pair,
+            Err(_) => (Self::default(), false),
+        }
+    }
+
+    pub fn parse_json_str(text: &str) -> Result<(Self, bool), String> {
+        let mut prefs: Self = serde_json::from_str(text)
+            .map_err(|e| format!("Invalid preferences JSON: {}", e))?;
         let mut migrated = false;
         if prefs.prefs_version < CURRENT_PREFS_VERSION {
             // v0.2.6 enabled startup update checks and manager auto-update by default.
@@ -122,33 +128,67 @@ impl AppPreferences {
             prefs.prefs_version = CURRENT_PREFS_VERSION;
             migrated = true;
         }
-        (prefs, migrated)
+        Ok((prefs, migrated))
     }
 
-    pub fn load() -> Self {
+    pub fn load_with_warning() -> (Self, Option<String>) {
         let Some(p) = prefs_path() else {
-            return Self::default();
+            return (Self::default(), None);
         };
-        let Ok(text) = fs::read_to_string(p) else {
-            return Self::default();
-        };
-        let (prefs, migrated) = Self::from_json_str(&text);
-        if migrated {
-            prefs.save();
+        if !p.exists() {
+            return (Self::default(), None);
         }
-        prefs
+        let text = match fs::read_to_string(&p) {
+            Ok(t) => t,
+            Err(e) => {
+                return (
+                    Self::default(),
+                    Some(format!(
+                        "Could not read preferences ({}); using defaults.",
+                        e
+                    )),
+                );
+            }
+        };
+        match Self::parse_json_str(&text) {
+            Ok((prefs, migrated)) => {
+                if migrated {
+                    let _ = prefs.try_save();
+                }
+                (prefs, None)
+            }
+            Err(e) => (
+                Self::default(),
+                Some(format!(
+                    "Preferences file {} was corrupted ({}); reset to defaults.",
+                    p.display(),
+                    e
+                )),
+            ),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn load() -> Self {
+        Self::load_with_warning().0
+    }
+
+    pub fn try_save(&self) -> Result<(), String> {
+        let Some(p) = prefs_path() else {
+            return Ok(());
+        };
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).map_err(|e| {
+                crate::platform::format_io_error("Failed creating preferences folder", parent, &e)
+            })?;
+        }
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|e| format!("Failed serializing preferences: {}", e))?;
+        crate::platform::write_atomic(&p, json.as_bytes())
     }
 
     pub fn save(&self) {
-        let Some(p) = prefs_path() else {
-            return;
-        };
-        if let Some(parent) = p.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = fs::write(p, json);
-        }
+        let _ = self.try_save();
     }
 }
 

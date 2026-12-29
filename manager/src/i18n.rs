@@ -67,6 +67,17 @@ pub struct Strings {
     pub footer_hint_ini: &'static str,
     pub footer_hint_default: &'static str,
 
+    // Admin rights guard & error banner
+    pub tag_admin: &'static str,
+    pub btn_restart_as_admin: &'static str,
+    pub btn_dismiss: &'static str,
+    pub btn_copy_error: &'static str,
+    pub copied_error: &'static str,
+    pub admin_needed_banner: &'static str,
+    pub admin_needed_self_update: &'static str,
+    pub dir_write_blocked_prefix: &'static str,
+    pub warning_completed_with_notes: &'static str,
+
     // Self-update banner
     pub update_and_restart: &'static str,
 
@@ -423,6 +434,16 @@ pub const EN: Strings = Strings {
     footer_hint_ini: "Ctrl+S Save · Esc Clear Filter · 100% Client-Side",
     footer_hint_default: "100% Client-Side · Unmodified Retail PR:BF2",
 
+    tag_admin: "ADMIN",
+    btn_restart_as_admin: "Restart as Administrator",
+    btn_dismiss: "Dismiss",
+    btn_copy_error: "Copy Error",
+    copied_error: "Copied error details to clipboard.",
+    admin_needed_banner: "Protected folder detected — Administrator permissions are required to install, update, uninstall, or save .ini files in this PR:BF2 folder.",
+    admin_needed_self_update: "Manager executable is in a protected folder — restart as Administrator to self-update.",
+    dir_write_blocked_prefix: "Folder is not writable: ",
+    warning_completed_with_notes: "Completed with warnings — check Activity Log for details.",
+
     update_and_restart: "Update & Restart",
 
     checking_updates: "Checking for updates...",
@@ -763,6 +784,16 @@ pub const PT: Strings = Strings {
     footer_hint_ini: "Ctrl+S Salvar · Esc Limpar Filtro · 100% Cliente",
     footer_hint_default: "100% Cliente · PR:BF2 Original Intacto",
 
+    tag_admin: "ADMIN",
+    btn_restart_as_admin: "Reiniciar como Admin",
+    btn_dismiss: "Fechar",
+    btn_copy_error: "Copiar Erro",
+    copied_error: "Detalhes do erro copiados para a área de transferência.",
+    admin_needed_banner: "Pasta protegida detectada — permissões de Administrador são necessárias para instalar, atualizar, desinstalar ou salvar arquivos .ini nesta pasta do PR:BF2.",
+    admin_needed_self_update: "O gerenciador está em uma pasta protegida — reinicie como Administrador para auto-atualizar.",
+    dir_write_blocked_prefix: "Sem permissão de escrita na pasta: ",
+    warning_completed_with_notes: "Concluído com avisos — verifique o Registro de Atividades.",
+
     update_and_restart: "Atualizar e Reiniciar",
 
     checking_updates: "Verificando atualizações...",
@@ -1102,6 +1133,16 @@ pub const RU: Strings = Strings {
     ready_default: "ГОТОВО :: Клиентский менеджер runtime DLL",
     footer_hint_ini: "Ctrl+S Сохранить · Esc Сброс фильтра · 100% Клиент",
     footer_hint_default: "100% Клиент · Оригинальный PR:BF2 не изменён",
+
+    tag_admin: "АДМИН",
+    btn_restart_as_admin: "Запуск от админа",
+    btn_dismiss: "Скрыть",
+    btn_copy_error: "Копировать",
+    copied_error: "Текст ошибки скопирован в буфер обмена.",
+    admin_needed_banner: "Обнаружена защищённая папка — для установки, обновления, удаления или сохранения .ini в этой папке PR:BF2 требуются права администратора.",
+    admin_needed_self_update: "Менеджер находится в защищённой папке — перезапустите от имени администратора для автообновления.",
+    dir_write_blocked_prefix: "Нет прав на запись в папку: ",
+    warning_completed_with_notes: "Выполнено с предупреждениями — подробности в журнале действий.",
 
     update_and_restart: "Обновить и перезапустить",
 

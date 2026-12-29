@@ -11,6 +11,7 @@ mod hash;
 mod i18n;
 mod installer;
 mod manifest;
+mod platform;
 mod qol_ini;
 mod settings;
 mod support;
@@ -34,10 +35,14 @@ fn main() {
     updater::cleanup_old_self_update();
 
     let args: Vec<String> = std::env::args().collect();
-    match maybe_run_cli(&args) {
-        CliOutcome::Exit(code) => std::process::exit(code),
-        CliOutcome::LaunchGui => {}
+    if args.len() > 1 && args[1] != "gui" {
+        platform::attach_parent_console_if_windows();
     }
+
+    let initial_game_dir = match maybe_run_cli(&args) {
+        CliOutcome::Exit(code) => std::process::exit(code),
+        CliOutcome::LaunchGui(dir) => dir,
+    };
 
     // In Windows GUI subsystem builds stderr is hidden, so surface unexpected panics in a native dialog.
     std::panic::set_hook(Box::new(|info| {
@@ -60,7 +65,7 @@ fn main() {
     if let Err(e) = eframe::run_native(
         APP_NAME,
         options,
-        Box::new(|cc| Ok(Box::new(ui::ManagerApp::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(ui::ManagerApp::new(cc, initial_game_dir)))),
     ) {
         let msg = format!(
             "Failed to launch {} GUI:\n\n{}\n\nMake sure your graphics driver supports OpenGL 2.0+, or use the headless CLI (--help).",

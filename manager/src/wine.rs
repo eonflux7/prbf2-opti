@@ -103,8 +103,7 @@ pub fn apply_d3d9_override(prefix_dir: &Path) -> Result<String, String> {
 
     let backup = prefix_dir.join("user.reg.propti.bak");
     if !backup.is_file() {
-        fs::copy(&user_reg, &backup)
-            .map_err(|e| format!("Failed backing up user.reg: {}", e))?;
+        crate::platform::copy_file_atomic(&user_reg, &backup)?;
     }
 
     let mut lines: Vec<String> = content.lines().map(|l| l.to_string()).collect();
@@ -153,15 +152,44 @@ pub fn apply_d3d9_override(prefix_dir: &Path) -> Result<String, String> {
 
     let mut out = lines.join("\n");
     out.push('\n');
-    let tmp = prefix_dir.join("user.reg.propti.tmp");
-    fs::write(&tmp, out).map_err(|e| format!("Failed writing {}: {}", tmp.display(), e))?;
-    fs::rename(&tmp, &user_reg)
-        .map_err(|e| format!("Failed replacing {}: {}", user_reg.display(), e))?;
+    crate::platform::write_atomic(&user_reg, out.as_bytes())?;
 
-    Ok(format!(
-        "Configured \"d3d9\"=\"native,builtin\" in {}",
-        user_reg.display()
-    ))
+    if is_wineserver_running() {
+        Ok(format!(
+            "Configured \"d3d9\"=\"native,builtin\" in {} (note: wineserver is currently running — close Wine/PR and re-check if Wine overwrites user.reg on exit)",
+            user_reg.display()
+        ))
+    } else {
+        Ok(format!(
+            "Configured \"d3d9\"=\"native,builtin\" in {}",
+            user_reg.display()
+        ))
+    }
+}
+
+fn is_wineserver_running() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(entries) = fs::read_dir("/proc") {
+            for entry in entries.flatten() {
+                let fname = entry.file_name();
+                let Some(s) = fname.to_str() else { continue };
+                if s.parse::<u32>().is_err() {
+                    continue;
+                }
+                if let Ok(comm) = fs::read_to_string(entry.path().join("comm")) {
+                    if comm.trim().starts_with("wineserver") {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
 }
 
 #[cfg(test)]

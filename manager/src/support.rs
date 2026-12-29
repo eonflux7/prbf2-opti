@@ -99,8 +99,11 @@ pub fn resolve_runtime_log(game_dir: &Path, filename: &str) -> Option<ResolvedLo
 }
 
 /// Removes current and previous crash report / minidump files from `game_dir` and fallback log dirs.
-pub fn clear_crash_reports(game_dir: &Path) -> usize {
+/// Returns `Ok(removed_count)` when all found crash files were removed cleanly, or `Err` with actionable
+/// permission/lock details if any file could not be deleted.
+pub fn clear_crash_reports(game_dir: &Path) -> Result<usize, String> {
     let mut removed = 0;
+    let mut errors = Vec::new();
     let names = [
         CRASH_LOG_FILE_NAME,
         CRASH_PREV_LOG_FILE_NAME,
@@ -112,13 +115,24 @@ pub fn clear_crash_reports(game_dir: &Path) -> usize {
     for dir in dirs_to_check {
         for name in names {
             if let Some(p) = find_file_ci(&dir, name) {
-                if fs::remove_file(&p).is_ok() {
-                    removed += 1;
+                match crate::platform::remove_file_safe(&p) {
+                    Ok(()) => removed += 1,
+                    Err(e) => errors.push(e),
                 }
             }
         }
     }
-    removed
+    if errors.is_empty() {
+        Ok(removed)
+    } else if removed > 0 {
+        Err(format!(
+            "Cleared {} file(s), but failed to remove others: {}",
+            removed,
+            errors.join("; ")
+        ))
+    } else {
+        Err(errors.join("; "))
+    }
 }
 
 /// Reads a runtime log file in full (lossy UTF-8 so non-UTF8 Windows paths/drivers never fail).
@@ -129,32 +143,44 @@ pub fn read_runtime_log(game_dir: &Path, filename: &str) -> Option<(ResolvedLog,
     Some((resolved, text))
 }
 
-/// Formats an I/O error with a clear Windows UAC / Administrator hint when permission is denied.
+/// Formats an I/O error with an OS-aware permission/UAC/lock hint.
+#[allow(dead_code)]
 pub fn format_io_error_with_uac_hint(action: &str, path: &Path, err: &io::Error) -> String {
-    let is_perm = err.kind() == io::ErrorKind::PermissionDenied || err.raw_os_error() == Some(5);
-    if is_perm {
-        format!(
-            "{} {}: {} — Access denied. If PR:BF2 is installed under a protected folder (such as Program Files), close the game and run {} as Administrator.",
-            action,
-            path.display(),
-            err,
-            APP_NAME
-        )
-    } else {
-        format!("{} {}: {}", action, path.display(), err)
-    }
+    crate::platform::format_io_error(action, path, err)
 }
 
-/// Best-effort username scrubbing for text diagnostics and logs before users share them publicly.
+fn replace_ascii_ci(haystack: &str, needle: &str, replacement: &str) -> String {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return haystack.to_string();
+    }
+    let h_lower = haystack.to_ascii_lowercase();
+    let n_lower = needle.to_ascii_lowercase();
+    if h_lower.len() != haystack.len() {
+        // Fallback if any non-ASCII char changed byte length (extremely rare).
+        return haystack.replace(needle, replacement);
+    }
+    let mut out = String::with_capacity(haystack.len());
+    let mut last = 0;
+    while let Some(pos) = h_lower[last..].find(&n_lower) {
+        let start = last + pos;
+        out.push_str(&haystack[last..start]);
+        out.push_str(replacement);
+        last = start + needle.len();
+    }
+    out.push_str(&haystack[last..]);
+    out
+}
+
+/// Best-effort case-insensitive username scrubbing for text diagnostics and logs before users share them publicly.
 pub fn sanitize_text_for_report(input: &str) -> String {
     let mut s = input.to_string();
     for env_key in ["USERNAME", "USER"] {
         if let Ok(user) = std::env::var(env_key) {
             let trimmed = user.trim();
             if trimmed.len() >= 2 {
-                s = s.replace(&format!("\\Users\\{}", trimmed), "\\Users\\<USER>");
-                s = s.replace(&format!("/Users/{}", trimmed), "/Users/<USER>");
-                s = s.replace(&format!("/home/{}", trimmed), "/home/<USER>");
+                s = replace_ascii_ci(&s, &format!("\\Users\\{}", trimmed), "\\Users\\<USER>");
+                s = replace_ascii_ci(&s, &format!("/Users/{}", trimmed), "/Users/<USER>");
+                s = replace_ascii_ci(&s, &format!("/home/{}", trimmed), "/home/<USER>");
             }
         }
     }
@@ -170,6 +196,39 @@ pub fn sanitize_path_for_report(path: &Path) -> String {
 /// logs, crash reports/minidumps, `.ini` configs, manager state, binary SHA-256 verification table,
 /// and Linux/Wine override status.
 pub fn export_support_bundle(
+    game_dir: &Path,
+    wine_prefix: Option<&Path>,
+    report: Option<&InstallReport>,
+    activity_log: &[String],
+    dest_zip: &Path,
+) -> Result<SupportBundleSummary, String> {
+    let tmp_name = format!(
+        ".{}.propti.{}.tmp",
+        dest_zip
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("bundle.zip"),
+        std::process::id()
+    );
+    let tmp_zip = dest_zip.with_file_name(tmp_name);
+    let res = export_support_bundle_inner(game_dir, wine_prefix, report, activity_log, &tmp_zip);
+    match res {
+        Ok(mut summary) => {
+            if let Err(e) = crate::platform::rename_safe(&tmp_zip, dest_zip) {
+                let _ = fs::remove_file(&tmp_zip);
+                return Err(e);
+            }
+            summary.dest = dest_zip.to_path_buf();
+            Ok(summary)
+        }
+        Err(e) => {
+            let _ = fs::remove_file(&tmp_zip);
+            Err(e)
+        }
+    }
+}
+
+fn export_support_bundle_inner(
     game_dir: &Path,
     wine_prefix: Option<&Path>,
     report: Option<&InstallReport>,
@@ -215,41 +274,46 @@ pub fn export_support_bundle(
                     continue;
                 }
             }
-            if let Ok(bytes) = fs::read(&res.path) {
-                let arc_name = format!("logs/{}", name);
-                zip.start_file(&arc_name, opts)
-                    .map_err(|e| format!("ZIP error adding {}: {}", arc_name, e))?;
-                let payload_len = if is_dmp {
-                    zip.write_all(&bytes)
-                        .map_err(|e| format!("ZIP write error on {}: {}", arc_name, e))?;
-                    bytes.len()
-                } else {
-                    let text = String::from_utf8_lossy(&bytes);
-                    let scrubbed = sanitize_text_for_report(&text);
-                    zip.write_all(scrubbed.as_bytes())
-                        .map_err(|e| format!("ZIP write error on {}: {}", arc_name, e))?;
-                    scrubbed.len()
-                };
-                if matches!(
-                    name,
-                    CRASH_LOG_FILE_NAME
-                        | CRASH_PREV_LOG_FILE_NAME
-                        | CRASH_DUMP_FILE_NAME
-                        | CRASH_PREV_DUMP_FILE_NAME
-                ) {
-                    has_crash_report = true;
-                }
-                log_locations.push(format!(
-                    "{}: included ({} bytes, source={})",
-                    name,
-                    payload_len,
-                    if res.from_fallback {
-                        "fallback_dir"
+            match fs::read(&res.path) {
+                Ok(bytes) => {
+                    let arc_name = format!("logs/{}", name);
+                    zip.start_file(&arc_name, opts)
+                        .map_err(|e| format!("ZIP error adding {}: {}", arc_name, e))?;
+                    let payload_len = if is_dmp {
+                        zip.write_all(&bytes)
+                            .map_err(|e| format!("ZIP write error on {}: {}", arc_name, e))?;
+                        bytes.len()
                     } else {
-                        "game_dir"
+                        let text = String::from_utf8_lossy(&bytes);
+                        let scrubbed = sanitize_text_for_report(&text);
+                        zip.write_all(scrubbed.as_bytes())
+                            .map_err(|e| format!("ZIP write error on {}: {}", arc_name, e))?;
+                        scrubbed.len()
+                    };
+                    if matches!(
+                        name,
+                        CRASH_LOG_FILE_NAME
+                            | CRASH_PREV_LOG_FILE_NAME
+                            | CRASH_DUMP_FILE_NAME
+                            | CRASH_PREV_DUMP_FILE_NAME
+                    ) {
+                        has_crash_report = true;
                     }
-                ));
-                included.push(arc_name);
+                    log_locations.push(format!(
+                        "{}: included ({} bytes, source={})",
+                        name,
+                        payload_len,
+                        if res.from_fallback {
+                            "fallback_dir"
+                        } else {
+                            "game_dir"
+                        }
+                    ));
+                    included.push(arc_name);
+                }
+                Err(e) => {
+                    log_locations.push(format!("{}: failed to read ({})", name, e));
+                }
             }
         }
     }
@@ -377,16 +441,23 @@ pub fn export_support_bundle(
         }
     }
 
-    // 2. Collect config files and manager state from game_dir
+    // 2. Collect config files and manager state from game_dir (scrubbing usernames from text configs/state)
     for name in [INI_FILE_NAME, QOL_INI_FILE_NAME, STATE_FILE_NAME] {
         if let Some(p) = find_file_ci(game_dir, name) {
-            if let Ok(bytes) = fs::read(&p) {
-                let arc_name = format!("config/{}", name);
-                zip.start_file(&arc_name, opts)
-                    .map_err(|e| format!("ZIP error adding {}: {}", arc_name, e))?;
-                zip.write_all(&bytes)
-                    .map_err(|e| format!("ZIP write error on {}: {}", arc_name, e))?;
-                included.push(arc_name);
+            match fs::read(&p) {
+                Ok(bytes) => {
+                    let arc_name = format!("config/{}", name);
+                    zip.start_file(&arc_name, opts)
+                        .map_err(|e| format!("ZIP error adding {}: {}", arc_name, e))?;
+                    let text = String::from_utf8_lossy(&bytes);
+                    let scrubbed = sanitize_text_for_report(&text);
+                    zip.write_all(scrubbed.as_bytes())
+                        .map_err(|e| format!("ZIP write error on {}: {}", arc_name, e))?;
+                    included.push(arc_name);
+                }
+                Err(e) => {
+                    log_locations.push(format!("config/{}: failed to read ({})", name, e));
+                }
             }
         }
     }
@@ -404,6 +475,14 @@ pub fn export_support_bundle(
         "Host OS/Arch:  {} / {}\n",
         std::env::consts::OS,
         std::env::consts::ARCH
+    ));
+    summary.push_str(&format!(
+        "Elevated:      {}\n",
+        crate::platform::is_elevated()
+    ));
+    summary.push_str(&format!(
+        "Dir Writable:  {:?}\n",
+        crate::platform::probe_dir_writable(game_dir)
     ));
     summary.push_str(&format!("Generated UTC: unix={}\n", now_unix));
     summary.push_str(&format!(
@@ -486,7 +565,7 @@ pub fn export_support_bundle(
     if !activity_log.is_empty() {
         summary.push_str("\n--- Manager Activity Log ---\n");
         for line in activity_log {
-            summary.push_str(&format!("  {}\n", line));
+            summary.push_str(&format!("  {}\n", sanitize_text_for_report(line)));
         }
     }
 
@@ -559,9 +638,19 @@ mod tests {
         assert!(summary.contains("Installed PR Opti"));
 
         // Verify clear_crash_reports removes crash files cleanly
-        assert_eq!(clear_crash_reports(&dir), 1);
+        assert_eq!(clear_crash_reports(&dir).unwrap(), 1);
         assert!(!dir.join(CRASH_LOG_FILE_NAME).exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_scrubs_case_insensitively() {
+        let out = replace_ascii_ci(
+            r"Error in C:\USERS\TestUser\PR and /home/TESTUSER/games",
+            r"\Users\testuser",
+            r"\Users\<USER>",
+        );
+        assert_eq!(out, r"Error in C:\Users\<USER>\PR and /home/TESTUSER/games");
     }
 }

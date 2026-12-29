@@ -22,11 +22,11 @@ fn http_agent() -> ureq::Agent {
 }
 
 /// Upper bound for a remote release manifest body.
-const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
+pub(crate) const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
 /// Upper bound for a downloaded bundle / manager binary payload.
-const MAX_PAYLOAD_BYTES: u64 = 128 * 1024 * 1024;
+pub(crate) const MAX_PAYLOAD_BYTES: u64 = 128 * 1024 * 1024;
 /// Upper bound for a single decompressed ZIP entry (one DLL).
-const MAX_ZIP_ENTRY_BYTES: u64 = 128 * 1024 * 1024;
+pub(crate) const MAX_ZIP_ENTRY_BYTES: u64 = 128 * 1024 * 1024;
 
 /// Verify `actual_hex` against the manifest-expected hash (case-insensitive).
 ///
@@ -60,7 +60,7 @@ fn verify_sha256(
 
 /// Read a stream to completion, failing cleanly instead of silently
 /// truncating when more than `max_bytes` bytes are available.
-fn read_to_end_capped<R: Read>(
+pub(crate) fn read_to_end_capped<R: Read>(
     mut reader: R,
     max_bytes: u64,
     label: &str,
@@ -104,10 +104,82 @@ pub fn fetch_manifest(source: &UpdateSource) -> Result<ReleaseManifest, String> 
     }
 }
 
+/// Convert a `file://` URL into a local `PathBuf`, handling both Unix (`file:///path`)
+/// and Windows (`file:///C:/path` or `file://C:/path`) plus `%XX` percent-decoding.
+fn file_url_to_path(url: &str) -> Result<PathBuf, String> {
+    let rest = url
+        .strip_prefix("file://")
+        .ok_or_else(|| format!("Not a file:// URL: {}", url))?;
+    let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+    let decoded = percent_decode(rest)?;
+
+    // Handle Windows drive-letter URLs such as `file:///C:/Users/...` -> `C:/Users/...`.
+    let bytes = decoded.as_bytes();
+    if bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':' {
+        return Ok(PathBuf::from(&decoded[1..]));
+    }
+    Ok(PathBuf::from(decoded))
+}
+
+fn percent_decode(input: &str) -> Result<String, String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).map_err(|e| format!("Invalid UTF-8 in file URL path: {}", e))
+}
+
+fn format_ureq_error(action: &str, url: &str, err: ureq::Error) -> String {
+    match err {
+        ureq::Error::Status(code, resp) => {
+            let hint = match code {
+                404 => " (release asset not found — check repository/URL or wait for release publishing to finish)",
+                403 | 429 => " (access denied or rate limited by server)",
+                500..=599 => " (remote server error — retry shortly)",
+                _ => "",
+            };
+            format!(
+                "{} ({}): HTTP {} {}{}",
+                action,
+                url,
+                code,
+                resp.status_text(),
+                hint
+            )
+        }
+        ureq::Error::Transport(t) => {
+            let kind = t.kind();
+            let hint = match kind {
+                ureq::ErrorKind::Dns => " — DNS lookup failed (check internet connection)",
+                ureq::ErrorKind::ConnectionFailed => " — could not connect to server (check internet/firewall)",
+                ureq::ErrorKind::Io => " — network/timeout error (check connection and retry)",
+                ureq::ErrorKind::ProxyConnect | ureq::ErrorKind::ProxyUnauthorized => {
+                    " — proxy connection failed"
+                }
+                _ => "",
+            };
+            format!("{} ({}): {}{}", action, url, t, hint)
+        }
+    }
+}
+
 fn fetch_manifest_url(url: &str) -> Result<ReleaseManifest, String> {
-    if let Some(path_str) = url.strip_prefix("file://") {
-        let mut file =
-            fs::File::open(path_str).map_err(|e| format!("Failed reading {}: {}", path_str, e))?;
+    if url.starts_with("file://") {
+        let path = file_url_to_path(url)?;
+        let mut file = fs::File::open(&path)
+            .map_err(|e| crate::platform::format_io_error("Failed reading", &path, &e))?;
         let bytes = read_to_end_capped(&mut file, MAX_MANIFEST_BYTES, "manifest")?;
         let text = String::from_utf8(bytes)
             .map_err(|e| format!("Manifest at {url} is not valid UTF-8: {e}"))?;
@@ -118,7 +190,7 @@ fn fetch_manifest_url(url: &str) -> Result<ReleaseManifest, String> {
     let resp = http_agent()
         .get(url)
         .call()
-        .map_err(|e| format!("Failed fetching manifest from {}: {}", url, e))?;
+        .map_err(|e| format_ureq_error("Failed fetching manifest", url, e))?;
 
     let bytes = read_to_end_capped(resp.into_reader(), MAX_MANIFEST_BYTES, "manifest")?;
     let text =
@@ -162,8 +234,9 @@ pub fn stage_payload(
             })
         }
         UpdateSource::LocalZip(zip_path) => {
-            let zip_data = fs::read(zip_path)
-                .map_err(|e| format!("Failed reading {}: {}", zip_path.display(), e))?;
+            let mut file = fs::File::open(zip_path)
+                .map_err(|e| crate::platform::format_io_error("Failed reading", zip_path, &e))?;
+            let zip_data = read_to_end_capped(&mut file, MAX_PAYLOAD_BYTES, "local ZIP bundle")?;
             extract_and_verify_zip(
                 &zip_data,
                 manifest,
@@ -197,16 +270,17 @@ pub fn stage_payload(
 }
 
 fn download_bytes(url: &str) -> Result<Vec<u8>, String> {
-    if let Some(path_str) = url.strip_prefix("file://") {
-        let mut file =
-            fs::File::open(path_str).map_err(|e| format!("Failed reading {}: {}", path_str, e))?;
+    if url.starts_with("file://") {
+        let path = file_url_to_path(url)?;
+        let mut file = fs::File::open(&path)
+            .map_err(|e| crate::platform::format_io_error("Failed reading", &path, &e))?;
         return read_to_end_capped(&mut file, MAX_PAYLOAD_BYTES, "downloaded payload");
     }
 
     let resp = http_agent()
         .get(url)
         .call()
-        .map_err(|e| format!("Download failed ({}): {}", url, e))?;
+        .map_err(|e| format_ureq_error("Download failed", url, e))?;
 
     read_to_end_capped(resp.into_reader(), MAX_PAYLOAD_BYTES, "downloaded payload")
 }
@@ -312,35 +386,90 @@ pub fn cleanup_old_self_update() {
     }
 }
 
+/// Check whether the directory holding the currently running manager executable is writable.
+pub fn can_self_update_in_place() -> crate::platform::DirWriteAccess {
+    match std::env::current_exe() {
+        Ok(exe) => match exe.parent() {
+            Some(dir) => crate::platform::probe_dir_writable(dir),
+            None => crate::platform::DirWriteAccess::Unavailable(
+                "Cannot determine manager executable directory.".to_string(),
+            ),
+        },
+        Err(e) => crate::platform::DirWriteAccess::Unavailable(format!(
+            "Cannot locate current executable: {}",
+            e
+        )),
+    }
+}
+
 /// Self-update the currently running manager binary from a manifest entry.
 /// Returns `(updated_exe_path, version)` on success.
 pub fn self_update_manager(info: &ManagerBinaryInfo) -> Result<(PathBuf, String), String> {
     let exe =
         std::env::current_exe().map_err(|e| format!("Cannot locate current executable: {}", e))?;
+    if let Some(exe_dir) = exe.parent() {
+        let access = crate::platform::probe_dir_writable(exe_dir);
+        if let Some(msg) = access.message() {
+            return Err(format!(
+                "Cannot self-update {} in {}: {}",
+                APP_NAME,
+                exe_dir.display(),
+                msg
+            ));
+        }
+    }
+
     let bytes = download_bytes(&info.url)?;
     validate_self_update(info, &bytes)?;
 
     let tmp = append_suffix(&exe, ".new");
-    fs::write(&tmp, &bytes).map_err(|e| format!("Failed writing {}: {}", tmp.display(), e))?;
+    if let Err(e) = fs::write(&tmp, &bytes) {
+        let _ = fs::remove_file(&tmp);
+        return Err(crate::platform::format_io_error("Failed writing", &tmp, &e));
+    }
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let perms = fs::Permissions::from_mode(0o755);
-        fs::set_permissions(&tmp, perms)
-            .map_err(|e| format!("Failed setting executable bit: {}", e))?;
-        fs::rename(&tmp, &exe).map_err(|e| format!("Failed replacing executable: {}", e))?;
+        if let Err(e) = fs::set_permissions(&tmp, perms) {
+            let _ = fs::remove_file(&tmp);
+            return Err(crate::platform::format_io_error(
+                "Failed setting executable bit on",
+                &tmp,
+                &e,
+            ));
+        }
+        if let Err(e) = fs::rename(&tmp, &exe) {
+            let _ = fs::remove_file(&tmp);
+            return Err(crate::platform::format_io_error(
+                "Failed replacing executable",
+                &exe,
+                &e,
+            ));
+        }
     }
 
     #[cfg(windows)]
     {
         let old = append_suffix(&exe, ".old");
         let _ = fs::remove_file(&old);
-        fs::rename(&exe, &old)
-            .map_err(|e| format!("Failed staging running exe for update: {}", e))?;
+        if let Err(e) = fs::rename(&exe, &old) {
+            let _ = fs::remove_file(&tmp);
+            return Err(crate::platform::format_io_error(
+                "Failed staging running exe for update",
+                &exe,
+                &e,
+            ));
+        }
         if let Err(e) = fs::rename(&tmp, &exe) {
             let _ = fs::rename(&old, &exe);
-            return Err(format!("Failed moving new manager exe into place: {}", e));
+            let _ = fs::remove_file(&tmp);
+            return Err(crate::platform::format_io_error(
+                "Failed moving new manager exe into place",
+                &exe,
+                &e,
+            ));
         }
     }
 
@@ -373,6 +502,7 @@ mod tests {
             schema_version: 1,
             version: "1.4.3".to_string(),
             qol_version: "0.5.1".to_string(),
+            openal_version: String::new(),
             released_at: String::new(),
             notes: String::new(),
             compatible_targets: Vec::new(),
@@ -586,5 +716,17 @@ mod tests {
         };
         assert!(validate_self_update(&info, bytes).is_ok());
         assert!(validate_self_update(&info, b"tampered").is_err());
+    }
+
+    #[test]
+    fn file_url_to_path_handles_windows_drive_and_spaces() {
+        assert_eq!(
+            file_url_to_path("file:///C:/Program%20Files/PR/manifest.json").unwrap(),
+            PathBuf::from("C:/Program Files/PR/manifest.json")
+        );
+        assert_eq!(
+            file_url_to_path("file:///tmp/my%20dir/manifest.json").unwrap(),
+            PathBuf::from("/tmp/my dir/manifest.json")
+        );
     }
 }

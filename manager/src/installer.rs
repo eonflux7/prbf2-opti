@@ -10,8 +10,8 @@ use crate::constants::{
     CRASH_PREV_LOG_FILE_NAME, DLL_BF2_OPENAL, DLL_D3D9, DLL_D3D9_CHAIN, DLL_MEMORY, DLL_PR_OPTI,
     DLL_PR_QOL, INI_FILE_NAME, KNOWN_GAME_VERSIONS, LOADER_LOG_FILE_NAME,
     LOADER_LOG_PREV_FILE_NAME, LOG_FILE_NAME, LOG_PREV_FILE_NAME, MEMORY_BACKUP_NAME,
-    OPENAL_BACKUP_NAME, QOL_INI_FILE_NAME, QOL_LOG_FILE_NAME, QOL_LOG_PREV_FILE_NAME,
-    STATE_FILE_NAME,
+    OPENAL_BACKUP_NAME, OPENAL_SOFT_VERSION, QOL_INI_FILE_NAME, QOL_LOG_FILE_NAME,
+    QOL_LOG_PREV_FILE_NAME, STATE_FILE_NAME,
 };
 use crate::qol_ini::PrQolConfig;
 use crate::detect::{
@@ -19,6 +19,10 @@ use crate::detect::{
 };
 use crate::hash::sha256_file;
 use crate::manifest::{compare_versions, ReleaseManifest};
+use crate::platform::{
+    copy_file_atomic, format_io_error, probe_dir_writable, remove_file_safe, rename_safe,
+    write_atomic,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InstallComponents {
@@ -134,7 +138,7 @@ impl InstalledState {
             return Some(v.as_str());
         }
         if self.installed_hashes.contains_key(DLL_BF2_OPENAL) {
-            Some("1.25.2")
+            Some(OPENAL_SOFT_VERSION)
         } else {
             None
         }
@@ -155,6 +159,7 @@ pub enum InstallHealth {
 pub struct InstallReport {
     pub check: GameBinaryCheck,
     pub state: Option<InstalledState>,
+    pub state_warning: Option<String>,
     pub health: InstallHealth,
     pub opti_health: ComponentHealth,
     pub qol_health: ComponentHealth,
@@ -170,31 +175,34 @@ pub struct StagedPayload {
     pub dll_hashes: BTreeMap<String, String>,
 }
 
-pub fn load_state(game_dir: &Path) -> Option<InstalledState> {
+/// Resolve the existing case-insensitive file path inside `game_dir` (preventing duplicate files
+/// with different casing on case-sensitive Linux filesystems), or default to `game_dir.join(name)`.
+fn resolve_target_path(game_dir: &Path, name: &str) -> PathBuf {
+    find_file_ci(game_dir, name).unwrap_or_else(|| game_dir.join(name))
+}
+
+pub fn load_state_result(game_dir: &Path) -> Result<Option<InstalledState>, String> {
     let p = game_dir.join(STATE_FILE_NAME);
-    let text = fs::read_to_string(p).ok()?;
-    serde_json::from_str(&text).ok()
+    if !p.exists() {
+        return Ok(None);
+    }
+    let text = fs::read_to_string(&p)
+        .map_err(|e| format_io_error("Failed reading manager state", &p, &e))?;
+    let parsed = serde_json::from_str(&text)
+        .map_err(|e| format!("Corrupted manager state {}: {}", p.display(), e))?;
+    Ok(Some(parsed))
+}
+
+#[allow(dead_code)]
+pub fn load_state(game_dir: &Path) -> Option<InstalledState> {
+    load_state_result(game_dir).ok().flatten()
 }
 
 pub fn save_state(game_dir: &Path, state: &InstalledState) -> Result<(), String> {
     let p = game_dir.join(STATE_FILE_NAME);
-    let tmp = game_dir.join(format!("{}.tmp", STATE_FILE_NAME));
     let json = serde_json::to_string_pretty(state)
         .map_err(|e| format!("Failed to serialize state: {}", e))?;
-    fs::write(&tmp, json)
-        .map_err(|e| crate::support::format_io_error_with_uac_hint("Failed to write", &tmp, &e))?;
-    if let Err(e) = fs::rename(&tmp, &p) {
-        let _ = fs::remove_file(&p);
-        fs::rename(&tmp, &p).map_err(|e2| {
-            let _ = fs::remove_file(&tmp);
-            crate::support::format_io_error_with_uac_hint(
-                &format!("Failed to save (initial: {})", e),
-                &p,
-                &e2,
-            )
-        })?;
-    }
-    Ok(())
+    write_atomic(&p, json.as_bytes())
 }
 
 pub fn inspect_install(game_dir: &Path, latest_manifest: Option<&ReleaseManifest>) -> InstallReport {
@@ -206,6 +214,7 @@ pub fn inspect_install(game_dir: &Path, latest_manifest: Option<&ReleaseManifest
         return InstallReport {
             check,
             state: None,
+            state_warning: None,
             health: InstallHealth::InvalidDirectory,
             opti_health: ComponentHealth::NotInstalled,
             qol_health: ComponentHealth::NotInstalled,
@@ -213,7 +222,10 @@ pub fn inspect_install(game_dir: &Path, latest_manifest: Option<&ReleaseManifest
         };
     }
 
-    let state = load_state(game_dir);
+    let (state, state_warning) = match load_state_result(game_dir) {
+        Ok(st) => (st, None),
+        Err(w) => (None, Some(w)),
+    };
 
     let inspect_component = |installed_ver: Option<&str>,
                              avail_ver: Option<&str>,
@@ -306,9 +318,7 @@ pub fn inspect_install(game_dir: &Path, latest_manifest: Option<&ReleaseManifest
     );
     let openal_health = inspect_component(
         state.as_ref().and_then(|s| s.effective_openal_version()),
-        latest_manifest
-            .filter(|m| m.runtime.files.contains_key(DLL_BF2_OPENAL))
-            .map(|_| "1.25.2"),
+        latest_manifest.and_then(|m| m.effective_openal_version()),
         &[DLL_BF2_OPENAL],
         check.bf2openal_is_openal_soft,
         DLL_BF2_OPENAL,
@@ -347,6 +357,7 @@ pub fn inspect_install(game_dir: &Path, latest_manifest: Option<&ReleaseManifest
     InstallReport {
         check,
         state,
+        state_warning,
         health,
         opti_health,
         qol_health,
@@ -401,6 +412,9 @@ pub fn install_components(
     if is_prbf2_running(game_dir) {
         return Err("PRBF2.exe appears to be running. Close the game before installing or updating.".to_string());
     }
+    if let Some(msg) = probe_dir_writable(game_dir).message() {
+        return Err(msg.to_string());
+    }
 
     let needs_d3d9 = components.opti || components.qol;
     if needs_d3d9 && !payload.dll_bytes.contains_key(DLL_D3D9) {
@@ -416,7 +430,13 @@ pub fn install_components(
         return Err(format!("Staged payload is missing {}", DLL_BF2_OPENAL));
     }
 
-    let prev_state = load_state(game_dir);
+    let prev_state = match load_state_result(game_dir) {
+        Ok(st) => st,
+        Err(w) => {
+            log.push(format!("Warning: {} (continuing with clean state)", w));
+            None
+        }
+    };
     let mut memory_backup_sha256 = prev_state
         .as_ref()
         .and_then(|s| s.memory_backup_sha256.clone());
@@ -433,7 +453,7 @@ pub fn install_components(
         if mem_backup_path.is_file() {
             if let Some(expected_hash) = memory_backup_sha256.as_deref() {
                 let actual = sha256_file(&mem_backup_path)
-                    .map_err(|e| format!("Failed hashing legacy backup Memory.dll: {}", e))?;
+                    .map_err(|e| format_io_error("Failed hashing legacy backup", &mem_backup_path, &e))?;
                 if !actual.eq_ignore_ascii_case(expected_hash) {
                     return Err(
                         "Legacy backup Memory.dll checksum mismatch; refusing to overwrite Memory.dll."
@@ -441,11 +461,11 @@ pub fn install_components(
                     );
                 }
             }
-            let target_mem = game_dir.join(DLL_MEMORY);
+            let target_mem = resolve_target_path(game_dir, DLL_MEMORY);
             let bytes = fs::read(&mem_backup_path)
-                .map_err(|e| format!("Failed reading legacy backup Memory.dll: {}", e))?;
+                .map_err(|e| format_io_error("Failed reading legacy backup", &mem_backup_path, &e))?;
             write_atomic(&target_mem, &bytes)?;
-            let _ = fs::remove_file(&mem_backup_path);
+            let _ = remove_file_safe(&mem_backup_path);
             let _ = fs::remove_dir(&backup_dir);
             memory_backup_sha256 = None;
             log.push(
@@ -469,10 +489,9 @@ pub fn install_components(
                 if let Some(bak_path) = find_file_ci(game_dir, manual_bak) {
                     if let Ok(bak_hash) = sha256_file(&bak_path) {
                         if is_known_stock_hash(&bak_hash) {
-                            let target_mem = game_dir.join(DLL_MEMORY);
-                            let bytes = fs::read(&bak_path).map_err(|e| {
-                                format!("Failed reading {}: {}", bak_path.display(), e)
-                            })?;
+                            let target_mem = resolve_target_path(game_dir, DLL_MEMORY);
+                            let bytes = fs::read(&bak_path)
+                                .map_err(|e| format_io_error("Failed reading", &bak_path, &e))?;
                             write_atomic(&target_mem, &bytes)?;
                             log.push(format!(
                                 "Restored stock Memory.dll from verified {} (pr_opti.dll now integrates thread-safe Memory.dll at runtime)",
@@ -489,9 +508,8 @@ pub fn install_components(
     // 1b. Back up stock BF2OpenAL.dll when installing OpenAL Soft.
     if components.openal {
         let backup_dir = game_dir.join(BACKUP_DIR_NAME);
-        fs::create_dir_all(&backup_dir).map_err(|e| {
-            crate::support::format_io_error_with_uac_hint("Failed to create", &backup_dir, &e)
-        })?;
+        fs::create_dir_all(&backup_dir)
+            .map_err(|e| format_io_error("Failed to create", &backup_dir, &e))?;
         let oal_backup_path = backup_dir.join(OPENAL_BACKUP_NAME);
 
         let is_known_stock_oal = |h: &str| {
@@ -511,14 +529,7 @@ pub fn install_components(
                     if let Some(bak_path) = find_file_ci(game_dir, manual_bak) {
                         if let Ok(bak_hash) = sha256_file(&bak_path) {
                             if is_known_stock_oal(&bak_hash) {
-                                fs::copy(&bak_path, &oal_backup_path).map_err(|e| {
-                                    format!(
-                                        "Failed copying stock {} to {}: {}",
-                                        bak_path.display(),
-                                        oal_backup_path.display(),
-                                        e
-                                    )
-                                })?;
+                                copy_file_atomic(&bak_path, &oal_backup_path)?;
                                 openal_backup_sha256 = Some(bak_hash);
                                 backed_up = true;
                                 log.push(format!(
@@ -534,7 +545,7 @@ pub fn install_components(
             if !backed_up {
                 if let Some(cur_oal_path) = find_file_ci(game_dir, DLL_BF2_OPENAL) {
                     let cur_hash = sha256_file(&cur_oal_path)
-                        .map_err(|e| format!("Failed hashing {}: {}", cur_oal_path.display(), e))?;
+                        .map_err(|e| format_io_error("Failed hashing", &cur_oal_path, &e))?;
                     let already_ours = prev_state
                         .as_ref()
                         .and_then(|s| s.installed_hashes.get(DLL_BF2_OPENAL))
@@ -544,14 +555,7 @@ pub fn install_components(
                             .get(DLL_BF2_OPENAL)
                             .is_some_and(|h| h.eq_ignore_ascii_case(&cur_hash));
                     if !already_ours && !check.bf2openal_is_openal_soft {
-                        fs::copy(&cur_oal_path, &oal_backup_path).map_err(|e| {
-                            format!(
-                                "Failed to back up {} to {}: {}",
-                                cur_oal_path.display(),
-                                oal_backup_path.display(),
-                                e
-                            )
-                        })?;
+                        copy_file_atomic(&cur_oal_path, &oal_backup_path)?;
                         openal_backup_sha256 = Some(cur_hash);
                         log.push(format!(
                             "Backed up original BF2OpenAL.dll -> {}/{}",
@@ -579,44 +583,45 @@ pub fn install_components(
         .as_ref()
         .and_then(|s| s.chained_d3d9_sha256.clone());
 
-    if needs_d3d9 {
-    if let Some(existing_d3d9_path) = find_file_ci(game_dir, DLL_D3D9) {
-        let cur_hash = sha256_file(&existing_d3d9_path)
-            .map_err(|e| format!("Failed hashing existing d3d9.dll: {}", e))?;
-        let is_ours = prev_state
-            .as_ref()
-            .and_then(|s| s.installed_hashes.get(DLL_D3D9))
-            .is_some_and(|h| h.eq_ignore_ascii_case(&cur_hash))
-            || payload
-                .dll_hashes
-                .get(DLL_D3D9)
-                .is_some_and(|h| h.eq_ignore_ascii_case(&cur_hash))
-            || is_propti_d3d9_loader_file(&existing_d3d9_path);
+    let mut rollback = InstallRollback::default();
 
-        if !is_ours {
-            let chain_path = game_dir.join(DLL_D3D9_CHAIN);
-            if chain_path.is_file() {
-                return Err(format!(
-                    "Found third-party d3d9.dll, but {} already exists. Please resolve manually before installing.",
+    if needs_d3d9 {
+        if let Some(existing_d3d9_path) = find_file_ci(game_dir, DLL_D3D9) {
+            let cur_hash = sha256_file(&existing_d3d9_path)
+                .map_err(|e| format_io_error("Failed hashing", &existing_d3d9_path, &e))?;
+            let is_ours = prev_state
+                .as_ref()
+                .and_then(|s| s.installed_hashes.get(DLL_D3D9))
+                .is_some_and(|h| h.eq_ignore_ascii_case(&cur_hash))
+                || payload
+                    .dll_hashes
+                    .get(DLL_D3D9)
+                    .is_some_and(|h| h.eq_ignore_ascii_case(&cur_hash))
+                || is_propti_d3d9_loader_file(&existing_d3d9_path);
+
+            if !is_ours {
+                let chain_path = game_dir.join(DLL_D3D9_CHAIN);
+                if chain_path.is_file() {
+                    return Err(format!(
+                        "Found third-party d3d9.dll, but {} already exists. Please resolve manually before installing.",
+                        DLL_D3D9_CHAIN
+                    ));
+                }
+                rename_safe(&existing_d3d9_path, &chain_path)?;
+                rollback.chained_rename = Some((chain_path, existing_d3d9_path));
+                chained_existing_d3d9 = true;
+                chained_d3d9_sha256 = Some(cur_hash);
+                log.push(format!(
+                    "Detected existing third-party d3d9.dll -> chained as {}",
                     DLL_D3D9_CHAIN
                 ));
+            } else if prev_state.is_none() {
+                log.push(
+                    "Detected existing PR Opti d3d9.dll loader -> replacing cleanly (not chaining)"
+                        .to_string(),
+                );
             }
-            fs::rename(&existing_d3d9_path, &chain_path).map_err(|e| {
-                format!(
-                    "Failed to chain existing d3d9.dll to {}: {}",
-                    DLL_D3D9_CHAIN, e
-                )
-            })?;
-            chained_existing_d3d9 = true;
-            chained_d3d9_sha256 = Some(cur_hash);
-            log.push(format!(
-                "Detected existing third-party d3d9.dll -> chained as {}",
-                DLL_D3D9_CHAIN
-            ));
-        } else if prev_state.is_none() {
-            log.push("Detected existing PR Opti d3d9.dll loader -> replacing cleanly (not chaining)".to_string());
         }
-    }
     }
 
     // 3. Atomically write selected DLLs (+ shared d3d9.dll loader when needed) and merge hashes with previous state.
@@ -625,10 +630,19 @@ pub fn install_components(
         .map(|s| s.installed_hashes.clone())
         .unwrap_or_default();
 
-    let mut write_dll = |name: &str| -> Result<(), String> {
-        let bytes = payload.dll_bytes.get(name).unwrap();
-        let target = game_dir.join(name);
+    let mut write_dll = |name: &str, rb: &mut InstallRollback| -> Result<(), String> {
+        let bytes = payload
+            .dll_bytes
+            .get(name)
+            .ok_or_else(|| format!("Staged payload is missing {}", name))?;
+        let target = resolve_target_path(game_dir, name);
+        let prev_bytes = if target.is_file() {
+            fs::read(&target).ok()
+        } else {
+            None
+        };
         write_atomic(&target, bytes)?;
+        rb.written_files.push((target, prev_bytes));
         if let Some(h) = payload.dll_hashes.get(name) {
             installed_hashes.insert(name.to_string(), h.clone());
         }
@@ -636,17 +650,25 @@ pub fn install_components(
         Ok(())
     };
 
-    if needs_d3d9 {
-        write_dll(DLL_D3D9)?;
-    }
-    if components.opti {
-        write_dll(DLL_PR_OPTI)?;
-    }
-    if components.qol {
-        write_dll(DLL_PR_QOL)?;
-    }
-    if components.openal {
-        write_dll(DLL_BF2_OPENAL)?;
+    let mut apply_writes = || -> Result<(), String> {
+        if needs_d3d9 {
+            write_dll(DLL_D3D9, &mut rollback)?;
+        }
+        if components.opti {
+            write_dll(DLL_PR_OPTI, &mut rollback)?;
+        }
+        if components.qol {
+            write_dll(DLL_PR_QOL, &mut rollback)?;
+        }
+        if components.openal {
+            write_dll(DLL_BF2_OPENAL, &mut rollback)?;
+        }
+        Ok(())
+    };
+
+    if let Err(e) = apply_writes() {
+        rollback.revert();
+        return Err(e);
     }
     if components.opti {
         installed_hashes.remove(DLL_MEMORY);
@@ -741,7 +763,7 @@ pub fn install_components(
             .and_then(|s| s.effective_qol_version().map(str::to_string))
     };
     let openal_version = if components.openal {
-        Some("1.25.2".to_string())
+        Some(OPENAL_SOFT_VERSION.to_string())
     } else {
         prev_state
             .as_ref()
@@ -773,7 +795,10 @@ pub fn install_components(
         chained_existing_d3d9,
         chained_d3d9_sha256,
     };
-    save_state(game_dir, &new_state)?;
+    if let Err(e) = save_state(game_dir, &new_state) {
+        rollback.revert();
+        return Err(e);
+    }
 
     let mut summary = Vec::new();
     if components.opti {
@@ -786,7 +811,10 @@ pub fn install_components(
         ));
     }
     if components.openal {
-        summary.push("OpenAL Soft v1.25.2 (BF2OpenAL.dll)".to_string());
+        summary.push(format!(
+            "OpenAL Soft v{} (BF2OpenAL.dll)",
+            OPENAL_SOFT_VERSION
+        ));
     }
     log.push(format!("Install complete: {}", summary.join(" + ")));
 
@@ -812,14 +840,38 @@ pub fn uninstall_components(
     if !components.opti && !components.qol && !components.openal {
         return Err("No components selected to uninstall.".to_string());
     }
+    if let Some(msg) = probe_dir_writable(game_dir).message() {
+        return Err(msg.to_string());
+    }
 
     let mut log = Vec::new();
-    let mut state = load_state(game_dir);
+    let mut state = match load_state_result(game_dir) {
+        Ok(st) => st,
+        Err(w) => {
+            log.push(format!("Warning: {}", w));
+            None
+        }
+    };
+    let mut state_dirty = false;
+
+    let persist_partial_state = |st_opt: &mut Option<InstalledState>, dirty: bool| {
+        if dirty {
+            if let Some(st) = st_opt.as_mut() {
+                st.version = st
+                    .opti_version
+                    .clone()
+                    .or_else(|| st.qol_version.clone())
+                    .or_else(|| st.openal_version.clone())
+                    .unwrap_or_default();
+                let _ = save_state(game_dir, st);
+            }
+        }
+    };
 
     // 1. Uninstall PR Opti (pr_opti.dll + restore stock Memory.dll)
     if components.opti {
         if let Some(p) = find_file_ci(game_dir, DLL_PR_OPTI) {
-            fs::remove_file(&p).map_err(|e| format!("Failed removing {}: {}", p.display(), e))?;
+            remove_file_safe(&p)?;
             log.push(format!("Removed {}", DLL_PR_OPTI));
         }
 
@@ -830,19 +882,23 @@ pub fn uninstall_components(
                 state.as_ref().and_then(|s| s.memory_backup_sha256.as_deref())
             {
                 let actual = sha256_file(&mem_backup_path)
-                    .map_err(|e| format!("Failed hashing backup Memory.dll: {}", e))?;
+                    .map_err(|e| format_io_error("Failed hashing backup", &mem_backup_path, &e))?;
                 if !actual.eq_ignore_ascii_case(expected_hash) {
+                    persist_partial_state(&mut state, state_dirty);
                     return Err(
                         "Backup Memory.dll checksum mismatch; refusing to overwrite Memory.dll."
                             .to_string(),
                     );
                 }
             }
-            let target_mem = game_dir.join(DLL_MEMORY);
+            let target_mem = resolve_target_path(game_dir, DLL_MEMORY);
             let bytes = fs::read(&mem_backup_path)
-                .map_err(|e| format!("Failed reading backup Memory.dll: {}", e))?;
-            write_atomic(&target_mem, &bytes)?;
-            let _ = fs::remove_file(&mem_backup_path);
+                .map_err(|e| format_io_error("Failed reading backup", &mem_backup_path, &e))?;
+            if let Err(e) = write_atomic(&target_mem, &bytes) {
+                persist_partial_state(&mut state, state_dirty);
+                return Err(e);
+            }
+            let _ = remove_file_safe(&mem_backup_path);
             let _ = fs::remove_dir(&backup_dir);
             log.push("Restored stock Memory.dll from backup".to_string());
         } else if state
@@ -855,8 +911,9 @@ pub fn uninstall_components(
         if purge_config_and_log {
             for name in [INI_FILE_NAME, LOG_FILE_NAME, LOG_PREV_FILE_NAME] {
                 if let Some(p) = find_file_ci(game_dir, name) {
-                    if fs::remove_file(&p).is_ok() {
-                        log.push(format!("Removed {}", name));
+                    match remove_file_safe(&p) {
+                        Ok(()) => log.push(format!("Removed {}", name)),
+                        Err(e) => log.push(format!("Warning: {}", e)),
                     }
                 }
             }
@@ -867,21 +924,26 @@ pub fn uninstall_components(
             st.installed_hashes.remove(DLL_PR_OPTI);
             st.installed_hashes.remove(DLL_MEMORY);
             st.memory_backup_sha256 = None;
+            state_dirty = true;
         }
     }
 
     // 2. Uninstall PR QoL (pr_qol.dll)
     if components.qol {
         if let Some(p) = find_file_ci(game_dir, DLL_PR_QOL) {
-            fs::remove_file(&p).map_err(|e| format!("Failed removing {}: {}", p.display(), e))?;
+            if let Err(e) = remove_file_safe(&p) {
+                persist_partial_state(&mut state, state_dirty);
+                return Err(e);
+            }
             log.push(format!("Removed {}", DLL_PR_QOL));
         }
 
         if purge_config_and_log {
             for name in [QOL_INI_FILE_NAME, QOL_LOG_FILE_NAME, QOL_LOG_PREV_FILE_NAME] {
                 if let Some(p) = find_file_ci(game_dir, name) {
-                    if fs::remove_file(&p).is_ok() {
-                        log.push(format!("Removed {}", name));
+                    match remove_file_safe(&p) {
+                        Ok(()) => log.push(format!("Removed {}", name)),
+                        Err(e) => log.push(format!("Warning: {}", e)),
                     }
                 }
             }
@@ -890,6 +952,7 @@ pub fn uninstall_components(
         if let Some(st) = state.as_mut() {
             st.qol_version = None;
             st.installed_hashes.remove(DLL_PR_QOL);
+            state_dirty = true;
         }
     }
 
@@ -902,21 +965,30 @@ pub fn uninstall_components(
                 state.as_ref().and_then(|s| s.openal_backup_sha256.as_deref())
             {
                 let actual = sha256_file(&oal_backup_path)
-                    .map_err(|e| format!("Failed hashing backup BF2OpenAL.dll: {}", e))?;
+                    .map_err(|e| format_io_error("Failed hashing backup", &oal_backup_path, &e))?;
                 if !actual.eq_ignore_ascii_case(expected_hash) {
+                    persist_partial_state(&mut state, state_dirty);
                     return Err(
                         "Backup BF2OpenAL.dll checksum mismatch; refusing to overwrite BF2OpenAL.dll."
                             .to_string(),
                     );
                 }
             }
-            let target_oal = game_dir.join(DLL_BF2_OPENAL);
+            let target_oal = resolve_target_path(game_dir, DLL_BF2_OPENAL);
             let bytes = fs::read(&oal_backup_path)
-                .map_err(|e| format!("Failed reading backup BF2OpenAL.dll: {}", e))?;
-            write_atomic(&target_oal, &bytes)?;
-            let _ = fs::remove_file(&oal_backup_path);
+                .map_err(|e| format_io_error("Failed reading backup", &oal_backup_path, &e))?;
+            if let Err(e) = write_atomic(&target_oal, &bytes) {
+                persist_partial_state(&mut state, state_dirty);
+                return Err(e);
+            }
+            let _ = remove_file_safe(&oal_backup_path);
             let _ = fs::remove_dir(&backup_dir);
             log.push("Restored stock BF2OpenAL.dll from backup".to_string());
+        } else if components == InstallComponents::OPENAL_ONLY {
+            return Err(
+                "No stock BF2OpenAL.dll backup found in .pr_opti_backup/BF2OpenAL.dll.stock; cannot automatically restore stock Creative BF2OpenAL.dll. Use PRLauncher 'Check Files' to restore it."
+                    .to_string(),
+            );
         } else if state.as_ref().and_then(|s| s.effective_openal_version()).is_some() {
             log.push("Warning: no stock BF2OpenAL.dll backup found; left BF2OpenAL.dll untouched".to_string());
         }
@@ -925,6 +997,7 @@ pub fn uninstall_components(
             st.openal_version = None;
             st.installed_hashes.remove(DLL_BF2_OPENAL);
             st.openal_backup_sha256 = None;
+            state_dirty = true;
         }
     }
 
@@ -951,8 +1024,10 @@ pub fn uninstall_components(
                 None => is_propti_d3d9_loader_file(&d3d9_path),
             };
             if should_remove {
-                fs::remove_file(&d3d9_path)
-                    .map_err(|e| format!("Failed removing {}: {}", d3d9_path.display(), e))?;
+                if let Err(e) = remove_file_safe(&d3d9_path) {
+                    persist_partial_state(&mut state, state_dirty);
+                    return Err(e);
+                }
                 log.push(format!("Removed {}", DLL_D3D9));
             } else {
                 log.push("Kept d3d9.dll (does not match managed loader hash)".to_string());
@@ -963,8 +1038,10 @@ pub fn uninstall_components(
             if let Some(chain_path) = find_file_ci(game_dir, DLL_D3D9_CHAIN) {
                 let target = game_dir.join(DLL_D3D9);
                 if !target.exists() {
-                    fs::rename(&chain_path, &target)
-                        .map_err(|e| format!("Failed restoring {}: {}", DLL_D3D9_CHAIN, e))?;
+                    if let Err(e) = rename_safe(&chain_path, &target) {
+                        persist_partial_state(&mut state, state_dirty);
+                        return Err(e);
+                    }
                     log.push(format!("Restored {} -> {}", DLL_D3D9_CHAIN, DLL_D3D9));
                 }
             }
@@ -986,8 +1063,9 @@ pub fn uninstall_components(
                 CRASH_PREV_DUMP_FILE_NAME,
             ] {
                 if let Some(p) = find_file_ci(game_dir, name) {
-                    if fs::remove_file(&p).is_ok() {
-                        log.push(format!("Removed {}", name));
+                    match remove_file_safe(&p) {
+                        Ok(()) => log.push(format!("Removed {}", name)),
+                        Err(e) => log.push(format!("Warning: {}", e)),
                     }
                 }
             }
@@ -997,7 +1075,7 @@ pub fn uninstall_components(
     if !any_d3d9_remaining && !openal_still_managed {
         let state_path = game_dir.join(STATE_FILE_NAME);
         if state_path.is_file() {
-            let _ = fs::remove_file(&state_path);
+            remove_file_safe(&state_path)?;
         }
     } else if let Some(mut st) = state {
         st.version = st
@@ -1019,27 +1097,30 @@ pub fn uninstall_components(
     Ok(log)
 }
 
-fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
-    let file_name = target
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("file");
-    let tmp: PathBuf = target.with_file_name(format!(".{}.propti.tmp", file_name));
-    fs::write(&tmp, bytes)
-        .map_err(|e| crate::support::format_io_error_with_uac_hint("Failed writing", &tmp, &e))?;
-    if let Err(e) = fs::rename(&tmp, target) {
-        // On Windows, rename fails if target exists in some cases unless removed first or using replace.
-        let _ = fs::remove_file(target);
-        fs::rename(&tmp, target).map_err(|e2| {
-            let _ = fs::remove_file(&tmp);
-            crate::support::format_io_error_with_uac_hint(
-                &format!("Failed replacing (initial: {})", e),
-                target,
-                &e2,
-            )
-        })?;
+#[derive(Default)]
+struct InstallRollback {
+    chained_rename: Option<(PathBuf, PathBuf)>, // (chain_path, original_d3d9_path)
+    written_files: Vec<(PathBuf, Option<Vec<u8>>)>,
+}
+
+impl InstallRollback {
+    fn revert(&mut self) {
+        for (path, prev_bytes) in self.written_files.drain(..).rev() {
+            match prev_bytes {
+                Some(bytes) => {
+                    let _ = write_atomic(&path, &bytes);
+                }
+                None => {
+                    let _ = remove_file_safe(&path);
+                }
+            }
+        }
+        if let Some((chain_path, orig_path)) = self.chained_rename.take() {
+            if chain_path.is_file() && !orig_path.exists() {
+                let _ = rename_safe(&chain_path, &orig_path);
+            }
+        }
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1432,6 +1513,27 @@ mod tests {
         assert!(!cfg2.fix_remote_turret_interp);
         assert!(!cfg2.raw_input);
         assert_eq!(cfg2.anisotropy, 4);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_state_populates_warning_and_openal_uninstall_without_backup_errors() {
+        let dir = make_temp_dir("corrupt_state_and_oal");
+        fs::write(dir.join("PRBF2.exe"), b"fake-exe").unwrap();
+        fs::write(dir.join("RendDX9.dll"), b"fake-rend").unwrap();
+        fs::write(dir.join(STATE_FILE_NAME), b"{broken json").unwrap();
+
+        let rep = inspect_install(&dir, None);
+        assert!(rep.state.is_none());
+        assert!(rep
+            .state_warning
+            .as_deref()
+            .is_some_and(|w| w.contains("Corrupted manager state")));
+
+        let err = uninstall_components(&dir, InstallComponents::OPENAL_ONLY, false)
+            .expect_err("OPENAL_ONLY uninstall without backup must error");
+        assert!(err.contains("No stock BF2OpenAL.dll backup found"));
 
         let _ = fs::remove_dir_all(&dir);
     }

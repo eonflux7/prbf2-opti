@@ -1,4 +1,3 @@
-use std::fs;
 use std::path::Path;
 
 /// 1:1 mirror of `propti::Config` in `runtime/common/config.h` and `config.cpp`.
@@ -129,8 +128,7 @@ impl PrOptiConfig {
     }
 
     pub fn load_from_file(path: &Path) -> Result<Self, String> {
-        let content = fs::read_to_string(path)
-            .map_err(|e| format!("Failed to read {}: {}", path.display(), e))?;
+        let content = crate::platform::read_text_lossy(path)?;
         Ok(Self::parse(&content))
     }
 
@@ -246,21 +244,7 @@ impl PrOptiConfig {
     }
 
     pub fn save_to_file(&self, path: &Path) -> Result<(), String> {
-        let tmp = path.with_extension("ini.tmp");
-        fs::write(&tmp, self.serialize())
-            .map_err(|e| crate::support::format_io_error_with_uac_hint("Failed to write", &tmp, &e))?;
-        if let Err(e) = fs::rename(&tmp, path) {
-            let _ = fs::remove_file(path);
-            fs::rename(&tmp, path).map_err(|e2| {
-                let _ = fs::remove_file(&tmp);
-                crate::support::format_io_error_with_uac_hint(
-                    &format!("Failed to replace (initial: {})", e),
-                    path,
-                    &e2,
-                )
-            })?;
-        }
-        Ok(())
+        crate::platform::write_atomic(path, self.serialize().as_bytes())
     }
 }
 

@@ -1,24 +1,37 @@
 use std::path::PathBuf;
 
-use crate::constants::{APP_NAME, APP_VERSION, DEFAULT_GITHUB_REPO};
+use crate::constants::{APP_NAME, APP_VERSION, DEFAULT_GITHUB_REPO, OPENAL_SOFT_VERSION};
 use crate::detect::discover_pr_installs;
 use crate::hash::short_hash;
 use crate::installer::{
     inspect_install, install_components, uninstall_components, InstallComponents, InstallHealth,
 };
 use crate::manifest::{compare_versions, UpdateSource};
+use crate::platform::{is_elevated, probe_dir_writable};
 use crate::support::export_support_bundle;
 use crate::updater::{fetch_manifest, self_update_manager, stage_payload};
 use crate::wine::discover_wine_prefixes;
 
 pub enum CliOutcome {
-    LaunchGui,
+    LaunchGui(Option<PathBuf>),
     Exit(i32),
+}
+
+fn next_flag_value(args: &[String], i: &mut usize, flag: &str) -> Result<String, String> {
+    *i += 1;
+    match args.get(*i) {
+        Some(v) if !v.is_empty() && !v.starts_with("--") => Ok(v.clone()),
+        Some(v) => Err(format!(
+            "Flag '{}' requires a value, but got flag '{}'.",
+            flag, v
+        )),
+        None => Err(format!("Flag '{}' requires a value.", flag)),
+    }
 }
 
 pub fn maybe_run_cli(args: &[String]) -> CliOutcome {
     if args.len() <= 1 {
-        return CliOutcome::LaunchGui;
+        return CliOutcome::LaunchGui(None);
     }
 
     let cmd = args[1].as_str();
@@ -31,7 +44,27 @@ pub fn maybe_run_cli(args: &[String]) -> CliOutcome {
             println!("{} v{}", APP_NAME, APP_VERSION);
             return CliOutcome::Exit(0);
         }
-        "gui" => return CliOutcome::LaunchGui,
+        "gui" => {
+            let mut path_arg: Option<PathBuf> = None;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--path" => match next_flag_value(args, &mut i, "--path") {
+                        Ok(v) => path_arg = Some(PathBuf::from(v)),
+                        Err(e) => {
+                            eprintln!("{}", e);
+                            return CliOutcome::Exit(2);
+                        }
+                    },
+                    other => {
+                        eprintln!("Unknown flag '{}' for 'gui'.", other);
+                        return CliOutcome::Exit(2);
+                    }
+                }
+                i += 1;
+            }
+            return CliOutcome::LaunchGui(path_arg);
+        }
         "status" | "install" | "update" | "uninstall" | "check-update" | "self-update" | "diag" => {}
         _ => {
             eprintln!("Unknown command '{}'. Run with --help for usage.", cmd);
@@ -54,43 +87,50 @@ pub fn maybe_run_cli(args: &[String]) -> CliOutcome {
 
     let mut i = 2;
     while i < args.len() {
-        match args[i].as_str() {
-            "--path" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    path_arg = Some(PathBuf::from(v));
+        let flag = args[i].as_str();
+        match flag {
+            "--path" => match next_flag_value(args, &mut i, flag) {
+                Ok(v) => path_arg = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("{}", e);
+                    return CliOutcome::Exit(2);
                 }
-            }
-            "--repo" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    repo_arg = Some(v.clone());
+            },
+            "--repo" => match next_flag_value(args, &mut i, flag) {
+                Ok(v) => repo_arg = Some(v),
+                Err(e) => {
+                    eprintln!("{}", e);
+                    return CliOutcome::Exit(2);
                 }
-            }
-            "--manifest-url" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    manifest_url_arg = Some(v.clone());
+            },
+            "--manifest-url" => match next_flag_value(args, &mut i, flag) {
+                Ok(v) => manifest_url_arg = Some(v),
+                Err(e) => {
+                    eprintln!("{}", e);
+                    return CliOutcome::Exit(2);
                 }
-            }
-            "--local-dir" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    local_dir_arg = Some(PathBuf::from(v));
+            },
+            "--local-dir" => match next_flag_value(args, &mut i, flag) {
+                Ok(v) => local_dir_arg = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("{}", e);
+                    return CliOutcome::Exit(2);
                 }
-            }
-            "--bundle" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    bundle_arg = Some(PathBuf::from(v));
+            },
+            "--bundle" => match next_flag_value(args, &mut i, flag) {
+                Ok(v) => bundle_arg = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("{}", e);
+                    return CliOutcome::Exit(2);
                 }
-            }
-            "--out" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    out_arg = Some(PathBuf::from(v));
+            },
+            "--out" => match next_flag_value(args, &mut i, flag) {
+                Ok(v) => out_arg = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("{}", e);
+                    return CliOutcome::Exit(2);
                 }
-            }
+            },
             "--allow-unverified" | "--force" => allow_unverified = true,
             "--purge-config" => purge_config = true,
             "--opti-only" => opti_only = true,
@@ -105,6 +145,11 @@ pub fn maybe_run_cli(args: &[String]) -> CliOutcome {
         }
         i += 1;
     }
+
+    let explicit_source = repo_arg.is_some()
+        || manifest_url_arg.is_some()
+        || local_dir_arg.is_some()
+        || bundle_arg.is_some();
 
     let source = if let Some(dir) = local_dir_arg {
         UpdateSource::LocalDir(dir)
@@ -137,8 +182,8 @@ pub fn maybe_run_cli(args: &[String]) -> CliOutcome {
                 if let Some(qv) = m.effective_qol_version() {
                     println!("Latest PR QoL version:  v{}", qv);
                 }
-                if m.runtime.files.contains_key(crate::constants::DLL_BF2_OPENAL) {
-                    println!("Latest OpenAL Soft:     v1.25.2 (BF2OpenAL.dll)");
+                if let Some(oalv) = m.effective_openal_version() {
+                    println!("Latest OpenAL Soft:     v{} (BF2OpenAL.dll)", oalv);
                 }
                 if let Some(bin) = m.current_platform_manager_binary() {
                     println!(
@@ -199,9 +244,26 @@ pub fn maybe_run_cli(args: &[String]) -> CliOutcome {
 
     match cmd {
         "status" => {
-            let manifest = fetch_manifest(&source).ok();
+            let manifest = match fetch_manifest(&source) {
+                Ok(m) => Some(m),
+                Err(e) => {
+                    if explicit_source {
+                        eprintln!("Warning: failed fetching release manifest: {}", e);
+                    }
+                    None
+                }
+            };
             let report = inspect_install(&game_dir, manifest.as_ref());
+            let write_access = probe_dir_writable(&game_dir);
             println!("Game directory: {}", game_dir.display());
+            println!("Elevated:       {}", is_elevated());
+            println!(
+                "Write access:   {}",
+                match &write_access {
+                    crate::platform::DirWriteAccess::Writable => "writable".to_string(),
+                    other => other.message().unwrap_or("not writable").to_string(),
+                }
+            );
             println!(
                 "Binary check: {}",
                 report
@@ -220,6 +282,9 @@ pub fn maybe_run_cli(args: &[String]) -> CliOutcome {
             if let Some(h) = &report.check.renddx9_sha256 {
                 println!("  RendDX9.dll sha256: {}", short_hash(h));
             }
+            if let Some(w) = &report.state_warning {
+                eprintln!("Warning: {}", w);
+            }
             println!("PR Opti:     {:?}", report.opti_health);
             println!("PR QoL:      {:?}", report.qol_health);
             println!("OpenAL Soft: {:?}", report.openal_health);
@@ -230,6 +295,10 @@ pub fn maybe_run_cli(args: &[String]) -> CliOutcome {
             }
         }
         "install" | "update" => {
+            if let Some(msg) = probe_dir_writable(&game_dir).message() {
+                eprintln!("Install failed: {}", msg);
+                return CliOutcome::Exit(1);
+            }
             let manifest = match fetch_manifest(&source) {
                 Ok(m) => m,
                 Err(e) => {
@@ -363,7 +432,7 @@ OPTIONS:
   --bundle <zip>          Install from a local pr-opti-runtime-*.zip bundle
   --opti-only             Install/update/uninstall PR Opti (pr_opti.dll) only
   --qol-only              Install/update/uninstall PR QoL (pr_qol.dll) only
-  --openal-only           Install/update/uninstall OpenAL Soft (BF2OpenAL.dll) only
+  --openal-only           Install/update/uninstall OpenAL Soft v{oal} (BF2OpenAL.dll) only
   --with-openal           Include OpenAL Soft (BF2OpenAL.dll) (default on full install; combine with --opti-only/--qol-only)
   --no-openal             Skip OpenAL Soft (BF2OpenAL.dll) on full install/update/uninstall
   --allow-unverified      Allow installing onto unverified PRBF2.exe / RendDX9.dll
@@ -372,7 +441,8 @@ OPTIONS:
   -V, --version           Print version",
         name = APP_NAME,
         ver = APP_VERSION,
-        repo = DEFAULT_GITHUB_REPO
+        repo = DEFAULT_GITHUB_REPO,
+        oal = OPENAL_SOFT_VERSION
     );
 }
 
@@ -461,5 +531,34 @@ mod tests {
             resolve_install_components(false, false, true, None, true, true),
             InstallComponents::OPENAL_ONLY
         );
+    }
+
+    #[test]
+    fn missing_or_swallowed_flag_value_is_rejected() {
+        let missing = vec![
+            "pr-opti-manager".to_string(),
+            "status".to_string(),
+            "--path".to_string(),
+        ];
+        assert!(matches!(maybe_run_cli(&missing), CliOutcome::Exit(2)));
+
+        let swallowed = vec![
+            "pr-opti-manager".to_string(),
+            "install".to_string(),
+            "--path".to_string(),
+            "--opti-only".to_string(),
+        ];
+        assert!(matches!(maybe_run_cli(&swallowed), CliOutcome::Exit(2)));
+
+        let gui_with_path = vec![
+            "pr-opti-manager".to_string(),
+            "gui".to_string(),
+            "--path".to_string(),
+            "/games/prbf2".to_string(),
+        ];
+        assert!(matches!(
+            maybe_run_cli(&gui_with_path),
+            CliOutcome::LaunchGui(Some(p)) if p == PathBuf::from("/games/prbf2")
+        ));
     }
 }

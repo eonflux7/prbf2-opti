@@ -38,10 +38,69 @@ fn main() {
         String::new()
     };
     let rc_path = out_dir.join("manager_ver.rc");
+    let manifest_path = out_dir.join("pr-opti-manager.exe.manifest");
     let res_path = out_dir.join("manager_ver.o");
 
+    let manifest_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity
+    version="{maj}.{min}.{pat}.0"
+    processorArchitecture="*"
+    name="PROpti.Manager"
+    type="win32"
+  />
+  <description>PR Opti Manager - Installer &amp; Configurator for PR:BF2</description>
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <supportedOS Id="{{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}}"/>
+      <supportedOS Id="{{1f676c76-80e1-4239-95bb-83d0f6d0da78}}"/>
+      <supportedOS Id="{{4a2f28e3-53b9-4441-ba9c-d69d4a4a6e38}}"/>
+      <supportedOS Id="{{35138b9a-5d96-4fbd-8e2d-a2440225f93a}}"/>
+    </application>
+  </compatibility>
+  <dependency>
+    <dependentAssembly>
+      <assemblyIdentity
+        type="win32"
+        name="Microsoft.Windows.Common-Controls"
+        version="6.0.0.0"
+        processorArchitecture="*"
+        publicKeyToken="6595b64144ccf1df"
+        language="*"
+      />
+    </dependentAssembly>
+  </dependency>
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
+    </windowsSettings>
+  </application>
+</assembly>
+"#,
+        maj = maj,
+        min = min,
+        pat = pat
+    );
+    let manifest_line = if fs::write(&manifest_path, manifest_xml).is_ok() {
+        format!(
+            "1 24 \"{}\"\n",
+            manifest_path.display().to_string().replace('\\', "/")
+        )
+    } else {
+        String::new()
+    };
+
     let rc_content = format!(
-        r#"{ico_line}#include <winver.h>
+        r#"{ico_line}{manifest_line}#include <winver.h>
 VS_VERSION_INFO VERSIONINFO
 FILEVERSION {maj},{min},{pat},0
 PRODUCTVERSION {maj},{min},{pat},0
@@ -72,6 +131,7 @@ BEGIN
 END
 "#,
         ico_line = ico_line,
+        manifest_line = manifest_line,
         maj = maj,
         min = min,
         pat = pat,

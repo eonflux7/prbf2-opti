@@ -4,8 +4,11 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::constants::{KNOWN_GAME_VERSIONS, MANAGED_DLLS, OPTIONAL_DLLS};
+use crate::constants::{
+    DLL_BF2_OPENAL, KNOWN_GAME_VERSIONS, MANAGED_DLLS, OPENAL_SOFT_VERSION, OPTIONAL_DLLS,
+};
 use crate::hash::sha256_file;
+use crate::updater::{read_to_end_capped, MAX_MANIFEST_BYTES, MAX_ZIP_ENTRY_BYTES};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompatibleTarget {
@@ -49,6 +52,9 @@ pub struct ReleaseManifest {
     /// Independent PR QoL runtime version (e.g. `0.1.0`). Empty in legacy manifests.
     #[serde(default)]
     pub qol_version: String,
+    /// Optional OpenAL Soft version (defaults to `OPENAL_SOFT_VERSION` when `BF2OpenAL.dll` is present).
+    #[serde(default)]
+    pub openal_version: String,
     #[serde(default)]
     pub released_at: String,
     #[serde(default)]
@@ -112,6 +118,7 @@ impl ReleaseManifest {
             schema_version: 1,
             version,
             qol_version,
+            openal_version: String::new(),
             released_at: "local build".to_string(),
             notes: format!("Local DLLs from {}", dir.display()),
             compatible_targets: default_compatible_targets(),
@@ -135,11 +142,11 @@ impl ReleaseManifest {
         let mut archive = zip::ZipArchive::new(file)
             .map_err(|e| format!("Invalid ZIP archive {}: {}", zip_path.display(), e))?;
 
-        // If the zip contains manifest.json, use it; otherwise inspect the 3 DLLs directly.
+        // If the zip contains manifest.json, use it; otherwise inspect the managed DLLs directly.
         if let Ok(mut mf) = archive.by_name("manifest.json") {
-            let mut text = String::new();
-            std::io::Read::read_to_string(&mut mf, &mut text)
-                .map_err(|e| format!("Failed reading manifest.json inside zip: {}", e))?;
+            let bytes = read_to_end_capped(&mut mf, MAX_MANIFEST_BYTES, "manifest.json")?;
+            let text = String::from_utf8(bytes)
+                .map_err(|e| format!("manifest.json inside zip is not valid UTF-8: {}", e))?;
             let mut parsed: ReleaseManifest = serde_json::from_str(&text)
                 .map_err(|e| format!("Invalid manifest.json inside zip: {}", e))?;
             parsed.runtime.sha256 = zip_sha;
@@ -158,9 +165,7 @@ impl ReleaseManifest {
                     .and_then(|s| s.to_str())
                     .unwrap_or("");
                 if entry_name.eq_ignore_ascii_case(name) {
-                    let mut buf = Vec::new();
-                    std::io::Read::read_to_end(&mut entry, &mut buf)
-                        .map_err(|e| format!("Failed reading {} from zip: {}", name, e))?;
+                    let buf = read_to_end_capped(&mut entry, MAX_ZIP_ENTRY_BYTES, name)?;
                     found = Some(crate::hash::sha256_bytes(&buf));
                     break;
                 }
@@ -180,9 +185,7 @@ impl ReleaseManifest {
                     .and_then(|s| s.to_str())
                     .unwrap_or("");
                 if entry_name.eq_ignore_ascii_case(name) {
-                    let mut buf = Vec::new();
-                    std::io::Read::read_to_end(&mut entry, &mut buf)
-                        .map_err(|e| format!("Failed reading {} from zip: {}", name, e))?;
+                    let buf = read_to_end_capped(&mut entry, MAX_ZIP_ENTRY_BYTES, name)?;
                     files.insert(name.to_string(), crate::hash::sha256_bytes(&buf));
                     break;
                 }
@@ -199,6 +202,7 @@ impl ReleaseManifest {
             schema_version: 1,
             version: version.clone(),
             qol_version: version,
+            openal_version: String::new(),
             released_at: "local zip".to_string(),
             notes: format!("Local ZIP bundle: {}", zip_path.display()),
             compatible_targets: default_compatible_targets(),
@@ -219,6 +223,17 @@ impl ReleaseManifest {
             Some(self.qol_version.trim())
         } else {
             Some(self.version.trim())
+        }
+    }
+
+    pub fn effective_openal_version(&self) -> Option<&str> {
+        if !self.runtime.files.contains_key(DLL_BF2_OPENAL) {
+            return None;
+        }
+        if !self.openal_version.trim().is_empty() {
+            Some(self.openal_version.trim())
+        } else {
+            Some(OPENAL_SOFT_VERSION)
         }
     }
 

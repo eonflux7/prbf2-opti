@@ -18,12 +18,15 @@ use crate::installer::{
     InstallReport,
 };
 use crate::manifest::{compare_versions, ManagerBinaryInfo, ReleaseManifest, UpdateSource};
+use crate::platform::{is_elevated, probe_dir_writable, relaunch_as_admin, DirWriteAccess};
 use crate::qol_ini::{PrQolConfig, QolPreset};
 use crate::settings::{AppPreferences, SourceKind};
 use crate::support::{
     clear_crash_reports, export_support_bundle, read_runtime_log, resolve_runtime_log,
 };
-use crate::updater::{fetch_manifest, relaunch_manager, self_update_manager, stage_payload};
+use crate::updater::{
+    can_self_update_in_place, fetch_manifest, relaunch_manager, self_update_manager, stage_payload,
+};
 use crate::wine::{
     apply_d3d9_override, check_d3d9_override, discover_wine_prefixes, WineOverrideStatus,
 };
@@ -277,11 +280,13 @@ pub struct ManagerApp {
     ini_cfg: PrOptiConfig,
     ini_dirty: bool,
     ini_loaded_from: Option<PathBuf>,
+    ini_load_error: Option<String>,
     opti_filter: String,
 
     qol_cfg: PrQolConfig,
     qol_dirty: bool,
     qol_loaded_from: Option<PathBuf>,
+    qol_load_error: Option<String>,
     qol_filter: String,
 
     log_view: LogView,
@@ -291,6 +296,12 @@ pub struct ManagerApp {
     crash_log_present: bool,
     activity_log: Vec<String>,
     status_banner: Option<(Color32, String)>,
+    active_error_banner: Option<String>,
+
+    is_elevated: bool,
+    dir_write_access: DirWriteAccess,
+    exe_write_access: DirWriteAccess,
+    game_dir_edit_pending: bool,
 
     purge_config_on_uninstall: bool,
     last_check_was_startup: bool,
@@ -303,14 +314,27 @@ pub struct ManagerApp {
     rx: Receiver<WorkerMsg>,
 }
 
+fn format_panic_payload(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        format!("Unexpected internal error: {}", s)
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        format!("Unexpected internal error: {}", s)
+    } else {
+        "Unexpected internal error in background task.".to_string()
+    }
+}
+
 impl ManagerApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, initial_game_dir: Option<PathBuf>) -> Self {
         configure_visuals(&cc.egui_ctx);
         let logo_tex = load_logo_texture(&cc.egui_ctx);
 
-        let mut prefs = AppPreferences::load();
+        let (mut prefs, prefs_warning) = AppPreferences::load_with_warning();
         let discovered_dirs = discover_pr_installs();
-        if prefs.game_dir.trim().is_empty() {
+        if let Some(cli_dir) = initial_game_dir {
+            prefs.game_dir = cli_dir.to_string_lossy().into_owned();
+            prefs.save();
+        } else if prefs.game_dir.trim().is_empty() {
             if let Some(first) = discovered_dirs.first() {
                 prefs.game_dir = first.to_string_lossy().into_owned();
             }
@@ -324,6 +348,8 @@ impl ManagerApp {
         }
 
         let update_source_expanded = prefs.source_kind != SourceKind::GitHub;
+        let elevated = is_elevated();
+        let exe_write_access = can_self_update_in_place();
         let (tx, rx) = mpsc::channel();
         let mut app = Self {
             prefs,
@@ -337,10 +363,12 @@ impl ManagerApp {
             ini_cfg: PrOptiConfig::recommended(),
             ini_dirty: false,
             ini_loaded_from: None,
+            ini_load_error: None,
             opti_filter: String::new(),
             qol_cfg: PrQolConfig::recommended(),
             qol_dirty: false,
             qol_loaded_from: None,
+            qol_load_error: None,
             qol_filter: String::new(),
             log_view: LogView::Opti,
             log_preview: String::new(),
@@ -349,6 +377,11 @@ impl ManagerApp {
             crash_log_present: false,
             activity_log: Vec::new(),
             status_banner: None,
+            active_error_banner: None,
+            is_elevated: elevated,
+            dir_write_access: DirWriteAccess::Writable,
+            exe_write_access,
+            game_dir_edit_pending: false,
             purge_config_on_uninstall: false,
             last_check_was_startup: false,
             auto_self_update_attempted: false,
@@ -358,6 +391,10 @@ impl ManagerApp {
             tx,
             rx,
         };
+
+        if let Some(w) = prefs_warning {
+            app.push_log(format!("Warning: {}", w));
+        }
 
         app.refresh_local_state();
         if app.prefs.source_kind == SourceKind::LocalDir
@@ -420,15 +457,53 @@ impl ManagerApp {
         self.report.as_ref().is_some_and(|r| r.check.valid_dir)
     }
 
+    fn set_error(&mut self, msg: impl Into<String>) {
+        let msg = msg.into();
+        self.push_log(format!("Error: {}", msg));
+        self.status_banner = Some((ACCENT_RED, msg.clone()));
+        self.active_error_banner = Some(msg);
+    }
+
+    fn restart_elevated(&mut self, ctx: &egui::Context) {
+        let mut args = vec!["gui".to_string()];
+        let dir = self.prefs.game_dir.trim();
+        if !dir.is_empty() {
+            args.push("--path".to_string());
+            args.push(dir.to_string());
+        }
+        match relaunch_as_admin(&args) {
+            Ok(()) => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Err(e) => {
+                self.set_error(e);
+            }
+        }
+    }
+
     fn refresh_local_state(&mut self) {
         let dir = self.game_dir_path();
         if !self.prefs.game_dir.trim().is_empty() {
-            self.report = Some(inspect_install(&dir, self.manifest.as_ref()));
+            let report = inspect_install(&dir, self.manifest.as_ref());
+            if let Some(w) = &report.state_warning {
+                if !self.activity_log.iter().any(|l| l.contains(w.as_str())) {
+                    self.push_log(format!("Warning: {}", w));
+                }
+            }
+            self.dir_write_access = if report.check.valid_dir {
+                probe_dir_writable(&dir)
+            } else {
+                DirWriteAccess::Writable
+            };
+            self.report = Some(report);
             self.reload_ini_if_needed(&dir);
             self.reload_qol_if_needed(&dir);
             self.refresh_log_preview(&dir);
         } else {
             self.report = None;
+            self.dir_write_access = DirWriteAccess::Writable;
+            self.ini_load_error = None;
+            self.qol_load_error = None;
             self.log_preview.clear();
             self.log_full.clear();
             self.log_source_note.clear();
@@ -442,12 +517,21 @@ impl ManagerApp {
             return;
         }
         if qol_path.is_file() {
-            if let Ok(cfg) = PrQolConfig::load_from_file(&qol_path) {
-                self.qol_cfg = cfg;
-                self.qol_dirty = false;
-                self.qol_loaded_from = Some(qol_path);
-                return;
+            match PrQolConfig::load_from_file(&qol_path) {
+                Ok(cfg) => {
+                    self.qol_cfg = cfg;
+                    self.qol_dirty = false;
+                    self.qol_loaded_from = Some(qol_path);
+                    self.qol_load_error = None;
+                    return;
+                }
+                Err(e) => {
+                    self.qol_load_error = Some(e.clone());
+                    self.push_log(format!("Warning: {}", e));
+                }
             }
+        } else {
+            self.qol_load_error = None;
         }
         self.qol_cfg = PrQolConfig::recommended();
         self.qol_dirty = false;
@@ -460,12 +544,21 @@ impl ManagerApp {
             return;
         }
         if ini_path.is_file() {
-            if let Ok(cfg) = PrOptiConfig::load_from_file(&ini_path) {
-                self.ini_cfg = cfg;
-                self.ini_dirty = false;
-                self.ini_loaded_from = Some(ini_path);
-                return;
+            match PrOptiConfig::load_from_file(&ini_path) {
+                Ok(cfg) => {
+                    self.ini_cfg = cfg;
+                    self.ini_dirty = false;
+                    self.ini_loaded_from = Some(ini_path);
+                    self.ini_load_error = None;
+                    return;
+                }
+                Err(e) => {
+                    self.ini_load_error = Some(e.clone());
+                    self.push_log(format!("Warning: {}", e));
+                }
             }
+        } else {
+            self.ini_load_error = None;
         }
         self.ini_cfg = PrOptiConfig::recommended();
         self.ini_dirty = false;
@@ -480,12 +573,15 @@ impl ManagerApp {
         match self.ini_cfg.save_to_file(&ini_path) {
             Ok(()) => {
                 self.ini_dirty = false;
+                self.ini_load_error = None;
+                self.active_error_banner = None;
                 let msg = Strings::saved_file(self.lang(), &ini_path.display().to_string());
                 self.push_log(msg.clone());
                 self.status_banner = Some((ACCENT_GREEN, msg));
             }
             Err(e) => {
-                self.status_banner = Some((ACCENT_RED, e));
+                self.dir_write_access = probe_dir_writable(&self.game_dir_path());
+                self.set_error(e);
             }
         }
     }
@@ -498,12 +594,15 @@ impl ManagerApp {
         match self.qol_cfg.save_to_file(&qol_path) {
             Ok(()) => {
                 self.qol_dirty = false;
+                self.qol_load_error = None;
+                self.active_error_banner = None;
                 let msg = Strings::saved_file(self.lang(), &qol_path.display().to_string());
                 self.push_log(msg.clone());
                 self.status_banner = Some((ACCENT_GREEN, msg));
             }
             Err(e) => {
-                self.status_banner = Some((ACCENT_RED, e));
+                self.dir_write_access = probe_dir_writable(&self.game_dir_path());
+                self.set_error(e);
             }
         }
     }
@@ -594,8 +693,7 @@ impl ManagerApp {
                 self.status_banner = Some((ACCENT_GREEN, msg));
             }
             Err(e) => {
-                self.push_log(format!("Support bundle error: {}", e));
-                self.status_banner = Some((ACCENT_RED, e));
+                self.set_error(format!("Support bundle error: {}", e));
             }
         }
     }
@@ -631,7 +729,10 @@ impl ManagerApp {
         self.manifest_error = None;
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let res = fetch_manifest(&source);
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                fetch_manifest(&source)
+            }))
+            .unwrap_or_else(|p| Err(format_panic_payload(p)));
             let _ = tx.send(WorkerMsg::ManifestFetched(res));
         });
     }
@@ -640,16 +741,27 @@ impl ManagerApp {
         if self.busy.is_some() {
             return;
         }
+        let game_dir = self.game_dir_path();
+        let access = probe_dir_writable(&game_dir);
+        self.dir_write_access = access.clone();
+        if let Some(msg) = access.message() {
+            self.set_error(msg);
+            return;
+        }
+
         let source = match self.current_source() {
             Ok(s) => s,
             Err(e) => {
-                self.status_banner = Some((ACCENT_RED, e));
+                self.set_error(e);
                 return;
             }
         };
-        let game_dir = self.game_dir_path();
         let allow_unverified = self.prefs.allow_unverified_game;
-        let cached_manifest = self.manifest.clone();
+        // Always refresh manifest from local dirs so freshly rebuilt DLLs aren't stale.
+        let cached_manifest = match &source {
+            UpdateSource::LocalDir(_) => None,
+            _ => self.manifest.clone(),
+        };
 
         let label = match (components.opti, components.qol, components.openal) {
             (true, true, true) => "Installing PR Opti + PR QoL + OpenAL Soft...",
@@ -661,10 +773,11 @@ impl ManagerApp {
             (false, false, true) => "Installing OpenAL Soft (BF2OpenAL.dll)...",
             (false, false, false) => return,
         };
+        self.active_error_banner = None;
         self.busy = Some(label.to_string());
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let res = (|| -> Result<Vec<String>, String> {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let manifest = match cached_manifest {
                     Some(m) => m,
                     None => fetch_manifest(&source)?,
@@ -688,7 +801,8 @@ impl ManagerApp {
                     &manifest.compatible_targets,
                     allow_unverified,
                 )
-            })();
+            }))
+            .unwrap_or_else(|p| Err(format_panic_payload(p)));
             let _ = tx.send(WorkerMsg::InstallFinished(res));
         });
     }
@@ -698,6 +812,13 @@ impl ManagerApp {
             return;
         }
         let game_dir = self.game_dir_path();
+        let access = probe_dir_writable(&game_dir);
+        self.dir_write_access = access.clone();
+        if let Some(msg) = access.message() {
+            self.set_error(msg);
+            return;
+        }
+
         let purge = self.purge_config_on_uninstall;
         let label = match (components.opti, components.qol, components.openal) {
             (true, true, true) => "Uninstalling all components & restoring stock files...",
@@ -709,10 +830,14 @@ impl ManagerApp {
             (false, false, true) => "Restoring stock Creative BF2OpenAL.dll...",
             (false, false, false) => return,
         };
+        self.active_error_banner = None;
         self.busy = Some(label.to_string());
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let res = uninstall_components(&game_dir, components, purge);
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                uninstall_components(&game_dir, components, purge)
+            }))
+            .unwrap_or_else(|p| Err(format_panic_payload(p)));
             let _ = tx.send(WorkerMsg::UninstallFinished(res));
         });
     }
@@ -721,10 +846,19 @@ impl ManagerApp {
         if self.busy.is_some() {
             return;
         }
+        self.exe_write_access = can_self_update_in_place();
+        if let Some(msg) = self.exe_write_access.message().map(str::to_string) {
+            self.set_error(msg);
+            return;
+        }
+        self.active_error_banner = None;
         self.busy = Some(format!("Updating {} to v{}...", APP_NAME, info.version));
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let res = self_update_manager(&info);
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self_update_manager(&info)
+            }))
+            .unwrap_or_else(|p| Err(format_panic_payload(p)));
             let _ = tx.send(WorkerMsg::SelfUpdateFinished(res));
         });
     }
@@ -751,6 +885,7 @@ impl ManagerApp {
                         && !cfg!(debug_assertions)
                         && !self.ini_dirty
                         && !self.qol_dirty
+                        && self.exe_write_access.is_writable()
                         && matches!(
                             self.prefs.source_kind,
                             SourceKind::GitHub | SourceKind::CustomManifestUrl
@@ -802,6 +937,7 @@ impl ManagerApp {
                 WorkerMsg::InstallFinished(Ok(lines)) => {
                     let migrated_opti = lines.iter().any(|l| l.starts_with("Migrated pr_opti.ini"));
                     let migrated_qol = lines.iter().any(|l| l.starts_with("Migrated pr_qol.ini"));
+                    let has_warnings = lines.iter().any(|l| l.starts_with("Warning:"));
                     for l in lines {
                         self.push_log(l);
                     }
@@ -811,24 +947,37 @@ impl ManagerApp {
                     if migrated_qol {
                         self.qol_dirty = false;
                     }
-                    self.status_banner = Some((ACCENT_GREEN, s.runtime_installed_ok.to_string()));
+                    self.active_error_banner = None;
+                    if has_warnings {
+                        self.status_banner =
+                            Some((ACCENT_GOLD, s.warning_completed_with_notes.to_string()));
+                    } else {
+                        self.status_banner =
+                            Some((ACCENT_GREEN, s.runtime_installed_ok.to_string()));
+                    }
                     self.refresh_local_state();
                 }
                 WorkerMsg::InstallFinished(Err(e)) => {
-                    self.push_log(format!("Install error: {}", e));
-                    self.status_banner = Some((ACCENT_RED, e));
+                    self.set_error(e);
                     self.refresh_local_state();
                 }
                 WorkerMsg::UninstallFinished(Ok(lines)) => {
+                    let has_warnings = lines.iter().any(|l| l.starts_with("Warning:"));
                     for l in lines {
                         self.push_log(l);
                     }
-                    self.status_banner = Some((ACCENT_GREEN, s.uninstalled_ok.to_string()));
+                    self.active_error_banner = None;
+                    if has_warnings {
+                        self.status_banner =
+                            Some((ACCENT_GOLD, s.warning_completed_with_notes.to_string()));
+                    } else {
+                        self.status_banner = Some((ACCENT_GREEN, s.uninstalled_ok.to_string()));
+                    }
                     self.refresh_local_state();
                 }
                 WorkerMsg::UninstallFinished(Err(e)) => {
-                    self.push_log(format!("Uninstall error: {}", e));
-                    self.status_banner = Some((ACCENT_RED, e));
+                    self.set_error(e);
+                    self.refresh_local_state();
                 }
                 WorkerMsg::SelfUpdateFinished(Ok((exe_path, ver))) => {
                     match relaunch_manager(&exe_path) {
@@ -846,8 +995,7 @@ impl ManagerApp {
                     }
                 }
                 WorkerMsg::SelfUpdateFinished(Err(e)) => {
-                    self.push_log(format!("Self-update error: {}", e));
-                    self.status_banner = Some((ACCENT_RED, e));
+                    self.set_error(e);
                 }
             }
         }
@@ -968,6 +1116,15 @@ impl eframe::App for ManagerApp {
                                         Color32::from_rgb(60, 69, 61),
                                         ACCENT_GOLD,
                                     );
+                                    if self.is_elevated {
+                                        rect_tag(
+                                            ui,
+                                            s.tag_admin,
+                                            GREEN_BG,
+                                            GREEN_BD,
+                                            ACCENT_GREEN,
+                                        );
+                                    }
                                 });
                                 ui.label(RichText::new(s.brand_sub).size(11.0).color(TEXT_MUTED));
                             });
@@ -1121,6 +1278,12 @@ impl eframe::App for ManagerApp {
                             .hint_text(s.dir_hint),
                     );
                     if resp.changed() {
+                        self.game_dir_edit_pending = true;
+                    }
+                    let enter_pressed =
+                        resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if self.game_dir_edit_pending && (resp.lost_focus() || enter_pressed) {
+                        self.game_dir_edit_pending = false;
                         self.prefs.save();
                         self.refresh_local_state();
                     }
@@ -1131,6 +1294,7 @@ impl eframe::App for ManagerApp {
                             .pick_folder()
                         {
                             self.prefs.game_dir = dir.to_string_lossy().into_owned();
+                            self.game_dir_edit_pending = false;
                             self.prefs.save();
                             self.refresh_local_state();
                         }
@@ -1148,6 +1312,7 @@ impl eframe::App for ManagerApp {
                                         .clicked()
                                     {
                                         self.prefs.game_dir = label;
+                                        self.game_dir_edit_pending = false;
                                         self.prefs.save();
                                         self.refresh_local_state();
                                     }
@@ -1157,6 +1322,8 @@ impl eframe::App for ManagerApp {
                     if retro_button(ui, s.rescan, Vec2::new(rescan_w, 23.0), !checking, false)
                         .clicked()
                     {
+                        self.game_dir_edit_pending = false;
+                        self.prefs.save();
                         self.discovered_dirs = discover_pr_installs();
                         self.discovered_prefixes = discover_wine_prefixes();
                         self.refresh_local_state();
@@ -1337,7 +1504,18 @@ impl eframe::App for ManagerApp {
                 paint_scanlines(ui.painter(), panel_rect);
 
                 // Optional manager self-update banner
+                let mut do_restart_admin = false;
+                let mut pending_self_update: Option<ManagerBinaryInfo> = None;
                 if let Some(mgr_update) = self.available_manager_update() {
+                    let needs_admin_for_self_update =
+                        cfg!(windows) && !self.is_elevated && !self.exe_write_access.is_writable();
+                    let mgr_banner_title = Strings::mgr_update_avail(
+                        self.lang(),
+                        APP_NAME,
+                        &mgr_update.version,
+                        APP_VERSION,
+                    );
+                    let busy_none = self.busy.is_none();
                     egui::Frame::NONE
                         .inner_margin(egui::Margin {
                             left: 0,
@@ -1348,37 +1526,225 @@ impl eframe::App for ManagerApp {
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             full_width_card(ui, BLUE_BG, BLUE_BD, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(Strings::mgr_update_avail(
-                                            self.lang(),
-                                            APP_NAME,
-                                            &mgr_update.version,
-                                            APP_VERSION,
-                                        ))
-                                        .family(semibold_family())
-                                        .size(12.0)
-                                        .color(ACCENT_BLUE),
-                                    );
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if gold_cta_button(
-                                                ui,
-                                                s.update_and_restart,
-                                                Vec2::new(124.0, 23.0),
-                                                self.busy.is_none(),
+                                let btn_lbl = if needs_admin_for_self_update {
+                                    s.btn_restart_as_admin
+                                } else {
+                                    s.update_and_restart
+                                };
+                                let bw = measure_btn_w(ui, btn_lbl, 124.0);
+                                two_column_row(
+                                    ui,
+                                    bw + 4.0,
+                                    12.0,
+                                    |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&mgr_banner_title)
+                                                    .family(semibold_family())
+                                                    .size(12.0)
+                                                    .color(ACCENT_BLUE),
                                             )
-                                            .clicked()
-                                            {
-                                                self.trigger_self_update(mgr_update);
+                                            .wrap(),
+                                        );
+                                        if needs_admin_for_self_update {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(s.admin_needed_self_update)
+                                                        .size(11.0)
+                                                        .color(TEXT_MUTED),
+                                                )
+                                                .wrap(),
+                                            );
+                                        }
+                                    },
+                                    |ui| {
+                                        if gold_cta_button(
+                                            ui,
+                                            btn_lbl,
+                                            Vec2::new(bw, 23.0),
+                                            busy_none,
+                                        )
+                                        .clicked()
+                                        {
+                                            if needs_admin_for_self_update {
+                                                do_restart_admin = true;
+                                            } else {
+                                                pending_self_update = Some(mgr_update.clone());
                                             }
-                                        },
-                                    );
-                                });
+                                        }
+                                    },
+                                );
                             });
                         });
                     ui.add_space(9.0);
+                }
+                if let Some(info) = pending_self_update {
+                    self.trigger_self_update(info);
+                }
+
+                // Proactive Admin / Folder Write-Permission Guard Banner
+                if self.valid_game_dir() && !self.dir_write_access.is_writable() {
+                    let access_clone = self.dir_write_access.clone();
+                    egui::Frame::NONE
+                        .inner_margin(egui::Margin {
+                            left: 0,
+                            right: STICKY_BAR_RIGHT_PAD,
+                            top: 0,
+                            bottom: 0,
+                        })
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            match &access_clone {
+                                DirWriteAccess::NeedsElevation(msg)
+                                    if cfg!(windows) && !self.is_elevated =>
+                                {
+                                    full_width_card(ui, AMBER_BG, AMBER_BD, |ui| {
+                                        let bw = measure_btn_w(ui, s.btn_restart_as_admin, 150.0);
+                                        two_column_row(
+                                            ui,
+                                            bw + 4.0,
+                                            12.0,
+                                            |ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(s.admin_needed_banner)
+                                                            .family(semibold_family())
+                                                            .size(12.0)
+                                                            .color(ACCENT_GOLD),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(msg)
+                                                            .monospace()
+                                                            .size(11.0)
+                                                            .color(TEXT_MUTED),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                            },
+                                            |ui| {
+                                                if gold_cta_button(
+                                                    ui,
+                                                    s.btn_restart_as_admin,
+                                                    Vec2::new(bw, 25.0),
+                                                    self.busy.is_none(),
+                                                )
+                                                .clicked()
+                                                {
+                                                    do_restart_admin = true;
+                                                }
+                                            },
+                                        );
+                                    });
+                                }
+                                other => {
+                                    if let Some(msg) = other.message() {
+                                        callout_banner(
+                                            ui,
+                                            RED_BG,
+                                            RED_BD,
+                                            ACCENT_RED,
+                                            &format!("{}{}", s.dir_write_blocked_prefix, msg),
+                                        );
+                                    }
+                                }
+                            }
+                        });
+                    ui.add_space(9.0);
+                }
+
+                // Dismissible, wrapping Error Banner (prevents clipping long errors in the 1-line footer)
+                let mut dismiss_error = false;
+                let mut copy_error_text: Option<String> = None;
+                if let Some(err_text) = self.active_error_banner.clone() {
+                    let offer_admin = cfg!(windows)
+                        && !self.is_elevated
+                        && (err_text.to_ascii_lowercase().contains("administrator")
+                            || err_text.to_ascii_lowercase().contains("access denied")
+                            || err_text.to_ascii_lowercase().contains("permission"));
+                    egui::Frame::NONE
+                        .inner_margin(egui::Margin {
+                            left: 0,
+                            right: STICKY_BAR_RIGHT_PAD,
+                            top: 0,
+                            bottom: 0,
+                        })
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            full_width_card(ui, RED_BG, RED_BD, |ui| {
+                                let copy_w = measure_btn_w(ui, s.btn_copy_error, 72.0);
+                                let dismiss_w = measure_btn_w(ui, s.btn_dismiss, 62.0);
+                                let admin_w = if offer_admin {
+                                    measure_btn_w(ui, s.btn_restart_as_admin, 150.0) + 6.0
+                                } else {
+                                    0.0
+                                };
+                                let right_w = copy_w + dismiss_w + admin_w + 10.0;
+                                two_column_row(
+                                    ui,
+                                    right_w,
+                                    12.0,
+                                    |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&err_text)
+                                                    .size(12.0)
+                                                    .color(ACCENT_RED),
+                                            )
+                                            .wrap(),
+                                        );
+                                    },
+                                    |ui| {
+                                        if retro_button(
+                                            ui,
+                                            s.btn_dismiss,
+                                            Vec2::new(dismiss_w, 22.0),
+                                            true,
+                                            false,
+                                        )
+                                        .clicked()
+                                        {
+                                            dismiss_error = true;
+                                        }
+                                        if retro_button(
+                                            ui,
+                                            s.btn_copy_error,
+                                            Vec2::new(copy_w, 22.0),
+                                            true,
+                                            false,
+                                        )
+                                        .clicked()
+                                        {
+                                            copy_error_text = Some(err_text.clone());
+                                        }
+                                        if offer_admin
+                                            && gold_cta_button(
+                                                ui,
+                                                s.btn_restart_as_admin,
+                                                Vec2::new(admin_w - 6.0, 22.0),
+                                                self.busy.is_none(),
+                                            )
+                                            .clicked()
+                                        {
+                                            do_restart_admin = true;
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                    ui.add_space(9.0);
+                }
+                if dismiss_error {
+                    self.active_error_banner = None;
+                }
+                if let Some(txt) = copy_error_text {
+                    ctx.copy_text(txt);
+                    self.status_banner = Some((ACCENT_GREEN, s.copied_error.to_string()));
+                }
+                if do_restart_admin {
+                    self.restart_elevated(&ctx);
                 }
 
                 // Sticky action/filter bar for Opti & QoL tabs (aligned pixel-perfectly with scrolled boxes)
@@ -1811,9 +2177,14 @@ impl ManagerApp {
                                     )
                                     .clicked()
                                     {
-                                        let _ = open::that(github_releases_page_url(
-                                            &self.prefs.github_repo,
-                                        ));
+                                        let url =
+                                            github_releases_page_url(&self.prefs.github_repo);
+                                        if let Err(e) = open::that(&url) {
+                                            self.set_error(format!(
+                                                "Failed to open {}: {}",
+                                                url, e
+                                            ));
+                                        }
                                     }
                                 },
                             );
@@ -1888,9 +2259,10 @@ impl ManagerApp {
                             )
                             .clicked()
                             {
-                                let _ = open::that(github_releases_page_url(
-                                    &self.prefs.github_repo,
-                                ));
+                                let url = github_releases_page_url(&self.prefs.github_repo);
+                                if let Err(e) = open::that(&url) {
+                                    self.set_error(format!("Failed to open {}: {}", url, e));
+                                }
                             }
                         });
                     }
@@ -2038,10 +2410,10 @@ impl ManagerApp {
                                 ACCENT_GREEN,
                             );
                         }
-                        if m.runtime.files.contains_key(DLL_BF2_OPENAL) {
+                        if let Some(oalv) = m.effective_openal_version() {
                             rect_tag(
                                 ui,
-                                "OpenAL Soft v1.25.2",
+                                &format!("OpenAL Soft v{}", oalv),
                                 AMBER_BG,
                                 AMBER_BD,
                                 ACCENT_GOLD,
@@ -2196,6 +2568,20 @@ impl ManagerApp {
         let mut changed = false;
         let q = self.opti_filter.clone();
         let mut any_shown = false;
+
+        if let Some(err) = &self.ini_load_error {
+            callout_banner(
+                ui,
+                RED_BG,
+                RED_BD,
+                ACCENT_RED,
+                &format!(
+                    "Could not read existing {} ({}) — showing defaults. Resolve the file issue before saving so your config is not overwritten.",
+                    INI_FILE_NAME, err
+                ),
+            );
+            ui.add_space(10.0);
+        }
 
         // Master switches
         {
@@ -2557,6 +2943,20 @@ impl ManagerApp {
         let has_q = !q.trim().is_empty();
         let show_all = self.qol_cat == QolCategory::All;
         let mut any_shown = false;
+
+        if let Some(err) = &self.qol_load_error {
+            callout_banner(
+                ui,
+                RED_BG,
+                RED_BD,
+                ACCENT_RED,
+                &format!(
+                    "Could not read existing {} ({}) — showing defaults. Resolve the file issue before saving so your config is not overwritten.",
+                    QOL_INI_FILE_NAME, err
+                ),
+            );
+            ui.add_space(10.0);
+        }
 
         // General box shown in All view
         if show_all {
@@ -3727,9 +4127,18 @@ impl ManagerApp {
         }
         if do_clear_crash {
             let dir = self.game_dir_path();
-            let removed = clear_crash_reports(&dir);
-            self.refresh_log_preview(&dir);
-            self.status_banner = Some((ACCENT_GREEN, Strings::cleared_crash(self.lang(), removed)));
+            match clear_crash_reports(&dir) {
+                Ok(removed) => {
+                    self.refresh_log_preview(&dir);
+                    self.active_error_banner = None;
+                    self.status_banner =
+                        Some((ACCENT_GREEN, Strings::cleared_crash(self.lang(), removed)));
+                }
+                Err(e) => {
+                    self.refresh_log_preview(&dir);
+                    self.set_error(e);
+                }
+            }
         }
         ui.add_space(10.0);
 
@@ -3930,7 +4339,10 @@ impl ManagerApp {
             },
         );
         if open_game_folder {
-            let _ = open::that(self.game_dir_path());
+            let dir = self.game_dir_path();
+            if let Err(e) = open::that(&dir) {
+                self.set_error(format!("Failed to open {}: {}", dir.display(), e));
+            }
         }
 
         ui.add_space(10.0);
@@ -4155,10 +4567,11 @@ impl ManagerApp {
                                 match apply_d3d9_override(&pfx_path) {
                                     Ok(msg) => {
                                         self.push_log(msg.clone());
+                                        self.active_error_banner = None;
                                         self.status_banner = Some((ACCENT_GREEN, msg));
                                     }
                                     Err(e) => {
-                                        self.status_banner = Some((ACCENT_RED, e));
+                                        self.set_error(e);
                                     }
                                 }
                             }
@@ -4182,10 +4595,11 @@ impl ManagerApp {
                                 match apply_d3d9_override(&pfx_path) {
                                     Ok(msg) => {
                                         self.push_log(msg.clone());
+                                        self.active_error_banner = None;
                                         self.status_banner = Some((ACCENT_GREEN, msg));
                                     }
                                     Err(e) => {
-                                        self.status_banner = Some((ACCENT_RED, e));
+                                        self.set_error(e);
                                     }
                                 }
                             }

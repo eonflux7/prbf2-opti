@@ -1,5 +1,6 @@
 pub const APP_NAME: &str = "PR Opti Manager";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const OPENAL_SOFT_VERSION: &str = "1.25.2";
 
 /// Default GitHub repo slug (`owner/repo`).
 /// Can be overridden at runtime via `PR_OPTI_REPO`, `PR_OPTI_MANIFEST_URL`, CLI flags, or Settings.

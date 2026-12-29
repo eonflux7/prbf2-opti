@@ -135,9 +135,20 @@ pub fn inspect_game_dir(dir: &Path, extra_targets: &[CompatibleTarget]) -> GameB
     }
 }
 
+/// Read up to `max_bytes` of a file for binary signature inspection without risking unbounded memory usage.
+fn read_capped_bytes(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let file = fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(max_bytes).read_to_end(&mut buf).ok()?;
+    Some(buf)
+}
+
+const MAX_SIGNATURE_SCAN_BYTES: u64 = 32 * 1024 * 1024;
+
 /// Detect whether a `d3d9.dll` file is any build of PR Opti's own loader shim (so we never chain it to itself).
 pub fn is_propti_d3d9_loader_file(path: &Path) -> bool {
-    let Ok(bytes) = fs::read(path) else {
+    let Some(bytes) = read_capped_bytes(path, MAX_SIGNATURE_SCAN_BYTES) else {
         return false;
     };
     bytes_contain(&bytes, b"PR_OPTI_REAL_D3D9") || bytes_contain(&bytes, b"PrOpti_Init")
@@ -145,7 +156,7 @@ pub fn is_propti_d3d9_loader_file(path: &Path) -> bool {
 
 /// Detect whether `BF2OpenAL.dll` is OpenAL Soft (exports `alcResetDeviceSOFT` / `ALC_SOFT_HRTF`).
 pub fn is_openal_soft_file(path: &Path) -> bool {
-    let Ok(bytes) = fs::read(path) else {
+    let Some(bytes) = read_capped_bytes(path, MAX_SIGNATURE_SCAN_BYTES) else {
         return false;
     };
     bytes_contain(&bytes, b"alcResetDeviceSOFT") || bytes_contain(&bytes, b"ALC_SOFT_HRTF")
@@ -201,7 +212,7 @@ fn discover_windows(out: &mut BTreeSet<PathBuf>) {
         if let Ok(key) = RegKey::predef(hkey).open_subkey(subkey) {
             for val_name in ["InstallDir", "InstallLocation", "Path"] {
                 if let Ok(val) = key.get_value::<String, _>(val_name) {
-                    let trimmed = val.trim().trim_matches('"');
+                    let trimmed = val.trim().trim_matches('"').trim_end_matches(['\\', '/']);
                     if !trimmed.is_empty() {
                         out.insert(PathBuf::from(trimmed));
                     }
@@ -210,7 +221,11 @@ fn discover_windows(out: &mut BTreeSet<PathBuf>) {
         }
     }
 
-    for drive in ['C', 'D', 'E', 'F', 'G'] {
+    for drive in 'C'..='Z' {
+        let root = format!(r"{}:\", drive);
+        if !Path::new(&root).is_dir() {
+            continue;
+        }
         for suffix in [
             r"Program Files (x86)\Project Reality\Project Reality BF2",
             r"Program Files\Project Reality\Project Reality BF2",
@@ -245,6 +260,17 @@ fn discover_linux(out: &mut BTreeSet<PathBuf>) {
         if let Ok(mounts) = fs::read_dir(media_user) {
             for m in mounts.flatten() {
                 let p = m.path();
+                search_roots.push(p.join("games"));
+                search_roots.push(p.join("Games"));
+                search_roots.push(p.join("SteamLibrary/steamapps/common"));
+                search_roots.push(p);
+            }
+        }
+    }
+    if let Ok(mounts) = fs::read_dir("/mnt") {
+        for m in mounts.flatten() {
+            let p = m.path();
+            if p.is_dir() {
                 search_roots.push(p.join("games"));
                 search_roots.push(p.join("Games"));
                 search_roots.push(p.join("SteamLibrary/steamapps/common"));
@@ -321,20 +347,7 @@ pub fn is_prbf2_running(game_dir: &Path) -> bool {
 
     #[cfg(windows)]
     {
-        // On Windows, a running PRBF2.exe holds an exclusive image mapping preventing write open.
-        for name in ["PRBF2.exe", "pr_opti.dll", "Memory.dll"] {
-            let p = game_dir.join(name);
-            if p.is_file() {
-                if let Err(e) = fs::OpenOptions::new().write(true).open(&p) {
-                    if e.raw_os_error() == Some(32) || e.raw_os_error() == Some(5) {
-                        // ERROR_SHARING_VIOLATION (32); ignore read-only attribute check unless sharing violation
-                        if e.raw_os_error() == Some(32) {
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-        false
+        let _ = game_dir;
+        crate::platform::is_prbf2_running_windows()
     }
 }
