@@ -170,6 +170,7 @@ pub struct InstallReport {
 pub struct StagedPayload {
     pub version: String,
     pub qol_version: Option<String>,
+    pub openal_version: Option<String>,
     pub source_desc: String,
     pub dll_bytes: BTreeMap<String, Vec<u8>>,
     pub dll_hashes: BTreeMap<String, String>,
@@ -177,7 +178,7 @@ pub struct StagedPayload {
 
 /// Resolve the existing case-insensitive file path inside `game_dir` (preventing duplicate files
 /// with different casing on case-sensitive Linux filesystems), or default to `game_dir.join(name)`.
-fn resolve_target_path(game_dir: &Path, name: &str) -> PathBuf {
+pub fn resolve_target_path(game_dir: &Path, name: &str) -> PathBuf {
     find_file_ci(game_dir, name).unwrap_or_else(|| game_dir.join(name))
 }
 
@@ -600,13 +601,13 @@ pub fn install_components(
                 || is_propti_d3d9_loader_file(&existing_d3d9_path);
 
             if !is_ours {
-                let chain_path = game_dir.join(DLL_D3D9_CHAIN);
-                if chain_path.is_file() {
+                if find_file_ci(game_dir, DLL_D3D9_CHAIN).is_some() {
                     return Err(format!(
                         "Found third-party d3d9.dll, but {} already exists. Please resolve manually before installing.",
                         DLL_D3D9_CHAIN
                     ));
                 }
+                let chain_path = game_dir.join(DLL_D3D9_CHAIN);
                 rename_safe(&existing_d3d9_path, &chain_path)?;
                 rollback.chained_rename = Some((chain_path, existing_d3d9_path));
                 chained_existing_d3d9 = true;
@@ -636,13 +637,16 @@ pub fn install_components(
             .get(name)
             .ok_or_else(|| format!("Staged payload is missing {}", name))?;
         let target = resolve_target_path(game_dir, name);
-        let prev_bytes = if target.is_file() {
-            fs::read(&target).ok()
+        let rollback_entry = if target.is_file() {
+            let existing = fs::read(&target).map_err(|e| {
+                format_io_error("Failed reading existing file before replacing", &target, &e)
+            })?;
+            RollbackEntry::RestoreBytes(existing)
         } else {
-            None
+            RollbackEntry::RemoveCreated
         };
         write_atomic(&target, bytes)?;
-        rb.written_files.push((target, prev_bytes));
+        rb.written_files.push((target, rollback_entry));
         if let Some(h) = payload.dll_hashes.get(name) {
             installed_hashes.insert(name.to_string(), h.clone());
         }
@@ -680,66 +684,97 @@ pub fn install_components(
         .map(|s| s.opti_config_version)
         .unwrap_or(0);
     let mut opti_config_version = prev_opti_config_version;
-    if components.opti {
-        let ini_path = game_dir.join(INI_FILE_NAME);
-        if !ini_path.is_file() {
-            PrOptiConfig::recommended().save_to_file(&ini_path)?;
-            log.push(format!("Created default {}", INI_FILE_NAME));
-            opti_config_version = LATEST_OPTI_CONFIG_VERSION;
-        } else if prev_opti_config_version < LATEST_OPTI_CONFIG_VERSION {
-            match PrOptiConfig::load_from_file(&ini_path) {
-                Ok(mut cfg) => {
-                    if migrate_opti_config(&mut cfg, prev_opti_config_version, &mut log) {
-                        cfg.save_to_file(&ini_path)?;
-                    } else {
-                        log.push(format!("Preserved existing {}", INI_FILE_NAME));
-                    }
-                    opti_config_version = LATEST_OPTI_CONFIG_VERSION;
-                }
-                Err(e) => {
-                    log.push(format!(
-                        "Warning: skipped {} migration (failed to read: {})",
-                        INI_FILE_NAME, e
-                    ));
-                }
-            }
-        } else {
-            log.push(format!("Preserved existing {}", INI_FILE_NAME));
-            opti_config_version = LATEST_OPTI_CONFIG_VERSION;
-        }
-    }
     let prev_qol_config_version = prev_state
         .as_ref()
         .map(|s| s.qol_config_version)
         .unwrap_or(0);
     let mut qol_config_version = prev_qol_config_version;
-    if components.qol {
-        let qol_ini_path = game_dir.join(QOL_INI_FILE_NAME);
-        if !qol_ini_path.is_file() {
-            PrQolConfig::recommended().save_to_file(&qol_ini_path)?;
-            log.push(format!("Created default {}", QOL_INI_FILE_NAME));
-            qol_config_version = LATEST_QOL_CONFIG_VERSION;
-        } else if prev_qol_config_version < LATEST_QOL_CONFIG_VERSION {
-            match PrQolConfig::load_from_file(&qol_ini_path) {
-                Ok(mut cfg) => {
-                    if migrate_qol_config(&mut cfg, prev_qol_config_version, &mut log) {
-                        cfg.save_to_file(&qol_ini_path)?;
-                    } else {
-                        log.push(format!("Preserved existing {}", QOL_INI_FILE_NAME));
+
+    let mut apply_ini_writes = || -> Result<(), String> {
+        if components.opti {
+            let ini_path = resolve_target_path(game_dir, INI_FILE_NAME);
+            if !ini_path.is_file() {
+                PrOptiConfig::recommended().save_to_file(&ini_path)?;
+                rollback
+                    .written_files
+                    .push((ini_path, RollbackEntry::RemoveCreated));
+                log.push(format!("Created default {}", INI_FILE_NAME));
+                opti_config_version = LATEST_OPTI_CONFIG_VERSION;
+            } else if prev_opti_config_version < LATEST_OPTI_CONFIG_VERSION {
+                match PrOptiConfig::load_from_file(&ini_path) {
+                    Ok(mut cfg) => {
+                        if migrate_opti_config(&mut cfg, prev_opti_config_version, &mut log) {
+                            let existing = fs::read(&ini_path).map_err(|e| {
+                                format_io_error("Failed backing up before migration", &ini_path, &e)
+                            })?;
+                            cfg.save_to_file(&ini_path)?;
+                            rollback
+                                .written_files
+                                .push((ini_path, RollbackEntry::RestoreBytes(existing)));
+                        } else {
+                            log.push(format!("Preserved existing {}", INI_FILE_NAME));
+                        }
+                        opti_config_version = LATEST_OPTI_CONFIG_VERSION;
                     }
-                    qol_config_version = LATEST_QOL_CONFIG_VERSION;
+                    Err(e) => {
+                        log.push(format!(
+                            "Warning: skipped {} migration (failed to read: {})",
+                            INI_FILE_NAME, e
+                        ));
+                    }
                 }
-                Err(e) => {
-                    log.push(format!(
-                        "Warning: skipped {} migration (failed to read: {})",
-                        QOL_INI_FILE_NAME, e
-                    ));
-                }
+            } else {
+                log.push(format!("Preserved existing {}", INI_FILE_NAME));
+                opti_config_version = LATEST_OPTI_CONFIG_VERSION;
             }
-        } else {
-            log.push(format!("Preserved existing {}", QOL_INI_FILE_NAME));
-            qol_config_version = LATEST_QOL_CONFIG_VERSION;
         }
+        if components.qol {
+            let qol_ini_path = resolve_target_path(game_dir, QOL_INI_FILE_NAME);
+            if !qol_ini_path.is_file() {
+                PrQolConfig::recommended().save_to_file(&qol_ini_path)?;
+                rollback
+                    .written_files
+                    .push((qol_ini_path, RollbackEntry::RemoveCreated));
+                log.push(format!("Created default {}", QOL_INI_FILE_NAME));
+                qol_config_version = LATEST_QOL_CONFIG_VERSION;
+            } else if prev_qol_config_version < LATEST_QOL_CONFIG_VERSION {
+                match PrQolConfig::load_from_file(&qol_ini_path) {
+                    Ok(mut cfg) => {
+                        if migrate_qol_config(&mut cfg, prev_qol_config_version, &mut log) {
+                            let existing = fs::read(&qol_ini_path).map_err(|e| {
+                                format_io_error(
+                                    "Failed backing up before migration",
+                                    &qol_ini_path,
+                                    &e,
+                                )
+                            })?;
+                            cfg.save_to_file(&qol_ini_path)?;
+                            rollback
+                                .written_files
+                                .push((qol_ini_path, RollbackEntry::RestoreBytes(existing)));
+                        } else {
+                            log.push(format!("Preserved existing {}", QOL_INI_FILE_NAME));
+                        }
+                        qol_config_version = LATEST_QOL_CONFIG_VERSION;
+                    }
+                    Err(e) => {
+                        log.push(format!(
+                            "Warning: skipped {} migration (failed to read: {})",
+                            QOL_INI_FILE_NAME, e
+                        ));
+                    }
+                }
+            } else {
+                log.push(format!("Preserved existing {}", QOL_INI_FILE_NAME));
+                qol_config_version = LATEST_QOL_CONFIG_VERSION;
+            }
+        }
+        Ok(())
+    };
+
+    if let Err(e) = apply_ini_writes() {
+        rollback.revert();
+        return Err(e);
     }
 
     // 5. Persist merged per-component manager state.
@@ -763,7 +798,13 @@ pub fn install_components(
             .and_then(|s| s.effective_qol_version().map(str::to_string))
     };
     let openal_version = if components.openal {
-        Some(OPENAL_SOFT_VERSION.to_string())
+        Some(
+            payload
+                .openal_version
+                .clone()
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or_else(|| OPENAL_SOFT_VERSION.to_string()),
+        )
     } else {
         prev_state
             .as_ref()
@@ -813,7 +854,7 @@ pub fn install_components(
     if components.openal {
         summary.push(format!(
             "OpenAL Soft v{} (BF2OpenAL.dll)",
-            OPENAL_SOFT_VERSION
+            openal_version.as_deref().unwrap_or(OPENAL_SOFT_VERSION)
         ));
     }
     log.push(format!("Install complete: {}", summary.join(" + ")));
@@ -1097,20 +1138,25 @@ pub fn uninstall_components(
     Ok(log)
 }
 
+enum RollbackEntry {
+    RestoreBytes(Vec<u8>),
+    RemoveCreated,
+}
+
 #[derive(Default)]
 struct InstallRollback {
     chained_rename: Option<(PathBuf, PathBuf)>, // (chain_path, original_d3d9_path)
-    written_files: Vec<(PathBuf, Option<Vec<u8>>)>,
+    written_files: Vec<(PathBuf, RollbackEntry)>,
 }
 
 impl InstallRollback {
     fn revert(&mut self) {
-        for (path, prev_bytes) in self.written_files.drain(..).rev() {
-            match prev_bytes {
-                Some(bytes) => {
+        for (path, entry) in self.written_files.drain(..).rev() {
+            match entry {
+                RollbackEntry::RestoreBytes(bytes) => {
                     let _ = write_atomic(&path, &bytes);
                 }
-                None => {
+                RollbackEntry::RemoveCreated => {
                     let _ = remove_file_safe(&path);
                 }
             }
@@ -1160,6 +1206,7 @@ mod tests {
         let payload = StagedPayload {
             version: "0.1.0".to_string(),
             qol_version: None,
+            openal_version: None,
             source_desc: "test".to_string(),
             dll_bytes,
             dll_hashes,
@@ -1252,6 +1299,7 @@ mod tests {
         let payload = StagedPayload {
             version: "1.3.1".to_string(),
             qol_version: None,
+            openal_version: None,
             source_desc: "test".to_string(),
             dll_bytes,
             dll_hashes,
@@ -1289,6 +1337,7 @@ mod tests {
         let payload = StagedPayload {
             version: "1.0.0a".to_string(),
             qol_version: Some("0.1.0".to_string()),
+            openal_version: None,
             source_desc: "test".to_string(),
             dll_bytes,
             dll_hashes,
@@ -1354,6 +1403,7 @@ mod tests {
         let payload = StagedPayload {
             version: "0.1.0".to_string(),
             qol_version: None,
+            openal_version: None,
             source_desc: "test".to_string(),
             dll_bytes,
             dll_hashes,
@@ -1385,6 +1435,7 @@ mod tests {
         let payload = StagedPayload {
             version: "1.0.0a".to_string(),
             qol_version: None,
+            openal_version: Some("1.26.0".to_string()),
             source_desc: "test".to_string(),
             dll_bytes,
             dll_hashes,
@@ -1397,7 +1448,10 @@ mod tests {
         assert!(dir.join(BACKUP_DIR_NAME).join(OPENAL_BACKUP_NAME).is_file());
         let rep = inspect_install(&dir, None);
         assert!(rep.check.bf2openal_is_openal_soft);
-        assert!(matches!(rep.openal_health, ComponentHealth::UpToDate { .. }));
+        assert!(matches!(
+            rep.openal_health,
+            ComponentHealth::UpToDate { ref version } if version == "1.26.0"
+        ));
 
         // Uninstall restores stock Creative BF2OpenAL.dll and removes backup/state
         uninstall_components(&dir, InstallComponents::OPENAL_ONLY, false).unwrap();
@@ -1432,6 +1486,7 @@ mod tests {
         let payload = StagedPayload {
             version: "1.2.1".to_string(),
             qol_version: Some("0.4.1".to_string()),
+            openal_version: None,
             source_desc: "test".to_string(),
             dll_bytes,
             dll_hashes,
@@ -1483,6 +1538,7 @@ mod tests {
         let payload = StagedPayload {
             version: "1.4.4".to_string(),
             qol_version: Some("0.5.2".to_string()),
+            openal_version: None,
             source_desc: "test".to_string(),
             dll_bytes,
             dll_hashes,
@@ -1534,6 +1590,43 @@ mod tests {
         let err = uninstall_components(&dir, InstallComponents::OPENAL_ONLY, false)
             .expect_err("OPENAL_ONLY uninstall without backup must error");
         assert!(err.contains("No stock BF2OpenAL.dll backup found"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ini_write_failure_rolls_back_dlls_and_d3d9_chain() {
+        let dir = make_temp_dir("ini_rollback");
+        fs::write(dir.join("PRBF2.exe"), b"fake-exe").unwrap();
+        fs::write(dir.join("RendDX9.dll"), b"fake-rend").unwrap();
+        fs::write(dir.join("d3d9.dll"), b"reshade-d3d9-bytes").unwrap();
+        // Create a directory named `pr_opti.ini` so Step 4 saving `pr_opti.ini` fails cleanly.
+        fs::create_dir(dir.join(INI_FILE_NAME)).unwrap();
+
+        let mut dll_bytes = BTreeMap::new();
+        let mut dll_hashes = BTreeMap::new();
+        for (name, content) in [
+            (DLL_PR_OPTI, b"opti-v1".as_slice()),
+            (DLL_D3D9, b"loader-d3d9-PR_OPTI_REAL_D3D9".as_slice()),
+        ] {
+            dll_bytes.insert(name.to_string(), content.to_vec());
+            dll_hashes.insert(name.to_string(), sha256_bytes(content));
+        }
+        let payload = StagedPayload {
+            version: "1.0.0".to_string(),
+            qol_version: None,
+            openal_version: None,
+            source_desc: "test".to_string(),
+            dll_bytes,
+            dll_hashes,
+        };
+
+        assert!(install_components(&dir, &payload, InstallComponents::OPTI_ONLY, &[], true).is_err());
+        // Rollback must have removed pr_opti.dll and restored original third-party d3d9.dll!
+        assert!(!dir.join(DLL_PR_OPTI).exists());
+        assert!(!dir.join(DLL_D3D9_CHAIN).exists());
+        assert_eq!(fs::read(dir.join(DLL_D3D9)).unwrap(), b"reshade-d3d9-bytes");
+        assert!(!dir.join(STATE_FILE_NAME).exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

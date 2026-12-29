@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -18,7 +18,36 @@ use crate::installer::InstallReport;
 use crate::wine::check_d3d9_override;
 
 const MAX_DUMP_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB cap for minidumps
-const MAX_THIRD_PARTY_LOG_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB cap for ReShade.log
+const MAX_THIRD_PARTY_LOG_BYTES: u64 = 4 * 1024 * 1024; // 4 MiB cap for PRLauncher.log / ReShade.log
+const MAX_BUNDLE_LOG_BYTES: u64 = 8 * 1024 * 1024; // 8 MiB tail cap for runtime logs in support bundle
+const MAX_PREVIEW_LOG_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB tail cap for synchronous UI log preview
+
+/// Read up to `max_bytes` from the tail of a text log file so huge logs never freeze the UI or bloat bundles.
+fn read_text_tail_capped(path: &Path, max_bytes: u64) -> io::Result<(String, bool)> {
+    let mut file = File::open(path)?;
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut truncated = false;
+    if len > max_bytes {
+        file.seek(SeekFrom::End(-(max_bytes as i64)))?;
+        truncated = true;
+    }
+    let mut buf = Vec::new();
+    file.take(max_bytes).read_to_end(&mut buf)?;
+    let mut text = String::from_utf8_lossy(&buf).into_owned();
+    if truncated {
+        // Drop partial leading line after seeking into the middle of a file.
+        if let Some(nl) = text.find('\n') {
+            text = text[nl + 1..].to_string();
+        }
+        text = format!(
+            "[... truncated: showing last {} KiB of {} KiB ...]\n{}",
+            max_bytes / 1024,
+            len / 1024,
+            text
+        );
+    }
+    Ok((text, truncated))
+}
 
 #[derive(Debug, Clone)]
 pub struct ResolvedLog {
@@ -135,11 +164,10 @@ pub fn clear_crash_reports(game_dir: &Path) -> Result<usize, String> {
     }
 }
 
-/// Reads a runtime log file in full (lossy UTF-8 so non-UTF8 Windows paths/drivers never fail).
+/// Reads a runtime log file safely (tail-capped + lossy UTF-8 so huge or non-UTF8 logs never freeze/fail).
 pub fn read_runtime_log(game_dir: &Path, filename: &str) -> Option<(ResolvedLog, String)> {
     let resolved = resolve_runtime_log(game_dir, filename)?;
-    let bytes = fs::read(&resolved.path).ok()?;
-    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let (text, _) = read_text_tail_capped(&resolved.path, MAX_PREVIEW_LOG_BYTES).ok()?;
     Some((resolved, text))
 }
 
@@ -174,15 +202,27 @@ fn replace_ascii_ci(haystack: &str, needle: &str, replacement: &str) -> String {
 /// Best-effort case-insensitive username scrubbing for text diagnostics and logs before users share them publicly.
 pub fn sanitize_text_for_report(input: &str) -> String {
     let mut s = input.to_string();
+    let mut candidates: Vec<String> = Vec::new();
     for env_key in ["USERNAME", "USER"] {
         if let Ok(user) = std::env::var(env_key) {
-            let trimmed = user.trim();
-            if trimmed.len() >= 2 {
-                s = replace_ascii_ci(&s, &format!("\\Users\\{}", trimmed), "\\Users\\<USER>");
-                s = replace_ascii_ci(&s, &format!("/Users/{}", trimmed), "/Users/<USER>");
-                s = replace_ascii_ci(&s, &format!("/home/{}", trimmed), "/home/<USER>");
+            let trimmed = user.trim().to_string();
+            if trimmed.len() >= 2 && !candidates.iter().any(|c| c.eq_ignore_ascii_case(&trimmed)) {
+                candidates.push(trimmed);
             }
         }
+    }
+    if let Some(home_name) = dirs::home_dir()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+    {
+        let trimmed = home_name.trim().to_string();
+        if trimmed.len() >= 2 && !candidates.iter().any(|c| c.eq_ignore_ascii_case(&trimmed)) {
+            candidates.push(trimmed);
+        }
+    }
+    for trimmed in candidates {
+        s = replace_ascii_ci(&s, &format!("\\Users\\{}", trimmed), "\\Users\\<USER>");
+        s = replace_ascii_ci(&s, &format!("/Users/{}", trimmed), "/Users/<USER>");
+        s = replace_ascii_ci(&s, &format!("/home/{}", trimmed), "/home/<USER>");
     }
     s
 }
@@ -202,19 +242,24 @@ pub fn export_support_bundle(
     activity_log: &[String],
     dest_zip: &Path,
 ) -> Result<SupportBundleSummary, String> {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
     let tmp_name = format!(
-        ".{}.propti.{}.tmp",
+        ".{}.propti.{}.{}.tmp",
         dest_zip
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("bundle.zip"),
-        std::process::id()
+        std::process::id(),
+        nanos
     );
     let tmp_zip = dest_zip.with_file_name(tmp_name);
     let res = export_support_bundle_inner(game_dir, wine_prefix, report, activity_log, &tmp_zip);
     match res {
         Ok(mut summary) => {
-            if let Err(e) = crate::platform::rename_safe(&tmp_zip, dest_zip) {
+            if let Err(e) = crate::platform::replace_file_atomic(&tmp_zip, dest_zip) {
                 let _ = fs::remove_file(&tmp_zip);
                 return Err(e);
             }
@@ -274,22 +319,20 @@ fn export_support_bundle_inner(
                     continue;
                 }
             }
-            match fs::read(&res.path) {
-                Ok(bytes) => {
+            let read_result: io::Result<(Vec<u8>, bool)> = if is_dmp {
+                fs::read(&res.path).map(|b| (b, false))
+            } else {
+                read_text_tail_capped(&res.path, MAX_BUNDLE_LOG_BYTES)
+                    .map(|(text, trunc)| (sanitize_text_for_report(&text).into_bytes(), trunc))
+            };
+            match read_result {
+                Ok((payload, truncated)) => {
                     let arc_name = format!("logs/{}", name);
                     zip.start_file(&arc_name, opts)
                         .map_err(|e| format!("ZIP error adding {}: {}", arc_name, e))?;
-                    let payload_len = if is_dmp {
-                        zip.write_all(&bytes)
-                            .map_err(|e| format!("ZIP write error on {}: {}", arc_name, e))?;
-                        bytes.len()
-                    } else {
-                        let text = String::from_utf8_lossy(&bytes);
-                        let scrubbed = sanitize_text_for_report(&text);
-                        zip.write_all(scrubbed.as_bytes())
-                            .map_err(|e| format!("ZIP write error on {}: {}", arc_name, e))?;
-                        scrubbed.len()
-                    };
+                    zip.write_all(&payload)
+                        .map_err(|e| format!("ZIP write error on {}: {}", arc_name, e))?;
+                    let payload_len = payload.len();
                     if matches!(
                         name,
                         CRASH_LOG_FILE_NAME
@@ -300,9 +343,10 @@ fn export_support_bundle_inner(
                         has_crash_report = true;
                     }
                     log_locations.push(format!(
-                        "{}: included ({} bytes, source={})",
+                        "{}: included ({} bytes{}, source={})",
                         name,
                         payload_len,
+                        if truncated { ", tail-capped" } else { "" },
                         if res.from_fallback {
                             "fallback_dir"
                         } else {
@@ -320,45 +364,47 @@ fn export_support_bundle_inner(
 
     // 1b. Collect PRLauncher.log from mods/pr/bin if present (diagnoses Error 1103 / hook failures)
     if let Some(launcher_log) = find_rel_file_ci(game_dir, &["mods", "pr", "bin", "PRLauncher.log"]) {
-        if let Ok(bytes) = fs::read(&launcher_log) {
-            let arc_name = "logs/PRLauncher.log".to_string();
-            zip.start_file(&arc_name, opts)
-                .map_err(|e| format!("ZIP error adding {}: {}", arc_name, e))?;
-            let text = String::from_utf8_lossy(&bytes);
-            let scrubbed = sanitize_text_for_report(&text);
-            zip.write_all(scrubbed.as_bytes())
-                .map_err(|e| format!("ZIP write error on {}: {}", arc_name, e))?;
-            log_locations.push(format!(
-                "PRLauncher.log: included ({} bytes, source=mods/pr/bin)",
-                scrubbed.len()
-            ));
-            included.push(arc_name);
+        match read_text_tail_capped(&launcher_log, MAX_THIRD_PARTY_LOG_BYTES) {
+            Ok((text, truncated)) => {
+                let arc_name = "logs/PRLauncher.log".to_string();
+                zip.start_file(&arc_name, opts)
+                    .map_err(|e| format!("ZIP error adding {}: {}", arc_name, e))?;
+                let scrubbed = sanitize_text_for_report(&text);
+                zip.write_all(scrubbed.as_bytes())
+                    .map_err(|e| format!("ZIP write error on {}: {}", arc_name, e))?;
+                log_locations.push(format!(
+                    "PRLauncher.log: included ({} bytes{}, source=mods/pr/bin)",
+                    scrubbed.len(),
+                    if truncated { ", tail-capped" } else { "" }
+                ));
+                included.push(arc_name);
+            }
+            Err(e) => {
+                log_locations.push(format!("PRLauncher.log: failed to read ({})", e));
+            }
         }
     }
 
     // 1c. Collect ReShade.log from game_dir if present (diagnoses chained ReShade hook issues)
     if let Some(reshade_log) = find_file_ci(game_dir, "ReShade.log") {
-        let too_large = fs::metadata(&reshade_log)
-            .map(|m| m.len() > MAX_THIRD_PARTY_LOG_BYTES)
-            .unwrap_or(false);
-        if too_large {
-            log_locations.push(format!(
-                "ReShade.log: skipped (exceeds {} MiB bundle cap)",
-                MAX_THIRD_PARTY_LOG_BYTES / (1024 * 1024)
-            ));
-        } else if let Ok(bytes) = fs::read(&reshade_log) {
-            let arc_name = "logs/ReShade.log".to_string();
-            zip.start_file(&arc_name, opts)
-                .map_err(|e| format!("ZIP error adding {}: {}", arc_name, e))?;
-            let text = String::from_utf8_lossy(&bytes);
-            let scrubbed = sanitize_text_for_report(&text);
-            zip.write_all(scrubbed.as_bytes())
-                .map_err(|e| format!("ZIP write error on {}: {}", arc_name, e))?;
-            log_locations.push(format!(
-                "ReShade.log: included ({} bytes, source=game_dir)",
-                scrubbed.len()
-            ));
-            included.push(arc_name);
+        match read_text_tail_capped(&reshade_log, MAX_THIRD_PARTY_LOG_BYTES) {
+            Ok((text, truncated)) => {
+                let arc_name = "logs/ReShade.log".to_string();
+                zip.start_file(&arc_name, opts)
+                    .map_err(|e| format!("ZIP error adding {}: {}", arc_name, e))?;
+                let scrubbed = sanitize_text_for_report(&text);
+                zip.write_all(scrubbed.as_bytes())
+                    .map_err(|e| format!("ZIP write error on {}: {}", arc_name, e))?;
+                log_locations.push(format!(
+                    "ReShade.log: included ({} bytes{}, source=game_dir)",
+                    scrubbed.len(),
+                    if truncated { ", tail-capped" } else { "" }
+                ));
+                included.push(arc_name);
+            }
+            Err(e) => {
+                log_locations.push(format!("ReShade.log: failed to read ({})", e));
+            }
         }
     }
 
@@ -569,9 +615,10 @@ fn export_support_bundle_inner(
         }
     }
 
+    let scrubbed_summary = sanitize_text_for_report(&summary);
     zip.start_file("diagnostics_summary.txt", opts)
         .map_err(|e| format!("ZIP error adding diagnostics_summary.txt: {}", e))?;
-    zip.write_all(summary.as_bytes())
+    zip.write_all(scrubbed_summary.as_bytes())
         .map_err(|e| format!("ZIP write error on diagnostics_summary.txt: {}", e))?;
     included.push("diagnostics_summary.txt".to_string());
 
@@ -652,5 +699,27 @@ mod tests {
             r"\Users\<USER>",
         );
         assert_eq!(out, r"Error in C:\Users\<USER>\PR and /home/TESTUSER/games");
+    }
+
+    #[test]
+    fn tail_capped_reader_truncates_large_logs_cleanly() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("pr_opti_tail_test_{}.log", nanos));
+        let mut content = String::new();
+        for i in 0..200 {
+            content.push_str(&format!("line {:04} payload data\n", i));
+        }
+        fs::write(&path, &content).unwrap();
+
+        let (tail, truncated) = read_text_tail_capped(&path, 256).unwrap();
+        assert!(truncated);
+        assert!(tail.starts_with("[... truncated:"));
+        assert!(tail.contains("line 0199 payload data"));
+        assert!(!tail.contains("line 0000 payload data"));
+
+        let _ = fs::remove_file(&path);
     }
 }

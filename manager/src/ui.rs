@@ -14,18 +14,21 @@ use crate::detect::discover_pr_installs;
 use crate::hash::short_hash;
 use crate::i18n::{strings, Language, SettingText, Strings, EN};
 use crate::installer::{
-    inspect_install, install_components, uninstall_components, ComponentHealth, InstallComponents,
-    InstallReport,
+    inspect_install, install_components, resolve_target_path, uninstall_components,
+    ComponentHealth, InstallComponents, InstallReport,
 };
 use crate::manifest::{compare_versions, ManagerBinaryInfo, ReleaseManifest, UpdateSource};
-use crate::platform::{is_elevated, probe_dir_writable, relaunch_as_admin, DirWriteAccess};
+use crate::platform::{
+    catch_worker_panic, is_elevated, probe_dir_writable, relaunch_as_admin, DirWriteAccess,
+};
 use crate::qol_ini::{PrQolConfig, QolPreset};
 use crate::settings::{AppPreferences, SourceKind};
 use crate::support::{
     clear_crash_reports, export_support_bundle, read_runtime_log, resolve_runtime_log,
 };
 use crate::updater::{
-    can_self_update_in_place, fetch_manifest, relaunch_manager, self_update_manager, stage_payload,
+    can_self_update_in_place, fetch_manifest, relaunch_manager, self_update_manager,
+    source_allows_file_urls, stage_payload,
 };
 use crate::wine::{
     apply_d3d9_override, check_d3d9_override, discover_wine_prefixes, WineOverrideStatus,
@@ -314,16 +317,6 @@ pub struct ManagerApp {
     rx: Receiver<WorkerMsg>,
 }
 
-fn format_panic_payload(payload: Box<dyn std::any::Any + Send>) -> String {
-    if let Some(s) = payload.downcast_ref::<&str>() {
-        format!("Unexpected internal error: {}", s)
-    } else if let Some(s) = payload.downcast_ref::<String>() {
-        format!("Unexpected internal error: {}", s)
-    } else {
-        "Unexpected internal error in background task.".to_string()
-    }
-}
-
 impl ManagerApp {
     pub fn new(cc: &eframe::CreationContext<'_>, initial_game_dir: Option<PathBuf>) -> Self {
         configure_visuals(&cc.egui_ctx);
@@ -512,7 +505,7 @@ impl ManagerApp {
     }
 
     fn reload_qol_if_needed(&mut self, dir: &Path) {
-        let qol_path = dir.join(QOL_INI_FILE_NAME);
+        let qol_path = resolve_target_path(dir, QOL_INI_FILE_NAME);
         if self.qol_dirty && self.qol_loaded_from.as_deref() == Some(qol_path.as_path()) {
             return;
         }
@@ -539,7 +532,7 @@ impl ManagerApp {
     }
 
     fn reload_ini_if_needed(&mut self, dir: &Path) {
-        let ini_path = dir.join(INI_FILE_NAME);
+        let ini_path = resolve_target_path(dir, INI_FILE_NAME);
         if self.ini_dirty && self.ini_loaded_from.as_deref() == Some(ini_path.as_path()) {
             return;
         }
@@ -565,11 +558,31 @@ impl ManagerApp {
         self.ini_loaded_from = Some(ini_path);
     }
 
+    fn flush_pending_game_dir_edit(&mut self) -> bool {
+        if self.game_dir_edit_pending {
+            self.game_dir_edit_pending = false;
+            self.prefs.save();
+            self.refresh_local_state();
+            return true;
+        }
+        false
+    }
+
     fn save_opti_ini(&mut self) {
+        if self.flush_pending_game_dir_edit() {
+            return;
+        }
         if !self.valid_game_dir() {
             return;
         }
-        let ini_path = self.game_dir_path().join(INI_FILE_NAME);
+        if let Some(err) = self.ini_load_error.clone() {
+            self.set_error(format!(
+                "Refusing to overwrite {} while existing file could not be read ({}). Resolve the issue and click Reload first.",
+                INI_FILE_NAME, err
+            ));
+            return;
+        }
+        let ini_path = resolve_target_path(&self.game_dir_path(), INI_FILE_NAME);
         match self.ini_cfg.save_to_file(&ini_path) {
             Ok(()) => {
                 self.ini_dirty = false;
@@ -587,10 +600,20 @@ impl ManagerApp {
     }
 
     fn save_qol_ini(&mut self) {
+        if self.flush_pending_game_dir_edit() {
+            return;
+        }
         if !self.valid_game_dir() {
             return;
         }
-        let qol_path = self.game_dir_path().join(QOL_INI_FILE_NAME);
+        if let Some(err) = self.qol_load_error.clone() {
+            self.set_error(format!(
+                "Refusing to overwrite {} while existing file could not be read ({}). Resolve the issue and click Reload first.",
+                QOL_INI_FILE_NAME, err
+            ));
+            return;
+        }
+        let qol_path = resolve_target_path(&self.game_dir_path(), QOL_INI_FILE_NAME);
         match self.qol_cfg.save_to_file(&qol_path) {
             Ok(()) => {
                 self.qol_dirty = false;
@@ -729,10 +752,7 @@ impl ManagerApp {
         self.manifest_error = None;
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                fetch_manifest(&source)
-            }))
-            .unwrap_or_else(|p| Err(format_panic_payload(p)));
+            let res = catch_worker_panic(|| fetch_manifest(&source));
             let _ = tx.send(WorkerMsg::ManifestFetched(res));
         });
     }
@@ -741,6 +761,7 @@ impl ManagerApp {
         if self.busy.is_some() {
             return;
         }
+        self.flush_pending_game_dir_edit();
         let game_dir = self.game_dir_path();
         let access = probe_dir_writable(&game_dir);
         self.dir_write_access = access.clone();
@@ -777,7 +798,7 @@ impl ManagerApp {
         self.busy = Some(label.to_string());
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let res = catch_worker_panic(|| {
                 let manifest = match cached_manifest {
                     Some(m) => m,
                     None => fetch_manifest(&source)?,
@@ -801,8 +822,7 @@ impl ManagerApp {
                     &manifest.compatible_targets,
                     allow_unverified,
                 )
-            }))
-            .unwrap_or_else(|p| Err(format_panic_payload(p)));
+            });
             let _ = tx.send(WorkerMsg::InstallFinished(res));
         });
     }
@@ -811,6 +831,7 @@ impl ManagerApp {
         if self.busy.is_some() {
             return;
         }
+        self.flush_pending_game_dir_edit();
         let game_dir = self.game_dir_path();
         let access = probe_dir_writable(&game_dir);
         self.dir_write_access = access.clone();
@@ -834,10 +855,7 @@ impl ManagerApp {
         self.busy = Some(label.to_string());
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                uninstall_components(&game_dir, components, purge)
-            }))
-            .unwrap_or_else(|p| Err(format_panic_payload(p)));
+            let res = catch_worker_panic(|| uninstall_components(&game_dir, components, purge));
             let _ = tx.send(WorkerMsg::UninstallFinished(res));
         });
     }
@@ -851,14 +869,15 @@ impl ManagerApp {
             self.set_error(msg);
             return;
         }
+        let allow_file_url = self
+            .current_source()
+            .map(|src| source_allows_file_urls(&src))
+            .unwrap_or(false);
         self.active_error_banner = None;
         self.busy = Some(format!("Updating {} to v{}...", APP_NAME, info.version));
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                self_update_manager(&info)
-            }))
-            .unwrap_or_else(|p| Err(format_panic_payload(p)));
+            let res = catch_worker_panic(|| self_update_manager(&info, allow_file_url));
             let _ = tx.send(WorkerMsg::SelfUpdateFinished(res));
         });
     }
@@ -980,7 +999,13 @@ impl ManagerApp {
                     self.refresh_local_state();
                 }
                 WorkerMsg::SelfUpdateFinished(Ok((exe_path, ver))) => {
-                    match relaunch_manager(&exe_path) {
+                    let dir = self.game_dir_path();
+                    let dir_opt = if self.prefs.game_dir.trim().is_empty() {
+                        None
+                    } else {
+                        Some(dir.as_path())
+                    };
+                    match relaunch_manager(&exe_path, dir_opt) {
                         Ok(()) => {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
@@ -1280,9 +1305,7 @@ impl eframe::App for ManagerApp {
                     if resp.changed() {
                         self.game_dir_edit_pending = true;
                     }
-                    let enter_pressed =
-                        resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    if self.game_dir_edit_pending && (resp.lost_focus() || enter_pressed) {
+                    if self.game_dir_edit_pending && resp.lost_focus() {
                         self.game_dir_edit_pending = false;
                         self.prefs.save();
                         self.refresh_local_state();
@@ -1661,7 +1684,9 @@ impl eframe::App for ManagerApp {
                 if let Some(err_text) = self.active_error_banner.clone() {
                     let offer_admin = cfg!(windows)
                         && !self.is_elevated
-                        && (err_text.to_ascii_lowercase().contains("administrator")
+                        && (matches!(self.dir_write_access, DirWriteAccess::NeedsElevation(_))
+                            || matches!(self.exe_write_access, DirWriteAccess::NeedsElevation(_))
+                            || err_text.to_ascii_lowercase().contains("administrator")
                             || err_text.to_ascii_lowercase().contains("access denied")
                             || err_text.to_ascii_lowercase().contains("permission"));
                     egui::Frame::NONE
@@ -1674,14 +1699,19 @@ impl eframe::App for ManagerApp {
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             full_width_card(ui, RED_BG, RED_BD, |ui| {
+                                let spacing = ui.spacing().item_spacing.x;
                                 let copy_w = measure_btn_w(ui, s.btn_copy_error, 72.0);
                                 let dismiss_w = measure_btn_w(ui, s.btn_dismiss, 62.0);
-                                let admin_w = if offer_admin {
-                                    measure_btn_w(ui, s.btn_restart_as_admin, 150.0) + 6.0
+                                let admin_btn_w = if offer_admin {
+                                    measure_btn_w(ui, s.btn_restart_as_admin, 150.0)
                                 } else {
                                     0.0
                                 };
-                                let right_w = copy_w + dismiss_w + admin_w + 10.0;
+                                let right_w = if offer_admin {
+                                    copy_w + dismiss_w + admin_btn_w + spacing * 2.0 + 4.0
+                                } else {
+                                    copy_w + dismiss_w + spacing + 4.0
+                                };
                                 two_column_row(
                                     ui,
                                     right_w,
@@ -1723,7 +1753,7 @@ impl eframe::App for ManagerApp {
                                             && gold_cta_button(
                                                 ui,
                                                 s.btn_restart_as_admin,
-                                                Vec2::new(admin_w - 6.0, 22.0),
+                                                Vec2::new(admin_btn_w, 22.0),
                                                 self.busy.is_none(),
                                             )
                                             .clicked()
@@ -2530,8 +2560,13 @@ impl ManagerApp {
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 5.0;
-                    if gold_cta_button(ui, s.btn_save_opti, Vec2::new(108.0, 23.0), valid_dir)
-                        .clicked()
+                    if gold_cta_button(
+                        ui,
+                        s.btn_save_opti,
+                        Vec2::new(108.0, 23.0),
+                        valid_dir && self.ini_load_error.is_none(),
+                    )
+                    .clicked()
                     {
                         self.save_opti_ini();
                     }
@@ -2569,17 +2604,41 @@ impl ManagerApp {
         let q = self.opti_filter.clone();
         let mut any_shown = false;
 
-        if let Some(err) = &self.ini_load_error {
-            callout_banner(
-                ui,
-                RED_BG,
-                RED_BD,
-                ACCENT_RED,
-                &format!(
-                    "Could not read existing {} ({}) — showing defaults. Resolve the file issue before saving so your config is not overwritten.",
-                    INI_FILE_NAME, err
-                ),
-            );
+        if let Some(err) = self.ini_load_error.clone() {
+            let mut retry_ini = false;
+            full_width_card(ui, RED_BG, RED_BD, |ui| {
+                let rw = measure_btn_w(ui, s.btn_retry_reload, 88.0);
+                two_column_row(
+                    ui,
+                    rw + 4.0,
+                    12.0,
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "Could not read existing {} ({}) — showing defaults. Saving is locked until the file can be reloaded cleanly.",
+                                    INI_FILE_NAME, err
+                                ))
+                                .size(11.5)
+                                .color(ACCENT_RED),
+                            )
+                            .wrap(),
+                        );
+                    },
+                    |ui| {
+                        if retro_button(ui, s.btn_retry_reload, Vec2::new(rw, 22.0), true, false)
+                            .clicked()
+                        {
+                            retry_ini = true;
+                        }
+                    },
+                );
+            });
+            if retry_ini {
+                self.ini_dirty = false;
+                let dir = self.game_dir_path();
+                self.reload_ini_if_needed(&dir);
+            }
             ui.add_space(10.0);
         }
 
@@ -2864,8 +2923,13 @@ impl ManagerApp {
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 5.0;
-                    if gold_cta_button(ui, s.btn_save_qol, Vec2::new(108.0, 23.0), valid_dir)
-                        .clicked()
+                    if gold_cta_button(
+                        ui,
+                        s.btn_save_qol,
+                        Vec2::new(108.0, 23.0),
+                        valid_dir && self.qol_load_error.is_none(),
+                    )
+                    .clicked()
                     {
                         self.save_qol_ini();
                     }
@@ -2944,17 +3008,41 @@ impl ManagerApp {
         let show_all = self.qol_cat == QolCategory::All;
         let mut any_shown = false;
 
-        if let Some(err) = &self.qol_load_error {
-            callout_banner(
-                ui,
-                RED_BG,
-                RED_BD,
-                ACCENT_RED,
-                &format!(
-                    "Could not read existing {} ({}) — showing defaults. Resolve the file issue before saving so your config is not overwritten.",
-                    QOL_INI_FILE_NAME, err
-                ),
-            );
+        if let Some(err) = self.qol_load_error.clone() {
+            let mut retry_qol = false;
+            full_width_card(ui, RED_BG, RED_BD, |ui| {
+                let rw = measure_btn_w(ui, s.btn_retry_reload, 88.0);
+                two_column_row(
+                    ui,
+                    rw + 4.0,
+                    12.0,
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "Could not read existing {} ({}) — showing defaults. Saving is locked until the file can be reloaded cleanly.",
+                                    QOL_INI_FILE_NAME, err
+                                ))
+                                .size(11.5)
+                                .color(ACCENT_RED),
+                            )
+                            .wrap(),
+                        );
+                    },
+                    |ui| {
+                        if retro_button(ui, s.btn_retry_reload, Vec2::new(rw, 22.0), true, false)
+                            .clicked()
+                        {
+                            retry_qol = true;
+                        }
+                    },
+                );
+            });
+            if retry_qol {
+                self.qol_dirty = false;
+                let dir = self.game_dir_path();
+                self.reload_qol_if_needed(&dir);
+            }
             ui.add_space(10.0);
         }
 

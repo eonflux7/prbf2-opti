@@ -1,9 +1,60 @@
+use std::cell::Cell;
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::constants::APP_NAME;
+
+static NEXT_NONCE: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    static IN_CAUGHT_WORKER: Cell<bool> = const { Cell::new(false) };
+}
+
+fn next_nonce() -> u64 {
+    NEXT_NONCE.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Returns `true` when the current thread is executing inside `catch_worker_panic`,
+/// allowing the global panic hook to skip modal GUI dialogs on background threads.
+pub fn is_in_caught_worker() -> bool {
+    IN_CAUGHT_WORKER.with(|c| c.get())
+}
+
+/// Execute a background worker closure while catching unwinds cleanly without triggering
+/// modal GUI dialogs from the global panic hook on a non-main thread.
+pub fn catch_worker_panic<T, F>(f: F) -> Result<T, String>
+where
+    F: FnOnce() -> Result<T, String>,
+{
+    struct Guard(bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            IN_CAUGHT_WORKER.with(|c| c.set(self.0));
+        }
+    }
+    let prev = IN_CAUGHT_WORKER.with(|c| {
+        let p = c.get();
+        c.set(true);
+        p
+    });
+    let _guard = Guard(prev);
+
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(res) => res,
+        Err(payload) => {
+            if let Some(s) = payload.downcast_ref::<&str>() {
+                Err(format!("Unexpected internal error: {}", s))
+            } else if let Some(s) = payload.downcast_ref::<String>() {
+                Err(format!("Unexpected internal error: {}", s))
+            } else {
+                Err("Unexpected internal error in background task.".to_string())
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DirWriteAccess {
@@ -73,7 +124,8 @@ pub fn probe_dir_writable(dir: &Path) -> DirWriteAccess {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let probe_path = dir.join(format!(".pr_opti_write_probe_{}_{}.tmp", pid, nanos));
+    let seq = next_nonce();
+    let probe_path = dir.join(format!(".pr_opti_write_probe_{}_{}_{}.tmp", pid, nanos, seq));
 
     match OpenOptions::new()
         .write(true)
@@ -141,9 +193,33 @@ pub fn format_io_error(action: &str, path: &Path, err: &io::Error) -> String {
 
     #[cfg(windows)]
     {
-        if raw == Some(32) || raw == Some(33) {
+        if raw == Some(32) || raw == Some(33) || raw == Some(1224) {
             return format!(
-                "{} {}: {} — File is in use by another process. Close PRBF2.exe, PRLauncher.exe, or any program holding this file and try again.",
+                "{} {}: {} — File is in use or loaded by another process. Close PRBF2.exe, PRLauncher.exe, or any program holding this file and try again.",
+                action,
+                path.display(),
+                err
+            );
+        }
+        if raw == Some(225) || raw == Some(226) {
+            return format!(
+                "{} {}: {} — Blocked or quarantined by antivirus / Windows Defender. Add an exclusion for your PR:BF2 folder or allow the file in Windows Security and retry.",
+                action,
+                path.display(),
+                err
+            );
+        }
+        if raw == Some(19) {
+            return format!(
+                "{} {}: {} — Target drive or media is write-protected.",
+                action,
+                path.display(),
+                err
+            );
+        }
+        if raw == Some(206) {
+            return format!(
+                "{} {}: {} — Path exceeds the Windows path length limit.",
                 action,
                 path.display(),
                 err
@@ -220,40 +296,45 @@ pub fn clear_readonly_if_needed(path: &Path) {
     }
 }
 
-/// Safely and atomically write `bytes` to `target` without ever destroying `target` if replacement fails.
-pub fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
+/// Atomically replace `target` with an already-written temporary file `tmp` in the same directory,
+/// preserving `target` via a temporary backup swap if direct rename fails (e.g. on Windows).
+pub fn replace_file_atomic(tmp: &Path, target: &Path) -> Result<(), String> {
+    if target.is_dir() {
+        let _ = fs::remove_file(tmp);
+        return Err(format!(
+            "Failed saving {}: target path is a directory, not a file.",
+            target.display()
+        ));
+    }
+
     let file_name = target
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("file");
     let pid = std::process::id();
-    let tmp = target.with_file_name(format!(".{}.propti.{}.tmp", file_name, pid));
-
-    if let Err(e) = fs::write(&tmp, bytes) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format_io_error("Failed writing", &tmp, &e));
-    }
+    let seq = next_nonce();
 
     clear_readonly_if_needed(target);
 
-    if let Err(initial_err) = fs::rename(&tmp, target) {
-        if target.exists() {
+    if let Err(initial_err) = fs::rename(tmp, target) {
+        if target.is_file() {
             // Preserve the existing file via a backup rename instead of deleting it blindly.
             // If replacing target still fails, restore the original file cleanly.
-            let bak = target.with_file_name(format!(".{}.propti.{}.bak", file_name, pid));
+            let bak = target.with_file_name(format!(".{}.propti.{}.{}.bak", file_name, pid, seq));
+            clear_readonly_if_needed(&bak);
             let _ = fs::remove_file(&bak);
             if let Err(bak_err) = fs::rename(target, &bak) {
-                let _ = fs::remove_file(&tmp);
+                let _ = fs::remove_file(tmp);
                 return Err(format_io_error(
                     &format!("Failed replacing (rename: {})", initial_err),
                     target,
                     &bak_err,
                 ));
             }
-            if let Err(replace_err) = fs::rename(&tmp, target) {
+            if let Err(replace_err) = fs::rename(tmp, target) {
                 // Restore original file before reporting error.
                 let _ = fs::rename(&bak, target);
-                let _ = fs::remove_file(&tmp);
+                let _ = fs::remove_file(tmp);
                 return Err(format_io_error(
                     &format!("Failed replacing (initial: {})", initial_err),
                     target,
@@ -262,12 +343,30 @@ pub fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
             }
             let _ = fs::remove_file(&bak);
         } else {
-            let _ = fs::remove_file(&tmp);
+            let _ = fs::remove_file(tmp);
             return Err(format_io_error("Failed saving", target, &initial_err));
         }
     }
 
     Ok(())
+}
+
+/// Safely and atomically write `bytes` to `target` without ever destroying `target` if replacement fails.
+pub fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    let file_name = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+    let pid = std::process::id();
+    let seq = next_nonce();
+    let tmp = target.with_file_name(format!(".{}.propti.{}.{}.tmp", file_name, pid, seq));
+
+    if let Err(e) = fs::write(&tmp, bytes) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format_io_error("Failed writing", &tmp, &e));
+    }
+
+    replace_file_atomic(&tmp, target)
 }
 
 /// Remove a file, clearing read-only attributes first and formatting errors with OS-aware hints.
@@ -409,10 +508,32 @@ mod windows_impl {
     const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
     const INVALID_HANDLE_VALUE: Handle = (-1isize) as Handle;
     const ERROR_CANCELLED: u32 = 1223;
+    const ERROR_ACCESS_DENIED: u32 = 5;
+    const SEE_MASK_NOASYNC: u32 = 0x0000_0100;
+    const SEE_MASK_FLAG_NO_UI: u32 = 0x0000_0400;
 
     #[repr(C)]
     struct TokenElevation {
         token_is_elevated: u32,
+    }
+
+    #[repr(C)]
+    struct ShellExecuteInfoW {
+        cb_size: u32,
+        f_mask: u32,
+        hwnd: Handle,
+        lp_verb: *const u16,
+        lp_file: *const u16,
+        lp_parameters: *const u16,
+        lp_directory: *const u16,
+        n_show: i32,
+        h_inst_app: Handle,
+        lp_id_list: *mut c_void,
+        lp_class: *const u16,
+        hkey_class: Handle,
+        dw_hot_key: u32,
+        h_icon_or_monitor: Handle,
+        h_process: Handle,
     }
 
     #[repr(C)]
@@ -458,14 +579,7 @@ mod windows_impl {
 
     #[link(name = "shell32")]
     extern "system" {
-        fn ShellExecuteW(
-            hwnd: Handle,
-            lp_operation: *const u16,
-            lp_file: *const u16,
-            lp_parameters: *const u16,
-            lp_directory: *const u16,
-            n_show_cmd: i32,
-        ) -> isize;
+        fn ShellExecuteExW(p_exec_info: *mut ShellExecuteInfoW) -> i32;
     }
 
     fn to_wide_null(s: &std::ffi::OsStr) -> Vec<u16> {
@@ -540,30 +654,35 @@ mod windows_impl {
         let params = to_wide_null(std::ffi::OsStr::new(&params_str));
         let cwd = exe.parent().map(|p| to_wide_null(p.as_os_str()));
 
-        let res = unsafe {
-            ShellExecuteW(
-                std::ptr::null_mut(),
-                verb.as_ptr(),
-                file.as_ptr(),
-                if params_str.is_empty() {
-                    std::ptr::null()
-                } else {
-                    params.as_ptr()
-                },
-                cwd.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
-                SW_SHOWNORMAL,
-            )
+        let mut sei: ShellExecuteInfoW = unsafe { std::mem::zeroed() };
+        sei.cb_size = std::mem::size_of::<ShellExecuteInfoW>() as u32;
+        sei.f_mask = SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC;
+        sei.lp_verb = verb.as_ptr();
+        sei.lp_file = file.as_ptr();
+        sei.lp_parameters = if params_str.is_empty() {
+            std::ptr::null()
+        } else {
+            params.as_ptr()
         };
-        if res > 32 {
+        sei.lp_directory = cwd.as_ref().map_or(std::ptr::null(), |v| v.as_ptr());
+        sei.n_show = SW_SHOWNORMAL;
+
+        let ok = unsafe { ShellExecuteExW(&mut sei) };
+        if ok != 0 {
+            if !sei.h_process.is_null() {
+                unsafe {
+                    CloseHandle(sei.h_process);
+                }
+            }
             Ok(())
         } else {
             let last_err = unsafe { GetLastError() };
-            if last_err == ERROR_CANCELLED || res == 5 {
+            if last_err == ERROR_CANCELLED || last_err == ERROR_ACCESS_DENIED {
                 Err("Administrator elevation (UAC) was cancelled or denied.".to_string())
             } else {
                 Err(format!(
-                    "Failed to relaunch as Administrator (ShellExecuteW code {}, Win32 error {}).",
-                    res, last_err
+                    "Failed to relaunch as Administrator (Win32 error {}).",
+                    last_err
                 ))
             }
         }
@@ -673,5 +792,33 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
 
         assert!(matches!(access, DirWriteAccess::NeedsElevation(_)));
+    }
+
+    #[test]
+    fn rapid_consecutive_probes_never_collide() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("pr_opti_rapid_probe_{}", nanos));
+        fs::create_dir_all(&dir).unwrap();
+        for _ in 0..16 {
+            assert_eq!(probe_dir_writable(&dir), DirWriteAccess::Writable);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn catch_worker_panic_sets_and_resets_thread_flag() {
+        assert!(!is_in_caught_worker());
+        let mut flag_inside = false;
+        let res: Result<(), String> = catch_worker_panic(|| {
+            flag_inside = is_in_caught_worker();
+            panic!("boom from worker");
+        });
+        assert!(flag_inside);
+        assert!(!is_in_caught_worker());
+        let err = res.expect_err("panic must return Err");
+        assert!(err.contains("boom from worker"));
     }
 }

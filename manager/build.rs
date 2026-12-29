@@ -82,6 +82,7 @@ fn main() {
     <windowsSettings>
       <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
       <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
+      <longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>
     </windowsSettings>
   </application>
 </assembly>
@@ -90,13 +91,15 @@ fn main() {
         min = min,
         pat = pat
     );
-    let manifest_line = if fs::write(&manifest_path, manifest_xml).is_ok() {
-        format!(
+    let manifest_line = match fs::write(&manifest_path, manifest_xml) {
+        Ok(()) => format!(
             "1 24 \"{}\"\n",
             manifest_path.display().to_string().replace('\\', "/")
-        )
-    } else {
-        String::new()
+        ),
+        Err(e) => {
+            println!("cargo:warning=failed writing Windows manifest: {}", e);
+            String::new()
+        }
     };
 
     let rc_content = format!(
@@ -138,7 +141,8 @@ END
         version = version
     );
 
-    if fs::write(&rc_path, rc_content).is_err() {
+    if let Err(e) = fs::write(&rc_path, rc_content) {
+        println!("cargo:warning=failed writing Windows resource script: {}", e);
         return;
     }
 

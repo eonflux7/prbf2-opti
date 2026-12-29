@@ -86,6 +86,38 @@ fn source_requires_hashes(source: &UpdateSource) -> bool {
     )
 }
 
+/// Only allow `file://` payload/self-update URLs when the manifest itself came from a `file://` URL.
+pub fn source_allows_file_urls(source: &UpdateSource) -> bool {
+    match source {
+        UpdateSource::ManifestUrl(url) => url.trim().to_ascii_lowercase().starts_with("file://"),
+        _ => false,
+    }
+}
+
+fn validate_download_url(url: &str, allow_file_url: bool, require_https: bool) -> Result<(), String> {
+    let lower = url.trim().to_ascii_lowercase();
+    if lower.starts_with("file://") {
+        if allow_file_url {
+            return Ok(());
+        }
+        return Err(format!(
+            "Refusing local file:// download URL from remote manifest: {}",
+            url
+        ));
+    }
+    if lower.starts_with("https://") {
+        return Ok(());
+    }
+    if !require_https && lower.starts_with("http://") {
+        return Ok(());
+    }
+    Err(format!(
+        "Unsupported or insecure download URL scheme (expected {}): {}",
+        if require_https { "https://" } else { "https:// or http://" },
+        url
+    ))
+}
+
 /// Validate downloaded manager-binary bytes against the manifest hash.
 /// Self-update always requires a hash: a missing/empty one is an error.
 fn validate_self_update(info: &ManagerBinaryInfo, bytes: &[u8]) -> Result<(), String> {
@@ -209,8 +241,9 @@ pub fn stage_payload(
             let mut dll_hashes = BTreeMap::new();
             for name in MANAGED_DLLS {
                 let p = dir.join(name);
-                let data =
-                    fs::read(&p).map_err(|e| format!("Failed reading {}: {}", p.display(), e))?;
+                let mut f = fs::File::open(&p)
+                    .map_err(|e| crate::platform::format_io_error("Failed reading", &p, &e))?;
+                let data = read_to_end_capped(&mut f, MAX_ZIP_ENTRY_BYTES, name)?;
                 let hash = sha256_bytes(&data);
                 dll_bytes.insert(name.to_string(), data);
                 dll_hashes.insert(name.to_string(), hash);
@@ -218,8 +251,9 @@ pub fn stage_payload(
             for name in OPTIONAL_DLLS {
                 let p = dir.join(name);
                 if p.is_file() {
-                    let data = fs::read(&p)
-                        .map_err(|e| format!("Failed reading {}: {}", p.display(), e))?;
+                    let mut f = fs::File::open(&p)
+                        .map_err(|e| crate::platform::format_io_error("Failed reading", &p, &e))?;
+                    let data = read_to_end_capped(&mut f, MAX_ZIP_ENTRY_BYTES, name)?;
                     let hash = sha256_bytes(&data);
                     dll_bytes.insert(name.to_string(), data);
                     dll_hashes.insert(name.to_string(), hash);
@@ -228,6 +262,7 @@ pub fn stage_payload(
             Ok(StagedPayload {
                 version: manifest.version.clone(),
                 qol_version: manifest.effective_qol_version().map(str::to_string),
+                openal_version: manifest.effective_openal_version().map(str::to_string),
                 source_desc: format!("local:{}", dir.display()),
                 dll_bytes,
                 dll_hashes,
@@ -251,7 +286,9 @@ pub fn stage_payload(
                 return Err("Manifest does not contain a runtime bundle URL".to_string());
             }
             let require_hashes = source_requires_hashes(source);
-            let zip_data = download_bytes(url)?;
+            let allow_file = source_allows_file_urls(source);
+            let require_https = matches!(source, UpdateSource::GitHubRepo(_));
+            let zip_data = download_bytes(url, allow_file, require_https)?;
             verify_sha256(
                 &sha256_bytes(&zip_data),
                 &manifest.runtime.sha256,
@@ -269,8 +306,9 @@ pub fn stage_payload(
     }
 }
 
-fn download_bytes(url: &str) -> Result<Vec<u8>, String> {
-    if url.starts_with("file://") {
+fn download_bytes(url: &str, allow_file_url: bool, require_https: bool) -> Result<Vec<u8>, String> {
+    validate_download_url(url, allow_file_url, require_https)?;
+    if url.trim().to_ascii_lowercase().starts_with("file://") {
         let path = file_url_to_path(url)?;
         let mut file = fs::File::open(&path)
             .map_err(|e| crate::platform::format_io_error("Failed reading", &path, &e))?;
@@ -363,6 +401,7 @@ fn extract_and_verify_zip(
     Ok(StagedPayload {
         version: manifest.version.clone(),
         qol_version: manifest.effective_qol_version().map(str::to_string),
+        openal_version: manifest.effective_openal_version().map(str::to_string),
         source_desc,
         dll_bytes,
         dll_hashes,
@@ -375,12 +414,29 @@ fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
-/// Clean up leftover `.old` executable after a self-update.
+/// Clean up leftover `.old` / `.old.<pid>` executables after a self-update.
 pub fn cleanup_old_self_update() {
     if let Ok(exe) = std::env::current_exe() {
         for candidate in [append_suffix(&exe, ".old"), exe.with_extension("old")] {
             if candidate.is_file() {
+                crate::platform::clear_readonly_if_needed(&candidate);
                 let _ = fs::remove_file(candidate);
+            }
+        }
+        if let (Some(parent), Some(exe_name)) = (
+            exe.parent(),
+            exe.file_name().and_then(|s| s.to_str()),
+        ) {
+            let prefix = format!("{}.old.", exe_name);
+            if let Ok(entries) = fs::read_dir(parent) {
+                for ent in entries.flatten() {
+                    if let Some(name) = ent.file_name().to_str() {
+                        if name.starts_with(&prefix) && ent.path().is_file() {
+                            crate::platform::clear_readonly_if_needed(&ent.path());
+                            let _ = fs::remove_file(ent.path());
+                        }
+                    }
+                }
             }
         }
     }
@@ -404,7 +460,10 @@ pub fn can_self_update_in_place() -> crate::platform::DirWriteAccess {
 
 /// Self-update the currently running manager binary from a manifest entry.
 /// Returns `(updated_exe_path, version)` on success.
-pub fn self_update_manager(info: &ManagerBinaryInfo) -> Result<(PathBuf, String), String> {
+pub fn self_update_manager(
+    info: &ManagerBinaryInfo,
+    allow_file_url: bool,
+) -> Result<(PathBuf, String), String> {
     let exe =
         std::env::current_exe().map_err(|e| format!("Cannot locate current executable: {}", e))?;
     if let Some(exe_dir) = exe.parent() {
@@ -419,10 +478,11 @@ pub fn self_update_manager(info: &ManagerBinaryInfo) -> Result<(PathBuf, String)
         }
     }
 
-    let bytes = download_bytes(&info.url)?;
+    let bytes = download_bytes(&info.url, allow_file_url, false)?;
     validate_self_update(info, &bytes)?;
 
     let tmp = append_suffix(&exe, ".new");
+    crate::platform::clear_readonly_if_needed(&tmp);
     if let Err(e) = fs::write(&tmp, &bytes) {
         let _ = fs::remove_file(&tmp);
         return Err(crate::platform::format_io_error("Failed writing", &tmp, &e));
@@ -452,18 +512,32 @@ pub fn self_update_manager(info: &ManagerBinaryInfo) -> Result<(PathBuf, String)
 
     #[cfg(windows)]
     {
-        let old = append_suffix(&exe, ".old");
-        let _ = fs::remove_file(&old);
-        if let Err(e) = fs::rename(&exe, &old) {
-            let _ = fs::remove_file(&tmp);
-            return Err(crate::platform::format_io_error(
-                "Failed staging running exe for update",
-                &exe,
-                &e,
-            ));
-        }
+        crate::platform::clear_readonly_if_needed(&exe);
+        let primary_old = append_suffix(&exe, ".old");
+        crate::platform::clear_readonly_if_needed(&primary_old);
+        let _ = fs::remove_file(&primary_old);
+
+        let staged_old = match fs::rename(&exe, &primary_old) {
+            Ok(()) => primary_old,
+            Err(_) => {
+                // If `.old` is still locked by an exiting prior instance or AV scanner, fall back to a unique name.
+                let fallback_old =
+                    append_suffix(&exe, &format!(".old.{}", std::process::id()));
+                crate::platform::clear_readonly_if_needed(&fallback_old);
+                let _ = fs::remove_file(&fallback_old);
+                if let Err(e) = fs::rename(&exe, &fallback_old) {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(crate::platform::format_io_error(
+                        "Failed staging running exe for update",
+                        &exe,
+                        &e,
+                    ));
+                }
+                fallback_old
+            }
+        };
         if let Err(e) = fs::rename(&tmp, &exe) {
-            let _ = fs::rename(&old, &exe);
+            let _ = fs::rename(&staged_old, &exe);
             let _ = fs::remove_file(&tmp);
             return Err(crate::platform::format_io_error(
                 "Failed moving new manager exe into place",
@@ -477,8 +551,14 @@ pub fn self_update_manager(info: &ManagerBinaryInfo) -> Result<(PathBuf, String)
 }
 
 /// Spawn the newly updated manager binary detached so the current process can exit cleanly.
-pub fn relaunch_manager(exe: &Path) -> Result<(), String> {
-    Command::new(exe).spawn().map_err(|e| {
+pub fn relaunch_manager(exe: &Path, game_dir: Option<&Path>) -> Result<(), String> {
+    let mut cmd = Command::new(exe);
+    if let Some(dir) = game_dir {
+        if !dir.as_os_str().is_empty() {
+            cmd.arg("gui").arg("--path").arg(dir);
+        }
+    }
+    cmd.spawn().map_err(|e| {
         format!(
             "Updated binary, but failed to relaunch {}: {}",
             exe.display(),
@@ -728,5 +808,27 @@ mod tests {
             file_url_to_path("file:///tmp/my%20dir/manifest.json").unwrap(),
             PathBuf::from("/tmp/my dir/manifest.json")
         );
+    }
+
+    #[test]
+    fn remote_manifest_rejects_file_and_insecure_schemes() {
+        assert!(validate_download_url("file:///etc/passwd", false, true).is_err());
+        assert!(validate_download_url("file:///etc/passwd", false, false).is_err());
+        assert!(validate_download_url("file:///tmp/test.zip", true, false).is_ok());
+        assert!(validate_download_url("http://example.invalid/a.zip", false, true).is_err());
+        assert!(validate_download_url("http://example.invalid/a.zip", false, false).is_ok());
+        assert!(validate_download_url("https://example.invalid/a.zip", false, true).is_ok());
+        assert!(validate_download_url("ftp://example.invalid/a.zip", false, false).is_err());
+    }
+
+    #[test]
+    fn extract_propagates_manifest_openal_version() {
+        let entries = [(DLL_PR_OPTI, OPTI), (DLL_D3D9, D3D9), (DLL_BF2_OPENAL, QOL)];
+        let zip = build_zip(&entries);
+        let mut manifest = test_manifest(hashes_for(&entries));
+        manifest.openal_version = "1.26.0".to_string();
+        let payload = extract_and_verify_zip(&zip, &manifest, "test".to_string(), true, 1024)
+            .expect("valid remote bundle");
+        assert_eq!(payload.openal_version.as_deref(), Some("1.26.0"));
     }
 }

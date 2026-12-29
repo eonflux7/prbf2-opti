@@ -35,7 +35,7 @@ fn main() {
     updater::cleanup_old_self_update();
 
     let args: Vec<String> = std::env::args().collect();
-    if args.len() > 1 && args[1] != "gui" {
+    if cli::needs_console(&args) {
         platform::attach_parent_console_if_windows();
     }
 
@@ -44,13 +44,18 @@ fn main() {
         CliOutcome::LaunchGui(dir) => dir,
     };
 
-    // In Windows GUI subsystem builds stderr is hidden, so surface unexpected panics in a native dialog.
+    // In Windows GUI subsystem builds stderr is hidden, so surface unexpected main-thread panics in a native dialog.
+    // Caught background worker panics skip the modal dialog so they are reported cleanly in the GUI error banner.
     std::panic::set_hook(Box::new(|info| {
         let msg = format!(
             "{} encountered an unexpected error:\n\n{}\n\nPlease report this issue with your support bundle.",
             APP_NAME, info
         );
-        show_fatal_error(&format!("{} — Unexpected Error", APP_NAME), &msg);
+        if platform::is_in_caught_worker() {
+            eprintln!("Caught worker panic: {}", info);
+        } else {
+            show_fatal_error(&format!("{} — Unexpected Error", APP_NAME), &msg);
+        }
     }));
 
     let options = eframe::NativeOptions {

@@ -9,12 +9,33 @@ use crate::installer::{
 use crate::manifest::{compare_versions, UpdateSource};
 use crate::platform::{is_elevated, probe_dir_writable};
 use crate::support::export_support_bundle;
-use crate::updater::{fetch_manifest, self_update_manager, stage_payload};
+use crate::updater::{
+    fetch_manifest, self_update_manager, source_allows_file_urls, stage_payload,
+};
 use crate::wine::discover_wine_prefixes;
 
 pub enum CliOutcome {
     LaunchGui(Option<PathBuf>),
     Exit(i32),
+}
+
+/// Returns `true` when the invocation should attach to the parent Windows console
+/// (any CLI command, `--help`/`--version`, or invalid `gui` arguments).
+pub fn needs_console(args: &[String]) -> bool {
+    if args.len() <= 1 {
+        return false;
+    }
+    if args[1] != "gui" {
+        return true;
+    }
+    // Valid GUI relaunch shapes are `gui` or `gui --path <non-flag-value>`.
+    if args.len() == 2 {
+        return false;
+    }
+    !(args.len() == 4
+        && args[2] == "--path"
+        && !args[3].is_empty()
+        && !args[3].starts_with("--"))
 }
 
 fn next_flag_value(args: &[String], i: &mut usize, flag: &str) -> Result<String, String> {
@@ -83,7 +104,8 @@ pub fn maybe_run_cli(args: &[String]) -> CliOutcome {
     let mut opti_only = false;
     let mut qol_only = false;
     let mut openal_only = false;
-    let mut openal_override: Option<bool> = None;
+    let mut with_openal = false;
+    let mut no_openal = false;
 
     let mut i = 2;
     while i < args.len() {
@@ -136,8 +158,8 @@ pub fn maybe_run_cli(args: &[String]) -> CliOutcome {
             "--opti-only" => opti_only = true,
             "--qol-only" => qol_only = true,
             "--openal-only" => openal_only = true,
-            "--with-openal" => openal_override = Some(true),
-            "--no-openal" => openal_override = Some(false),
+            "--with-openal" => with_openal = true,
+            "--no-openal" => no_openal = true,
             other => {
                 eprintln!("Unknown flag '{}'", other);
                 return CliOutcome::Exit(2);
@@ -145,6 +167,22 @@ pub fn maybe_run_cli(args: &[String]) -> CliOutcome {
         }
         i += 1;
     }
+
+    if with_openal && no_openal {
+        eprintln!("Conflicting flags: --with-openal and --no-openal cannot be used together.");
+        return CliOutcome::Exit(2);
+    }
+    if openal_only && no_openal {
+        eprintln!("Conflicting flags: --openal-only and --no-openal cannot be used together.");
+        return CliOutcome::Exit(2);
+    }
+    let openal_override = if with_openal {
+        Some(true)
+    } else if no_openal {
+        Some(false)
+    } else {
+        None
+    };
 
     let explicit_source = repo_arg.is_some()
         || manifest_url_arg.is_some()
@@ -222,7 +260,7 @@ pub fn maybe_run_cli(args: &[String]) -> CliOutcome {
             println!("{} is already up to date (v{}).", APP_NAME, APP_VERSION);
             return CliOutcome::Exit(0);
         }
-        match self_update_manager(bin) {
+        match self_update_manager(bin, source_allows_file_urls(&source)) {
             Ok((_, ver)) => {
                 println!("Updated {} to v{}.", APP_NAME, ver);
                 return CliOutcome::Exit(0);
@@ -380,18 +418,12 @@ pub fn maybe_run_cli(args: &[String]) -> CliOutcome {
             }
         }
         "uninstall" => {
-            let mut components = if openal_only && !opti_only && !qol_only {
-                InstallComponents::OPENAL_ONLY
-            } else if opti_only && !qol_only {
-                InstallComponents::OPTI_ONLY
-            } else if qol_only && !opti_only {
-                InstallComponents::QOL_ONLY
-            } else {
-                InstallComponents::ALL
-            };
-            if openal_override == Some(false) {
-                components.openal = false;
-            }
+            let components = resolve_uninstall_components(
+                opti_only,
+                qol_only,
+                openal_only,
+                openal_override,
+            );
             match uninstall_components(&game_dir, components, purge_config) {
                 Ok(lines) => {
                     for line in lines {
@@ -454,19 +486,15 @@ fn resolve_install_components(
     has_qol: bool,
     has_openal: bool,
 ) -> InstallComponents {
-    if openal_only && !opti_only && !qol_only {
-        InstallComponents::OPENAL_ONLY
-    } else if opti_only && !qol_only {
+    if opti_only || qol_only || openal_only {
         InstallComponents {
-            opti: true,
-            qol: false,
-            openal: openal_override == Some(true),
-        }
-    } else if qol_only && !opti_only {
-        InstallComponents {
-            opti: false,
-            qol: true,
-            openal: openal_override == Some(true),
+            opti: opti_only,
+            qol: qol_only,
+            openal: match openal_override {
+                Some(true) => true,
+                Some(false) => false,
+                None => openal_only,
+            },
         }
     } else {
         InstallComponents {
@@ -477,6 +505,31 @@ fn resolve_install_components(
                 Some(false) => false,
                 None => has_openal,
             },
+        }
+    }
+}
+
+fn resolve_uninstall_components(
+    opti_only: bool,
+    qol_only: bool,
+    openal_only: bool,
+    openal_override: Option<bool>,
+) -> InstallComponents {
+    if opti_only || qol_only || openal_only {
+        InstallComponents {
+            opti: opti_only,
+            qol: qol_only,
+            openal: match openal_override {
+                Some(true) => true,
+                Some(false) => false,
+                None => openal_only,
+            },
+        }
+    } else {
+        InstallComponents {
+            opti: true,
+            qol: true,
+            openal: openal_override != Some(false),
         }
     }
 }
@@ -531,6 +584,43 @@ mod tests {
             resolve_install_components(false, false, true, None, true, true),
             InstallComponents::OPENAL_ONLY
         );
+        // Combining --opti-only --qol-only selects Opti + QoL without pulling in OpenAL.
+        assert_eq!(
+            resolve_install_components(true, true, false, None, true, true),
+            InstallComponents::BOTH
+        );
+        assert_eq!(
+            resolve_uninstall_components(true, true, false, None),
+            InstallComponents::BOTH
+        );
+    }
+
+    #[test]
+    fn conflicting_openal_flags_and_gui_console_detection() {
+        let conflict = vec![
+            "pr-opti-manager".to_string(),
+            "install".to_string(),
+            "--with-openal".to_string(),
+            "--no-openal".to_string(),
+        ];
+        assert!(matches!(maybe_run_cli(&conflict), CliOutcome::Exit(2)));
+
+        assert!(!needs_console(&["pr-opti-manager".to_string()]));
+        assert!(!needs_console(&[
+            "pr-opti-manager".to_string(),
+            "gui".to_string(),
+            "--path".to_string(),
+            r"C:\Games\PRBF2".to_string(),
+        ]));
+        assert!(needs_console(&[
+            "pr-opti-manager".to_string(),
+            "gui".to_string(),
+            "--bad-flag".to_string(),
+        ]));
+        assert!(needs_console(&[
+            "pr-opti-manager".to_string(),
+            "status".to_string(),
+        ]));
     }
 
     #[test]
