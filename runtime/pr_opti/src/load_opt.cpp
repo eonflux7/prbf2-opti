@@ -1,22 +1,21 @@
 #include "load_opt.h"
 
 #include <atomic>
-#include <cctype>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
-#include <limits>
 #include <memory>
 #include <string>
 #include <string_view>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
+#include "d3dx24_laa.h"
 #include "fx_cache.h"
 #include "pr_offsets.h"
 #include "pr_patch.h"
 #include "pr_vc71.h"
+#include "shader_diag.h"
 #include "timing.h"
 
 namespace propti {
@@ -26,19 +25,12 @@ namespace {
 uintptr_t g_exeBase = 0;
 uintptr_t g_rendBase = 0;
 LoadOptLogFn g_loadLogFn = nullptr;
-LoadOptLogFn g_l10LogFn = nullptr;
 bool g_gsiPatched = false;
-bool g_l2aApplied = false;
 bool g_l2bApplied = false;
-bool g_l2cApplied = false;
-bool g_l9Applied = false;
 bool g_l10aApplied = false;
 bool g_l10bApplied = false;
 bool g_l11Applied = false;
 bool g_l12Applied = false;
-bool g_shaderDiagApplied = false;
-bool g_shaderDiagEnabled = false;
-bool g_d3dx24LaaApplied = false;
 
 std::atomic<uint32_t> g_l12Posted{0};
 std::atomic<uint32_t> g_l12Skipped{0};
@@ -76,18 +68,8 @@ struct FxReadSample {
 FxReadSample g_fxReadSamples[kMaxFxReadSamples] = {};
 uint32_t g_fxReadSampleCount = 0u;
 
-std::atomic<uint32_t> g_techBuildLogs{0};
-std::atomic<uint32_t> g_smMissLogs{0};
-
 using FnReadEffectFile = uint32_t(__thiscall*)(void* thisPtr, const VC71String* path, uint8_t** outBuf);
 FnReadEffectFile g_origReadEffectFile = nullptr;
-
-using FnBuildTechMasks = uint8_t(__thiscall*)(void* self, const VC71String* mfxPath, const VC71String* prefix,
-                                              const char* const* bitNames, void* techMap, void* maskVec);
-FnBuildTechMasks g_origBuildTechMasks = nullptr;
-
-using FnSkinnedFindShader = void*(__thiscall*)(void* self, uint32_t bits);
-FnSkinnedFindShader g_origSkinnedFindShader = nullptr;
 
 // ---------------------------------------------------------------------------
 // L1: Retail PRBF2.exe 0x005A07C0: GSIStartAvailableCheck(ecx = const char* gamename)
@@ -156,7 +138,6 @@ bool applySkipFirstShaderReload(uintptr_t rendBase, LoadOptLogFn logFn) {
         return false;
     }
     *flag = 0;
-    g_l2aApplied = true;
     if (logFn) logFn("L2a skip_first_shader_reload applied at %p (was %u -> 0)", flag, static_cast<unsigned>(prev));
     return true;
 }
@@ -167,9 +148,9 @@ bool applySkipFirstShaderReload(uintptr_t rendBase, LoadOptLogFn logFn) {
 bool endsWithCfx(const char* p, size_t n) noexcept {
     if (!p || n < 4u || n > 4096u) return false;
     return p[n - 4] == '.' &&
-           std::tolower(static_cast<unsigned char>(p[n - 3])) == 'c' &&
-           std::tolower(static_cast<unsigned char>(p[n - 2])) == 'f' &&
-           std::tolower(static_cast<unsigned char>(p[n - 1])) == 'x';
+           toLowerAscii(static_cast<unsigned char>(p[n - 3])) == 'c' &&
+           toLowerAscii(static_cast<unsigned char>(p[n - 2])) == 'f' &&
+           toLowerAscii(static_cast<unsigned char>(p[n - 1])) == 'x';
 }
 
 enum class ShaderFamily : uint8_t { Bm = 0, Stm = 1, Sm = 2, Other = 3 };
@@ -189,7 +170,7 @@ ShaderFamily classifyShaderPath(const char* p, size_t n) {
     auto startsWithCI = [&](const char* lit, size_t litLen) {
         if (bn < litLen) return false;
         for (size_t i = 0u; i < litLen; ++i) {
-            if (std::tolower(static_cast<unsigned char>(b[i])) != lit[i]) return false;
+            if (static_cast<char>(toLowerAscii(static_cast<unsigned char>(b[i]))) != lit[i]) return false;
         }
         return true;
     };
@@ -267,183 +248,21 @@ PR_HOOK_ALIGN uint32_t __fastcall hookCompileEffectReadFile(void* thisPtr, void*
     return ret;
 }
 
-// ---------------------------------------------------------------------------
-// Shader & Technique Diagnostics (zero hot-path overhead)
-// ---------------------------------------------------------------------------
-struct TechMapNode {
-    TechMapNode* left;
-    TechMapNode* parent;
-    TechMapNode* right;
-    uint32_t key;
-    void* val;
-    uint8_t color;
-    uint8_t isNil;
-    uint8_t pad[2];
-};
-
-struct TechMapRaw {
-    uint32_t pad0;
-    TechMapNode* head;
-    uint32_t size;
-};
-
-struct MetaFxMapNode {
-    MetaFxMapNode* left;
-    MetaFxMapNode* parent;
-    MetaFxMapNode* right;
-    VC71String key;     // +0x0C (28 bytes)
-    uint8_t* metaFx;    // +0x28
-    uint8_t color;      // +0x2C
-    uint8_t isNil;      // +0x2D
-    uint8_t pad[2];
-};
-
-bool techMapContainsKey(const TechMapRaw* map, uint32_t key) noexcept {
-    if (!map || !isReadable(map, sizeof(TechMapRaw))) return false;
-    const TechMapNode* head = map->head;
-    if (!head || !isReadable(head, sizeof(TechMapNode))) return false;
-    const TechMapNode* cur = head->parent; // _Root()
-    uint32_t steps = 0u;
-    while (cur && cur != head && isReadable(cur, sizeof(TechMapNode)) && !cur->isNil && steps < 64u) {
-        if (key == cur->key) return true;
-        cur = (key < cur->key) ? cur->left : cur->right;
-        ++steps;
-    }
-    return false;
-}
-
-uint32_t readTechMapSize(uintptr_t mapAddr) noexcept {
-    const auto* m = reinterpret_cast<const TechMapRaw*>(mapAddr);
-    if (!m || !isReadable(m, sizeof(TechMapRaw))) return 0u;
-    return m->size;
-}
-
-void formatTechMapKeys(uintptr_t mapAddr, char* buf, size_t cap, uint32_t maxKeys) {
-    if (!buf || cap == 0u) return;
-    buf[0] = '\0';
-    const auto* m = reinterpret_cast<const TechMapRaw*>(mapAddr);
-    if (!m || !isReadable(m, sizeof(TechMapRaw)) || m->size == 0u) return;
-    const TechMapNode* head = m->head;
-    if (!head || !isReadable(head, sizeof(TechMapNode))) return;
-    const TechMapNode* cur = head->left; // begin()
-    size_t pos = 0u;
-    uint32_t emitted = 0u;
-    uint32_t guard = 0u;
-    while (cur && cur != head && isReadable(cur, sizeof(TechMapNode)) && !cur->isNil && guard < 128u) {
-        if (emitted < maxKeys && pos + 16u < cap) {
-            pos += static_cast<size_t>(std::snprintf(
-                buf + pos, cap - pos, "%s%x%s",
-                emitted ? "," : "",
-                static_cast<unsigned>(cur->key),
-                cur->val ? "" : "(null)"));
-            ++emitted;
-        }
-        cur = vc71NextNode<TechMapNode, &TechMapNode::isNil>(cur);
-        ++guard;
-    }
-    if (m->size > emitted && pos + 8u < cap) {
-        std::snprintf(buf + pos, cap - pos, ",+%u", static_cast<unsigned>(m->size - emitted));
-    }
-}
-
-void formatQualityMasks(const VC71Vector<uint32_t>* vec, char* buf, size_t cap, uint32_t& outCount) {
-    outCount = 0u;
-    if (!buf || cap == 0u) return;
-    buf[0] = '\0';
-    if (!vec || !isReadable(vec, sizeof(VC71Vector<uint32_t>))) return;
-    if (!vec->first || vec->last < vec->first) return;
-    const size_t n = static_cast<size_t>(vec->last - vec->first);
-    if (n > 16u || !isReadable(vec->first, n * sizeof(uint32_t))) return;
-    outCount = static_cast<uint32_t>(n);
-    size_t pos = 0u;
-    for (size_t i = 0u; i < n && pos + 12u < cap; ++i) {
-        pos += static_cast<size_t>(std::snprintf(
-            buf + pos, cap - pos, "%s%08x", i ? "," : "", static_cast<unsigned>(vec->first[i])));
-    }
-}
-
-void formatVideoState(char* buf, size_t cap) {
-    if (!buf || cap == 0u) return;
-    buf[0] = '\0';
-    if (!g_rendBase) return;
-    uint32_t raPath = 0xFFFFFFFFu;
-    uint32_t useLodQ = 0xFFFFFFFFu;
-    auto** rendPtr = reinterpret_cast<uint8_t**>(g_rendBase + proffsets::renddx9::kGlobal_Renderer);
-    if (isReadable(rendPtr, sizeof(void*)) && *rendPtr && isReadable(*rendPtr + 0x6CC, 8)) {
-        raPath = *reinterpret_cast<const uint32_t*>(*rendPtr + 0x6CC);
-        useLodQ = static_cast<uint32_t>(*reinterpret_cast<const uint8_t*>(*rendPtr + 0x6D0));
-    }
-
-    int q[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
-    auto** basePtr = reinterpret_cast<void**>(g_rendBase + proffsets::renddx9::kGlobal_RendererBase);
-    if (isReadable(basePtr, sizeof(void*)) && *basePtr && isReadable(*basePtr, sizeof(void*))) {
-        void** vtbl = *reinterpret_cast<void***>(*basePtr);
-        if (vtbl && isReadable(vtbl + 0x74 / 4, sizeof(void*))) {
-            using FnGetPtr = void*(__thiscall*)(void*);
-            void* vo = reinterpret_cast<FnGetPtr>(vtbl[0x74 / 4])(*basePtr);
-            if (vo && isReadable(static_cast<const uint8_t*>(vo) + 0x28, sizeof(q))) {
-                std::memcpy(q, static_cast<const uint8_t*>(vo) + 0x28, sizeof(q));
-            }
-        }
-    }
-
-    std::snprintf(buf, cap, "raPath=%u useLodQ=%u vo=[t=%d,g=%d,l=%d,dl=%d,ds=%d,fx=%d,tx=%d,tf=%d]",
-                  static_cast<unsigned>(raPath), static_cast<unsigned>(useLodQ),
-                  q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7]);
-}
-
-void formatMetaFxCache(char* buf, size_t cap) {
-    if (!buf || cap == 0u) return;
-    buf[0] = '\0';
-    if (!g_rendBase) return;
-    auto** emPtr = reinterpret_cast<uint8_t**>(g_rendBase + proffsets::renddx9::kGlobal_RaEffectManager);
-    if (!isReadable(emPtr, sizeof(void*)) || !*emPtr || !isReadable(*emPtr + 0x54, 12)) {
-        std::snprintf(buf, cap, "em=null");
-        return;
-    }
-    const uint8_t* em = *emPtr;
-    const auto* head = *reinterpret_cast<const MetaFxMapNode* const*>(em + 0x58);
-    const uint32_t sz = *reinterpret_cast<const uint32_t*>(em + 0x5C);
-    size_t pos = static_cast<size_t>(std::snprintf(buf, cap, "n=%u", static_cast<unsigned>(sz)));
-    if (!head || !isReadable(head, sizeof(MetaFxMapNode)) || sz == 0u) return;
-
-    const MetaFxMapNode* cur = head->left;
-    uint32_t guard = 0u;
-    while (cur && cur != head && isReadable(cur, sizeof(MetaFxMapNode)) && !cur->isNil && guard < 16u) {
-        const char* ks = nullptr;
-        size_t kl = 0u;
-        const bool okKey = readVc71StringView(&cur->key, ks, kl);
-        // Extract basename of key for compactness
-        const char* base = okKey ? ks : "?";
-        if (okKey) {
-            for (size_t i = kl; i > 0u; --i) {
-                if (ks[i - 1u] == '/' || ks[i - 1u] == '\\') {
-                    base = ks + i;
-                    break;
-                }
-            }
-        }
-        int genCnt = -1;
-        int depCnt = -1;
-        if (cur->metaFx && isReadable(cur->metaFx + 0x9C, 0x18)) {
-            const uintptr_t gFirst = *reinterpret_cast<const uintptr_t*>(cur->metaFx + 0x9C);
-            const uintptr_t gLast  = *reinterpret_cast<const uintptr_t*>(cur->metaFx + 0xA0);
-            if (gLast >= gFirst && (gLast - gFirst) <= 28u * 4096u) {
-                genCnt = static_cast<int>((gLast - gFirst) / 28u);
-            }
-            const uintptr_t dFirst = *reinterpret_cast<const uintptr_t*>(cur->metaFx + 0xAC);
-            const uintptr_t dLast  = *reinterpret_cast<const uintptr_t*>(cur->metaFx + 0xB0);
-            if (dLast >= dFirst && (dLast - dFirst) <= 16u * 64u) {
-                depCnt = static_cast<int>((dLast - dFirst) / 16u);
-            }
-        }
-        if (pos + 40u < cap) {
-            pos += static_cast<size_t>(std::snprintf(
-                buf + pos, cap - pos, " %s(gen=%d,dep=%d)", base, genCnt, depCnt));
-        }
-        cur = vc71NextNode<MetaFxMapNode, &MetaFxMapNode::isNil>(cur);
-        ++guard;
-    }
+void fillL2bSnapshot(ShaderL2bSnapshot& out) {
+    out.cfxSkips      = g_cfxDoubleReadSkips.load(std::memory_order_relaxed);
+    out.cfxSkipsBm    = g_cfxSkipsBm.load(std::memory_order_relaxed);
+    out.cfxSkipsStm   = g_cfxSkipsStm.load(std::memory_order_relaxed);
+    out.cfxSkipsSm    = g_cfxSkipsSm.load(std::memory_order_relaxed);
+    out.cfxSkipsOther = g_cfxSkipsOther.load(std::memory_order_relaxed);
+    out.fxReads       = g_fxRealReads.load(std::memory_order_relaxed);
+    out.fxReadsBm     = g_fxReadsBm.load(std::memory_order_relaxed);
+    out.fxReadsStm    = g_fxReadsStm.load(std::memory_order_relaxed);
+    out.fxReadsSm     = g_fxReadsSm.load(std::memory_order_relaxed);
+    out.fxReadsOther  = g_fxReadsOther.load(std::memory_order_relaxed);
+    AcquireSRWLockShared(&g_diagLock);
+    std::memcpy(out.cfxCacheTag, g_cfxCacheTag, sizeof(out.cfxCacheTag));
+    ReleaseSRWLockShared(&g_diagLock);
+    out.cfxCacheTag[sizeof(out.cfxCacheTag) - 1u] = '\0';
 }
 
 void logFxReadSamples(LoadOptLogFn logFn) {
@@ -461,162 +280,6 @@ void logFxReadSamples(LoadOptLogFn logFn) {
     }
     ReleaseSRWLockShared(&g_diagLock);
     logFn("L2b fx_read samples(%u): %s", static_cast<unsigned>(cnt), line);
-}
-
-PR_HOOK_ALIGN uint8_t __fastcall hookBuildTechniqueMasks(
-    void* self, void* /*edx*/,
-    const VC71String* mfxPath, const VC71String* prefix,
-    const char* const* bitNames, void* techMap, void* maskVec) {
-    const uint8_t ok = g_origBuildTechMasks
-        ? g_origBuildTechMasks(self, mfxPath, prefix, bitNames, techMap, maskVec)
-        : 0u;
-
-    const uint32_t n = g_techBuildLogs.fetch_add(1, std::memory_order_relaxed);
-    if (g_loadLogFn && n < 32u) {
-        const char* mp = nullptr; size_t ml = 0u;
-        const char* pp = nullptr; size_t pl = 0u;
-        char mfxBuf[96] = "?";
-        char pfxBuf[16] = "?";
-        if (readVc71StringView(mfxPath, mp, ml) && ml > 0u) {
-            const size_t cp = ml < sizeof(mfxBuf) - 1u ? ml : sizeof(mfxBuf) - 1u;
-            std::memcpy(mfxBuf, mp, cp); mfxBuf[cp] = '\0';
-        }
-        if (readVc71StringView(prefix, pp, pl) && pl > 0u) {
-            const size_t cp = pl < sizeof(pfxBuf) - 1u ? pl : sizeof(pfxBuf) - 1u;
-            std::memcpy(pfxBuf, pp, cp); pfxBuf[cp] = '\0';
-        }
-        char voBuf[128];
-        formatVideoState(voBuf, sizeof(voBuf));
-        char maskBuf[96];
-        uint32_t maskCnt = 0u;
-        formatQualityMasks(static_cast<const VC71Vector<uint32_t>*>(maskVec), maskBuf, sizeof(maskBuf), maskCnt);
-        const uint32_t mapSz = readTechMapSize(reinterpret_cast<uintptr_t>(techMap));
-        char mfxCacheBuf[256];
-        formatMetaFxCache(mfxCacheBuf, sizeof(mfxCacheBuf));
-        g_loadLogFn("shader_diag tech_build #%u: pfx=%s mfx=%s ok=%u %s masks(%u)=[%s] mapSize=%u l2b(cfx=%u fx=%u) mfx=[%s]",
-                    static_cast<unsigned>(n + 1u), pfxBuf, mfxBuf, static_cast<unsigned>(ok),
-                    voBuf, static_cast<unsigned>(maskCnt), maskBuf, static_cast<unsigned>(mapSz),
-                    static_cast<unsigned>(g_cfxDoubleReadSkips.load(std::memory_order_relaxed)),
-                    static_cast<unsigned>(g_fxRealReads.load(std::memory_order_relaxed)),
-                    mfxCacheBuf);
-    }
-    return ok;
-}
-
-void logSkinnedShaderMiss(uint32_t bits, const char* caller) {
-    const uint32_t n = g_smMissLogs.fetch_add(1, std::memory_order_relaxed);
-    if (!g_loadLogFn || n >= 8u || !g_rendBase) return;
-
-    char voBuf[128];
-    formatVideoState(voBuf, sizeof(voBuf));
-
-    const auto readByte = [](uintptr_t addr) -> int {
-        const auto* p = reinterpret_cast<const uint8_t*>(addr);
-        return isReadable(p, 1) ? static_cast<int>(*p) : -1;
-    };
-    const int pStm = readByte(g_rendBase + proffsets::renddx9::kGlobal_STM_TechniquesPending);
-    const int pBm  = readByte(g_rendBase + proffsets::renddx9::kGlobal_BM_TechniquesPending);
-    const int pSm  = readByte(g_rendBase + proffsets::renddx9::kGlobal_SM_TechniquesPending);
-    const int fRel = readByte(g_rendBase + proffsets::renddx9::kGlobal_FirstLevelShaderReload);
-
-    char maskBuf[96];
-    uint32_t maskCnt = 0u;
-    formatQualityMasks(reinterpret_cast<const VC71Vector<uint32_t>*>(
-        g_rendBase + proffsets::renddx9::kGlobal_SkinnedMeshQualityMasks), maskBuf, sizeof(maskBuf), maskCnt);
-
-    const uint32_t stmSz = readTechMapSize(g_rendBase + proffsets::renddx9::kGlobal_STM_TechniquesMap);
-    const uint32_t bmSz  = readTechMapSize(g_rendBase + proffsets::renddx9::kGlobal_BM_TechniquesMap);
-    const uint32_t smSz  = readTechMapSize(g_rendBase + proffsets::renddx9::kGlobal_SM_TechniquesMap);
-
-    char smKeysBuf[256];
-    formatTechMapKeys(g_rendBase + proffsets::renddx9::kGlobal_SM_TechniquesMap, smKeysBuf, sizeof(smKeysBuf), 24u);
-
-    char mfxCacheBuf[256];
-    formatMetaFxCache(mfxCacheBuf, sizeof(mfxCacheBuf));
-
-    g_loadLogFn("WARN shader_diag SM_MISS: caller=%s bits=0x%x(%u) %s pending(stm=%d bm=%d sm=%d firstRel=%d) "
-                "mapSz(stm=%u bm=%u sm=%u) smMasks(%u)=[%s] smKeys=[%s] mfx=[%s] "
-                "l2b(cfx=%u[bm=%u stm=%u sm=%u oth=%u tag=%s] fx=%u[bm=%u stm=%u sm=%u oth=%u])",
-                caller ? caller : "?",
-                static_cast<unsigned>(bits), static_cast<unsigned>(bits),
-                voBuf, pStm, pBm, pSm, fRel,
-                static_cast<unsigned>(stmSz), static_cast<unsigned>(bmSz), static_cast<unsigned>(smSz),
-                static_cast<unsigned>(maskCnt), maskBuf, smKeysBuf, mfxCacheBuf,
-                static_cast<unsigned>(g_cfxDoubleReadSkips.load(std::memory_order_relaxed)),
-                static_cast<unsigned>(g_cfxSkipsBm.load(std::memory_order_relaxed)),
-                static_cast<unsigned>(g_cfxSkipsStm.load(std::memory_order_relaxed)),
-                static_cast<unsigned>(g_cfxSkipsSm.load(std::memory_order_relaxed)),
-                static_cast<unsigned>(g_cfxSkipsOther.load(std::memory_order_relaxed)),
-                g_cfxCacheTag[0] ? g_cfxCacheTag : "none",
-                static_cast<unsigned>(g_fxRealReads.load(std::memory_order_relaxed)),
-                static_cast<unsigned>(g_fxReadsBm.load(std::memory_order_relaxed)),
-                static_cast<unsigned>(g_fxReadsStm.load(std::memory_order_relaxed)),
-                static_cast<unsigned>(g_fxReadsSm.load(std::memory_order_relaxed)),
-                static_cast<unsigned>(g_fxReadsOther.load(std::memory_order_relaxed)));
-    logFxReadSamples(g_loadLogFn);
-}
-
-PR_HOOK_ALIGN void* __fastcall hookSkinnedFindShader1(void* self, void* /*edx*/, uint32_t bits) {
-    if (g_rendBase) {
-        const auto* smMap = reinterpret_cast<const TechMapRaw*>(
-            g_rendBase + proffsets::renddx9::kGlobal_SM_TechniquesMap);
-        if (!techMapContainsKey(smMap, bits)) {
-            logSkinnedShaderMiss(bits, "draw_main");
-        }
-    }
-    return g_origSkinnedFindShader ? g_origSkinnedFindShader(self, bits) : nullptr;
-}
-
-PR_HOOK_ALIGN void* __fastcall hookSkinnedFindShader2(void* self, void* /*edx*/, uint32_t bits) {
-    if (g_rendBase) {
-        const auto* smMap = reinterpret_cast<const TechMapRaw*>(
-            g_rendBase + proffsets::renddx9::kGlobal_SM_TechniquesMap);
-        if (!techMapContainsKey(smMap, bits)) {
-            logSkinnedShaderMiss(bits, "draw_ptlight");
-        }
-    }
-    return g_origSkinnedFindShader ? g_origSkinnedFindShader(self, bits) : nullptr;
-}
-
-bool installShaderDiagHooks(uintptr_t rendBase, LoadOptLogFn logFn) {
-    const uintptr_t expectedBuild = rendBase + proffsets::renddx9::kFn_Mesh_BuildTechniqueMasks;
-    const uintptr_t buildSites[3] = {
-        proffsets::renddx9::kCallSite_BM_BuildTechMasks,
-        proffsets::renddx9::kCallSite_SM_BuildTechMasks,
-        proffsets::renddx9::kCallSite_STM_BuildTechMasks,
-    };
-    int buildPatched = 0;
-    for (uintptr_t rva : buildSites) {
-        void* orig = nullptr;
-        if (patchRel32Call(reinterpret_cast<uint8_t*>(rendBase + rva), expectedBuild,
-                           reinterpret_cast<const void*>(&hookBuildTechniqueMasks),
-                           &orig, logFn, "shader_diag buildTechMasks")) {
-            g_origBuildTechMasks = reinterpret_cast<FnBuildTechMasks>(orig);
-            ++buildPatched;
-        }
-    }
-
-    const uintptr_t expectedFind = rendBase + proffsets::renddx9::kFn_SkinnedMesh_FindShaderBits;
-    int findPatched = 0;
-    void* origFind = nullptr;
-    if (patchRel32Call(reinterpret_cast<uint8_t*>(rendBase + proffsets::renddx9::kCallSite_SkinnedMesh_FindShader1),
-                       expectedFind, reinterpret_cast<const void*>(&hookSkinnedFindShader1),
-                       &origFind, logFn, "shader_diag smFind1")) {
-        g_origSkinnedFindShader = reinterpret_cast<FnSkinnedFindShader>(origFind);
-        ++findPatched;
-    }
-    if (patchRel32Call(reinterpret_cast<uint8_t*>(rendBase + proffsets::renddx9::kCallSite_SkinnedMesh_FindShader2),
-                       expectedFind, reinterpret_cast<const void*>(&hookSkinnedFindShader2),
-                       &origFind, logFn, "shader_diag smFind2")) {
-        g_origSkinnedFindShader = reinterpret_cast<FnSkinnedFindShader>(origFind);
-        ++findPatched;
-    }
-
-    g_shaderDiagApplied = (buildPatched > 0 || findPatched > 0);
-    if (logFn) {
-        logFn("shader_diag installed: techBuild=%d/3 smFind=%d/2", buildPatched, findPatched);
-    }
-    return g_shaderDiagApplied;
 }
 
 bool installSingleReadCfx(uintptr_t rendBase, LoadOptLogFn logFn) {
@@ -666,9 +329,9 @@ bool applyDeferredShaders(uintptr_t rendBase, LoadOptLogFn logFn) {
             logFn("L2c deferred_shaders: failed to patch %s at %p (patched=%d/2)", s.label, p + 3, patched);
         }
     }
-    g_l2cApplied = (patched == 2);
+    const bool ok = (patched == 2);
     if (logFn) logFn("L2c deferred_shaders patched %d/2 sites", patched);
-    return g_l2cApplied;
+    return ok;
 }
 
 // ---------------------------------------------------------------------------
@@ -686,7 +349,6 @@ bool applyFastCpuProbe(uintptr_t rendBase, LoadOptLogFn logFn) {
     if (!patchBytes(p + 1, kExpected + 1, kNewMs, sizeof(kNewMs), logFn, "L9 fast_cpu_probe")) {
         return false;
     }
-    g_l9Applied = true;
     if (logFn) logFn("L9 fast_cpu_probe patched at %p (Sleep 1000ms -> 20ms)", p);
     return true;
 }
@@ -863,10 +525,9 @@ struct DeferredEffectCompilerShim {
     static void logUnimplSlot(int arity, const char* retKind) noexcept {
         static std::atomic<uint32_t> sLogCount{0u};
         const uint32_t n = sLogCount.fetch_add(1u, std::memory_order_relaxed);
-        LoadOptLogFn fn = g_l10LogFn ? g_l10LogFn : g_loadLogFn;
-        if (fn && n < 16u) {
-            fn("WARN L10a DeferredEffectCompilerShim: unimplemented slot called (arity=%d ret=%s)",
-               arity, retKind);
+        if (g_loadLogFn && n < 16u) {
+            g_loadLogFn("WARN L10a DeferredEffectCompilerShim: unimplemented slot called (arity=%d ret=%s)",
+                        arity, retKind);
         }
     }
 
@@ -1244,13 +905,13 @@ PR_HOOK_ALIGN HRESULT __stdcall hookShaderMgrCreateEffect(
         void* compErr = nullptr;
         HRESULT hrC = g_origD3DXCreateEffectCompiler(
             pSrcData, SrcDataLen, pDefines, includeArg, Flags, &compiler, &compErr);
-        if (FAILED(hrC) && g_l10LogFn && g_l10DiagLogs.fetch_add(1) < 5) {
+        if (FAILED(hrC) && g_loadLogFn && g_l10DiagLogs.fetch_add(1) < 5) {
             const char* em = (compErr && reinterpret_cast<ID3DXBufferMin*>(compErr)->lpVtbl->GetBufferPointer(compErr))
                 ? static_cast<const char*>(reinterpret_cast<ID3DXBufferMin*>(compErr)->lpVtbl->GetBufferPointer(compErr))
                 : "";
-            g_l10LogFn("L10b diag: CreateEffectCompiler failed hr=0x%08X flags=0x%08X len=%u inc=%p err=%.120s",
-                       static_cast<unsigned>(hrC), static_cast<unsigned>(Flags),
-                       static_cast<unsigned>(SrcDataLen), pInclude, em);
+            g_loadLogFn("L10b diag: CreateEffectCompiler failed hr=0x%08X flags=0x%08X len=%u inc=%p err=%.120s",
+                        static_cast<unsigned>(hrC), static_cast<unsigned>(Flags),
+                        static_cast<unsigned>(SrcDataLen), pInclude, em);
         }
         if (compErr) {
             reinterpret_cast<ID3DXBufferMin*>(compErr)->lpVtbl->Release(compErr);
@@ -1265,12 +926,12 @@ PR_HOOK_ALIGN HRESULT __stdcall hookShaderMgrCreateEffect(
             // which D3DXCreateEffect accepts but ID3DXEffectCompiler::CompileEffect rejects (X3116).
             const DWORD compileFlags = Flags & ~0x00020800u;
             HRESULT hrB = fnCompile(compiler, compileFlags, &compiledBuf, &compErr);
-            if (FAILED(hrB) && g_l10LogFn && g_l10DiagLogs.fetch_add(1) < 5) {
+            if (FAILED(hrB) && g_loadLogFn && g_l10DiagLogs.fetch_add(1) < 5) {
                 const char* em = (compErr && reinterpret_cast<ID3DXBufferMin*>(compErr)->lpVtbl->GetBufferPointer(compErr))
                     ? static_cast<const char*>(reinterpret_cast<ID3DXBufferMin*>(compErr)->lpVtbl->GetBufferPointer(compErr))
                     : "";
-                g_l10LogFn("L10b diag: CompileEffect failed hr=0x%08X flags=0x%08X err=%.120s",
-                           static_cast<unsigned>(hrB), static_cast<unsigned>(Flags), em);
+                g_loadLogFn("L10b diag: CompileEffect failed hr=0x%08X flags=0x%08X err=%.120s",
+                            static_cast<unsigned>(hrB), static_cast<unsigned>(Flags), em);
             }
             fnRelease(compiler);
             if (compErr) {
@@ -1284,9 +945,9 @@ PR_HOOK_ALIGN HRESULT __stdcall hookShaderMgrCreateEffect(
                 if (ptr && sz >= 8u && sz <= 16u * 1024u * 1024u) {
                     HRESULT hrE = g_origD3DXCreateEffect(
                         pDevice, ptr, sz, nullptr, nullptr, Flags, pPool, ppEffect, ppCompilationErrors);
-                    if (FAILED(hrE) && g_l10LogFn && g_l10DiagLogs.fetch_add(1) < 5) {
-                        g_l10LogFn("L10b diag: CreateEffect(blob) failed hr=0x%08X sz=%u flags=0x%08X",
-                                   static_cast<unsigned>(hrE), static_cast<unsigned>(sz), static_cast<unsigned>(Flags));
+                    if (FAILED(hrE) && g_loadLogFn && g_l10DiagLogs.fetch_add(1) < 5) {
+                        g_loadLogFn("L10b diag: CreateEffect(blob) failed hr=0x%08X sz=%u flags=0x%08X",
+                                    static_cast<unsigned>(hrE), static_cast<unsigned>(sz), static_cast<unsigned>(Flags));
                     }
                     if (SUCCEEDED(hrE) && *ppEffect) {
                         fxCacheStore(key, std::move(deps), ptr, sz, staleHit);
@@ -1310,7 +971,6 @@ PR_HOOK_ALIGN HRESULT __stdcall hookShaderMgrCreateEffect(
 }
 
 bool installShaderFxCache(uintptr_t rendBase, const char* fallbackDir, LoadOptLogFn logFn) {
-    g_l10LogFn = logFn;
     fxCacheInit(fallbackDir, logFn);
 
     g_fnD3DXCreateBuffer = reinterpret_cast<FnD3DXCreateBuffer>(
@@ -1355,16 +1015,6 @@ bool installShaderFxCache(uintptr_t rendBase, const char* fallbackDir, LoadOptLo
 // with D3DXCreateTextureFromFileInMemoryEx using MipLevels=1 (or D3DX_FROM_FILE
 // for DDS with pre-baked mips) and D3DX_FILTER_LINEAR / D3DX_FILTER_NONE.
 // ---------------------------------------------------------------------------
-struct D3DXImageInfo {
-    UINT Width;
-    UINT Height;
-    UINT Depth;
-    UINT MipLevels;
-    UINT Format;
-    UINT ResourceType;
-    UINT ImageFileFormat; // D3DXIFF_DDS == 4
-};
-
 using FnD3DXCreateTexFromMem = HRESULT(__stdcall*)(
     void* pDevice, const void* pSrcData, UINT SrcDataSize, void** ppTexture);
 
@@ -1372,7 +1022,7 @@ using FnD3DXCreateTexFromMemEx = HRESULT(__stdcall*)(
     void* pDevice, const void* pSrcData, UINT SrcDataSize,
     UINT Width, UINT Height, UINT MipLevels, DWORD Usage,
     UINT Format, UINT Pool, DWORD Filter, DWORD MipFilter,
-    DWORD ColorKey, D3DXImageInfo* pSrcInfo, void* pPalette, void** ppTexture);
+    DWORD ColorKey, void* pSrcInfo, void* pPalette, void** ppTexture);
 
 FnD3DXCreateTexFromMem g_origSwiffCreateTexFromMem = nullptr;
 FnD3DXCreateTexFromMemEx g_fnCreateTexFromMemEx = nullptr;
@@ -1466,610 +1116,6 @@ bool installFastUiTexLoad(uintptr_t rendBase, LoadOptLogFn logFn) {
     g_l11Applied = true;
     if (logFn) logFn("L11 fast_ui_tex_load installed at %p", site);
     return true;
-}
-
-// ---------------------------------------------------------------------------
-// d3dx9_24.dll Large-Address-Aware (>2GB) Fix:
-// Retail RendDX9.dll+0x3D410 explicitly loads Feb-2005 d3dx9_24.dll to parse
-// RaShader{STM,BM,SM}.mfx (and fallback .fx compiles). Unlike d3dx9_43.dll,
-// d3dx9_24.dll ignores D3DXFX_LARGEADDRESSAWARE (0x20000) and encodes every
-// D3DXHANDLE as bitwise-NOT (~ptr), decoding via signed (int32_t)h <= 0.
-// When an LAA 4GB PRBF2 process allocates ID3DXEffectCompiler or its parameter
-// tables >= 0x80000000 (commonly during lazy SkinnedMesh::init on Spawn),
-// ~ptr clears bit 31, d3dx9_24.dll mistakes handles for string names, and
-// GetParameterDesc / GetString silently fail — either looping endlessly on
-// uninitialized DeprecationList.Elements (OOM crash in MSVCP71.dll) or leaving
-// g_skinnedMeshTechniques empty (SkinnedMeshTemplate.cpp:918 crash on Spawn).
-//
-// Fix: pre-reserve a small low-2GB private Win32 heap + 16 MiB VirtualAlloc
-// reserve pool at DLL init (when VA < 200 MiB) and redirect d3dx9_24.dll's
-// allocator IAT entries to them on first use.
-// ---------------------------------------------------------------------------
-using FnD3dx24CreateComp = HRESULT(__fastcall*)(
-    const void* pSrcData, UINT SrcDataLen,
-    const void* pDefines, void* pInclude, DWORD Flags,
-    void** ppEffectCompiler, void** ppParseErrors);
-
-using FnCrtMalloc  = void*(__cdecl*)(size_t);
-using FnCrtCalloc  = void*(__cdecl*)(size_t, size_t);
-using FnCrtRealloc = void*(__cdecl*)(void*, size_t);
-using FnCrtFree    = void(__cdecl*)(void*);
-using FnCrtStrdup  = char*(__cdecl*)(const char*);
-using FnWinHeapAlloc    = LPVOID(WINAPI*)(HANDLE, DWORD, SIZE_T);
-using FnWinHeapReAlloc  = LPVOID(WINAPI*)(HANDLE, DWORD, LPVOID, SIZE_T);
-using FnWinHeapFree     = BOOL(WINAPI*)(HANDLE, DWORD, LPVOID);
-using FnWinVirtualAlloc = LPVOID(WINAPI*)(LPVOID, SIZE_T, DWORD, DWORD);
-using FnWinVirtualFree  = BOOL(WINAPI*)(LPVOID, SIZE_T, DWORD);
-
-constexpr uintptr_t kLow2GbCeiling = 0x7FFF0000u;
-constexpr SIZE_T    kD3dx24LowHeapMaxBytes = 32u * 1024u * 1024u;
-constexpr size_t    kD3dx24VaSlotBytes = 64u * 1024u;
-constexpr size_t    kD3dx24VaPoolSlots = 256u; // 16 MiB reserve (0 RAM at rest)
-constexpr size_t    kD3dx24VaPoolBytes = kD3dx24VaPoolSlots * kD3dx24VaSlotBytes;
-
-FnD3dx24CreateComp g_origD3dx24CreateComp = nullptr;
-HANDLE             g_d3dx24LowHeap = nullptr;
-uint8_t*           g_d3dx24VaPool = nullptr;
-uint64_t           g_d3dx24VaBitmap[4] = {};
-uint16_t           g_d3dx24VaSlotCount[kD3dx24VaPoolSlots] = {};
-SRWLOCK            g_d3dx24Lock = SRWLOCK_INIT;
-SRWLOCK            g_d3dx24VaLock = SRWLOCK_INIT;
-std::atomic<bool>  g_d3dx24IatPatched{false};
-
-struct D3dx24AllocTracker {
-    std::unordered_map<void*, size_t> crtAllocs;
-    std::unordered_set<void*>         heapAllocs;
-};
-
-// Intentionally immortal (never destroyed on process exit) so d3dx9_24.dll's
-// DLL_PROCESS_DETACH can still safely invoke our IAT free/delete hooks even if
-// pr_opti.dll runs static destructors first.
-D3dx24AllocTracker* g_d3dx24Tracker = nullptr;
-
-FnCrtMalloc       g_origD3dx24Malloc = nullptr;
-FnCrtCalloc       g_origD3dx24Calloc = nullptr;
-FnCrtRealloc      g_origD3dx24Realloc = nullptr;
-FnCrtFree         g_origD3dx24Free = nullptr;
-FnCrtMalloc       g_origD3dx24OpNew = nullptr;
-FnCrtFree         g_origD3dx24OpDelete = nullptr;
-FnCrtMalloc       g_origD3dx24OpNewArr = nullptr;
-FnCrtFree         g_origD3dx24OpDeleteArr = nullptr;
-FnCrtStrdup       g_origD3dx24Strdup = nullptr;
-FnWinHeapAlloc    g_origD3dx24HeapAlloc = nullptr;
-FnWinHeapReAlloc  g_origD3dx24HeapReAlloc = nullptr;
-FnWinHeapFree     g_origD3dx24HeapFree = nullptr;
-FnWinVirtualAlloc g_origD3dx24VirtualAlloc = nullptr;
-FnWinVirtualFree  g_origD3dx24VirtualFree = nullptr;
-
-std::atomic<uint32_t> g_d3dx24Calls{0};
-std::atomic<uint32_t> g_d3dx24LowMallocs{0};
-std::atomic<uint32_t> g_d3dx24LowHeapAllocs{0};
-std::atomic<uint32_t> g_d3dx24LowVaAllocs{0};
-std::atomic<uint32_t> g_d3dx24HighSeen{0};
-
-bool isBelow2Gb(const void* p, size_t sz) noexcept {
-    if (!p) return false;
-    const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
-    return addr < kLow2GbCeiling && sz <= (kLow2GbCeiling - addr);
-}
-
-bool initD3dx24LowPools(LoadOptLogFn logFn) {
-    if (!g_d3dx24Tracker) {
-        g_d3dx24Tracker = new D3dx24AllocTracker();
-    }
-    if (!g_d3dx24LowHeap) {
-        HANDLE h = HeapCreate(0, 64u * 1024u, kD3dx24LowHeapMaxBytes);
-        if (h) {
-            void* probe = HeapAlloc(h, 0, 64u);
-            if (probe && isBelow2Gb(probe, 64u)) {
-                HeapFree(h, 0, probe);
-                g_d3dx24LowHeap = h;
-            } else {
-                if (probe) HeapFree(h, 0, probe);
-                HeapDestroy(h);
-                if (logFn) logFn("d3dx9_24_laa: low HeapCreate landed >= 2GB (probe=%p), skipping heap", probe);
-            }
-        }
-    }
-
-    if (!g_d3dx24VaPool) {
-        void* vp = VirtualAlloc(nullptr, kD3dx24VaPoolBytes, MEM_RESERVE, PAGE_NOACCESS);
-        if (vp && isBelow2Gb(vp, kD3dx24VaPoolBytes)) {
-            g_d3dx24VaPool = static_cast<uint8_t*>(vp);
-        } else if (vp) {
-            VirtualFree(vp, 0, MEM_RELEASE);
-            if (logFn) logFn("d3dx9_24_laa: VirtualAlloc reserve landed >= 2GB (%p)", vp);
-        }
-    }
-
-    return g_d3dx24LowHeap != nullptr || g_d3dx24VaPool != nullptr;
-}
-
-void* allocD3dx24CrtLow(size_t req, DWORD heapFlags) noexcept {
-    if (!g_d3dx24LowHeap || !g_d3dx24Tracker) return nullptr;
-    void* p = HeapAlloc(g_d3dx24LowHeap, heapFlags, req);
-    if (!p) return nullptr;
-    if (!isBelow2Gb(p, req)) g_d3dx24HighSeen.fetch_add(1, std::memory_order_relaxed);
-    AcquireSRWLockExclusive(&g_d3dx24Lock);
-    g_d3dx24Tracker->crtAllocs[p] = req;
-    ReleaseSRWLockExclusive(&g_d3dx24Lock);
-    g_d3dx24LowMallocs.fetch_add(1, std::memory_order_relaxed);
-    return p;
-}
-
-bool freeD3dx24CrtLow(void* p) noexcept {
-    if (!g_d3dx24LowHeap || !g_d3dx24Tracker) return false;
-    bool owned = false;
-    AcquireSRWLockExclusive(&g_d3dx24Lock);
-    auto it = g_d3dx24Tracker->crtAllocs.find(p);
-    if (it != g_d3dx24Tracker->crtAllocs.end()) {
-        g_d3dx24Tracker->crtAllocs.erase(it);
-        HeapFree(g_d3dx24LowHeap, 0, p);
-        owned = true;
-    }
-    ReleaseSRWLockExclusive(&g_d3dx24Lock);
-    return owned;
-}
-
-PR_HOOK_ALIGN void* __cdecl hookD3dx24Malloc(size_t sz) {
-    const size_t req = (sz == 0u) ? 1u : sz;
-    if (void* p = allocD3dx24CrtLow(req, 0)) return p;
-    return g_origD3dx24Malloc ? g_origD3dx24Malloc(sz) : nullptr;
-}
-
-PR_HOOK_ALIGN void* __cdecl hookD3dx24Calloc(size_t n, size_t sz) {
-    if (n != 0u && sz > (std::numeric_limits<size_t>::max() / n)) return nullptr;
-    const size_t total = (n * sz == 0u) ? 1u : (n * sz);
-    if (void* p = allocD3dx24CrtLow(total, HEAP_ZERO_MEMORY)) return p;
-    return g_origD3dx24Calloc ? g_origD3dx24Calloc(n, sz) : nullptr;
-}
-
-PR_HOOK_ALIGN void __cdecl hookD3dx24Free(void* p) {
-    if (!p) return;
-    if (freeD3dx24CrtLow(p)) return;
-    if (g_origD3dx24Free) g_origD3dx24Free(p);
-}
-
-PR_HOOK_ALIGN void* __cdecl hookD3dx24OpNew(size_t sz) {
-    const size_t req = (sz == 0u) ? 1u : sz;
-    if (void* p = allocD3dx24CrtLow(req, 0)) return p;
-    return g_origD3dx24OpNew ? g_origD3dx24OpNew(sz) : nullptr;
-}
-
-PR_HOOK_ALIGN void __cdecl hookD3dx24OpDelete(void* p) {
-    if (!p) return;
-    if (freeD3dx24CrtLow(p)) return;
-    if (g_origD3dx24OpDelete) g_origD3dx24OpDelete(p);
-    else if (g_origD3dx24Free) g_origD3dx24Free(p);
-}
-
-PR_HOOK_ALIGN void* __cdecl hookD3dx24OpNewArr(size_t sz) {
-    const size_t req = (sz == 0u) ? 1u : sz;
-    if (void* p = allocD3dx24CrtLow(req, 0)) return p;
-    return g_origD3dx24OpNewArr ? g_origD3dx24OpNewArr(sz) : nullptr;
-}
-
-PR_HOOK_ALIGN void __cdecl hookD3dx24OpDeleteArr(void* p) {
-    if (!p) return;
-    if (freeD3dx24CrtLow(p)) return;
-    if (g_origD3dx24OpDeleteArr) g_origD3dx24OpDeleteArr(p);
-    else if (g_origD3dx24OpDelete) g_origD3dx24OpDelete(p);
-    else if (g_origD3dx24Free) g_origD3dx24Free(p);
-}
-
-PR_HOOK_ALIGN char* __cdecl hookD3dx24Strdup(const char* s) {
-    if (!s) return nullptr;
-    const size_t len = std::strlen(s) + 1u;
-    if (char* copy = static_cast<char*>(allocD3dx24CrtLow(len, 0))) {
-        std::memcpy(copy, s, len);
-        return copy;
-    }
-    return g_origD3dx24Strdup ? g_origD3dx24Strdup(s) : nullptr;
-}
-
-PR_HOOK_ALIGN void* __cdecl hookD3dx24Realloc(void* p, size_t sz) {
-    if (!p) return hookD3dx24Malloc(sz);
-    if (sz == 0u) {
-        hookD3dx24Free(p);
-        return nullptr;
-    }
-    if (g_d3dx24LowHeap && g_d3dx24Tracker) {
-        bool owned = false;
-        void* np = nullptr;
-        AcquireSRWLockExclusive(&g_d3dx24Lock);
-        auto it = g_d3dx24Tracker->crtAllocs.find(p);
-        if (it != g_d3dx24Tracker->crtAllocs.end()) {
-            owned = true;
-            const size_t oldSz = it->second;
-            np = HeapReAlloc(g_d3dx24LowHeap, 0, p, sz);
-            if (!np) {
-                // Allocate fresh in low heap if in-place grow failed.
-                np = HeapAlloc(g_d3dx24LowHeap, 0, sz);
-                if (np) {
-                    std::memcpy(np, p, oldSz < sz ? oldSz : sz);
-                    HeapFree(g_d3dx24LowHeap, 0, p);
-                }
-            }
-            if (np) {
-                if (np != p) {
-                    g_d3dx24Tracker->crtAllocs.erase(it);
-                    g_d3dx24Tracker->crtAllocs[np] = sz;
-                } else {
-                    it->second = sz;
-                }
-            }
-        }
-        ReleaseSRWLockExclusive(&g_d3dx24Lock);
-        if (owned) {
-            if (np) {
-                if (!isBelow2Gb(np, sz)) g_d3dx24HighSeen.fetch_add(1, std::memory_order_relaxed);
-                g_d3dx24LowMallocs.fetch_add(1, std::memory_order_relaxed);
-            }
-            return np;
-        }
-    }
-    return g_origD3dx24Realloc ? g_origD3dx24Realloc(p, sz) : nullptr;
-}
-
-PR_HOOK_ALIGN HANDLE WINAPI hookD3dx24GetProcessHeap() {
-    return g_d3dx24LowHeap ? g_d3dx24LowHeap : GetProcessHeap();
-}
-
-PR_HOOK_ALIGN LPVOID WINAPI hookD3dx24HeapAlloc(HANDLE hHeap, DWORD dwFlags, SIZE_T dwBytes) {
-    if (g_d3dx24LowHeap && g_d3dx24Tracker && hHeap == g_d3dx24LowHeap) {
-        LPVOID p = HeapAlloc(g_d3dx24LowHeap, dwFlags, dwBytes);
-        if (p) {
-            if (!isBelow2Gb(p, dwBytes)) g_d3dx24HighSeen.fetch_add(1, std::memory_order_relaxed);
-            AcquireSRWLockExclusive(&g_d3dx24Lock);
-            g_d3dx24Tracker->heapAllocs.insert(p);
-            ReleaseSRWLockExclusive(&g_d3dx24Lock);
-            g_d3dx24LowHeapAllocs.fetch_add(1, std::memory_order_relaxed);
-        }
-        return p;
-    }
-    return g_origD3dx24HeapAlloc ? g_origD3dx24HeapAlloc(hHeap, dwFlags, dwBytes)
-                                 : HeapAlloc(hHeap, dwFlags, dwBytes);
-}
-
-PR_HOOK_ALIGN LPVOID WINAPI hookD3dx24HeapReAlloc(HANDLE hHeap, DWORD dwFlags, LPVOID lpMem, SIZE_T dwBytes) {
-    if (!lpMem) {
-        return hookD3dx24HeapAlloc(hHeap, dwFlags, dwBytes);
-    }
-    if (g_d3dx24LowHeap && g_d3dx24Tracker && hHeap == g_d3dx24LowHeap) {
-        bool owned = false;
-        LPVOID np = nullptr;
-        AcquireSRWLockExclusive(&g_d3dx24Lock);
-        auto it = g_d3dx24Tracker->heapAllocs.find(lpMem);
-        if (it != g_d3dx24Tracker->heapAllocs.end()) {
-            owned = true;
-            // Mask off HEAP_GENERATE_EXCEPTIONS while holding g_d3dx24Lock so an SEH
-            // exception cannot unwind past ReleaseSRWLockExclusive and deadlock the lock.
-            np = HeapReAlloc(g_d3dx24LowHeap, dwFlags & ~HEAP_GENERATE_EXCEPTIONS, lpMem, dwBytes);
-            if (np && np != lpMem) {
-                g_d3dx24Tracker->heapAllocs.erase(it);
-                g_d3dx24Tracker->heapAllocs.insert(np);
-            }
-        }
-        ReleaseSRWLockExclusive(&g_d3dx24Lock);
-        if (owned) {
-            if (np) {
-                if (!isBelow2Gb(np, dwBytes)) g_d3dx24HighSeen.fetch_add(1, std::memory_order_relaxed);
-                g_d3dx24LowHeapAllocs.fetch_add(1, std::memory_order_relaxed);
-            }
-            return np;
-        }
-        // Fallback if pointer was allocated from real process heap before IAT patch.
-        return g_origD3dx24HeapReAlloc ? g_origD3dx24HeapReAlloc(GetProcessHeap(), dwFlags, lpMem, dwBytes)
-                                       : HeapReAlloc(GetProcessHeap(), dwFlags, lpMem, dwBytes);
-    }
-    return g_origD3dx24HeapReAlloc ? g_origD3dx24HeapReAlloc(hHeap, dwFlags, lpMem, dwBytes)
-                                   : HeapReAlloc(hHeap, dwFlags, lpMem, dwBytes);
-}
-
-PR_HOOK_ALIGN BOOL WINAPI hookD3dx24HeapFree(HANDLE hHeap, DWORD dwFlags, LPVOID lpMem) {
-    if (!lpMem) return TRUE;
-    if (g_d3dx24LowHeap && g_d3dx24Tracker && hHeap == g_d3dx24LowHeap) {
-        bool owned = false;
-        BOOL ok = FALSE;
-        AcquireSRWLockExclusive(&g_d3dx24Lock);
-        auto it = g_d3dx24Tracker->heapAllocs.find(lpMem);
-        if (it != g_d3dx24Tracker->heapAllocs.end()) {
-            g_d3dx24Tracker->heapAllocs.erase(it);
-            ok = HeapFree(g_d3dx24LowHeap, dwFlags & ~HEAP_GENERATE_EXCEPTIONS, lpMem);
-            owned = true;
-        }
-        ReleaseSRWLockExclusive(&g_d3dx24Lock);
-        if (owned) {
-            return ok;
-        }
-        // Fallback if pointer was allocated from real process heap before IAT patch.
-        return HeapFree(GetProcessHeap(), dwFlags, lpMem);
-    }
-    return g_origD3dx24HeapFree ? g_origD3dx24HeapFree(hHeap, dwFlags, lpMem)
-                                : HeapFree(hHeap, dwFlags, lpMem);
-}
-
-bool vaBitIsSet(size_t idx) noexcept {
-    return (g_d3dx24VaBitmap[idx >> 6u] & (1ULL << (idx & 63u))) != 0ULL;
-}
-
-void vaSetBits(size_t start, size_t count, bool val) noexcept {
-    for (size_t i = 0u; i < count; ++i) {
-        const size_t idx = start + i;
-        if (val) {
-            g_d3dx24VaBitmap[idx >> 6u] |= (1ULL << (idx & 63u));
-        } else {
-            g_d3dx24VaBitmap[idx >> 6u] &= ~(1ULL << (idx & 63u));
-        }
-    }
-}
-
-PR_HOOK_ALIGN LPVOID WINAPI hookD3dx24VirtualAlloc(LPVOID lpAddress, SIZE_T dwSize,
-                                                   DWORD flAllocationType, DWORD flProtect) {
-    if (lpAddress == nullptr && g_d3dx24VaPool != nullptr && dwSize > 0u && dwSize <= kD3dx24VaPoolBytes) {
-        const size_t needSlots = (dwSize + kD3dx24VaSlotBytes - 1u) / kD3dx24VaSlotBytes;
-        size_t foundStart = kD3dx24VaPoolSlots;
-
-        AcquireSRWLockExclusive(&g_d3dx24VaLock);
-        size_t run = 0u;
-        for (size_t i = 0u; i < kD3dx24VaPoolSlots; ++i) {
-            if (!vaBitIsSet(i)) {
-                ++run;
-                if (run == needSlots) {
-                    foundStart = i + 1u - needSlots;
-                    vaSetBits(foundStart, needSlots, true);
-                    g_d3dx24VaSlotCount[foundStart] = static_cast<uint16_t>(needSlots);
-                    break;
-                }
-            } else {
-                run = 0u;
-            }
-        }
-        ReleaseSRWLockExclusive(&g_d3dx24VaLock);
-
-        if (foundStart < kD3dx24VaPoolSlots) {
-            uint8_t* addr = g_d3dx24VaPool + foundStart * kD3dx24VaSlotBytes;
-            if ((flAllocationType & MEM_COMMIT) != 0u) {
-                LPVOID committed = VirtualAlloc(addr, dwSize, MEM_COMMIT, flProtect);
-                if (!committed) {
-                    AcquireSRWLockExclusive(&g_d3dx24VaLock);
-                    vaSetBits(foundStart, needSlots, false);
-                    g_d3dx24VaSlotCount[foundStart] = 0u;
-                    ReleaseSRWLockExclusive(&g_d3dx24VaLock);
-                    return nullptr;
-                }
-            }
-            g_d3dx24LowVaAllocs.fetch_add(1, std::memory_order_relaxed);
-            return addr;
-        }
-    }
-
-    LPVOID p = g_origD3dx24VirtualAlloc
-        ? g_origD3dx24VirtualAlloc(lpAddress, dwSize, flAllocationType, flProtect)
-        : VirtualAlloc(lpAddress, dwSize, flAllocationType, flProtect);
-    if (lpAddress == nullptr && p && !isBelow2Gb(p, dwSize)) {
-        g_d3dx24HighSeen.fetch_add(1, std::memory_order_relaxed);
-    }
-    return p;
-}
-
-PR_HOOK_ALIGN BOOL WINAPI hookD3dx24VirtualFree(LPVOID lpAddress, SIZE_T dwSize, DWORD dwFreeType) {
-    if (lpAddress != nullptr && g_d3dx24VaPool != nullptr) {
-        const uintptr_t addr = reinterpret_cast<uintptr_t>(lpAddress);
-        const uintptr_t base = reinterpret_cast<uintptr_t>(g_d3dx24VaPool);
-        if (addr >= base && addr < base + kD3dx24VaPoolBytes) {
-            if ((dwFreeType & MEM_RELEASE) != 0u) {
-                const size_t off = static_cast<size_t>(addr - base);
-                if ((off & (kD3dx24VaSlotBytes - 1u)) == 0u) {
-                    const size_t start = off / kD3dx24VaSlotBytes;
-                    size_t count = 0u;
-                    AcquireSRWLockExclusive(&g_d3dx24VaLock);
-                    count = g_d3dx24VaSlotCount[start];
-                    if (count > 0u && start + count <= kD3dx24VaPoolSlots) {
-                        g_d3dx24VaSlotCount[start] = 0u;
-                    } else {
-                        count = 0u;
-                    }
-                    ReleaseSRWLockExclusive(&g_d3dx24VaLock);
-                    if (count > 0u) {
-                        // Decommit BEFORE clearing bitmap bits so a concurrent VirtualAlloc
-                        // cannot reallocate and commit this range out from under MEM_DECOMMIT.
-                        if (VirtualFree(lpAddress, count * kD3dx24VaSlotBytes, MEM_DECOMMIT)) {
-                            AcquireSRWLockExclusive(&g_d3dx24VaLock);
-                            vaSetBits(start, count, false);
-                            ReleaseSRWLockExclusive(&g_d3dx24VaLock);
-                        }
-                        return TRUE;
-                    }
-                }
-                return TRUE;
-            }
-            return VirtualFree(lpAddress, dwSize, dwFreeType);
-        }
-    }
-    return g_origD3dx24VirtualFree
-        ? g_origD3dx24VirtualFree(lpAddress, dwSize, dwFreeType)
-        : VirtualFree(lpAddress, dwSize, dwFreeType);
-}
-
-bool equalsCI(const char* a, const char* b) noexcept {
-    if (!a || !b) return false;
-    while (*a && *b) {
-        if (std::tolower(static_cast<unsigned char>(*a)) !=
-            std::tolower(static_cast<unsigned char>(*b))) {
-            return false;
-        }
-        ++a;
-        ++b;
-    }
-    return *a == '\0' && *b == '\0';
-}
-
-int patchD3dx24Iat(HMODULE mod) {
-    if (!mod) return 0;
-    auto* base = reinterpret_cast<uint8_t*>(mod);
-    if (!isReadable(base, sizeof(IMAGE_DOS_HEADER))) return 0;
-    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew < 0 || dos->e_lfanew > 0x10000) return 0;
-    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS32*>(base + dos->e_lfanew);
-    if (!isReadable(nt, sizeof(IMAGE_NT_HEADERS32)) || nt->Signature != IMAGE_NT_SIGNATURE) return 0;
-
-    const auto& impDir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
-    if (impDir.VirtualAddress == 0u || impDir.Size < sizeof(IMAGE_IMPORT_DESCRIPTOR)) return 0;
-
-    auto* desc = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(base + impDir.VirtualAddress);
-    int patched = 0;
-
-    for (; isReadable(desc, sizeof(IMAGE_IMPORT_DESCRIPTOR)) && desc->Name != 0u; ++desc) {
-        const char* dllName = reinterpret_cast<const char*>(base + desc->Name);
-        if (!isReadable(dllName, 1u)) continue;
-
-        const bool isKernel32 = equalsCI(dllName, "kernel32.dll");
-        const bool isMsvcrt   = equalsCI(dllName, "msvcrt.dll");
-        if (!isKernel32 && !isMsvcrt) continue;
-
-        const DWORD origRva = desc->OriginalFirstThunk ? desc->OriginalFirstThunk : desc->FirstThunk;
-        if (origRva == 0u || desc->FirstThunk == 0u) continue;
-
-        const auto* origThunk = reinterpret_cast<const IMAGE_THUNK_DATA32*>(base + origRva);
-        auto* iatThunk = reinterpret_cast<IMAGE_THUNK_DATA32*>(base + desc->FirstThunk);
-
-        for (; isReadable(origThunk, sizeof(IMAGE_THUNK_DATA32)) &&
-               isReadable(iatThunk, sizeof(IMAGE_THUNK_DATA32)) &&
-               origThunk->u1.AddressOfData != 0u;
-             ++origThunk, ++iatThunk) {
-            if ((origThunk->u1.Ordinal & IMAGE_ORDINAL_FLAG32) != 0u) continue;
-            const auto* ibn = reinterpret_cast<const IMAGE_IMPORT_BY_NAME*>(base + origThunk->u1.AddressOfData);
-            if (!isReadable(ibn, sizeof(IMAGE_IMPORT_BY_NAME))) continue;
-            const char* fnName = reinterpret_cast<const char*>(ibn->Name);
-
-            void* replacement = nullptr;
-            void** origOut = nullptr;
-            if (isMsvcrt && g_d3dx24LowHeap) {
-                if (std::strcmp(fnName, "malloc") == 0) {
-                    replacement = reinterpret_cast<void*>(&hookD3dx24Malloc);
-                    origOut = reinterpret_cast<void**>(&g_origD3dx24Malloc);
-                } else if (std::strcmp(fnName, "calloc") == 0) {
-                    replacement = reinterpret_cast<void*>(&hookD3dx24Calloc);
-                    origOut = reinterpret_cast<void**>(&g_origD3dx24Calloc);
-                } else if (std::strcmp(fnName, "realloc") == 0) {
-                    replacement = reinterpret_cast<void*>(&hookD3dx24Realloc);
-                    origOut = reinterpret_cast<void**>(&g_origD3dx24Realloc);
-                } else if (std::strcmp(fnName, "free") == 0) {
-                    replacement = reinterpret_cast<void*>(&hookD3dx24Free);
-                    origOut = reinterpret_cast<void**>(&g_origD3dx24Free);
-                } else if (std::strcmp(fnName, "??2@YAPAXI@Z") == 0) {
-                    replacement = reinterpret_cast<void*>(&hookD3dx24OpNew);
-                    origOut = reinterpret_cast<void**>(&g_origD3dx24OpNew);
-                } else if (std::strcmp(fnName, "??3@YAXPAX@Z") == 0) {
-                    replacement = reinterpret_cast<void*>(&hookD3dx24OpDelete);
-                    origOut = reinterpret_cast<void**>(&g_origD3dx24OpDelete);
-                } else if (std::strcmp(fnName, "??_U@YAPAXI@Z") == 0) {
-                    replacement = reinterpret_cast<void*>(&hookD3dx24OpNewArr);
-                    origOut = reinterpret_cast<void**>(&g_origD3dx24OpNewArr);
-                } else if (std::strcmp(fnName, "??_V@YAXPAX@Z") == 0) {
-                    replacement = reinterpret_cast<void*>(&hookD3dx24OpDeleteArr);
-                    origOut = reinterpret_cast<void**>(&g_origD3dx24OpDeleteArr);
-                } else if (std::strcmp(fnName, "_strdup") == 0) {
-                    replacement = reinterpret_cast<void*>(&hookD3dx24Strdup);
-                    origOut = reinterpret_cast<void**>(&g_origD3dx24Strdup);
-                }
-            } else if (isKernel32) {
-                if (g_d3dx24LowHeap && std::strcmp(fnName, "GetProcessHeap") == 0) {
-                    replacement = reinterpret_cast<void*>(&hookD3dx24GetProcessHeap);
-                } else if (g_d3dx24LowHeap && std::strcmp(fnName, "HeapAlloc") == 0) {
-                    replacement = reinterpret_cast<void*>(&hookD3dx24HeapAlloc);
-                    origOut = reinterpret_cast<void**>(&g_origD3dx24HeapAlloc);
-                } else if (g_d3dx24LowHeap && std::strcmp(fnName, "HeapReAlloc") == 0) {
-                    replacement = reinterpret_cast<void*>(&hookD3dx24HeapReAlloc);
-                    origOut = reinterpret_cast<void**>(&g_origD3dx24HeapReAlloc);
-                } else if (g_d3dx24LowHeap && std::strcmp(fnName, "HeapFree") == 0) {
-                    replacement = reinterpret_cast<void*>(&hookD3dx24HeapFree);
-                    origOut = reinterpret_cast<void**>(&g_origD3dx24HeapFree);
-                } else if (g_d3dx24VaPool && std::strcmp(fnName, "VirtualAlloc") == 0) {
-                    replacement = reinterpret_cast<void*>(&hookD3dx24VirtualAlloc);
-                    origOut = reinterpret_cast<void**>(&g_origD3dx24VirtualAlloc);
-                } else if (g_d3dx24VaPool && std::strcmp(fnName, "VirtualFree") == 0) {
-                    replacement = reinterpret_cast<void*>(&hookD3dx24VirtualFree);
-                    origOut = reinterpret_cast<void**>(&g_origD3dx24VirtualFree);
-                }
-            }
-
-            if (!replacement) continue;
-            ScopedProtect guard(&iatThunk->u1.Function, sizeof(DWORD), PAGE_READWRITE);
-            if (!guard.ok()) continue;
-            if (origOut && *origOut == nullptr) {
-                *origOut = reinterpret_cast<void*>(static_cast<uintptr_t>(iatThunk->u1.Function));
-            }
-            iatThunk->u1.Function = static_cast<DWORD>(reinterpret_cast<uintptr_t>(replacement));
-            ++patched;
-        }
-    }
-    return patched;
-}
-
-void ensureD3dx24Patched() {
-    if (g_d3dx24IatPatched.load(std::memory_order_acquire)) return;
-    AcquireSRWLockExclusive(&g_d3dx24Lock);
-    if (!g_d3dx24IatPatched.load(std::memory_order_relaxed)) {
-        HMODULE mod = GetModuleHandleA("d3dx9_24.dll");
-        if (!mod) mod = LoadLibraryA("d3dx9_24.dll");
-        const int slots = mod ? patchD3dx24Iat(mod) : 0;
-        g_d3dx24IatPatched.store(true, std::memory_order_release);
-        if (g_loadLogFn) {
-            g_loadLogFn("d3dx9_24_laa: patched d3dx9_24.dll IAT (mod=%p slots=%d lowHeap=%p vaPool=%p)",
-                        mod, slots, g_d3dx24LowHeap, g_d3dx24VaPool);
-        }
-    }
-    ReleaseSRWLockExclusive(&g_d3dx24Lock);
-}
-
-PR_HOOK_ALIGN HRESULT __fastcall hookD3dx24CreateEffectCompiler(
-    const void* pSrcData, UINT SrcDataLen,
-    const void* pDefines, void* pInclude, DWORD Flags,
-    void** ppEffectCompiler, void** ppParseErrors) {
-    ensureD3dx24Patched();
-    g_d3dx24Calls.fetch_add(1, std::memory_order_relaxed);
-    HRESULT hr = g_origD3dx24CreateComp
-        ? g_origD3dx24CreateComp(pSrcData, SrcDataLen, pDefines, pInclude, Flags, ppEffectCompiler, ppParseErrors)
-        : E_FAIL;
-    if (SUCCEEDED(hr) && ppEffectCompiler && *ppEffectCompiler &&
-        !isBelow2Gb(*ppEffectCompiler, sizeof(void*))) {
-        g_d3dx24HighSeen.fetch_add(1, std::memory_order_relaxed);
-        if (g_loadLogFn) {
-            g_loadLogFn("WARN d3dx9_24_laa: compiler object landed >= 2GB (%p)", *ppEffectCompiler);
-        }
-    }
-    return hr;
-}
-
-bool installD3dx24LaaFix(uintptr_t rendBase, LoadOptLogFn logFn) {
-    if (!initD3dx24LowPools(logFn)) {
-        if (logFn) logFn("d3dx9_24_laa: failed to reserve low-2GB pools, skipping");
-        return false;
-    }
-
-    const uintptr_t expected = rendBase + proffsets::renddx9::kFn_D3DX24_CreateEffectCompiler;
-    const uintptr_t sites[2] = {
-        proffsets::renddx9::kCallSite_EffectMgr_D3DX24Comp,
-        proffsets::renddx9::kCallSite_Permutator_D3DX24Comp,
-    };
-    int patched = 0;
-    for (uintptr_t rva : sites) {
-        void* orig = nullptr;
-        if (patchRel32Call(reinterpret_cast<uint8_t*>(rendBase + rva), expected,
-                           reinterpret_cast<const void*>(&hookD3dx24CreateEffectCompiler),
-                           &orig, logFn, "d3dx9_24_laa")) {
-            g_origD3dx24CreateComp = reinterpret_cast<FnD3dx24CreateComp>(orig);
-            ++patched;
-        }
-    }
-    g_d3dx24LaaApplied = (patched > 0);
-    if (logFn) {
-        logFn("d3dx9_24_laa installed: sites=%d/2 lowHeap=%p vaPool=%p",
-              patched, g_d3dx24LowHeap, g_d3dx24VaPool);
-    }
-    return g_d3dx24LaaApplied;
 }
 
 // ---------------------------------------------------------------------------
@@ -2234,7 +1280,6 @@ void installLoadOptHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg,
     g_exeBase = reinterpret_cast<uintptr_t>(exeMod);
     g_rendBase = reinterpret_cast<uintptr_t>(rendMod);
     g_loadLogFn = logFn;
-    g_shaderDiagEnabled = cfg.shaderDiag;
     uintptr_t rendBase = g_rendBase;
 
     if (cfg.optFastGameSpy && g_exeBase) {
@@ -2262,19 +1307,10 @@ void installLoadOptHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg,
         if (cfg.optThrottleShaderLoadUi) {
             installThrottleShaderLoadUi(rendBase, logFn);
         }
-        installD3dx24LaaFix(rendBase, logFn);
+        installD3dx24LaaHooks(rendBase, logFn);
         if (cfg.shaderDiag) {
-            installShaderDiagHooks(rendBase, logFn);
+            installShaderDiagHooks(rendBase, logFn, &fillL2bSnapshot, &logFxReadSamples);
         }
-    }
-}
-
-void diagCheckSkinnedShaderLookup(uint32_t bits, const char* caller) {
-    if (!g_shaderDiagEnabled || !g_rendBase || !g_loadLogFn) return;
-    const auto* smMap = reinterpret_cast<const TechMapRaw*>(
-        g_rendBase + proffsets::renddx9::kGlobal_SM_TechniquesMap);
-    if (!techMapContainsKey(smMap, bits)) {
-        logSkinnedShaderMiss(bits, caller);
     }
 }
 
@@ -2315,31 +1351,7 @@ void logLoadOptStats(LoadOptLogFn logFn) {
               static_cast<unsigned>(g_fxReadsOther.load(std::memory_order_relaxed)));
         logFxReadSamples(logFn);
     }
-    if (g_shaderDiagApplied && g_rendBase) {
-        char voBuf[128];
-        formatVideoState(voBuf, sizeof(voBuf));
-        const auto readByte = [](uintptr_t addr) -> int {
-            const auto* p = reinterpret_cast<const uint8_t*>(addr);
-            return isReadable(p, 1) ? static_cast<int>(*p) : -1;
-        };
-        char smMaskBuf[96];
-        uint32_t smMaskCnt = 0u;
-        formatQualityMasks(reinterpret_cast<const VC71Vector<uint32_t>*>(
-            g_rendBase + proffsets::renddx9::kGlobal_SkinnedMeshQualityMasks), smMaskBuf, sizeof(smMaskBuf), smMaskCnt);
-        char mfxCacheBuf[256];
-        formatMetaFxCache(mfxCacheBuf, sizeof(mfxCacheBuf));
-        logFn("shader_diag state: %s pending(stm=%d bm=%d sm=%d firstRel=%d) "
-              "mapSz(stm=%u bm=%u sm=%u) smMasks(%u)=[%s] mfx=[%s]",
-              voBuf,
-              readByte(g_rendBase + proffsets::renddx9::kGlobal_STM_TechniquesPending),
-              readByte(g_rendBase + proffsets::renddx9::kGlobal_BM_TechniquesPending),
-              readByte(g_rendBase + proffsets::renddx9::kGlobal_SM_TechniquesPending),
-              readByte(g_rendBase + proffsets::renddx9::kGlobal_FirstLevelShaderReload),
-              static_cast<unsigned>(readTechMapSize(g_rendBase + proffsets::renddx9::kGlobal_STM_TechniquesMap)),
-              static_cast<unsigned>(readTechMapSize(g_rendBase + proffsets::renddx9::kGlobal_BM_TechniquesMap)),
-              static_cast<unsigned>(readTechMapSize(g_rendBase + proffsets::renddx9::kGlobal_SM_TechniquesMap)),
-              static_cast<unsigned>(smMaskCnt), smMaskBuf, mfxCacheBuf);
-    }
+    logShaderDiagStats(logFn);
     if (g_l10aApplied || g_l10bApplied) {
         size_t totalEntries = 0;
         size_t totalBytes = 0;
@@ -2369,21 +1381,7 @@ void logLoadOptStats(LoadOptLogFn logFn) {
               static_cast<unsigned>(g_l12Skipped.load(std::memory_order_relaxed)),
               static_cast<unsigned>(g_l12PresentNoWait.load(std::memory_order_relaxed)));
     }
-    if (g_d3dx24LaaApplied) {
-        size_t liveCrt = 0u;
-        if (g_d3dx24Tracker) {
-            AcquireSRWLockShared(&g_d3dx24Lock);
-            liveCrt = g_d3dx24Tracker->crtAllocs.size();
-            ReleaseSRWLockShared(&g_d3dx24Lock);
-        }
-        logFn("d3dx9_24_laa stats: calls=%u lowMalloc=%u lowHeap=%u lowVa=%u liveCrt=%u highSeen=%u",
-              static_cast<unsigned>(g_d3dx24Calls.load(std::memory_order_relaxed)),
-              static_cast<unsigned>(g_d3dx24LowMallocs.load(std::memory_order_relaxed)),
-              static_cast<unsigned>(g_d3dx24LowHeapAllocs.load(std::memory_order_relaxed)),
-              static_cast<unsigned>(g_d3dx24LowVaAllocs.load(std::memory_order_relaxed)),
-              static_cast<unsigned>(liveCrt),
-              static_cast<unsigned>(g_d3dx24HighSeen.load(std::memory_order_relaxed)));
-    }
+    logD3dx24LaaStats(logFn);
 }
 
 } // namespace propti

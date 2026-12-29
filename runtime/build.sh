@@ -208,6 +208,7 @@ SRCS=(
   "$RT/common/thread_pool.cpp"
   "$RT/pr_opti/src/dllmain.cpp"
   "$RT/pr_opti/src/console_opt.cpp"
+  "$RT/pr_opti/src/d3dx24_laa.cpp"
   "$RT/pr_opti/src/disconnect_opt.cpp"
   "$RT/pr_opti/src/enqueue_bundled.cpp"
   "$RT/pr_opti/src/enqueue_opt.cpp"
@@ -236,6 +237,7 @@ SRCS=(
   "$RT/pr_opti/src/ra_direct_ops.cpp"
   "$RT/pr_opti/src/ra_instancing.cpp"
   "$RT/pr_opti/src/ra_shader_opt.cpp"
+  "$RT/pr_opti/src/shader_diag.cpp"
   "$RT/pr_opti/src/sim_interp_snap.cpp"
   "$RT/pr_opti/src/sim_phys_nodes.cpp"
   "$RT/pr_opti/src/skel_anim_opt.cpp"
@@ -306,6 +308,7 @@ if dep_needs_rebuild "$MEM_OBJ" "$MEM_DEP" "$RT/memory_dll/memory_dll.cpp" "$RT/
     -ffunction-sections -fdata-sections -fvisibility=hidden \
     -Wall -Wextra -Wno-unused-parameter \
     -D_WIN32_WINNT=0x0601 -DWIN32_LEAN_AND_MEAN -DNOMINMAX \
+    "-I${RT}/common" \
     -MMD -MF "$MEM_DEP" \
     -c "$RT/memory_dll/memory_dll.cpp" -o "$MEM_OBJ"
 fi

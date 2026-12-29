@@ -216,47 +216,22 @@ void releaseInflightBytesLocked(size_t n, bool wakeAll = false) noexcept {
     wakeSpaceWaitersLocked(wakeAll);
 }
 
-struct PageRangeCache {
-    uintptr_t base = 0u;
-    uintptr_t end  = 0u;
-
-    inline bool isReadable(const void* ptr, size_t len) noexcept {
-        if (!ptr) return false;
-        if (len == 0u) return true;
-        const uintptr_t p = reinterpret_cast<uintptr_t>(ptr);
-        if (p >= base && p < end && len <= (end - p)) return true;
-        MEMORY_BASIC_INFORMATION mbi{};
-        if (VirtualQuery(ptr, &mbi, sizeof(mbi)) == 0) return false;
-        if (mbi.State != MEM_COMMIT) return false;
-        if (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) return false;
-        const uintptr_t rbase = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
-        if (p < rbase) return false;
-        const uintptr_t offset = p - rbase;
-        if (offset >= mbi.RegionSize || len > (mbi.RegionSize - offset)) return false;
-        if (mbi.RegionSize <= UINTPTR_MAX - rbase) {
-            base = rbase;
-            end  = rbase + mbi.RegionSize;
-        }
-        return true;
-    }
-
-    inline bool readStringView(const VC71String* s, const char*& outPtr, size_t& outLen,
-                               PageRangeCache& strCache) noexcept {
-        outPtr = nullptr;
-        outLen = 0u;
-        if (!s || !isReadable(s, sizeof(VC71String))) return false;
-        const uint32_t sz = s->size;
-        const uint32_t cap = s->capacity;
-        if (cap > 65536u || sz > cap) return false;
-        if (sz == 0u) return true;
-        const char* p = s->c_str();
-        if (!p) return false;
-        if (cap >= 16u && !strCache.isReadable(p, sz)) return false;
-        outPtr = p;
-        outLen = sz;
-        return true;
-    }
-};
+inline bool readVc71StringViewCached(const VC71String* s, const char*& outPtr, size_t& outLen,
+                                     ReadRangeCache& objCache, ReadRangeCache& strCache) noexcept {
+    outPtr = nullptr;
+    outLen = 0u;
+    if (!s || !objCache.isReadable(s, sizeof(VC71String))) return false;
+    const uint32_t sz = s->size;
+    const uint32_t cap = s->capacity;
+    if (cap > 65536u || sz > cap) return false;
+    if (sz == 0u) return true;
+    const char* p = s->c_str();
+    if (!p) return false;
+    if (cap >= 16u && !strCache.isReadable(p, sz)) return false;
+    outPtr = p;
+    outLen = sz;
+    return true;
+}
 
 void drainProbeReaders() noexcept {
     uint32_t spins = 0u;
@@ -625,9 +600,9 @@ PR_HOOK_ALIGN void __fastcall hookGeomLoadUsed(void* gtm, void* /*edx*/) {
     char normBase[1024];
     char cand[1056];
 
-    PageRangeCache nodeCache;
-    PageRangeCache objCache;
-    PageRangeCache strCache;
+    ReadRangeCache nodeCache;
+    ReadRangeCache objCache;
+    ReadRangeCache strCache;
     walkVc71Tree(tmplMap, 65536u, [&](Vc71TreeNode* node) {
         auto* nb = reinterpret_cast<uint8_t*>(node);
         if (!nodeCache.isReadable(nb, 0x2C)) return;
@@ -642,8 +617,8 @@ PR_HOOK_ALIGN void __fastcall hookGeomLoadUsed(void* gtm, void* /*edx*/) {
         size_t gNameLen = 0u;
         const char* gPathPtr = nullptr;
         size_t gPathLen = 0u;
-        if (!objCache.readStringView(nameStr, gNamePtr, gNameLen, strCache) || gNameLen == 0u) return;
-        if (!objCache.readStringView(pathStr, gPathPtr, gPathLen, strCache) || gPathLen == 0u) return;
+        if (!readVc71StringViewCached(nameStr, gNamePtr, gNameLen, objCache, strCache) || gNameLen == 0u) return;
+        if (!readVc71StringViewCached(pathStr, gPathPtr, gPathLen, objCache, strCache) || gPathLen == 0u) return;
 
         const size_t totalRaw = gPathLen + 1u + meshSubdirLen + 1u + gNameLen;
         if (totalRaw >= sizeof(rawBase)) return;
@@ -708,9 +683,9 @@ void collectTexSweepPending(ArchiveSnapshot* snap, void* texMgr, bool pass2, std
     char cand[512];
     char sufCand[656];
 
-    PageRangeCache nodeCache;
-    PageRangeCache texCache;
-    PageRangeCache strCache;
+    ReadRangeCache nodeCache;
+    ReadRangeCache texCache;
+    ReadRangeCache strCache;
     walkVc71Tree(texMap, 65536u, [&](Vc71TreeNode* node) {
         auto* nb = reinterpret_cast<uint8_t*>(node);
         if (!nodeCache.isReadable(nb, 0x2C)) return;
@@ -729,7 +704,7 @@ void collectTexSweepPending(ArchiveSnapshot* snap, void* texMgr, bool pass2, std
 
         const char* keyPtr = nullptr;
         size_t keyLen = 0u;
-        if (!nodeCache.readStringView(keyStr, keyPtr, keyLen, strCache) || keyLen == 0u) return;
+        if (!readVc71StringViewCached(keyStr, keyPtr, keyLen, nodeCache, strCache) || keyLen == 0u) return;
 
         size_t normLen = 0u;
         if (!normalizeSlashLower(keyPtr, keyLen, cand, sizeof(cand) - 4u, normLen) || normLen == 0u) return;

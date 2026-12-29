@@ -319,13 +319,18 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookVisualDistanceUpdate(ObjectDraw
                 rej = 3; // attached to parent / currently in vehicle
             }
 
-            const bool hasActiveIk =
-                (*reinterpret_cast<void* const*>(sb + proffsets::exe::kSoldier_IkObjectOff) != nullptr) &&
-                (*reinterpret_cast<void* const*>(sb + proffsets::exe::kSoldier_IkTmplCompOff) != nullptr);
+            bool hasActiveIk = false;
+            bool throttleSoldier = false;
+            if (rej == 0) {
+                throttleSoldier = (distSq >= (45.0f * 45.0f));
+            } else if (rej == 3 && distSq >= (60.0f * 60.0f)) {
+                hasActiveIk =
+                    (*reinterpret_cast<void* const*>(sb + proffsets::exe::kSoldier_IkObjectOff) != nullptr) &&
+                    (*reinterpret_cast<void* const*>(sb + proffsets::exe::kSoldier_IkTmplCompOff) != nullptr);
+                throttleSoldier = !hasActiveIk || (distSq >= (150.0f * 150.0f));
+            }
 
-            if ((rej == 0 && distSq >= (45.0f * 45.0f)) ||
-                (rej == 3 && !hasActiveIk && distSq >= (60.0f * 60.0f)) ||
-                (rej == 3 && hasActiveIk && distSq >= (150.0f * 150.0f))) {
+            if (throttleSoldier) {
                 const uint32_t stride = (rej == 0)
                     ? ((distSq >= (150.0f * 150.0f)) ? 4u
                      : (distSq >= (90.0f * 90.0f))   ? 3u
@@ -419,7 +424,6 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookVisualDistanceUpdate(ObjectDraw
             } else {
                 ++g_statVisSoldiersOther;
                 if (rej == 1) ++g_statVisSoldOthMode;
-                else if (rej == 2) ++g_statVisSoldOthRag;
                 else ++g_statVisSoldOthVeh;
             }
         };

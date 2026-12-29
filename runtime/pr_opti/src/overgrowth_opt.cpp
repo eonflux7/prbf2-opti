@@ -25,7 +25,6 @@ namespace {
 
 uint8_t* g_rendBase = nullptr;
 ThreadPool* g_pool = nullptr;
-bool g_mtOverGrowth = false;
 bool g_logEnabled = false;
 
 FnOgUpdate         g_ogUpdate = nullptr;
@@ -374,6 +373,67 @@ void populateTypeCullMeta(const OverGrowthRaw* self, bool scaleAndDistReady, boo
     }
 }
 
+inline uint32_t beginPatchSliceCollection(int32_t patchesX, int32_t patchesZ) {
+    g_patchSlices.clear();
+    const size_t totalPatches = (patchesX > 0 && patchesZ > 0)
+        ? static_cast<size_t>(patchesX) * static_cast<size_t>(patchesZ)
+        : 0u;
+    if (g_patchStamp.size() < totalPatches) {
+        g_patchStamp.assign(totalPatches, 0u);
+        g_patchStampGen = 0u;
+    }
+    if (++g_patchStampGen == 0u) {
+        std::fill(g_patchStamp.begin(), g_patchStamp.end(), 0u);
+        g_patchStampGen = 1u;
+    }
+    return g_patchStampGen;
+}
+
+inline void tryAppendPatchSlice(const OverGrowthPatchRaw* patch,
+                                size_t pIdx,
+                                uint32_t stampGen,
+                                uint32_t& ioTotalInsts) {
+    if (g_patchStamp[pIdx] == stampGen) return;
+    const uint32_t cnt = static_cast<uint32_t>(patch->instances.size());
+    if (cnt == 0u) return;
+    g_patchStamp[pIdx] = stampGen;
+    g_patchSlices.push_back(PatchSlice{patch->instances.first, cnt, ioTotalInsts});
+    ioTotalInsts += cnt;
+}
+
+uint32_t collectInRangePatchSlices(OverGrowthRaw* self, const Vec3& camPos) {
+    const int32_t gridSize = self->gridSize;
+    const int32_t patchesX = self->patchCountX;
+    const int32_t patchesZ = self->patchCountZ;
+    const int32_t halfX = patchesX / 2;
+    const int32_t halfZ = patchesZ / 2;
+    const float reach = (self->closeDistFade + 1.0f) * self->closeDistance;
+
+    const uint32_t stampGen = beginPatchSliceCollection(patchesX, patchesZ);
+    uint32_t totalInsts = 0u;
+
+    if (self->cells) {
+        for (int32_t row = 0; row < gridSize; ++row) {
+            const int32_t rowBase = row * gridSize;
+            for (int32_t col = 0; col < gridSize; ++col) {
+                const OverGrowthCellRaw* cell = self->cells[col + rowBase];
+                if (!cell) continue;
+                const int32_t x = halfX + cell->cellX;
+                const int32_t z = halfZ + cell->cellZ;
+                if (x < 0 || z < 0 || x >= patchesX || z >= patchesZ) continue;
+
+                const size_t pIdx = static_cast<size_t>(x + z * patchesX);
+                if (g_patchStamp[pIdx] == stampGen) continue;
+                OverGrowthPatchRaw* patch = self->patches + pIdx;
+                if (!boxIntersectsSphere(patch->bounds, camPos, reach)) continue;
+
+                tryAppendPatchSlice(patch, pIdx, stampGen, totalInsts);
+            }
+        }
+    }
+    return totalInsts;
+}
+
 // Fast replacement for retail OverGrowth::update (0x1015F5E0) + OverGrowth::updateCells (0x100C9C30)
 // when self->updateBeforeRender != 0. Eliminates per-frame vector heap allocations, redundant
 // objectTemplate->vptr[+0x70]() + fdivp calls, and unnecessary occlusion calls when there are
@@ -438,23 +498,8 @@ void updateOverGrowthFast(OverGrowthRaw* self, void* view,
     const bool hasCachedMinD2 = g_cellMinD2Valid && (g_cellMinD2.size() == cellCount);
 
     const bool collectPatchSlices = (self->drawNear != 0);
-    uint32_t stampGen = 0u;
+    const uint32_t stampGen = collectPatchSlices ? beginPatchSliceCollection(patchesX, patchesZ) : 0u;
     uint32_t patchTotalInsts = 0u;
-    if (collectPatchSlices) {
-        g_patchSlices.clear();
-        const size_t totalPatches = (patchesX > 0 && patchesZ > 0)
-            ? static_cast<size_t>(patchesX) * static_cast<size_t>(patchesZ)
-            : 0u;
-        if (g_patchStamp.size() < totalPatches) {
-            g_patchStamp.assign(totalPatches, 0u);
-            g_patchStampGen = 0u;
-        }
-        if (++g_patchStampGen == 0u) {
-            std::fill(g_patchStamp.begin(), g_patchStamp.end(), 0u);
-            g_patchStampGen = 1u;
-        }
-        stampGen = g_patchStampGen;
-    }
 
     const uint32_t closeDistBits = floatBits(self->closeDistance);
     const uint32_t viewDistScaleBits = floatBits(self->viewDistanceScale);
@@ -487,13 +532,8 @@ void updateOverGrowthFast(OverGrowthRaw* self, void* view,
             const size_t pIdx = static_cast<size_t>(x + z * patchesX);
             OverGrowthPatchRaw* patch = self->patches + pIdx;
             const bool inReach = boxIntersectsSphere(patch->bounds, camPos, reach);
-            if (collectPatchSlices && inReach && g_patchStamp[pIdx] != stampGen) {
-                const uint32_t cnt = static_cast<uint32_t>(patch->instances.size());
-                if (cnt > 0u) {
-                    g_patchStamp[pIdx] = stampGen;
-                    g_patchSlices.push_back(PatchSlice{patch->instances.first, cnt, patchTotalInsts});
-                    patchTotalInsts += cnt;
-                }
+            if (collectPatchSlices && inReach) {
+                tryAppendPatchSlice(patch, pIdx, stampGen, patchTotalInsts);
             }
             if (!inReach && !cell->hasCloseOverride) continue;
 
@@ -535,7 +575,7 @@ void updateOverGrowthFast(OverGrowthRaw* self, void* view,
     }
 
     LowLodCtx lodCtx{g_lowLodJobs.data(), camPos, &g_typeMeta};
-    if (g_mtOverGrowth && g_pool && g_pool->workerCount() > 0 && totalInsts >= 1024u && jobCount >= 4u) {
+    if (g_pool && g_pool->workerCount() > 0 && totalInsts >= 1024u && jobCount >= 4u) {
         const uint32_t numSlots = g_pool->workerCount() + 1u;
         const uint32_t grain = std::max<uint32_t>(4u, jobCount / (numSlots * 2u));
         g_pool->parallelFor(jobCount, grain, &lowLodEvalWorkerSlice, &lodCtx);
@@ -701,7 +741,7 @@ void updateOverGrowthFast(OverGrowthRaw* self, void* view,
         }
 
         const uint32_t packCount = static_cast<uint32_t>(g_fastPackIndices.size());
-        if (packCount >= 2u && g_mtOverGrowth && g_pool && g_pool->active()) {
+        if (packCount >= 2u && g_pool && g_pool->active()) {
             OgPackCtx pCtx{g_fastRebJobs.data(), g_fastPackIndices.data(), g_cachedLodGeoms.data(), typeCount};
             g_pool->parallelFor(packCount, 1u, &ogPackCellWorkerSlice, &pCtx);
         } else {
@@ -1008,51 +1048,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookOverGrowthRender(OverGrowthRaw*
     // 2. Collect in-range patches (reuses Step C's fused scan when updateBeforeRender != 0)
     const Vec3 camPos = self->cameraPosition;
     if (!patchSlicesReady) {
-        const int gridSize = self->gridSize;
-        const int patchesX = self->patchCountX;
-        const int patchesZ = self->patchCountZ;
-        const int halfX = patchesX / 2;
-        const int halfZ = patchesZ / 2;
-        const float reach = (self->closeDistFade + 1.0f) * self->closeDistance;
-
-        g_patchSlices.clear();
-        const size_t totalPatches = (patchesX > 0 && patchesZ > 0)
-            ? static_cast<size_t>(patchesX) * static_cast<size_t>(patchesZ)
-            : 0u;
-        if (g_patchStamp.size() < totalPatches) {
-            g_patchStamp.assign(totalPatches, 0u);
-            g_patchStampGen = 0u;
-        }
-        if (++g_patchStampGen == 0u) {
-            std::fill(g_patchStamp.begin(), g_patchStamp.end(), 0u);
-            g_patchStampGen = 1u;
-        }
-        const uint32_t stampGen = g_patchStampGen;
-        totalInsts = 0u;
-
-        if (self->cells) {
-            for (int row = 0; row < gridSize; ++row) {
-                const int rowBase = row * gridSize;
-                for (int col = 0; col < gridSize; ++col) {
-                    const OverGrowthCellRaw* cell = self->cells[col + rowBase];
-                    if (!cell) continue;
-                    const int x = halfX + cell->cellX;
-                    const int z = halfZ + cell->cellZ;
-                    if (x < 0 || z < 0 || x >= patchesX || z >= patchesZ) continue;
-
-                    const size_t pIdx = static_cast<size_t>(x + z * patchesX);
-                    if (g_patchStamp[pIdx] == stampGen) continue;
-                    OverGrowthPatchRaw* patch = self->patches + pIdx;
-                    if (!boxIntersectsSphere(patch->bounds, camPos, reach)) continue;
-
-                    const uint32_t cnt = static_cast<uint32_t>(patch->instances.size());
-                    if (cnt == 0) continue;
-                    g_patchStamp[pIdx] = stampGen;
-                    g_patchSlices.push_back(PatchSlice{patch->instances.first, cnt, totalInsts});
-                    totalInsts += cnt;
-                }
-            }
-        }
+        totalInsts = collectInRangePatchSlices(self, camPos);
     }
 
     g_statPatchesVisited += g_patchSlices.size();
@@ -1096,7 +1092,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookOverGrowthRender(OverGrowthRaw*
     cullCtx.invCloseDistFade = invCloseDistFade;
     cullCtx.lodRateDt = lodRateDt;
 
-    if (g_mtOverGrowth && g_pool && g_pool->active() && totalInsts >= 2048) {
+    if (g_pool && g_pool->active() && totalInsts >= 2048) {
         const uint32_t grain = std::max<uint32_t>(64u, totalInsts / (numSlots * 4u));
         g_pool->parallelFor(totalInsts, grain, &ogCullWorkerSlice, &cullCtx);
     } else {
@@ -1209,7 +1205,6 @@ bool installOverGrowthHooks(HMODULE rendMod, const Config& cfg, ThreadPool* pool
     g_logEnabled = cfg.logEnabled;
     g_rendBase = reinterpret_cast<uint8_t*>(rendMod);
     g_pool = pool;
-    g_mtOverGrowth = cfg.mtOverGrowth;
 
     using namespace proffsets::renddx9;
     g_ogUpdate          = reinterpret_cast<FnOgUpdate>(g_rendBase + kFn_OverGrowth_Update);
@@ -1247,8 +1242,8 @@ bool installOverGrowthHooks(HMODULE rendMod, const Config& cfg, ThreadPool* pool
                                  reinterpret_cast<const void*>(&hookOverGrowthRender),
                                  nullptr, logFn, "OverGrowth::render");
     if (ok && logFn) {
-        logFn("OverGrowth Phase 2D hook installed (mt=%d workers=%u)",
-              g_mtOverGrowth ? 1 : 0, g_pool ? g_pool->workerCount() : 0u);
+        logFn("OverGrowth Phase 2D hook installed (mt=1 workers=%u)",
+              g_pool ? g_pool->workerCount() : 0u);
     }
     return ok;
 }

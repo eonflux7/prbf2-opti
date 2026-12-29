@@ -659,8 +659,7 @@ PR_HOOK_ALIGN bool __attribute__((thiscall)) hookIsBoundsOccluded(ObjectDrawerRa
         cx = bounds->centre.x;
         cy = bounds->centre.y;
         cz = bounds->centre.z;
-        // OpenBF2 LocalBoundingBox::m_radiusFromCentre sits at +0x1C (pad1C in LocalBoundingBoxRaw).
-        radius = bounds->pad1C;
+        radius = bounds->radiusFromCentre;
     } else {
         cx = 0.5f * (bounds->minPt.x + bounds->maxPt.x);
         cy = 0.5f * (bounds->minPt.y + bounds->maxPt.y);

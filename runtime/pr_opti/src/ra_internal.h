@@ -239,15 +239,12 @@ struct PassPlan {
     std::vector<DirectOp> instanceFallbackOps;
     std::vector<DirectOpMeta> instanceFallbackMetas;
     std::vector<DirectOp> directTemplateOps;
-    std::vector<DirectOpMeta> directTemplateMetas;
     std::vector<DirectOp> directConstOps;
     std::vector<DirectOpMeta> directConstMetas;
-    bool hasTemplateBytesOp = false;
     bool hasConstBytesOp = false;
     bool instanceFallbackOnlyRs = false;
     // Hardware instancing plan (Phase 1F)
     bool instEligible = false;
-    bool instIsLeaf = false;
     std::vector<InstVsRegSource> instVsSources;
     std::vector<DirectOp> instBatchSharedOps;
     InstStmWorldPsFixup instStmPsFixup;
@@ -706,8 +703,8 @@ inline void flushTemplateDirectOps(IDirect3DDevice9* dev,
             executeDirectOps(dev, eff, entry,
                              plan->directTemplateOps.data(),
                              static_cast<uint32_t>(plan->directTemplateOps.size()),
-                             plan->directTemplateMetas.data(),
-                             globalConstBlk, plan->hasTemplateBytesOp);
+                             nullptr,
+                             globalConstBlk, /*hasBytesOp=*/false);
         }
         g_templateDirectDirty = false;
     }

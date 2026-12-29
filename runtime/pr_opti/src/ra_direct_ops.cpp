@@ -6,7 +6,7 @@
 namespace propti::ra {
 
 // Main-thread-only static scratch buffers (out of executeDirectOps stack frame).
-alignas(16) static float g_fusedMatBuf[36] = {};
+alignas(16) static float g_fusedMatBuf[32] = {};
 alignas(16) static float g_fusedVsBuf[128] = {};
 alignas(16) static float g_userDataBuf[28 * 4] = {};
 alignas(16) static float g_bonePackBuf[26 * 16] = {};
@@ -590,32 +590,6 @@ static void executeDirectOpsImpl(IDirect3DDevice9* dev,
                 g_dedupValidMask |= bit;
             }
             const float f = *reinterpret_cast<const float*>(payload);
-            alignas(16) float tmp[4] = {f, f, f, f};
-            if (op.vsReg >= 0) {
-                dev->SetVertexShaderConstantF(static_cast<UINT>(op.vsReg), tmp, 1);
-                if constexpr (Profile) ++localConstWrites;
-            }
-            if (op.psReg >= 0) {
-                dev->SetPixelShaderConstantF(static_cast<UINT>(op.psReg), tmp, 1);
-                if constexpr (Profile) ++localConstWrites;
-            }
-            break;
-        }
-        case HolderKind::Int: {
-            const float f = static_cast<float>(*reinterpret_cast<const int32_t*>(payload));
-            alignas(16) float tmp[4] = {f, f, f, f};
-            if (op.vsReg >= 0) {
-                dev->SetVertexShaderConstantF(static_cast<UINT>(op.vsReg), tmp, 1);
-                if constexpr (Profile) ++localConstWrites;
-            }
-            if (op.psReg >= 0) {
-                dev->SetPixelShaderConstantF(static_cast<UINT>(op.psReg), tmp, 1);
-                if constexpr (Profile) ++localConstWrites;
-            }
-            break;
-        }
-        case HolderKind::Bool: {
-            const float f = (*payload != 0) ? 1.0f : 0.0f;
             alignas(16) float tmp[4] = {f, f, f, f};
             if (op.vsReg >= 0) {
                 dev->SetVertexShaderConstantF(static_cast<UINT>(op.vsReg), tmp, 1);

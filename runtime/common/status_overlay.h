@@ -29,7 +29,8 @@ void installStatusOverlay(prloader::ModuleId moduleId,
                           prloader::ModuleState fallbackState,
                           const char* fallbackVersion,
                           const char* fallbackDetail,
-                          prdiag::LogFn logFn);
+                          prdiag::LogFn logFn,
+                          bool manageDeviceHooks = true);
 
 // Explicit device lifecycle notifications (idempotent; safe alongside vtable hooks).
 void onDeviceLost();

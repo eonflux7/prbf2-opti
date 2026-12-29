@@ -42,11 +42,6 @@ using FnSampleShadowMap = float (__attribute__((thiscall)) *)(void* self, float 
 uint8_t* g_rendBase = nullptr;
 bool g_enabled = false;
 bool g_vtblMismatchLogged = false;
-bool g_updateDone = false;
-bool g_sphereDone = false;
-bool g_gatherDone = false;
-bool g_shadowDone = false;
-bool g_shadowIODone = false;
 bool g_updateAttached = false;
 bool g_sphereAttached = false;
 bool g_gatherAttached = false;
@@ -507,11 +502,6 @@ void initLightManagerOpt(HMODULE rendMod, const Config& cfg, LogFn logFn) {
     g_profileEnabled = cfg.profileEnabled;
     g_lightMgrAttached = !g_enabled;
     g_vtblMismatchLogged = false;
-    g_updateDone = false;
-    g_sphereDone = false;
-    g_gatherDone = false;
-    g_shadowDone = false;
-    g_shadowIODone = false;
     g_updateAttached = false;
     g_sphereAttached = false;
     g_gatherAttached = false;
@@ -542,8 +532,7 @@ void tryAttachLightManagerHook() {
         g_lightMgrAttached = true;
         return;
     }
-    if (g_updateDone && g_sphereDone && g_gatherDone && g_shadowDone && g_shadowIODone) {
-        g_lightMgrAttached = true;
+    if (g_lightMgrAttached) {
         return;
     }
 
@@ -565,55 +554,32 @@ void tryAttachLightManagerHook() {
     }
 
     using namespace proffsets::renddx9;
-    bool newlyTried = false;
-    if (!g_updateDone) {
-        newlyTried = true;
-        patchVtblSlotExpected(vtbl, kSlot_LightMgr_Update,
-                              g_rendBase + kFn_LightMgr_Update,
-                              reinterpret_cast<void*>(&hookLightMgrUpdate),
-                              reinterpret_cast<void**>(&g_origUpdate), "LightMgr::update", g_updateAttached);
-        g_updateDone = true;
-    }
-    if (!g_sphereDone) {
-        newlyTried = true;
-        patchVtblSlotExpected(vtbl, kSlot_LightMgr_GatherForSphere,
-                              g_rendBase + kFn_LightMgr_GatherForSphere,
-                              reinterpret_cast<void*>(&hookGatherLightsForSphere),
-                              reinterpret_cast<void**>(&g_origGatherSphere), "gatherLightsForSphere", g_sphereAttached);
-        g_sphereDone = true;
-    }
-    if (!g_gatherDone) {
-        newlyTried = true;
-        patchVtblSlotExpected(vtbl, kSlot_LightMgr_GatherForGeometry,
-                              g_rendBase + kFn_LightMgr_GatherForGeometry,
-                              reinterpret_cast<void*>(&hookGatherLightsForGeometry),
-                              reinterpret_cast<void**>(&g_origGather), "gatherLightsForGeometry", g_gatherAttached);
-        g_gatherDone = true;
-    }
-
-    if (!g_shadowDone) {
-        newlyTried = true;
-        patchVtblSlotExpected(vtbl, kSlot_LightMgr_SampleShadow,
-                              g_rendBase + kFn_LightMgr_SampleShadow,
-                              reinterpret_cast<void*>(&hookSampleSimpleShadowMap),
-                              reinterpret_cast<void**>(&g_origSampleShadow), "sampleSimpleShadowMap", g_shadowAttached);
-        g_shadowDone = true;
-    }
-
-    if (!g_shadowIODone) {
-        newlyTried = true;
-        patchVtblSlotExpected(vtbl, kSlot_LightMgr_SampleShadowIO,
-                              g_rendBase + kFn_LightMgr_SampleShadowIO,
-                              reinterpret_cast<void*>(&hookSampleSimpleShadowMapIO),
-                              reinterpret_cast<void**>(&g_origSampleShadowIO), "sampleSimpleShadowMapIO", g_shadowIOAttached);
-        g_shadowIODone = true;
-    }
+    patchVtblSlotExpected(vtbl, kSlot_LightMgr_Update,
+                          g_rendBase + kFn_LightMgr_Update,
+                          reinterpret_cast<void*>(&hookLightMgrUpdate),
+                          reinterpret_cast<void**>(&g_origUpdate), "LightMgr::update", g_updateAttached);
+    patchVtblSlotExpected(vtbl, kSlot_LightMgr_GatherForSphere,
+                          g_rendBase + kFn_LightMgr_GatherForSphere,
+                          reinterpret_cast<void*>(&hookGatherLightsForSphere),
+                          reinterpret_cast<void**>(&g_origGatherSphere), "gatherLightsForSphere", g_sphereAttached);
+    patchVtblSlotExpected(vtbl, kSlot_LightMgr_GatherForGeometry,
+                          g_rendBase + kFn_LightMgr_GatherForGeometry,
+                          reinterpret_cast<void*>(&hookGatherLightsForGeometry),
+                          reinterpret_cast<void**>(&g_origGather), "gatherLightsForGeometry", g_gatherAttached);
+    patchVtblSlotExpected(vtbl, kSlot_LightMgr_SampleShadow,
+                          g_rendBase + kFn_LightMgr_SampleShadow,
+                          reinterpret_cast<void*>(&hookSampleSimpleShadowMap),
+                          reinterpret_cast<void**>(&g_origSampleShadow), "sampleSimpleShadowMap", g_shadowAttached);
+    patchVtblSlotExpected(vtbl, kSlot_LightMgr_SampleShadowIO,
+                          g_rendBase + kFn_LightMgr_SampleShadowIO,
+                          reinterpret_cast<void*>(&hookSampleSimpleShadowMapIO),
+                          reinterpret_cast<void**>(&g_origSampleShadowIO), "sampleSimpleShadowMapIO", g_shadowIOAttached);
 
     const int shadowHooks = (g_shadowAttached ? 1 : 0) + (g_shadowIOAttached ? 1 : 0);
     const bool anyAttached = g_updateAttached || g_sphereAttached || g_gatherAttached || g_shadowAttached || g_shadowIOAttached;
     g_lightMgrAttached = true;
 
-    if (newlyTried && anyAttached && g_logFn) {
+    if (anyAttached && g_logFn) {
         g_logFn("LightManager Phase 1B/4C/T2 hooks installed (mgr=%p update=%d sphere=%d gather=%d origGather=%p shadowHooks=%d/2)",
                 mgr, g_updateAttached ? 1 : 0, g_sphereAttached ? 1 : 0, g_gatherAttached ? 1 : 0,
                 reinterpret_cast<void*>(g_origGather), shadowHooks);

@@ -31,8 +31,6 @@ constexpr uint32_t kQuadChunkSize = 128u;
 
 struct alignas(16) FusedGridCullCtx {
     FrustumSSE frustumSse;
-    ObjectManagerRaw* self;
-    const void* frustum;
     void* predicator;
     bool predIsFlag;
     uint32_t predMask;
@@ -47,7 +45,6 @@ struct alignas(16) FusedGridCullCtx {
     const FlatBinNode* flatNodes;
     const FlatBinLeaf* flatLeaves;
     const FlatGridTask* flatTasks;
-    void* cullerB;
     const QuadMirrorEntry* quadEntries;
     uint32_t quadEntryCount;
     uint32_t quadTaskCount;
@@ -660,8 +657,6 @@ void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const voi
 
     FusedGridCullCtx ctx{};
     ctx.frustumSse = frustumSse;
-    ctx.self = self;
-    ctx.frustum = frustum;
     ctx.predicator = predicator;
     ctx.predIsFlag = predIsFlag;
     ctx.predMask = predMask;
@@ -676,7 +671,6 @@ void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const voi
     ctx.flatNodes = flatCache ? flatCache->nodes.data() : nullptr;
     ctx.flatLeaves = flatCache ? flatCache->leaves.data() : nullptr;
     ctx.flatTasks = g_flatTasks.data();
-    ctx.cullerB = hasQuadMirrorTask ? cullerB : nullptr;
     ctx.quadEntries = quadEntries;
     ctx.quadEntryCount = quadEntryCount;
     ctx.quadTaskCount = quadTaskCount;

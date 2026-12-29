@@ -179,7 +179,6 @@ constexpr uintptr_t kFn_Player_HandleBlurryVis  = 0x0FC920; // 0x004FC920
 constexpr uintptr_t kFn_Player_HasGasImmunity   = 0x0FEF90; // 0x004FEF90
 constexpr uintptr_t kFn_BF2Sound_Open           = 0x3DE290; // 0x007DE290 (slot 19, +0x4C, BfSound::open)
 constexpr uintptr_t kFn_BF2Sound_UpdateDemo     = 0x3DEAE0; // 0x007DEAE0 (slot 5, +0x14, 4-arg)
-constexpr uintptr_t kFn_BF2Sound_UpdateLive     = 0x3DE9A0; // 0x007DE9A0 (slot 6, +0x18, 1-arg)
 constexpr uintptr_t kCallSite_BF2Sound_CalcRoomRatio = 0x3DEB5E; // 0x007DEB5E call 0x007DEE40 inside updateDemo
 constexpr uintptr_t kFn_BF2Sound_CalcRoomRatio  = 0x3DEE40; // 0x007DEE40 float __thiscall(const Vec3*)
 constexpr uintptr_t kVtable_BF2Sound_Evaluator  = 0x53BFFC; // 0x0093BFFC (ISoundOcclusionEvaluator, slot 0 = 0x007DF090)
@@ -190,18 +189,15 @@ constexpr uintptr_t kGlobal_SoundOccOffset      = 0x625830; // 0x00A25830 (float
 
 // Fast Disconnect Pass (D1/D2) RVAs (verified in retail PRBF2.exe v1.9.0.1)
 constexpr uintptr_t kFn_Exe_OpDelete               = 0x002D10; // 0x00402D10 (__cdecl void(void*))
-constexpr uintptr_t kGlobal_ObjectTemplateManager  = 0x608F5C; // 0x00A08F5C (ObjectTemplateManager*)
 constexpr uintptr_t kVtable_ObjectTemplateManager  = 0x520708; // 0x00920708
 constexpr int       kSlot_ObjTmplMgr_DeleteAll     = 0x3C / 4; // slot 15
 constexpr uintptr_t kFn_ObjTmplMgr_DeleteAll       = 0x330750; // 0x00730750 (__thiscall void(bool onlyRuntimeCreated))
-constexpr uintptr_t kFn_ObjTmplMgr_DeleteTemplate  = 0x330AA0; // 0x00730AA0 (slot 17, +0x44)
 constexpr uintptr_t kFn_ObjTmplMgr_HashRemove      = 0x322770; // 0x00722770 (__thiscall bool(Hash*, const VC71String*))
 constexpr uintptr_t kFn_ObjTmplMgr_HashClear       = 0x0D74B0; // 0x004D74B0 (__thiscall void(Hash*))
 constexpr uintptr_t kFn_ObjTmplMgr_TreeErase       = 0x330590; // 0x00730590 (__thiscall size_t(Tree*, const uint32_t*))
 constexpr uintptr_t kFn_ObjTmplMgr_TreeClear       = 0x1D0870; // 0x005D0870 (__thiscall void(Tree*, Node* root))
 constexpr uintptr_t kFn_ObjTmplMgr_FolderErase     = 0x330900; // 0x00730900 (__thiscall void(Map*, const uint32_t*))
 constexpr uintptr_t kFn_ObjTmplMgr_FolderClear     = 0x0D8360; // 0x004D8360 (__thiscall void(Map*, Node* root))
-constexpr uintptr_t kGlobal_SocketManager          = 0x5FFCC4; // 0x009FFCC4 (SocketManager*)
 constexpr uintptr_t kIat_Ws2_Select                = 0x47F8E4; // 0x0087F8E4 (WS2_32!select)
 constexpr uintptr_t kPatch_NetClient_SleepCall     = 0x2BE188; // 0x006BE188 (12 bytes: push 3.0f; lea edx,[ebp-10]; push edx; call [eax+20])
 constexpr uintptr_t kPatch_NetServer_SleepCall     = 0x2D672B; // 0x006D672B (12 bytes: push 3.0f; lea eax,[ebp-14]; push eax; call [edx+20])
@@ -464,17 +460,12 @@ constexpr uintptr_t kFn_GeomStreamTick          = 0x02E6D0;
 // L7/L7v2 Parallel ZIP Prefetch RVAs (RendDX9.dll)
 constexpr uintptr_t kCallSite_TexSweepPostLoad  = 0x00DAEF; // inside ResourceManager::postLoadLevel
 constexpr uintptr_t kCallSite_TexSweepPass2     = 0x00DB3F; // call TextureManager::refreshFileSuffix in postLoadLevel
-constexpr uintptr_t kFn_TexMgr_Sweep            = 0x0191A0; // TextureManager::sweep (Pass 1 + Pass 2)
 constexpr uintptr_t kFn_TexMgr_SweepPass2       = 0x019A60; // TextureManager::refreshFileSuffix thunk
-constexpr uintptr_t kGlobal_TextureManager      = 0x23B974; // 0x1023B974 (TextureManager*)
-constexpr uintptr_t kGlobal_ResourceManager     = 0x23B988; // 0x1023B988 (ResourceManager*)
 constexpr uintptr_t kGlobal_RendEventManager    = 0x244AAC; // 0x10244AAC (IEventManager*)
 constexpr uintptr_t kGlobal_RendLoadStat        = 0x244AB8; // 0x10244AB8 (LoadStat*)
 constexpr uintptr_t kFn_TexMgr_LoadFromFile     = 0x018750; // 0x10018750 TextureManager::loadTextureFromFile
 constexpr uintptr_t kFn_TexMgr_Create2DOrVol    = 0x018230; // 0x10018230 TextureManager::create2DOrVolumeTexture
-constexpr uintptr_t kFn_Texture_SetFileInfo     = 0x0149F0; // 0x100149F0 textureSetFileInfo
 constexpr uintptr_t kFn_Texture_Attach          = 0x014A10; // 0x10014A10 textureAttach
-constexpr uintptr_t kFn_Texture_ReleaseD3D      = 0x015040; // 0x10015040 textureReleaseD3DResource
 constexpr uintptr_t kFn_PSM_PreLoadLevel        = 0x0D3E50; // 0x100D3E50 ParticleSystemManager::preLoadLevel
 constexpr uintptr_t kFn_PSM_UnloadLevel         = 0x0D4FF0; // 0x100D4FF0 ParticleSystemManager::unloadLevel
 constexpr uintptr_t kCallSite_ResMgr_PsmPreLoad = 0x00E260; // 0x1000E260 call 0x100D3E50 in ResourceManager::preLoadLevel
@@ -504,26 +495,18 @@ constexpr uintptr_t kGlobal_RenderQueues        = 0x23E408;
 // DebugTextWriter & MainConsole RVAs (verified in retail RendDX9.dll)
 constexpr uintptr_t kGlobal_MainConsole            = 0x244ACC; // 0x10244ACC (Console*, slot +0xA4 = getConsoleActive)
 constexpr uintptr_t kGlobal_DebugTextWriter        = 0x247C50; // 0x10247C50 (DebugTextWriter*)
-constexpr uintptr_t kGlobal_DebugTextWriterManager = 0x247C58; // 0x10247C58 (DebugTextWriterManager*)
 constexpr uintptr_t kVtable_DebugTextWriterManager = 0x20CD80; // 0x1020CD80
 constexpr uintptr_t kFn_DebugTextWriterMgr_Draw    = 0x09C7C0; // 0x1009C7C0 (slot 6, +0x18)
-constexpr uintptr_t kIat_Rend_Vc71Str_CtorCStr     = 0x1DB19C; // 0x101DB19C (MSVCP71!basic_string(const char*))
-constexpr uintptr_t kIat_Rend_Vc71Str_Dtor         = 0x1DB190; // 0x101DB190 (MSVCP71!~basic_string())
 constexpr int       kSlot_DebugTextWriterMgr_Draw  = 0x18 / 4;
-constexpr int       kSlot_DebugTextWriter_QueueCol = 0x30 / 4; // __thiscall void(int x, int y, uint32_t argb, const VC71String*, int align)
-constexpr int       kSlot_DebugTextWriter_Clear    = 0x48 / 4; // __thiscall void()
 constexpr int       kSlot_RendererBase_GetViewDup  = 0x50 / 4; // __thiscall IRenderView*()
 constexpr int       kSlot_RenderView_GetViewport   = 0x14 / 4; // __thiscall const float*() -> [x, y, w, h]
 constexpr int       kSlot_Console_GetActive        = 0xA4 / 4; // __thiscall bool()
 constexpr uintptr_t kDebugTextWriter_FontOff       = 0x08;     // FontPorted* m_font
 constexpr uintptr_t kDebugTextWriter_ActiveOff     = 0x2C;     // uint8_t m_active
 constexpr uintptr_t kDebugTextWriter_FontLoadedOff = 0x2D;     // uint8_t m_fontLoaded
-constexpr uintptr_t kFontPorted_ScaleXOff          = 0x08;     // float m_scaleX
-constexpr uintptr_t kFontPorted_ScaleYOff          = 0x0C;     // float m_scaleY
 constexpr int       kSlot_FontPorted_DrawColoured  = 0x14 / 4; // __thiscall void(float x, float y, const VC71String*, uint32_t argb)
 constexpr int       kSlot_FontPorted_GetHeight     = 0x1C / 4; // __thiscall int()
 constexpr int       kSlot_FontPorted_GetTextWidth  = 0x24 / 4; // __thiscall int(const VC71String*)
-constexpr int       kSlot_FontPorted_SetScale      = 0x28 / 4; // __thiscall void(float x, float y)
 
 constexpr uintptr_t kGlobal_Undergrowth         = 0x24B8F0;
 constexpr uintptr_t kGlobal_StaticMeshRenderer  = 0x24B8F8;
@@ -556,7 +539,6 @@ constexpr uintptr_t kGlobal_BM_TechniquesPending     = 0x239294;
 constexpr uintptr_t kGlobal_SM_TechniquesPending     = 0x2397D4;
 constexpr uintptr_t kGlobal_STM_TechniquesPending    = 0x23982C;
 constexpr uintptr_t kGlobal_BM_TechniquesMap         = 0x259AEC;
-constexpr uintptr_t kGlobal_BM_QualityMasks          = 0x259AF8;
 constexpr uintptr_t kGlobal_SM_TechniquesMap         = 0x25B574;
 constexpr uintptr_t kGlobal_STM_TechniquesMap        = 0x25B89C;
 constexpr uintptr_t kGlobal_RaEffectManager          = 0x23D954;
@@ -772,7 +754,6 @@ constexpr uintptr_t kFn_OverGrowth_AcquireGeometry    = 0x15F240;
 constexpr uintptr_t kFn_OverGrowth_SetDistanceFade    = 0x0C9080;
 constexpr uintptr_t kFn_LightMgr_AttachShadowReceiver = 0x161800;
 constexpr uintptr_t kFn_RendBase_IsMultisampleActive  = 0x00A580;
-constexpr uintptr_t kGlobal_ObjectDrawer              = 0x25A39C;
 constexpr uintptr_t kGlobal_OverGrowthDrawObjectInsts = 0x2390C0;
 constexpr uintptr_t kGlobal_OgFrustumCull             = 0x23A040;
 constexpr uintptr_t kGlobal_OgDistanceCull            = 0x23A041;
@@ -852,6 +833,7 @@ constexpr uintptr_t kLightMgr_DeviceOff            = 0x908;    // IDirect3DDevic
 constexpr uintptr_t kLightMgr_ShadowMapModeOff     = 0x910;    // uint32_t shadowMapMode (0=NV depth, 1=R32F color)
 
 // Wave 8B: Terrain::worldBegin/worldEnd & global Effect::setTechnique optimizations (verified in retail RendDX9.dll)
+constexpr uintptr_t kFn_Effect_SetTechniqueRecord    = 0x01DD30; // 0x1001DD30 (__thiscall uint8_t(Effect*, const void* techPtr))
 constexpr uintptr_t kFn_Effect_SetTechnique          = 0x01DE10; // 0x1001DE10 (__thiscall uint8_t(Effect*, const VC71String*))
 constexpr uintptr_t kCallSite_Terrain_DrawMain       = 0x0E14D7; // 0x100E14D7 -> 0x100E0FA0
 constexpr uintptr_t kFn_Terrain_DrawMain             = 0x0E0FA0; // 0x100E0FA0 (__thiscall void(Terrain*))

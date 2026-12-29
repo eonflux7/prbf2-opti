@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstring>
 
+#include "async_lane.h"
 #include "pr_math_sse.h"
 #include "pr_offsets.h"
 #include "pr_patch.h"
@@ -15,160 +16,6 @@
 namespace propti {
 
 namespace {
-
-// ---------------------------------------------------------------------------
-// Dedicated low-latency single-job Win32 async lane (one per overlapped subsystem)
-// ---------------------------------------------------------------------------
-
-class AsyncLane {
-public:
-    using JobFn = void (*)(void* ctx);
-
-    void start(int threadPriority = THREAD_PRIORITY_NORMAL, uint32_t spinUs = 150u) {
-        if (thread_) return;
-        const int64_t f = qpcFreq();
-        if (spinUs == 0u) {
-            spinTicks_ = 0;
-            tscSpinTicks_ = 0;
-            useTsc_ = false;
-        } else {
-            spinTicks_ = std::max<int64_t>(1, (f * static_cast<int64_t>(spinUs)) / 1000000);
-            // Reuse process-wide calibrated TSC ticks/us; fall back to QPC if unavailable.
-            const uint64_t tscPerUs = calibrateTscPerUs();
-            if (tscPerUs > 1u) {
-                tscSpinTicks_ = std::max<uint64_t>(1u, tscPerUs * static_cast<uint64_t>(spinUs));
-                useTsc_ = true;
-            } else {
-                useTsc_ = false;
-            }
-        }
-        stopFlag_.store(false, std::memory_order_relaxed);
-        busy_.store(false, std::memory_order_relaxed);
-        workerSleeping_.store(false, std::memory_order_relaxed);
-        waiters_.store(0u, std::memory_order_relaxed);
-        thread_ = CreateThread(nullptr, 0, &AsyncLane::threadEntry, this, 0, &tid_);
-        if (thread_ && threadPriority != THREAD_PRIORITY_NORMAL) {
-            SetThreadPriority(thread_, threadPriority);
-        }
-    }
-
-    void stop() {
-        if (!thread_) return;
-        join();
-        AcquireSRWLockExclusive(&lock_);
-        stopFlag_.store(true, std::memory_order_seq_cst);
-        ReleaseSRWLockExclusive(&lock_);
-        WakeConditionVariable(&cvWork_);
-
-        if (WaitForSingleObject(thread_, 5000) == WAIT_OBJECT_0) {
-            CloseHandle(thread_);
-            thread_ = nullptr;
-            tid_ = 0;
-        }
-    }
-
-    bool active() const { return thread_ != nullptr; }
-    bool isBusy() const noexcept { return busy_.load(std::memory_order_acquire); }
-    bool isSameThread() const noexcept { return GetCurrentThreadId() == tid_; }
-
-    // Submit a job; caller guarantees previous job was already joined.
-    void submit(JobFn fn, void* ctx) {
-        if (!thread_) {
-            fn(ctx);
-            return;
-        }
-        fn_ = fn;
-        ctx_ = ctx;
-        busy_.store(true, std::memory_order_seq_cst);
-        if (workerSleeping_.load(std::memory_order_seq_cst)) {
-            AcquireSRWLockExclusive(&lock_);
-            ReleaseSRWLockExclusive(&lock_);
-            WakeConditionVariable(&cvWork_);
-        }
-    }
-
-    // Block until in-flight job completes. Safe if called recursively from lane thread itself.
-    // Returns: 1 if waited/joined, 0 if job was not busy, -1 if inactive or called from lane thread.
-    int join() {
-        if (!thread_ || GetCurrentThreadId() == tid_) return -1;
-        if (!busy_.load(std::memory_order_acquire)) return 0;
-
-        const uint64_t limit = useTsc_ ? tscSpinTicks_ : static_cast<uint64_t>(spinTicks_);
-        if (limit > 0u &&
-            spinWaitUntil([this]() noexcept { return !busy_.load(std::memory_order_acquire); },
-                          useTsc_, limit)) {
-            return 1;
-        }
-
-        AcquireSRWLockExclusive(&lock_);
-        waiters_.fetch_add(1u, std::memory_order_seq_cst);
-        while (busy_.load(std::memory_order_seq_cst)) {
-            SleepConditionVariableSRW(&cvDone_, &lock_, INFINITE, 0);
-        }
-        waiters_.fetch_sub(1u, std::memory_order_release);
-        ReleaseSRWLockExclusive(&lock_);
-        return 1;
-    }
-
-private:
-    PR_HOOK_ALIGN static DWORD WINAPI threadEntry(LPVOID raw) {
-        static_cast<AsyncLane*>(raw)->run();
-        return 0;
-    }
-
-    void run() {
-        for (;;) {
-            // AsyncLane jobs arrive once per frame/tick (~3-13ms apart): park immediately instead of
-            // burning CPU cycles and contending with flushWorld on SMT siblings.
-            if (!busy_.load(std::memory_order_acquire) && !stopFlag_.load(std::memory_order_acquire)) {
-                AcquireSRWLockExclusive(&lock_);
-                workerSleeping_.store(true, std::memory_order_seq_cst);
-                while (!stopFlag_.load(std::memory_order_seq_cst) &&
-                       !busy_.load(std::memory_order_seq_cst)) {
-                    SleepConditionVariableSRW(&cvWork_, &lock_, INFINITE, 0);
-                }
-                workerSleeping_.store(false, std::memory_order_seq_cst);
-                ReleaseSRWLockExclusive(&lock_);
-            }
-            if (stopFlag_.load(std::memory_order_acquire) && !busy_.load(std::memory_order_acquire)) {
-                return;
-            }
-
-            JobFn fn = fn_;
-            void* ctx = ctx_;
-            if (fn) fn(ctx);
-
-            busy_.store(false, std::memory_order_seq_cst);
-            if (waiters_.load(std::memory_order_seq_cst) != 0u) {
-                AcquireSRWLockExclusive(&lock_);
-                ReleaseSRWLockExclusive(&lock_);
-                WakeAllConditionVariable(&cvDone_);
-            }
-        }
-    }
-
-    // Cold lifecycle & calibration state
-    HANDLE thread_ = nullptr;
-    DWORD tid_ = 0;
-    int64_t spinTicks_ = 1;
-    uint64_t tscSpinTicks_ = 1;
-    bool useTsc_ = false;
-
-    // Hot job payload isolated from busy_ and sleep/wake state
-    alignas(64) JobFn fn_ = nullptr;
-    void* ctx_ = nullptr;
-
-    // Hot completion/run flag
-    alignas(64) std::atomic<bool> busy_{false};
-
-    // Sleep/wake & shutdown state
-    alignas(64) SRWLOCK lock_ = SRWLOCK_INIT;
-    CONDITION_VARIABLE cvWork_ = CONDITION_VARIABLE_INIT;
-    CONDITION_VARIABLE cvDone_ = CONDITION_VARIABLE_INIT;
-    std::atomic<bool> stopFlag_{false};
-    std::atomic<bool> workerSleeping_{false};
-    std::atomic<uint32_t> waiters_{0};
-};
 
 // ---------------------------------------------------------------------------
 // Function pointer types & state
@@ -184,15 +31,6 @@ using FnPsmQueueReclass   = void (__attribute__((thiscall)) *)(void*, void*);
 using FnTerrainWorldBegin = void (__attribute__((thiscall)) *)(void*);
 
 using FnSoundUpdateDemo   = void (__attribute__((thiscall)) *)(void*, int, const Mat4*, const Vec3*, bool);
-using FnSoundDtor         = void* (__attribute__((thiscall)) *)(void*, uint32_t);
-using FnSoundCreate       = void* (__attribute__((thiscall)) *)(void*, void*, void*);
-using FnSoundVoid         = void (__attribute__((thiscall)) *)(void*);
-using FnSoundPtrArg       = void (__attribute__((thiscall)) *)(void*, const void*);
-using FnSoundIntArg       = void (__attribute__((thiscall)) *)(void*, int);
-using FnSoundIntFloatArg  = void (__attribute__((thiscall)) *)(void*, int, float);
-using FnSoundIntBoolArg   = void (__attribute__((thiscall)) *)(void*, int, uint8_t);
-using FnSoundBoolPtrArg   = uint8_t (__attribute__((thiscall)) *)(void*, const void*);
-using FnSoundOpen         = int (__attribute__((thiscall)) *)(void*, int, const void*, int);
 using FnCalcRoomRatio     = float (__attribute__((thiscall)) *)(void*, const Vec3*);
 using FnBfSoundEvaluate   = float (__attribute__((thiscall)) *)(void*, void*, const Vec3*);
 
@@ -234,25 +72,8 @@ void** g_lastRejectedTerrainVtbl = nullptr;
 bool g_terrainHooked = false;
 
 FnSoundUpdateDemo   g_origSoundUpdateDemo = nullptr;
-FnSoundDtor         g_origSoundDtor = nullptr;
-FnSoundCreate       g_origSoundCreate = nullptr;
-FnSoundVoid         g_origSoundLoadFiles = nullptr;
-FnSoundIntArg       g_origSoundPlayInt = nullptr;
-FnSoundPtrArg       g_origSoundPlayStr = nullptr;
-FnSoundIntArg       g_origSoundStopInt = nullptr;
-FnSoundPtrArg       g_origSoundStopStr = nullptr;
-FnSoundOpen         g_origSoundOpen = nullptr;
-FnSoundVoid         g_origSoundStartTinnitus = nullptr;
-FnSoundVoid         g_origSoundStopTinnitus = nullptr;
-FnSoundVoid         g_origSoundStartManDown = nullptr;
-FnSoundVoid         g_origSoundStopManDown = nullptr;
-FnSoundVoid         g_origSoundStartWind = nullptr;
-FnSoundVoid         g_origSoundStopWind = nullptr;
-FnSoundVoid         g_origSoundMute = nullptr;
-FnSoundVoid         g_origSoundUnmute = nullptr;
-FnSoundIntFloatArg  g_origSoundSetVolGroup = nullptr;
-FnSoundIntBoolArg   g_origSoundSetMuteState = nullptr;
-FnSoundBoolPtrArg   g_origSoundLoadMusic = nullptr;
+constexpr size_t    kNumSoundGuards = 19u;
+void*               g_origSoundGuards[kNumSoundGuards] = {};
 FnCalcRoomRatio     g_origCalcRoomRatio = nullptr;
 bool                g_roomRatioHooked = false;
 
@@ -379,8 +200,6 @@ PR_HOOK_ALIGN float __attribute__((thiscall)) hookBfSoundEvaluate(
         return g_origBfSoundEvaluate(selfPlus0x10, sound, argPos);
     }
 
-    uint32_t ud = 0u;
-
     // Fetch exact listener endpoint matching retail PRBF2.exe 0x007DF14A..0x007DF151.
     uint8_t* bfSound = static_cast<uint8_t*>(selfPlus0x10) - 0x10;
     void** bfVtbl = vtblOf(bfSound);
@@ -424,6 +243,8 @@ PR_HOOK_ALIGN float __attribute__((thiscall)) hookBfSoundEvaluate(
 
     // Inline retail per-sound skip counter (PRBF2.exe 0x007DF1D6..0x007DF22E):
     // checked AFTER minDist early-out so nearby sounds return 0.0f without decrementing hi16.
+    // Kept right before this block while remaining visible to the retailCacheOn budget-defer return.
+    uint32_t ud = 0u;
     if (retailCacheOn) {
         using FnGetUserData = uint32_t(__attribute__((thiscall)) *)(void*, int);
         ud = reinterpret_cast<FnGetUserData>(sndVtbl[0x68 / 4])(sound, 2);
@@ -525,7 +346,6 @@ PsmJobCtx g_psmJob{};
 
 struct SoundJobCtx {
     bool valid = false;
-    bool isDemo = false;
     void* self = nullptr;
     int steps = 0;
     Mat4 listener{};
@@ -866,7 +686,6 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookSoundUpdateDemo(void* self, int
         g_renderFrameSeq > 0 && g_renderFrameSeq != g_lastSoundFrameSeq) {
         g_lastSoundFrameSeq = g_renderFrameSeq;
         g_pendingSound.valid = true;
-        g_pendingSound.isDemo = true;
         g_pendingSound.self = self;
         g_pendingSound.steps = steps;
         g_pendingSound.listener = *listener;
@@ -883,102 +702,23 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookSoundUpdateDemo(void* self, int
     ++g_statSoundSync;
 }
 
-PR_HOOK_ALIGN void* __attribute__((thiscall)) hookSoundDtor(void* self, uint32_t flags) {
+template <size_t Idx, bool ClearPending, typename Ret, typename... Args>
+PR_HOOK_ALIGN Ret __attribute__((thiscall)) soundGuardThunk(void* self, Args... args) {
+    static_assert(Idx < kNumSoundGuards, "Sound guard index out of range");
     joinSoundIfNeeded();
-    g_pendingSound.valid = false;
-    return g_origSoundDtor(self, flags);
+    if constexpr (ClearPending) {
+        g_pendingSound.valid = false;
+    }
+    using Fn = Ret (__attribute__((thiscall)) *)(void*, Args...);
+    return reinterpret_cast<Fn>(g_origSoundGuards[Idx])(self, args...);
 }
 
-PR_HOOK_ALIGN void* __attribute__((thiscall)) hookSoundCreate(void* self, void* tmpl, void* obj) {
-    joinSoundIfNeeded();
-    return g_origSoundCreate(self, tmpl, obj);
-}
-
-PR_HOOK_ALIGN void __attribute__((thiscall)) hookSoundLoadFiles(void* self) {
-    joinSoundIfNeeded();
-    g_origSoundLoadFiles(self);
-}
-
-PR_HOOK_ALIGN void __attribute__((thiscall)) hookSoundPlayInt(void* self, int id) {
-    joinSoundIfNeeded();
-    g_origSoundPlayInt(self, id);
-}
-
-PR_HOOK_ALIGN void __attribute__((thiscall)) hookSoundPlayStr(void* self, const void* str) {
-    joinSoundIfNeeded();
-    g_origSoundPlayStr(self, str);
-}
-
-PR_HOOK_ALIGN void __attribute__((thiscall)) hookSoundStopInt(void* self, int id) {
-    joinSoundIfNeeded();
-    g_origSoundStopInt(self, id);
-}
-
-PR_HOOK_ALIGN void __attribute__((thiscall)) hookSoundStopStr(void* self, const void* str) {
-    joinSoundIfNeeded();
-    g_origSoundStopStr(self, str);
-}
-
-PR_HOOK_ALIGN int __attribute__((thiscall)) hookSoundOpen(void* self, int quality, const void* prov, int maxVoices) {
-    joinSoundIfNeeded();
-    g_pendingSound.valid = false;
-    return g_origSoundOpen(self, quality, prov, maxVoices);
-}
-
-PR_HOOK_ALIGN void __attribute__((thiscall)) hookSoundStartTinnitus(void* self) {
-    joinSoundIfNeeded();
-    g_origSoundStartTinnitus(self);
-}
-
-PR_HOOK_ALIGN void __attribute__((thiscall)) hookSoundStopTinnitus(void* self) {
-    joinSoundIfNeeded();
-    g_origSoundStopTinnitus(self);
-}
-
-PR_HOOK_ALIGN void __attribute__((thiscall)) hookSoundStartManDown(void* self) {
-    joinSoundIfNeeded();
-    g_origSoundStartManDown(self);
-}
-
-PR_HOOK_ALIGN void __attribute__((thiscall)) hookSoundStopManDown(void* self) {
-    joinSoundIfNeeded();
-    g_origSoundStopManDown(self);
-}
-
-PR_HOOK_ALIGN void __attribute__((thiscall)) hookSoundStartWind(void* self) {
-    joinSoundIfNeeded();
-    g_origSoundStartWind(self);
-}
-
-PR_HOOK_ALIGN void __attribute__((thiscall)) hookSoundStopWind(void* self) {
-    joinSoundIfNeeded();
-    g_origSoundStopWind(self);
-}
-
-PR_HOOK_ALIGN void __attribute__((thiscall)) hookSoundMute(void* self) {
-    joinSoundIfNeeded();
-    g_origSoundMute(self);
-}
-
-PR_HOOK_ALIGN void __attribute__((thiscall)) hookSoundUnmute(void* self) {
-    joinSoundIfNeeded();
-    g_origSoundUnmute(self);
-}
-
-PR_HOOK_ALIGN void __attribute__((thiscall)) hookSoundSetVolGroup(void* self, int grp, float vol) {
-    joinSoundIfNeeded();
-    g_origSoundSetVolGroup(self, grp, vol);
-}
-
-PR_HOOK_ALIGN void __attribute__((thiscall)) hookSoundSetMuteState(void* self, int state, uint8_t muted) {
-    joinSoundIfNeeded();
-    g_origSoundSetMuteState(self, state, muted);
-}
-
-PR_HOOK_ALIGN uint8_t __attribute__((thiscall)) hookSoundLoadMusic(void* self, const void* str) {
-    joinSoundIfNeeded();
-    return g_origSoundLoadMusic(self, str);
-}
+struct SoundGuardDesc {
+    size_t slot;
+    uintptr_t rva;
+    const void* thunk;
+    const char* name;
+};
 
 } // namespace
 
@@ -1112,44 +852,34 @@ bool installOverlapHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Log
         }
         // Guard BfSound mutator vtable slots so HUD/UI playSound, createSound, tinnitus/mandown,
         // wind, mute/volume, loadMusic, open, or ~BfSound always join g_soundLane first.
-        if (patchVtableSlotRva(sndVt, 4u, exeBase, 0x3E1520u, reinterpret_cast<const void*>(&hookSoundDtor),
-                               &orig, logFn, "BfSound::dtor")) { g_origSoundDtor = reinterpret_cast<FnSoundDtor>(orig); ++soundGuardsOk; }
-        if (patchVtableSlotRva(sndVt, 7u, exeBase, 0x3DE130u, reinterpret_cast<const void*>(&hookSoundCreate),
-                               &orig, logFn, "BfSound::createSound")) { g_origSoundCreate = reinterpret_cast<FnSoundCreate>(orig); ++soundGuardsOk; }
-        if (patchVtableSlotRva(sndVt, 8u, exeBase, 0x3DE1B0u, reinterpret_cast<const void*>(&hookSoundLoadFiles),
-                               &orig, logFn, "BfSound::loadFiles")) { g_origSoundLoadFiles = reinterpret_cast<FnSoundVoid>(orig); ++soundGuardsOk; }
-        if (patchVtableSlotRva(sndVt, 10u, exeBase, 0x3DE210u, reinterpret_cast<const void*>(&hookSoundPlayInt),
-                               &orig, logFn, "BfSound::playInt")) { g_origSoundPlayInt = reinterpret_cast<FnSoundIntArg>(orig); ++soundGuardsOk; }
-        if (patchVtableSlotRva(sndVt, 11u, exeBase, 0x3DE250u, reinterpret_cast<const void*>(&hookSoundPlayStr),
-                               &orig, logFn, "BfSound::playStr")) { g_origSoundPlayStr = reinterpret_cast<FnSoundPtrArg>(orig); ++soundGuardsOk; }
-        if (patchVtableSlotRva(sndVt, 12u, exeBase, 0x3DE230u, reinterpret_cast<const void*>(&hookSoundStopInt),
-                               &orig, logFn, "BfSound::stopInt")) { g_origSoundStopInt = reinterpret_cast<FnSoundIntArg>(orig); ++soundGuardsOk; }
-        if (patchVtableSlotRva(sndVt, 13u, exeBase, 0x3DE270u, reinterpret_cast<const void*>(&hookSoundStopStr),
-                               &orig, logFn, "BfSound::stopStr")) { g_origSoundStopStr = reinterpret_cast<FnSoundPtrArg>(orig); ++soundGuardsOk; }
-        if (patchVtableSlotRva(sndVt, 19u, exeBase, kFn_BF2Sound_Open, reinterpret_cast<const void*>(&hookSoundOpen),
-                               &orig, logFn, "BfSound::open")) { g_origSoundOpen = reinterpret_cast<FnSoundOpen>(orig); ++soundGuardsOk; }
-        if (patchVtableSlotRva(sndVt, 29u, exeBase, 0x3DE490u, reinterpret_cast<const void*>(&hookSoundStartTinnitus),
-                               &orig, logFn, "BfSound::startTinnitus")) { g_origSoundStartTinnitus = reinterpret_cast<FnSoundVoid>(orig); ++soundGuardsOk; }
-        if (patchVtableSlotRva(sndVt, 30u, exeBase, 0x3DE4E0u, reinterpret_cast<const void*>(&hookSoundStopTinnitus),
-                               &orig, logFn, "BfSound::stopTinnitus")) { g_origSoundStopTinnitus = reinterpret_cast<FnSoundVoid>(orig); ++soundGuardsOk; }
-        if (patchVtableSlotRva(sndVt, 31u, exeBase, 0x3DE520u, reinterpret_cast<const void*>(&hookSoundStartManDown),
-                               &orig, logFn, "BfSound::startManDown")) { g_origSoundStartManDown = reinterpret_cast<FnSoundVoid>(orig); ++soundGuardsOk; }
-        if (patchVtableSlotRva(sndVt, 32u, exeBase, 0x3DE570u, reinterpret_cast<const void*>(&hookSoundStopManDown),
-                               &orig, logFn, "BfSound::stopManDown")) { g_origSoundStopManDown = reinterpret_cast<FnSoundVoid>(orig); ++soundGuardsOk; }
-        if (patchVtableSlotRva(sndVt, 34u, exeBase, 0x3DE670u, reinterpret_cast<const void*>(&hookSoundStartWind),
-                               &orig, logFn, "BfSound::startWind")) { g_origSoundStartWind = reinterpret_cast<FnSoundVoid>(orig); ++soundGuardsOk; }
-        if (patchVtableSlotRva(sndVt, 35u, exeBase, 0x3DE690u, reinterpret_cast<const void*>(&hookSoundStopWind),
-                               &orig, logFn, "BfSound::stopWind")) { g_origSoundStopWind = reinterpret_cast<FnSoundVoid>(orig); ++soundGuardsOk; }
-        if (patchVtableSlotRva(sndVt, 41u, exeBase, 0x3DE7B0u, reinterpret_cast<const void*>(&hookSoundMute),
-                               &orig, logFn, "BfSound::mute")) { g_origSoundMute = reinterpret_cast<FnSoundVoid>(orig); ++soundGuardsOk; }
-        if (patchVtableSlotRva(sndVt, 42u, exeBase, 0x3DE7F0u, reinterpret_cast<const void*>(&hookSoundUnmute),
-                               &orig, logFn, "BfSound::unmute")) { g_origSoundUnmute = reinterpret_cast<FnSoundVoid>(orig); ++soundGuardsOk; }
-        if (patchVtableSlotRva(sndVt, 43u, exeBase, 0x3DE820u, reinterpret_cast<const void*>(&hookSoundSetVolGroup),
-                               &orig, logFn, "BfSound::setVolGroup")) { g_origSoundSetVolGroup = reinterpret_cast<FnSoundIntFloatArg>(orig); ++soundGuardsOk; }
-        if (patchVtableSlotRva(sndVt, 45u, exeBase, 0x3DE890u, reinterpret_cast<const void*>(&hookSoundSetMuteState),
-                               &orig, logFn, "BfSound::setMuteState")) { g_origSoundSetMuteState = reinterpret_cast<FnSoundIntBoolArg>(orig); ++soundGuardsOk; }
-        if (patchVtableSlotRva(sndVt, 48u, exeBase, 0x3DE8F0u, reinterpret_cast<const void*>(&hookSoundLoadMusic),
-                               &orig, logFn, "BfSound::loadMusic")) { g_origSoundLoadMusic = reinterpret_cast<FnSoundBoolPtrArg>(orig); ++soundGuardsOk; }
+        static const SoundGuardDesc kSoundGuards[kNumSoundGuards] = {
+            {  4u, 0x3E1520u,         reinterpret_cast<const void*>(&soundGuardThunk< 0, true,  void*,   uint32_t>),              "BfSound::dtor" },
+            {  7u, 0x3DE130u,         reinterpret_cast<const void*>(&soundGuardThunk< 1, false, void*,   void*, void*>),          "BfSound::createSound" },
+            {  8u, 0x3DE1B0u,         reinterpret_cast<const void*>(&soundGuardThunk< 2, false, void>),                           "BfSound::loadFiles" },
+            { 10u, 0x3DE210u,         reinterpret_cast<const void*>(&soundGuardThunk< 3, false, void,    int>),                   "BfSound::playInt" },
+            { 11u, 0x3DE250u,         reinterpret_cast<const void*>(&soundGuardThunk< 4, false, void,    const void*>),           "BfSound::playStr" },
+            { 12u, 0x3DE230u,         reinterpret_cast<const void*>(&soundGuardThunk< 5, false, void,    int>),                   "BfSound::stopInt" },
+            { 13u, 0x3DE270u,         reinterpret_cast<const void*>(&soundGuardThunk< 6, false, void,    const void*>),           "BfSound::stopStr" },
+            { 19u, kFn_BF2Sound_Open, reinterpret_cast<const void*>(&soundGuardThunk< 7, true,  int,     int, const void*, int>), "BfSound::open" },
+            { 29u, 0x3DE490u,         reinterpret_cast<const void*>(&soundGuardThunk< 8, false, void>),                           "BfSound::startTinnitus" },
+            { 30u, 0x3DE4E0u,         reinterpret_cast<const void*>(&soundGuardThunk< 9, false, void>),                           "BfSound::stopTinnitus" },
+            { 31u, 0x3DE520u,         reinterpret_cast<const void*>(&soundGuardThunk<10, false, void>),                           "BfSound::startManDown" },
+            { 32u, 0x3DE570u,         reinterpret_cast<const void*>(&soundGuardThunk<11, false, void>),                           "BfSound::stopManDown" },
+            { 34u, 0x3DE670u,         reinterpret_cast<const void*>(&soundGuardThunk<12, false, void>),                           "BfSound::startWind" },
+            { 35u, 0x3DE690u,         reinterpret_cast<const void*>(&soundGuardThunk<13, false, void>),                           "BfSound::stopWind" },
+            { 41u, 0x3DE7B0u,         reinterpret_cast<const void*>(&soundGuardThunk<14, false, void>),                           "BfSound::mute" },
+            { 42u, 0x3DE7F0u,         reinterpret_cast<const void*>(&soundGuardThunk<15, false, void>),                           "BfSound::unmute" },
+            { 43u, 0x3DE820u,         reinterpret_cast<const void*>(&soundGuardThunk<16, false, void,    int, float>),            "BfSound::setVolGroup" },
+            { 45u, 0x3DE890u,         reinterpret_cast<const void*>(&soundGuardThunk<17, false, void,    int, uint8_t>),          "BfSound::setMuteState" },
+            { 48u, 0x3DE8F0u,         reinterpret_cast<const void*>(&soundGuardThunk<18, false, uint8_t, const void*>),           "BfSound::loadMusic" },
+        };
+        for (size_t i = 0u; i < kNumSoundGuards; ++i) {
+            const SoundGuardDesc& g = kSoundGuards[i];
+            if (patchVtableSlotRva(sndVt, g.slot, exeBase, g.rva, g.thunk, &orig, logFn, g.name)) {
+                g_origSoundGuards[i] = orig;
+                ++soundGuardsOk;
+            }
+        }
 
         if (soundOk == 1) {
             void* origRoom = nullptr;
@@ -1160,7 +890,7 @@ bool installOverlapHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Log
                 g_origCalcRoomRatio = reinterpret_cast<FnCalcRoomRatio>(origRoom);
                 g_roomRatioHooked = true;
             }
-            if (soundGuardsOk == 19) {
+            if (soundGuardsOk == static_cast<int>(kNumSoundGuards)) {
                 g_soundLane.start(THREAD_PRIORITY_NORMAL, 150u);
             }
         }

@@ -82,6 +82,7 @@ prdiag::LogFn g_logFn = nullptr;
 bool g_firstDrawLogged = false;
 
 // Chained StateManager device lifecycle vtable hooks (for ID3DXFont/ID3DXSprite OnLostDevice/OnResetDevice)
+bool g_manageDeviceHooks = true;
 uintptr_t* g_lostSlot = nullptr;
 uintptr_t* g_resetSlot = nullptr;
 FnStateMgrDeviceEvent g_origOnLost = nullptr;
@@ -393,7 +394,9 @@ bool ensureD3dxFont(IDirect3DDevice9* dev, int desiredPx) {
             g_d3dxFailed = true;
             return false;
         }
-        installDeviceLifecycleHooks();
+        if (g_manageDeviceHooks) {
+            installDeviceLifecycleHooks();
+        }
     }
 
     if (g_d3dxFont && g_d3dxSprite && g_d3dxDev == dev && g_d3dxFontPx == desiredPx) {
@@ -651,7 +654,8 @@ void installStatusOverlay(prloader::ModuleId moduleId,
                           prloader::ModuleState fallbackState,
                           const char* fallbackVersion,
                           const char* fallbackDetail,
-                          prdiag::LogFn logFn) {
+                          prdiag::LogFn logFn,
+                          bool manageDeviceHooks) {
     if (g_hookInstalled) return;
 
     // Suppress automatically during automated timedemo/benchmark captures.
@@ -711,9 +715,9 @@ void installStatusOverlay(prloader::ModuleId moduleId,
 
     const uintptr_t rendBase = reinterpret_cast<uintptr_t>(rendMod);
     auto* ctorSlot = reinterpret_cast<FnVc71StrCtorCStr*>(
-        rendBase + proffsets::renddx9::kIat_Rend_Vc71Str_CtorCStr);
+        rendBase + proffsets::renddx9::kIat_Vc71Str_CtorCStr);
     auto* dtorSlot = reinterpret_cast<FnVc71StrDtor*>(
-        rendBase + proffsets::renddx9::kIat_Rend_Vc71Str_Dtor);
+        rendBase + proffsets::renddx9::kIat_Vc71Str_Dtor);
     if (!*ctorSlot || !*dtorSlot) {
         if (logFn) logFn("status_overlay: RendDX9 MSVCP71 string IAT slots unavailable; skipped");
         releaseOwnership();
@@ -735,6 +739,7 @@ void installStatusOverlay(prloader::ModuleId moduleId,
     g_exeBase = reinterpret_cast<uintptr_t>(exeMod);
     g_rendBase = rendBase;
     g_exeVerified = exeVerified;
+    g_manageDeviceHooks = manageDeviceHooks;
     g_strCtor = *ctorSlot;
     g_strDtor = *dtorSlot;
     g_logFn = logFn;

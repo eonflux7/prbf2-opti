@@ -13,12 +13,13 @@ struct LocalBoundingBoxRaw {
     Vec3 minPt;              // +0x00
     Vec3 maxPt;              // +0x0C
     float radiusFromOrigin;  // +0x18
-    float pad1C;             // +0x1C
+    float radiusFromCentre;  // +0x1C
     uint8_t derivedDirty;    // +0x20
     uint8_t pad21[15];       // +0x21..+0x2F
     Vec3 centre;             // +0x30
 };
 static_assert(offsetof(LocalBoundingBoxRaw, radiusFromOrigin) == 0x18, "LocalBoundingBoxRaw::radiusFromOrigin offset");
+static_assert(offsetof(LocalBoundingBoxRaw, radiusFromCentre) == 0x1C, "LocalBoundingBoxRaw::radiusFromCentre offset");
 static_assert(offsetof(LocalBoundingBoxRaw, derivedDirty) == 0x20, "LocalBoundingBoxRaw::derivedDirty offset");
 static_assert(offsetof(LocalBoundingBoxRaw, centre) == 0x30, "LocalBoundingBoxRaw::centre offset");
 static_assert(sizeof(LocalBoundingBoxRaw) == 0x3C, "LocalBoundingBoxRaw must be 0x3C bytes");

@@ -17,9 +17,6 @@ using FnEffectSetTechniqueRecord = uint8_t(__attribute__((thiscall))*)(void* sel
 using FnParamSetPtr = void(__attribute__((thiscall))*)(void* param, const void* val, uint32_t unused0);
 using FnParamSetFloat = void(__attribute__((thiscall))*)(void* param, float val);
 
-// Verified retail RendDX9.dll Effect::setTechniqueRecord (VA 0x1001DD30, shifted +0x1B0 vs BF2 1.50's 0x1DB80).
-constexpr uintptr_t kFn_Effect_SetTechniqueRecord = 0x01DD30;
-
 uint8_t* g_stubPage = nullptr;
 size_t g_stubOffset = 0;
 
@@ -186,7 +183,7 @@ bool installEffectSetTechniqueDetour(uint8_t* rendBase, TerrainOptLogFn logFn) {
         0xF1, 0x50, 0x8D, 0x4E, 0x38, 0x89, 0x46, 0x34
     };
 
-    uint8_t* recSite = rendBase + kFn_Effect_SetTechniqueRecord;
+    uint8_t* recSite = rendBase + proffsets::renddx9::kFn_Effect_SetTechniqueRecord;
     if (isReadable(recSite, sizeof(kExpectedSetTechRec)) &&
         std::memcmp(recSite, kExpectedSetTechRec, sizeof(kExpectedSetTechRec)) == 0) {
         g_fnSetTechniqueRecord = reinterpret_cast<FnEffectSetTechniqueRecord>(recSite);
@@ -194,7 +191,7 @@ bool installEffectSetTechniqueDetour(uint8_t* rendBase, TerrainOptLogFn logFn) {
         g_fnSetTechniqueRecord = nullptr;
         if (logFn) {
             logFn("terrain_opt: Effect::setTechniqueRecord @ +0x%X prologue mismatch; Fast-path 2 disabled",
-                  static_cast<unsigned>(kFn_Effect_SetTechniqueRecord));
+                  static_cast<unsigned>(proffsets::renddx9::kFn_Effect_SetTechniqueRecord));
         }
     }
 

@@ -66,9 +66,7 @@ struct FlatStringMap {
     std::vector<char> arena;
     size_t   count       = 0u;
     size_t   tombstones  = 0u;
-    uint32_t rehashGen   = 0u;
     uint32_t mutationGen = 0u;
-    bool     dirty       = false;
 
     void clear() noexcept {
         for (Slot& s : slots) {
@@ -103,7 +101,6 @@ struct FlatStringMap {
         slots.swap(nextSlots);
         arena.swap(nextArena);
         tombstones = 0u;
-        ++rehashGen;
         ++mutationGen;
         return true;
     }
@@ -184,12 +181,6 @@ struct FlatStringMap {
         }
         writeNewAt(ins, key, h, value);
         return ins;
-    }
-
-    void insert(std::string_view key, Value value) {
-        bool rehashed = false, existed = false;
-        Value oldVal{};
-        insertHashed(key, hashString32(key), value, 16u, rehashed, existed, oldVal);
     }
 
     void eraseSlot(size_t slotIdx) noexcept {
@@ -404,7 +395,6 @@ struct NameTreeObjectEntry {
 
 using FnOpNew = void*(__cdecl*)(size_t sz);
 using FnObjGetName = const char*(__thiscall*)(void* obj);
-using FnNodeGetName = const char*(__thiscall*)(NameTreeNode* node);
 using FnNodeGetObject = void*(__thiscall*)(NameTreeNode* node);
 using FnNodeIsContainer = bool(__thiscall*)(NameTreeNode* node);
 using FnNodeInsert = bool(__thiscall*)(NameTreeNode* node, void* sys, void* obj, const char* container);
@@ -418,8 +408,6 @@ using FnNodeDtor = void*(__thiscall*)(NameTreeNode* node, uint32_t flags);
 using FnRef2LoadTex = uint32_t(__thiscall*)(void* sys, const char* name, bool menuPath);
 using FnRef2ReleaseTex = void(__thiscall*)(void* sys, uint32_t handle);
 using FnRef2Close = bool(__thiscall*)(void* sys);
-using FnRef2PreRender = void(__thiscall*)(void* sys);
-using FnRef2PostRender = void(__thiscall*)(void* sys);
 using FnRef2Helper = void(__thiscall*)(void* sys);
 using FnVoidNoArg = void(__thiscall*)(void* obj);
 using FnVoidOneArg = void(__thiscall*)(void* obj, void* arg);
@@ -435,20 +423,16 @@ FnOpNew g_fnOpNew = nullptr;
 
 FnNodeDtor g_origContainerDtor = nullptr;
 FnNodeDtor g_origRootDtor = nullptr;
-FnNodeInsert g_origInsert = nullptr;
 FnNodeEraseObj g_origEraseObj = nullptr;
 FnNodeEraseNode g_origEraseNode = nullptr;
 FnNodeClose g_origContainerClose = nullptr;
 FnNodeClose g_origRootClose = nullptr;
-FnNodeFindObj g_origFindObj = nullptr;
 
 FnRef2LoadTex g_origLoadTex = nullptr;
 FnRef2ReleaseTex g_origReleaseTex = nullptr;
 FnRef2Close g_origRef2Close = nullptr;
 
 // Wave 8C H2-H4 state
-FnRef2PreRender g_origRef2PreRender = nullptr;
-FnRef2PostRender g_origRef2PostRender = nullptr;
 FnRef2Helper g_fnPreRenderHelper1 = nullptr;
 FnRef2Helper g_fnPreRenderHelper2 = nullptr;
 void* g_cachedQuadDrawer = nullptr;
@@ -994,11 +978,11 @@ bool installHudOptHooks(HMODULE exeMod, const Config& cfg, HudOptLogFn logFn) {
         void* expFindObj   = reinterpret_cast<void*>(g_exeBase + proffsets::exe::kFn_NameTree_FindObject);
 
         if (patchSlotExpected(&vtCont[0],  expContDtor,  reinterpret_cast<void*>(&hookContainerDtor),  reinterpret_cast<void**>(&g_origContainerDtor), logFn, "NameTreeCont::dtor")) ++ok;
-        if (patchSlotExpected(&vtCont[10], expInsert,    reinterpret_cast<void*>(&hookInsert),         reinterpret_cast<void**>(&g_origInsert), logFn, "NameTreeCont::insert")) ++ok;
+        if (patchSlotExpected(&vtCont[10], expInsert,    reinterpret_cast<void*>(&hookInsert),         nullptr, logFn, "NameTreeCont::insert")) ++ok;
         if (patchSlotExpected(&vtCont[12], expEraseObj,  reinterpret_cast<void*>(&hookEraseObject),    reinterpret_cast<void**>(&g_origEraseObj), logFn, "NameTreeCont::eraseObj")) ++ok;
         if (patchSlotExpected(&vtCont[13], expEraseNode, reinterpret_cast<void*>(&hookEraseNode),      reinterpret_cast<void**>(&g_origEraseNode), logFn, "NameTreeCont::eraseNode")) ++ok;
         if (patchSlotExpected(&vtCont[15], expContClose, reinterpret_cast<void*>(&hookContainerClose), reinterpret_cast<void**>(&g_origContainerClose), logFn, "NameTreeCont::close")) ++ok;
-        if (patchSlotExpected(&vtCont[16], expFindObj,   reinterpret_cast<void*>(&hookFindObject),     reinterpret_cast<void**>(&g_origFindObj), logFn, "NameTreeCont::findObj")) ++ok;
+        if (patchSlotExpected(&vtCont[16], expFindObj,   reinterpret_cast<void*>(&hookFindObject),     nullptr, logFn, "NameTreeCont::findObj")) ++ok;
 
         void* dummy = nullptr;
         if (patchSlotExpected(&vtRoot[0],  expRootDtor,  reinterpret_cast<void*>(&hookRootDtor),    reinterpret_cast<void**>(&g_origRootDtor), logFn, "NameTreeRoot::dtor")) ++ok;
@@ -1036,12 +1020,12 @@ bool installHudOptHooks(HMODULE exeMod, const Config& cfg, HudOptLogFn logFn) {
             if (patchSlotExpected(reinterpret_cast<void**>(vtRef2 + 0xB0),
                                   reinterpret_cast<void*>(g_exeBase + proffsets::exe::kFn_Ref2_PreRender),
                                   reinterpret_cast<void*>(&hookRef2PreRender),
-                                  reinterpret_cast<void**>(&g_origRef2PreRender),
+                                  nullptr,
                                   logFn, "Ref2::preRender")) ++h2Ok;
             if (patchSlotExpected(reinterpret_cast<void**>(vtRef2 + 0xB4),
                                   reinterpret_cast<void*>(g_exeBase + proffsets::exe::kFn_Ref2_PostRender),
                                   reinterpret_cast<void*>(&hookRef2PostRender),
-                                  reinterpret_cast<void**>(&g_origRef2PostRender),
+                                  nullptr,
                                   logFn, "Ref2::postRender")) ++h2Ok;
         }
 

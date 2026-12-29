@@ -220,21 +220,7 @@ void rebuildFlatUpdate(void* objMgr) {
             g_flatUpdate.push_back(e);
         }
         if (!it->isnil) {
-            if (it->right && !it->right->isnil) {
-                it = it->right;
-                while (it->left && !it->left->isnil && guard < maxIter) {
-                    ++guard;
-                    it = it->left;
-                }
-            } else {
-                RbNode* par = it->parent;
-                while (par && !par->isnil && it == par->right && guard < maxIter) {
-                    ++guard;
-                    it = par;
-                    par = it->parent;
-                }
-                it = par;
-            }
+            it = vc71NextNode<RbNode, &RbNode::isnil>(it);
         } else {
             break;
         }

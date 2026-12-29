@@ -15,14 +15,14 @@ TmplRotCacheEntry g_sharedTmplRotCache[256]{};
 namespace frame {
 
 bool g_logEnabled = false;
-int64_t g_qpcFreq = 1000000;
 double g_qpcFreqMs = 1000.0;
-double g_qpcToMs = 0.001;
-int64_t g_geomStreamMinIntervalTicks = 60000;
 void** g_psmGlobalPtr = nullptr;
 
 namespace {
 
+int64_t g_qpcFreq = 1000000;
+double g_qpcToMs = 0.001;
+int64_t g_geomStreamMinIntervalTicks = 60000;
 bool g_geomStreamCadenceEnabled = false;
 bool g_skipGeomPreload = false;
 
@@ -33,7 +33,6 @@ using FnPlayerFloat = void (__attribute__((thiscall)) *)(void*, float);
 using FnPlayerBool = uint8_t (__attribute__((thiscall)) *)(void*);
 
 struct GasCloudCached {
-    void* tmpl;
     int gasType;
     Vec3 pos;
     float radSq;
@@ -117,7 +116,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookPlayerHandleGasClouds(void* pla
                         holdTime = reinterpret_cast<FnGetFloat>(tv[0x140 / 4])(tmpl);
                         blurTime = reinterpret_cast<FnGetFloat>(tv[0x138 / 4])(tmpl);
                     }
-                    g_gasClouds.push_back(GasCloudCached{tmpl, gasType, pos, rSq, rSq * 5.0f, damage, holdTime, blurTime});
+                    g_gasClouds.push_back(GasCloudCached{gasType, pos, rSq, rSq * 5.0f, damage, holdTime, blurTime});
                 }
             }
         }

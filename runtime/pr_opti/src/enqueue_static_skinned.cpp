@@ -558,7 +558,6 @@ bool dispatchStaticAndSkinnedBatch(FrameSnapshot& snap,
                                    uint32_t staticGrain,
                                    uint32_t staticGrainDiv,
                                    bool capSkinnedGrain,
-                                   bool& outPoolReady,
                                    uint64_t* outMergedEntries,
                                    int64_t* outAfterParallelQpc,
                                    int64_t* outAfterMergeQpc) {
@@ -573,21 +572,20 @@ bool dispatchStaticAndSkinnedBatch(FrameSnapshot& snap,
 
     const uint32_t savedPoolNext = pool->next;
     const uint32_t neededEntries = savedPoolNext + maxPooledEntries + numSlots * poolChunkSize;
-    outPoolReady = true;
+    bool poolReady = true;
     if (pool->entries.size() < neededEntries) {
         while (pool->entries.size() < neededEntries) {
             const size_t prevSize = pool->entries.size();
             pool->next = static_cast<uint32_t>(prevSize);
             g_poolAcquire(pool);
             if (pool->entries.size() <= prevSize) {
-                outPoolReady = false;
+                poolReady = false;
                 break;
             }
         }
         pool->next = savedPoolNext;
     }
-    if (!outPoolReady || pool->entries.size() < neededEntries || !pool->entries.first) {
-        outPoolReady = false;
+    if (!poolReady || pool->entries.size() < neededEntries || !pool->entries.first) {
         return false;
     }
     snap.poolEntries = pool->entries.first;

@@ -1,7 +1,6 @@
 #include "ra_internal.h"
 
 #include <algorithm>
-#include <cctype>
 #include <cstdio>
 #include <cstring>
 
@@ -20,7 +19,7 @@ struct CtabConstant {
     uint16_t cols;
     uint16_t elements;
     uint16_t structMembers;
-    std::string memberDebug; // e.g. "dir(1x3),color(1x4)"
+    bool isLightStruct;  // true iff 5 members match {pos(1x3), dir(1x3), color(1x4), specularColor(1x4), attenuation(1x1)}
     bool exclusive;      // true iff no other CTAB constant overlaps [regIndex, regIndex + regCount)
     uint16_t memberKlass;
     uint16_t memberRows;
@@ -28,11 +27,11 @@ struct CtabConstant {
     uint32_t memberElements;
 };
 
-static std::string lowerAscii(const char* s) {
+static std::string toLowerAsciiStr(const char* s) {
     std::string out;
     if (!s) return out;
     while (*s) {
-        out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(*s))));
+        out.push_back(static_cast<char>(toLowerAscii(static_cast<unsigned char>(*s))));
         ++s;
     }
     return out;
@@ -84,7 +83,7 @@ static void parseShaderCtab(const DWORD* bytecode,
                             uint16_t memberKlass = 0, memberRows = 0, memberCols = 0;
                             uint32_t memberElements = 0;
                             uint32_t memberInfoOff = 0;
-                            std::string memberDebug;
+                            bool isLightStruct = false;
                             if (typeOff <= ctabLen && ctabLen - typeOff >= 16) {
                                 std::memcpy(&klass, ctab + typeOff, 2);
                                 std::memcpy(&rows, ctab + typeOff + 4, 2);
@@ -95,6 +94,20 @@ static void parseShaderCtab(const DWORD* bytecode,
                                 if (klass == 5 && structMembers > 0 && structMembers <= 16 &&
                                     memberInfoOff <= ctabLen &&
                                     ctabLen - memberInfoOff >= static_cast<size_t>(structMembers) * 8) {
+                                    struct ExpectedLightMember {
+                                        const char* name;
+                                        size_t nameLen;
+                                        uint16_t rows;
+                                        uint16_t cols;
+                                    };
+                                    static constexpr ExpectedLightMember kLightMembers[5] = {
+                                        {"pos", 3, 1, 3},
+                                        {"dir", 3, 1, 3},
+                                        {"color", 5, 1, 4},
+                                        {"specularColor", 13, 1, 4},
+                                        {"attenuation", 11, 1, 1},
+                                    };
+                                    bool lightMatch = (structMembers == 5);
                                     for (uint16_t mi = 0; mi < structMembers; ++mi) {
                                         uint32_t mNameOff = 0, mTypeOff = 0;
                                         std::memcpy(&mNameOff, ctab + memberInfoOff + mi * 8, 4);
@@ -114,24 +127,29 @@ static void parseShaderCtab(const DWORD* bytecode,
                                             memberCols = mc;
                                             memberElements = me;
                                         }
-                                        if (mNameOff < ctabLen) {
-                                            const char* mn = reinterpret_cast<const char*>(ctab + mNameOff);
-                                            const size_t mMax = ctabLen - mNameOff;
-                                            size_t mLen = 0;
-                                            while (mLen < mMax && mn[mLen] != '\0') ++mLen;
-                                            if (mLen == 0 || mLen == mMax) continue;
-                                            if (!memberDebug.empty()) memberDebug += ",";
-                                            char mbuf[64];
-                                            std::snprintf(mbuf, sizeof(mbuf), "%.*s(%ux%u)",
-                                                          static_cast<int>(mLen), mn, mr, mc);
-                                            memberDebug += mbuf;
+                                        if (lightMatch) {
+                                            if (mNameOff >= ctabLen) {
+                                                lightMatch = false;
+                                            } else {
+                                                const char* mn = reinterpret_cast<const char*>(ctab + mNameOff);
+                                                const size_t mMax = ctabLen - mNameOff;
+                                                size_t mLen = 0;
+                                                while (mLen < mMax && mn[mLen] != '\0') ++mLen;
+                                                const auto& exp = kLightMembers[mi];
+                                                if (mLen == mMax || mLen != exp.nameLen ||
+                                                    mr != exp.rows || mc != exp.cols ||
+                                                    std::memcmp(mn, exp.name, exp.nameLen) != 0) {
+                                                    lightMatch = false;
+                                                }
+                                            }
                                         }
                                     }
+                                    isLightStruct = lightMatch;
                                 }
                             }
-                            std::string key = lowerAscii(namePtr);
+                            std::string key = toLowerAsciiStr(namePtr);
                             outMap[key] = CtabConstant{regSet, regIdx, regCnt, klass, rows, cols,
-                                                       elements, structMembers, std::move(memberDebug), true,
+                                                       elements, structMembers, isLightStruct, true,
                                                        memberKlass, memberRows, memberCols, memberElements};
                         }
                         // Mark register exclusivity across FLOAT4 registers (regSet == 2)
@@ -259,7 +277,7 @@ static bool compileParamSet(RaShaderRaw* self,
                             bool isRoadShader,
                             bool isInstanceSet,
                             std::vector<DirectOp>& outDirectOps,
-                            std::vector<DirectOpMeta>& outDirectMetas,
+                            std::vector<DirectOpMeta>* outDirectMetas,
                             std::vector<DirectOp>& outFallbackOps,
                             std::vector<DirectOpMeta>& outFallbackMetas,
                             uint32_t& directCount,
@@ -318,7 +336,7 @@ static bool compileParamSet(RaShaderRaw* self,
             bool resolved = false;
             bool resolvedPreDrawRs = false;
             if (kind != HolderKind::Unknown && rawName && rawName[0]) {
-                std::string lname = lowerAscii(rawName);
+                std::string lname = toLowerAsciiStr(rawName);
 
                 // 0. Technique pass render-state bindings (purely pass render state -> StateManager::SetRenderState)
                 if (isMeshShader &&
@@ -387,7 +405,7 @@ static bool compileParamSet(RaShaderRaw* self,
                     auto checkLightStruct = [](const CtabConstant& c) -> bool {
                         return c.regSet == 2 && c.exclusive && c.klass == 5 &&
                                c.elements <= 1 && c.regCount >= 1 && c.regCount <= 5 &&
-                               c.memberDebug == "pos(1x3),dir(1x3),color(1x4),specularColor(1x4),attenuation(1x1)";
+                               c.isLightStruct;
                     };
                     bool okL = true;
                     bool foundL = false;
@@ -588,9 +606,11 @@ static bool compileParamSet(RaShaderRaw* self,
                 outFallbackMetas.push_back(meta);
             } else if (resolved) {
                 ++directCount;
-                op.metaIdx = static_cast<uint32_t>(outDirectMetas.size());
+                if (outDirectMetas) {
+                    op.metaIdx = static_cast<uint32_t>(outDirectMetas->size());
+                    outDirectMetas->push_back(meta);
+                }
                 outDirectOps.push_back(op);
-                outDirectMetas.push_back(meta);
             } else {
                 op.kind = HolderKind::EffectFallback;
                 ++fallbackCount;
@@ -620,7 +640,6 @@ static void buildInstancingPlan(PassPlan& plan,
     const bool isTrunk = (shaderName == "trunkstmdetail" || shaderName == "trunkstmbase");
     if (!isStmShader && !isLeaf && !isTrunk) return;
 
-    plan.instIsLeaf = isLeaf;
     plan.instVsSources.clear();
     plan.instBatchSharedOps.clear();
     plan.instStmPsFixup = InstStmWorldPsFixup{};
@@ -1018,7 +1037,7 @@ const PassPlan* getOrCompilePlan(RaShaderRaw* self, RenderQueueEntryRaw* entry) 
     plan.canBypass = false;
     ++g_statPlansCompiled;
 
-    std::string shaderName = lowerAscii(self->name.c_str());
+    std::string shaderName = toLowerAsciiStr(self->name.c_str());
     const bool isStmShader = (shaderName.rfind("stm", 0) == 0);
     const bool isOgShader =
         (shaderName == "leaf" || shaderName == "leafog" || shaderName == "leafshadowed" ||
@@ -1044,12 +1063,12 @@ const PassPlan* getOrCompilePlan(RaShaderRaw* self, RenderQueueEntryRaw* entry) 
     if ((!vsConsts.empty() || !psConsts.empty()) && !vsHasPres && !psHasPres) {
         bool okT = compileParamSet(self, entry, self->templateParams, vsConsts, psConsts,
                                    isStmShader, isOgShader, isBmShader, isSmShader, isWaterShader, isRoadShader, false,
-                                   plan.directTemplateOps, plan.directTemplateMetas,
+                                   plan.directTemplateOps, nullptr,
                                    plan.templateFallbackOps, plan.templateFallbackMetas,
                                    directCnt, fallbackCnt);
         bool okI = okT && compileParamSet(self, entry, self->instanceParams, vsConsts, psConsts,
                                           isStmShader, isOgShader, isBmShader, isSmShader, isWaterShader, isRoadShader, true,
-                                          plan.directConstOps, plan.directConstMetas,
+                                          plan.directConstOps, &plan.directConstMetas,
                                           plan.instanceFallbackOps, plan.instanceFallbackMetas,
                                           directCnt, fallbackCnt);
         if (okI && directCnt > 0) {
@@ -1122,9 +1141,6 @@ const PassPlan* getOrCompilePlan(RaShaderRaw* self, RenderQueueEntryRaw* entry) 
                 }
                 plan.directConstOps.swap(fused);
             }
-            for (const auto& op : plan.directTemplateOps) {
-                if (op.kind == HolderKind::Bytes) { plan.hasTemplateBytesOp = true; break; }
-            }
             for (const auto& op : plan.directConstOps) {
                 if (op.kind == HolderKind::Bytes) { plan.hasConstBytesOp = true; break; }
             }
@@ -1139,7 +1155,6 @@ const PassPlan* getOrCompilePlan(RaShaderRaw* self, RenderQueueEntryRaw* entry) 
             populatePlanProbeSummary(plan, shaderName, vsVer, psVer);
         } else {
             plan.directTemplateOps.clear();
-            plan.directTemplateMetas.clear();
             plan.directConstOps.clear();
             plan.directConstMetas.clear();
             plan.templateFallbackOps.clear();

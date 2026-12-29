@@ -259,7 +259,7 @@ static inline void reapplyTemplateDirectOps(IDirect3DDevice9* dev,
         executeDirectOps(dev, eff, entry,
                          plan->directTemplateOps.data(),
                          static_cast<uint32_t>(plan->directTemplateOps.size()),
-                         plan->directTemplateMetas.data(),
+                         nullptr,
                          globalConstBlk, /*hasBytesOp=*/false);
     }
     g_templateDirectDirty = false;
@@ -709,7 +709,7 @@ static inline void applyTransparentPassStates(void* sm) {
     auto setRS = reinterpret_cast<FnSetRS>(vt[kSlot_StateMgr_SetRenderState]);
     setRS(sm, D3DRS_ALPHATESTENABLE, TRUE);
     setRS(sm, D3DRS_ALPHAREF, 0);
-    setRS(sm, D3DRS_ALPHAFUNC, D3DCMP_GREATER); // numeric 5 (preserved; prior comment said D3DCMP_GREATEREQUAL=7)
+    setRS(sm, D3DRS_ALPHAFUNC, D3DCMP_GREATER); // numeric 5
     setRS(sm, D3DRS_ALPHABLENDENABLE, TRUE);
     setRS(sm, D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
     setRS(sm, D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
@@ -1290,7 +1290,6 @@ void logRaShaderStats(LogFn logFn) {
         for (const auto& plan : g_planCache.storage) {
             accumulate(plan.templateFallbackMetas);
             accumulate(plan.instanceFallbackMetas);
-            accumulate(plan.directTemplateMetas);
             accumulate(plan.directConstMetas);
         }
         if (!fallbackByName.empty()) {

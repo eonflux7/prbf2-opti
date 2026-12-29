@@ -15,10 +15,7 @@ namespace propti::frame {
 // Shared frame_opt state (hoisted once in installFrameOptHooks)
 // ---------------------------------------------------------------------------
 extern bool g_logEnabled;
-extern int64_t g_qpcFreq;
 extern double g_qpcFreqMs;
-extern double g_qpcToMs;
-extern int64_t g_geomStreamMinIntervalTicks;
 extern void** g_psmGlobalPtr;
 
 // ---------------------------------------------------------------------------

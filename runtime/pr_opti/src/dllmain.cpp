@@ -69,7 +69,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookStateMgrOnResetDevice(void* sel
 
 bool installStateMgrResetVtableHook(HMODULE rendMod);
 
-void logLine(const char* fmt, ...) {
+PR_PRINTF_ATTR(1, 2) void logLine(const char* fmt, ...) {
     if (g_trackingInitMismatches && fmt) {
         if (std::strstr(fmt, "mismatch") != nullptr) {
             ++g_initHookMismatches;
@@ -102,12 +102,8 @@ void logAllStatsOnce() {
     propti::logTerrainOptStats(&logLine);
 }
 
-std::string getModuleDir(HMODULE mod) {
-    return prdiag::getModuleDirUtf8(mod);
-}
-
 PR_HOOK_ALIGN BOOL CALLBACK initOnceCallback(PINIT_ONCE, PVOID, PVOID*) {
-    std::string dir = getModuleDir(g_self);
+    std::string dir = prdiag::getModuleDirUtf8(g_self);
     std::string iniPath = dir + "\\pr_opti.ini";
     g_cfg = propti::loadConfig(iniPath.c_str());
 
@@ -248,8 +244,11 @@ PR_HOOK_ALIGN BOOL CALLBACK initOnceCallback(PINIT_ONCE, PVOID, PVOID*) {
 
     // Hook modules (Phase 1A/2A ObjectDrawer, Phase 1B LightManager, Phase 1C RaShader,
     // Phase 2B parallel enqueue, Phase 2C async overlap) attach here.
+    bool stateMgrDeviceHooksInstalled = false;
     if (rendMod) {
         installStateMgrResetVtableHook(rendMod);
+        stateMgrDeviceHooksInstalled =
+            (g_origStateMgrOnLostDevice != nullptr && g_origStateMgrOnResetDevice != nullptr);
         if (g_cfg.optCullPrep) {
             propti::installObjectDrawerHooks(exeMod, rendMod, g_cfg, &g_pool, &logLine);
         }
@@ -319,7 +318,8 @@ PR_HOOK_ALIGN BOOL CALLBACK initOnceCallback(PINIT_ONCE, PVOID, PVOID*) {
     prstatus::installStatusOverlay(prloader::kModOpti, exeMod, rendMod,
                                    binRes.exeOk, binRes.rendOk,
                                    overlayMode, modState,
-                                   PR_OPTI_VERSION_STR, detail.c_str(), &logLine);
+                                   PR_OPTI_VERSION_STR, detail.c_str(), &logLine,
+                                   /*manageDeviceHooks=*/!stateMgrDeviceHooksInstalled);
     return TRUE;
 }
 

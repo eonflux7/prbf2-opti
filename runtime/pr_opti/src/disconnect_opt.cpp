@@ -176,33 +176,9 @@ PR_HOOK_ALIGN void __fastcall hookObjTmplDeleteAll(void* self, void* /*edx*/,
     uint32_t flaggedCount = 0u;
     bool allFlagged = true;
 
-    struct PageRangeCache {
-        uintptr_t base = 0u;
-        uintptr_t end  = 0u;
-
-        inline bool check(const void* ptr, size_t len) noexcept {
-            if (!ptr) return false;
-            if (len == 0u) return true;
-            const uintptr_t p = reinterpret_cast<uintptr_t>(ptr);
-            if (p >= base && p < end && len <= (end - p)) return true;
-            MEMORY_BASIC_INFORMATION mbi{};
-            if (VirtualQuery(ptr, &mbi, sizeof(mbi)) == 0) return false;
-            if (mbi.State != MEM_COMMIT) return false;
-            if (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) return false;
-            const uintptr_t rbase = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
-            if (p < rbase) return false;
-            const uintptr_t offset = p - rbase;
-            if (offset >= mbi.RegionSize || len > (mbi.RegionSize - offset)) return false;
-            if (mbi.RegionSize <= UINTPTR_MAX - rbase) {
-                base = rbase;
-                end  = rbase + mbi.RegionSize;
-            }
-            return true;
-        }
-    };
-    PageRangeCache nodeCache;
-    PageRangeCache tmplCache;
-    PageRangeCache vtCache;
+    ReadRangeCache nodeCache;
+    ReadRangeCache tmplCache;
+    ReadRangeCache vtCache;
 
     std::vector<uint64_t> flaggedBits;
     if (initialSize > 0u && initialSize <= (1u << 24)) {
@@ -211,7 +187,7 @@ PR_HOOK_ALIGN void __fastcall hookObjTmplDeleteAll(void* self, void* /*edx*/,
 
     ObjListNode* cur = listHead->next;
     while (cur != listHead) {
-        if (nodeCount >= maxIters || !cur || !nodeCache.check(cur, sizeof(ObjListNode))) {
+        if (nodeCount >= maxIters || !cur || !nodeCache.isReadable(cur, sizeof(ObjListNode))) {
             g_origDeleteAll(self, onlyRuntimeCreated);
             return;
         }
@@ -221,11 +197,11 @@ PR_HOOK_ALIGN void __fastcall hookObjTmplDeleteAll(void* self, void* /*edx*/,
             flaggedBits.push_back(0u);
         }
         void* tmpl = cur->val;
-        if (!tmpl || !tmplCache.check(tmpl, sizeof(void*))) {
+        if (!tmpl || !tmplCache.isReadable(tmpl, sizeof(void*))) {
             allFlagged = false;
         } else {
             void** vt = vtblOf(tmpl);
-            if (!vt || !vtCache.check(&vt[kTmplSlotGetFlags], sizeof(void*))) {
+            if (!vt || !vtCache.isReadable(&vt[kTmplSlotGetFlags], sizeof(void*))) {
                 g_origDeleteAll(self, onlyRuntimeCreated);
                 return;
             }

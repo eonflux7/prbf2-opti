@@ -28,12 +28,6 @@ inline float clampFloat(float v, float lo, float hi) noexcept {
     return v;
 }
 
-// Fast SSE floor matching frame_opt.cpp (assumes finite in-range float).
-inline int32_t fastFloorInt(float x) noexcept {
-    const int32_t i = _mm_cvttss_si32(_mm_set_ss(x));
-    return i - (x < static_cast<float>(i) ? 1 : 0);
-}
-
 // Guarded floor matching light_mgr_opt.cpp: rejects NaN, Inf, and floats outside int32 range.
 inline int32_t fastFloorIntGuarded(float v) noexcept {
     if (!(v >= -2147483648.0f && v < 2147483648.0f)) return 0;

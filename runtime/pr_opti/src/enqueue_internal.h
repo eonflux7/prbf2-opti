@@ -121,7 +121,6 @@ extern void**                g_bmStateMgrPtr;
 extern const VC71Vector<uint32_t>* g_bmQualityMasks;
 extern uint8_t**             g_bmEnvTexOwnerPtr;
 extern const Mat4*           g_bmZeroMatCached;
-extern SRWLOCK               g_shaderLookupLock;
 
 extern void* g_vtableStaticMesh;
 extern void* g_vtableBundledMesh;
@@ -599,7 +598,6 @@ bool dispatchStaticAndSkinnedBatch(FrameSnapshot& snap,
                                    uint32_t staticGrain,
                                    uint32_t staticGrainDiv,
                                    bool capSkinnedGrain,
-                                   bool& outPoolReady,
                                    uint64_t* outMergedEntries,
                                    int64_t* outAfterParallelQpc,
                                    int64_t* outAfterMergeQpc);

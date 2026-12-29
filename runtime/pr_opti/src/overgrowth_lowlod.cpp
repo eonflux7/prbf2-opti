@@ -357,10 +357,6 @@ void packFastRebuildJob(OgFastRebuildJob& rj, const OgCachedLodGeom* lodGeoms, u
             }
 
             if (sm.idxCount > 0) {
-                if (baseV + static_cast<size_t>(sm.vertCount) > 65536u) {
-                    rj.overflowed = 1u;
-                    return;
-                }
                 uint16_t* dstI = iBase[b] + baseI;
                 const uint16_t* srcI = sm.indices;
                 const uint16_t vOff = static_cast<uint16_t>(baseV);

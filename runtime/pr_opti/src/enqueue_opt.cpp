@@ -34,7 +34,6 @@ void**                g_bmStateMgrPtr = nullptr;
 const VC71Vector<uint32_t>* g_bmQualityMasks = nullptr;
 uint8_t**             g_bmEnvTexOwnerPtr = nullptr;
 const Mat4*           g_bmZeroMatCached = nullptr;
-SRWLOCK               g_shaderLookupLock = SRWLOCK_INIT;
 
 void* g_vtableStaticMesh = nullptr;
 void* g_vtableBundledMesh = nullptr;
@@ -405,7 +404,6 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookObjectDrawerEnqueue(ObjectDrawe
     const uint32_t numSlots = std::min<uint32_t>(kMaxWorkers, (g_pool ? g_pool->workerCount() : 0) + 1u);
     uint32_t staticCount = static_cast<uint32_t>(g_staticBatch.size());
     uint32_t skinnedCount = static_cast<uint32_t>(g_skinnedBatch.size());
-    bool poolReady = true;
     uint64_t mergedEntries = 0;
     int64_t tParallel = tClassify;
     int64_t tMerge = tClassify;
@@ -414,7 +412,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookObjectDrawerEnqueue(ObjectDrawe
                                        staticCount, skinnedCount, numSlots,
                                        /*minParallelJobs=*/64u, /*staticGrain=*/16u, /*staticGrainDiv=*/6u,
                                        /*capSkinnedGrain=*/true,
-                                       poolReady, &mergedEntries, &tParallel, &tMerge)) {
+                                       &mergedEntries, &tParallel, &tMerge)) {
         for (uint8_t* sm : g_staticBatch) {
             g_mainFallback.push_back(FallbackItem{sm, 1});
         }
@@ -663,12 +661,11 @@ bool enqueueStaticMeshBatchImpl(void* const* geometries, uint32_t count, void* r
     const uint32_t staticCount = static_cast<uint32_t>(g_staticBatch.size());
     if (staticCount > 0) {
         const uint32_t numSlots = std::min<uint32_t>(kMaxWorkers, (g_pool ? g_pool->workerCount() : 0) + 1u);
-        bool poolReady = true;
         if (!dispatchStaticAndSkinnedBatch(snap, pool, smr, maxStaticEntries,
                                            staticCount, /*skinnedCount=*/0u, numSlots,
                                            /*minParallelJobs=*/64u, /*staticGrain=*/32u, /*staticGrainDiv=*/4u,
                                            /*capSkinnedGrain=*/false,
-                                           poolReady, nullptr, nullptr, nullptr)) {
+                                           nullptr, nullptr, nullptr)) {
             return false;
         }
 

@@ -16,9 +16,19 @@
 #include <cstdio>
 #include <string>
 
+#if defined(__GNUC__) || defined(__clang__)
+#ifdef __MINGW32__
+#define PR_PRINTF_ATTR(fmtIdx, firstArg) __attribute__((format(gnu_printf, fmtIdx, firstArg)))
+#else
+#define PR_PRINTF_ATTR(fmtIdx, firstArg) __attribute__((format(printf, fmtIdx, firstArg)))
+#endif
+#else
+#define PR_PRINTF_ATTR(fmtIdx, firstArg)
+#endif
+
 namespace prdiag {
 
-using LogFn = void (*)(const char* fmt, ...);
+typedef void (*LogFn)(const char* fmt, ...) PR_PRINTF_ATTR(1, 2);
 
 // UTF-8 <-> UTF-16 Win32 path helpers (safe for non-ASCII Windows usernames and install paths)
 std::wstring utf8ToWide(const char* utf8);
@@ -32,10 +42,6 @@ inline constexpr const char* kRetailPrbf2ExeSha256 =
     "aa27cf11a1f6710109c41fe9894f6fce8491dc1391fe909e9ec89aa7a53c384d";
 inline constexpr const char* kRetailRendDx9Sha256 =
     "96d95a5753abd02ce48e8c06f63fe20a8d98353bbc96f39fcfaa9257df210e8e";
-inline constexpr const char* kRetailStockMemorySha256 =
-    "db02f11f2213e95079f4c948ae8c3ced3a0f7b536f39d00f888739930b2328be";
-inline constexpr const char* kRetailStockOpenAlSha256 =
-    "b4c9787c1250b7b73260b95aeddd74c60602f55592f740c5fcb40845b6ddc74d";
 
 struct LogSink {
     SRWLOCK lock = SRWLOCK_INIT;
@@ -57,13 +63,11 @@ struct LogSink {
     void setDetaching(bool v = true) noexcept { detaching.store(v, std::memory_order_release); }
 
     // Heap-free, CRT-lock-free raw Win32 append path for crash logging and DllMain detach.
-    void writeRawv(const char* fmt, va_list ap, bool forceWrite = false) noexcept;
+    void writeRawv(const char* fmt, va_list ap, bool forceWrite = false) noexcept PR_PRINTF_ATTR(2, 0);
 
     // Always formats with local timestamp + tag and flushes immediately.
-    void writev(const char* fmt, va_list ap, bool forceWrite = false, bool nonBlocking = false);
-    void write(const char* fmt, ...);
-    void writeForce(const char* fmt, ...);
-    void writeForceNoBlock(const char* fmt, ...);
+    void writev(const char* fmt, va_list ap, bool forceWrite = false, bool nonBlocking = false) PR_PRINTF_ATTR(2, 0);
+    void writeForceNoBlock(const char* fmt, ...) PR_PRINTF_ATTR(2, 3);
 };
 
 struct ModuleFingerprint {
@@ -91,9 +95,6 @@ struct BinaryVerifyResult {
 // Verifies PRBF2.exe and RendDX9.dll against known retail PR:BF2 hashes and logs fingerprints.
 // Returns granular verification flags so callers can safely report which module mismatched.
 BinaryVerifyResult verifyRetailBinariesDetailed(HMODULE exeMod, HMODULE rendMod, bool allowUnverified, LogFn logFn);
-
-// Convenience wrapper returning verifyRetailBinariesDetailed(...).allowed.
-bool verifyRetailBinaries(HMODULE exeMod, HMODULE rendMod, bool allowUnverified, LogFn logFn);
 
 // Checks whether the loaded Memory.dll is our thread-safe replacement.
 // Populates outStatus with Memory.dll's status string (or diagnostic reason).

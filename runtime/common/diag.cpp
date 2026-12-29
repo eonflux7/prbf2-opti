@@ -211,7 +211,7 @@ bool equalsIgnoreCase(const std::string& a, const char* b) {
 // ---------------------------------------------------------------------------
 std::atomic<uint32_t> g_levelResets{0};
 std::atomic<uint32_t> g_deviceResets{0};
-DWORD g_startTickMs = 0;
+uint64_t g_startTickMs = 0;
 
 using FnBf2WriteMiniDump = void(__fastcall*)(EXCEPTION_POINTERS* ep, const wchar_t* dmpPath);
 
@@ -239,7 +239,7 @@ HANDLE g_crashWrittenEvent = nullptr;
 char g_crashReportBuf[32768]{};
 size_t g_crashReportLen = 0;
 
-void crashAppendFmt(const char* fmt, ...) noexcept {
+PR_PRINTF_ATTR(1, 2) void crashAppendFmt(const char* fmt, ...) noexcept {
     if (g_crashReportLen + 1 >= sizeof(g_crashReportBuf)) return;
     va_list ap;
     va_start(ap, fmt);
@@ -408,7 +408,7 @@ void captureCrashReport(EXCEPTION_POINTERS* ep, const char* sourceTag) noexcept 
     char faultSym[160] = {};
     formatAddrModule(addr, faultSym, sizeof(faultSym));
 
-    const DWORD uptimeMs = g_startTickMs ? (GetTickCount() - g_startTickMs) : 0;
+    const uint64_t uptimeMs = g_startTickMs ? (GetTickCount64() - g_startTickMs) : 0;
 
     MEMORYSTATUSEX ms{};
     ms.dwLength = sizeof(ms);
@@ -861,22 +861,6 @@ void LogSink::writev(const char* fmt, va_list ap, bool forceWrite, bool nonBlock
     ReleaseSRWLockExclusive(&lock);
 }
 
-void LogSink::write(const char* fmt, ...) {
-    if (!enabled || path.empty()) return;
-    va_list ap;
-    va_start(ap, fmt);
-    writev(fmt, ap, false, false);
-    va_end(ap);
-}
-
-void LogSink::writeForce(const char* fmt, ...) {
-    if (path.empty()) return;
-    va_list ap;
-    va_start(ap, fmt);
-    writev(fmt, ap, true, false);
-    va_end(ap);
-}
-
 void LogSink::writeForceNoBlock(const char* fmt, ...) {
     if (pathW[0] == L'\0') return;
     va_list ap;
@@ -1028,7 +1012,7 @@ BinaryVerifyResult verifyRetailBinariesDetailed(HMODULE exeMod, HMODULE rendMod,
                            sbv->pid == shared.pid);
 
     auto verifyOne = [&](ModuleFingerprint& fp, uint32_t bit, const char* expectedSha256,
-                         uint64_t& cachedSize, uint64_t& cachedWriteTime,
+                         uint64_t* cachedSize, uint64_t* cachedWriteTime,
                          bool& outKnown, bool& outOk, bool& outCached) {
         outKnown = false;
         outOk = true;
@@ -1039,10 +1023,10 @@ BinaryVerifyResult verifyRetailBinariesDetailed(HMODULE exeMod, HMODULE rendMod,
         uint64_t writeTime = 0;
         const bool haveStamp = queryFileStamp(fp.path, fileSize, writeTime);
 
-        if (sbvReady && haveStamp &&
+        if (sbvReady && cachedSize && cachedWriteTime && haveStamp &&
             (sbv->verifiedMask.load(std::memory_order_acquire) & bit) != 0u &&
-            cachedSize == fileSize &&
-            cachedWriteTime == writeTime) {
+            *cachedSize == fileSize &&
+            *cachedWriteTime == writeTime) {
             outKnown = true;
             outOk = (sbv->okMask.load(std::memory_order_relaxed) & bit) != 0u;
             outCached = true;
@@ -1053,9 +1037,9 @@ BinaryVerifyResult verifyRetailBinariesDetailed(HMODULE exeMod, HMODULE rendMod,
         outKnown = !fp.sha256.empty();
         outOk = !outKnown || equalsIgnoreCase(fp.sha256, expectedSha256);
 
-        if (sbvReady && haveStamp && outKnown) {
-            cachedSize = fileSize;
-            cachedWriteTime = writeTime;
+        if (sbvReady && cachedSize && cachedWriteTime && haveStamp && outKnown) {
+            *cachedSize = fileSize;
+            *cachedWriteTime = writeTime;
             if (outOk) {
                 sbv->okMask.fetch_or(bit, std::memory_order_relaxed);
             } else {
@@ -1065,19 +1049,17 @@ BinaryVerifyResult verifyRetailBinariesDetailed(HMODULE exeMod, HMODULE rendMod,
         }
     };
 
-    static uint64_t dummySize = 0;
-    static uint64_t dummyWriteTime = 0;
     bool exeKnown = false, exeOk = true, exeCached = false;
     bool rendKnown = false, rendOk = true, rendCached = false;
 
     verifyOne(exeFp, kBinVerifyBitExe, kRetailPrbf2ExeSha256,
-              sbv ? sbv->exeSize : dummySize,
-              sbv ? sbv->exeWriteTime : dummyWriteTime,
+              sbv ? &sbv->exeSize : nullptr,
+              sbv ? &sbv->exeWriteTime : nullptr,
               exeKnown, exeOk, exeCached);
     if (rendMod) {
         verifyOne(rendFp, kBinVerifyBitRend, kRetailRendDx9Sha256,
-                  sbv ? sbv->rendSize : dummySize,
-                  sbv ? sbv->rendWriteTime : dummyWriteTime,
+                  sbv ? &sbv->rendSize : nullptr,
+                  sbv ? &sbv->rendWriteTime : nullptr,
                   rendKnown, rendOk, rendCached);
     }
 
@@ -1129,10 +1111,6 @@ BinaryVerifyResult verifyRetailBinariesDetailed(HMODULE exeMod, HMODULE rendMod,
     }
     res.allowed = false;
     return res;
-}
-
-bool verifyRetailBinaries(HMODULE exeMod, HMODULE rendMod, bool allowUnverified, LogFn logFn) {
-    return verifyRetailBinariesDetailed(exeMod, rendMod, allowUnverified, logFn).allowed;
 }
 
 bool isThreadSafeMemoryDll(HMODULE memMod, std::string& outStatus) {
@@ -1352,7 +1330,7 @@ void installCrashHandler(const char* componentName,
                          LogSink* activeLogSink,
                          bool writeMinidump) {
     if (g_crash.installed.exchange(true, std::memory_order_acq_rel)) return;
-    g_startTickMs = GetTickCount();
+    g_startTickMs = GetTickCount64();
     std::snprintf(g_crash.component, sizeof(g_crash.component), "%s",
                   componentName ? componentName : "pr_opti");
     std::snprintf(g_crash.version, sizeof(g_crash.version), "%s",
