@@ -13,6 +13,7 @@ uint64_t g_statGridFusedCalls = 0;
 uint64_t g_statGridRootMobileCalls = 0;
 uint64_t g_statGridRootFullCalls = 0;
 uint64_t g_statGridFallbackCalls = 0;
+uint64_t g_statGridPreCullSkipped = 0;
 void* g_collGridCullerPtr = nullptr;
 
 namespace {
@@ -21,6 +22,8 @@ AlignedVec<KeyPtrEntry<void>> g_gridVecOut[kMaxWorkers];
 AlignedVec<void*> g_gridNeedsDraw[kMaxWorkers];
 AlignedVec<void*> g_gridVisDist[kMaxWorkers];
 AlignedVec<void*> g_gridDeferMain[kMaxWorkers];
+struct alignas(64) WorkerSkipCounter { uint32_t count = 0u; };
+WorkerSkipCounter g_gridPreCullSkip[kMaxWorkers];
 std::vector<void*> g_rootOnlyOutScratch;
 
 struct FlatGridTask {
@@ -31,8 +34,18 @@ struct FlatGridTask {
 };
 std::vector<FlatGridTask> g_flatTasks;
 
+constexpr float kPreCullDistMargin = 1.0001f;
+
 struct alignas(16) FusedGridCullCtx {
     FrustumSSE frustumSse;
+    __m128 camX4;
+    __m128 camY4;
+    __m128 camZ4;
+    __m128 piDc4;
+    __m128 minCull4;
+    __m128 radiusBias4;
+    __m128 cullFactor4;
+    __m128 outerFactor4;
     void* predicator;
     bool predIsFlag;
     uint32_t predMask;
@@ -46,6 +59,8 @@ struct alignas(16) FusedGridCullCtx {
     float subMinCullVal;
     const FlatBinNode* flatNodes;
     FlatBinLeaf* flatLeaves;
+    const FlatBinLeafSoA4* flatLeafSoA4;
+    uint8_t* flatPreCull;
     const FlatGridTask* flatTasks;
     bool isParallel;
 };
@@ -66,7 +81,8 @@ inline void applyGeomOpacityFast(void* geom, float fade, float baseOp) {
 }
 
 inline bool fastSetCullFade(void* /*obj*/, void* geom, const Vec3& pos, float scaledRadius,
-                            const CullConstsRaw& fc, FlatBinLeaf* staticLeaf = nullptr) {
+                            const CullConstsRaw& fc, FlatBinLeaf* staticLeaf = nullptr,
+                            uint8_t* staticPreCull = nullptr) {
     const float dx = fc.cameraX - pos.x;
     const float dy = fc.cameraY - pos.y;
     const float dz = fc.cameraZ - pos.z;
@@ -81,6 +97,7 @@ inline bool fastSetCullFade(void* /*obj*/, void* geom, const Vec3& pos, float sc
     if (distSq > outer * outer || distSq > 1.2f * threshold) {
         if (staticLeaf) {
             if (leafFadeState(*staticLeaf) == kLeafFadeCulled) {
+                if (staticPreCull) *staticPreCull = kPreCullCulled;
                 return false;
             }
             auto* gb = static_cast<uint8_t*>(geom);
@@ -89,6 +106,7 @@ inline bool fastSetCullFade(void* /*obj*/, void* geom, const Vec3& pos, float sc
                 *reinterpret_cast<float*>(gb + 0x1E8) = 0.0f;
             }
             setLeafFadeState(*staticLeaf, kLeafFadeCulled);
+            if (staticPreCull) *staticPreCull = kPreCullCulled;
             return false;
         }
         auto* gb = static_cast<uint8_t*>(geom);
@@ -109,6 +127,7 @@ inline bool fastSetCullFade(void* /*obj*/, void* geom, const Vec3& pos, float sc
     if (!(distSq > inner)) {
         if (staticLeaf) {
             if (leafFadeState(*staticLeaf) == kLeafFadeFull) {
+                if (staticPreCull) *staticPreCull = kPreCullUnknown;
                 return true;
             }
             auto* gb = static_cast<uint8_t*>(geom);
@@ -118,6 +137,7 @@ inline bool fastSetCullFade(void* /*obj*/, void* geom, const Vec3& pos, float sc
                 *reinterpret_cast<float*>(gb + 0x1E8) = baseOp;
             }
             setLeafFadeState(*staticLeaf, kLeafFadeFull);
+            if (staticPreCull) *staticPreCull = kPreCullUnknown;
             return true;
         }
         auto* gb = static_cast<uint8_t*>(geom);
@@ -142,6 +162,7 @@ inline bool fastSetCullFade(void* /*obj*/, void* geom, const Vec3& pos, float sc
         if (!(cur < 1.0f)) {
             if (staticLeaf) {
                 setLeafFadeState(*staticLeaf, (cur == 1.0f) ? kLeafFadeFull : kLeafFadeUnknown);
+                if (staticPreCull) *staticPreCull = kPreCullUnknown;
             }
             return cur > 0.0f;
         }
@@ -153,12 +174,14 @@ inline bool fastSetCullFade(void* /*obj*/, void* geom, const Vec3& pos, float sc
         if (staticLeaf) {
             setLeafFadeState(*staticLeaf, (fade == 1.0f) ? kLeafFadeFull
                                         : (fade == 0.0f) ? kLeafFadeCulled : kLeafFadeUnknown);
+            if (staticPreCull) *staticPreCull = (fade == 0.0f) ? kPreCullCulled : kPreCullUnknown;
         }
         return fade > 0.0f;
     } else {
         if (!(cur > 0.0f)) {
             if (staticLeaf) {
                 setLeafFadeState(*staticLeaf, (cur == 0.0f) ? kLeafFadeCulled : kLeafFadeUnknown);
+                if (staticPreCull) *staticPreCull = (cur == 0.0f) ? kPreCullCulled : kPreCullUnknown;
             }
             return false;
         }
@@ -170,9 +193,50 @@ inline bool fastSetCullFade(void* /*obj*/, void* geom, const Vec3& pos, float sc
         if (staticLeaf) {
             setLeafFadeState(*staticLeaf, (fade == 0.0f) ? kLeafFadeCulled
                                         : (fade == 1.0f) ? kLeafFadeFull : kLeafFadeUnknown);
+            if (staticPreCull) *staticPreCull = (fade == 0.0f) ? kPreCullCulled : kPreCullUnknown;
         }
         return fade > 0.0f;
     }
+}
+
+inline int testLeafSoA4DistCulled(const FlatBinLeafSoA4& s, const FusedGridCullCtx* ctx) noexcept {
+    const __m128 px = _mm_loadu_ps(s.posX);
+    const __m128 py = _mm_loadu_ps(s.posY);
+    const __m128 pz = _mm_loadu_ps(s.posZ);
+    const __m128 sr = _mm_loadu_ps(s.scaledRad);
+
+    const __m128 dx = _mm_sub_ps(ctx->camX4, px);
+    const __m128 dy = _mm_sub_ps(ctx->camY4, py);
+    const __m128 dz = _mm_sub_ps(ctx->camZ4, pz);
+    const __m128 r2 = _mm_mul_ps(sr, sr);
+    const __m128 rawD2 = _mm_sub_ps(
+        _mm_add_ps(_mm_add_ps(_mm_mul_ps(dx, dx), _mm_mul_ps(dy, dy)), _mm_mul_ps(dz, dz)),
+        r2);
+    // Keep 0.0f as first operand so NaN in rawD2 is preserved (x86 maxps returns op2 on NaN).
+    const __m128 d2 = _mm_max_ps(_mm_setzero_ps(), rawD2);
+
+    const __m128 area = _mm_mul_ps(r2, ctx->piDc4);
+    const __m128 thr  = _mm_mul_ps(_mm_max_ps(ctx->minCull4, area), ctx->cullFactor4);
+    const __m128 outR = _mm_add_ps(sr, ctx->radiusBias4);
+    const __m128 out2 = _mm_mul_ps(_mm_mul_ps(outR, outR), ctx->outerFactor4);
+
+    return _mm_movemask_ps(_mm_or_ps(_mm_cmpgt_ps(d2, out2), _mm_cmpgt_ps(d2, thr)));
+}
+
+inline bool isLeafBeyondCullDistConservative(const FlatBinLeaf& leaf, const FusedGridCullCtx* ctx) noexcept {
+    const CullConstsRaw& fc = ctx->baseConsts;
+    const float scaledRadius = leaf.cullScale * leaf.visRad;
+    const float dx = fc.cameraX - leaf.pos.x;
+    const float dy = fc.cameraY - leaf.pos.y;
+    const float dz = fc.cameraZ - leaf.pos.z;
+    const float radiusSq = scaledRadius * scaledRadius;
+    float distSq = dz * dz + dy * dy + dx * dx - radiusSq;
+    if (distSq < 0.0f) distSq = 0.0f;
+    const float areaTerm = radiusSq * 3.1415927f * fc.distanceCullConst;
+    const float threshold = (areaTerm > fc.minCullDistance) ? areaTerm : fc.minCullDistance;
+    const float outer = scaledRadius + fc.radiusBias;
+    return (distSq > outer * outer * kPreCullDistMargin) ||
+           (distSq > threshold * (1.2f * kPreCullDistMargin));
 }
 
 void fastCullChild(void* obj, const CullConstsRaw& parentC, const CullConstsRaw& parentSC,
@@ -299,7 +363,7 @@ inline void fastCullRoot(void* obj, bool whollyInside, const FusedGridCullCtx* c
 inline void fastCullFlatLeaf(FlatBinLeaf& leaf, bool whollyInside,
                              const FusedGridCullCtx* ctx, std::vector<KeyPtrEntry<void>>& out,
                              std::vector<void*>& needsDraw, std::vector<void*>& visDist,
-                             std::vector<void*>* deferMain) {
+                             std::vector<void*>* deferMain, uint8_t* preCull) {
     void* const obj = leaf.obj;
     if (!obj) return;
     const uint32_t flags = objectFlags(obj);
@@ -308,6 +372,9 @@ inline void fastCullFlatLeaf(FlatBinLeaf& leaf, bool whollyInside,
 
     void* const geom = objectGeometry(obj);
     const bool geomSame = (geom == leaf.geom);
+    if (preCull && !geomSame) {
+        *preCull = kPreCullIneligible;
+    }
     const bool posFresh = ((flags & 0x00080000u) == 0) && ((leaf.bits & kLeafFastPos) != 0);
     const bool radFresh = geomSame && ((flags & 0x00040001u) == 0) && ((leaf.bits & kLeafFastRad) != 0);
     const bool hasChildren = (flags & 0x00800000u) != 0;
@@ -343,7 +410,8 @@ inline void fastCullFlatLeaf(FlatBinLeaf& leaf, bool whollyInside,
         if (geom) {
             if (!hasPos) pos = objectAbsolutePosition(obj);
             FlatBinLeaf* staticLeaf = isCachedStaticMesh ? &leaf : nullptr;
-            if (!fastSetCullFade(obj, geom, pos, scaledRadius, baseC, staticLeaf)) return;
+            uint8_t* staticPreCull = isCachedStaticMesh ? preCull : nullptr;
+            if (!fastSetCullFade(obj, geom, pos, scaledRadius, baseC, staticLeaf, staticPreCull)) return;
         }
 
         const uint32_t sortKey = isCachedStaticMesh ? static_cast<uint32_t>(leafTemplateId(leaf)) : 0u;
@@ -371,23 +439,107 @@ inline void fastCullFlatLeaf(FlatBinLeaf& leaf, bool whollyInside,
     if ((flags & 0x00001000u) != 0u) visDist.push_back(obj);
 }
 
+inline void processContiguousLeaves(uint32_t begin, uint32_t end, const FusedGridCullCtx* ctx,
+                                    std::vector<KeyPtrEntry<void>>& out,
+                                    std::vector<void*>& needsDraw, std::vector<void*>& visDist,
+                                    std::vector<void*>* deferMain, uint32_t& skipCounter) {
+    FlatBinLeaf* leaves = ctx->flatLeaves;
+    uint8_t* preCull = ctx->flatPreCull;
+    const FlatBinLeafSoA4* soa4 = ctx->flatLeafSoA4;
+    if (!preCull || !soa4) {
+        for (uint32_t li = begin; li < end; ++li) {
+            if (li + 4u < end && leaves[li + 4u].obj) {
+                _mm_prefetch(static_cast<const char*>(leaves[li + 4u].obj), _MM_HINT_T0);
+            }
+            fastCullFlatLeaf(leaves[li], true, ctx, out, needsDraw, visDist, deferMain, nullptr);
+        }
+        return;
+    }
+
+    uint32_t li = begin;
+    // Scalar head up to a 4-leaf SoA4 boundary
+    while (li < end && (li & 3u) != 0u) {
+        const uint8_t st = preCull[li];
+        if (st == kPreCullCulled && isLeafBeyondCullDistConservative(leaves[li], ctx)) {
+            ++skipCounter;
+            ++li;
+            continue;
+        }
+        fastCullFlatLeaf(leaves[li], true, ctx, out, needsDraw, visDist, deferMain,
+                         (st != kPreCullIneligible) ? &preCull[li] : nullptr);
+        ++li;
+    }
+    // 4-wide SoA4 fast body (1 cache line = 4 static leaves; zero cold leaf.obj/geom misses on culled leaves)
+    for (; li + 4u <= end; li += 4u) {
+        if (li + 8u <= end) {
+            _mm_prefetch(reinterpret_cast<const char*>(&soa4[(li >> 2) + 1u]), _MM_HINT_T0);
+        }
+        uint32_t packed = 0u;
+        std::memcpy(&packed, preCull + li, 4u);
+        if (packed == 0u) {
+            for (uint32_t k = 0u; k < 4u; ++k) {
+                fastCullFlatLeaf(leaves[li + k], true, ctx, out, needsDraw, visDist, deferMain, nullptr);
+            }
+            continue;
+        }
+        int distCulledMask = 0;
+        if ((packed & 0x01010101u) != 0u) {
+            distCulledMask = testLeafSoA4DistCulled(soa4[li >> 2], ctx);
+            if (packed == 0x01010101u && distCulledMask == 0xF) {
+                skipCounter += 4u;
+                continue;
+            }
+        }
+        for (uint32_t k = 0u; k < 4u; ++k) {
+            const uint8_t st = preCull[li + k];
+            if (st == kPreCullCulled && ((distCulledMask >> k) & 1) != 0) {
+                ++skipCounter;
+                continue;
+            }
+            fastCullFlatLeaf(leaves[li + k], true, ctx, out, needsDraw, visDist, deferMain,
+                             (st != kPreCullIneligible) ? &preCull[li + k] : nullptr);
+        }
+    }
+    // Scalar tail
+    for (; li < end; ++li) {
+        const uint8_t st = preCull[li];
+        if (st == kPreCullCulled && isLeafBeyondCullDistConservative(leaves[li], ctx)) {
+            ++skipCounter;
+            continue;
+        }
+        fastCullFlatLeaf(leaves[li], true, ctx, out, needsDraw, visDist, deferMain,
+                         (st != kPreCullIneligible) ? &preCull[li] : nullptr);
+    }
+}
+
 void traverseFlatBinSubtree(uint32_t startIdx, const FusedGridCullCtx* ctx,
                             std::vector<KeyPtrEntry<void>>& out,
                             std::vector<void*>& needsDraw, std::vector<void*>& visDist,
-                            std::vector<void*>* deferMain) {
+                            std::vector<void*>* deferMain, uint32_t& skipCounter) {
     FlatBinLeaf* leaves = ctx->flatLeaves;
+    uint8_t* preCull = ctx->flatPreCull;
     walkFlatBinNodes(
         startIdx, ctx->flatNodes, ctx->frustumSse,
         [&](const FlatBinNode& n) {
-            for (uint32_t li = n.leafBegin; li < n.leafEnd; ++li) {
-                if (li + 4u < n.leafEnd && leaves[li + 4u].obj) {
-                    _mm_prefetch(static_cast<const char*>(leaves[li + 4u].obj), _MM_HINT_T0);
-                }
-                fastCullFlatLeaf(leaves[li], true, ctx, out, needsDraw, visDist, deferMain);
-            }
+            processContiguousLeaves(n.leafBegin, n.leafEnd, ctx, out, needsDraw, visDist, deferMain, skipCounter);
         },
         [&](uint32_t leafIdx) {
-            fastCullFlatLeaf(leaves[leafIdx], false, ctx, out, needsDraw, visDist, deferMain);
+            uint8_t* const pc = preCull ? &preCull[leafIdx] : nullptr;
+            const uint8_t st = pc ? *pc : kPreCullIneligible;
+            if (st != kPreCullIneligible) {
+                if (ctx->frustumTestEachObject &&
+                    !frustumTestSphereSSE<true>(ctx->frustumSse, leaves[leafIdx].pos.x, leaves[leafIdx].pos.y,
+                                                leaves[leafIdx].pos.z, leaves[leafIdx].visRad)) {
+                    ++skipCounter;
+                    return;
+                }
+                if (st == kPreCullCulled && isLeafBeyondCullDistConservative(leaves[leafIdx], ctx)) {
+                    ++skipCounter;
+                    return;
+                }
+            }
+            fastCullFlatLeaf(leaves[leafIdx], false, ctx, out, needsDraw, visDist, deferMain,
+                             (st != kPreCullIneligible) ? pc : nullptr);
         });
 }
 
@@ -398,19 +550,14 @@ void fusedGridWorkerSlice(uint32_t begin, uint32_t end, uint32_t workerIdx, void
     std::vector<void*>& wDraw = g_gridNeedsDraw[wIdx].v;
     std::vector<void*>& wVis = g_gridVisDist[wIdx].v;
     std::vector<void*>* deferMain = ctx->isParallel ? &g_gridDeferMain[wIdx].v : nullptr;
+    uint32_t& skipCounter = g_gridPreCullSkip[wIdx].count;
 
     for (uint32_t t = begin; t < end; ++t) {
         const FlatGridTask& ft = ctx->flatTasks[t];
         if (ft.isLeafSlice) {
-            FlatBinLeaf* leaves = ctx->flatLeaves;
-            for (uint32_t li = ft.leafBegin; li < ft.leafEnd; ++li) {
-                if (li + 4u < ft.leafEnd && leaves[li + 4u].obj) {
-                    _mm_prefetch(static_cast<const char*>(leaves[li + 4u].obj), _MM_HINT_T0);
-                }
-                fastCullFlatLeaf(leaves[li], true, ctx, wOut, wDraw, wVis, deferMain);
-            }
+            processContiguousLeaves(ft.leafBegin, ft.leafEnd, ctx, wOut, wDraw, wVis, deferMain, skipCounter);
         } else {
-            traverseFlatBinSubtree(ft.nodeIdx, ctx, wOut, wDraw, wVis, deferMain);
+            traverseFlatBinSubtree(ft.nodeIdx, ctx, wOut, wDraw, wVis, deferMain, skipCounter);
         }
     }
 }
@@ -422,6 +569,7 @@ void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const voi
     if (!self || !frustum || !out || !g_mtCullPrep ||
         !g_ptrVecResize || !g_exeRendererPtr || !*g_exeRendererPtr) {
         meta.valid = false;
+        markFlatBinCachesDirty();
         ++g_statGridFallbackCalls;
         if (collision) g_origGetFromGrid(self, frustum, out, predicator, frustumTestEachObject, unused, fadeStep);
         else g_origGetNoCollFromGrid(self, frustum, out, predicator, frustumTestEachObject, unused, fadeStep);
@@ -441,6 +589,7 @@ void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const voi
 
     if (cullerA && (!g_binTreeHooksInstalled || !g_vtableBinTreeCuller || *reinterpret_cast<void**>(cullerA) != g_vtableBinTreeCuller)) {
         meta.valid = false;
+        markFlatBinCachesDirty();
         ++g_statGridFallbackCalls;
         if (collision) g_origGetFromGrid(self, frustum, out, predicator, frustumTestEachObject, unused, fadeStep);
         else g_origGetNoCollFromGrid(self, frustum, out, predicator, frustumTestEachObject, unused, fadeStep);
@@ -585,6 +734,7 @@ void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const voi
     FlatBinCache* flatCache = cullerA ? ensureFlatBinTree(cullerA) : nullptr;
     if (cullerA && !flatCache) {
         meta.valid = false;
+        markFlatBinCachesDirty();
         ++g_statGridFallbackCalls;
         if (collision) g_origGetFromGrid(self, frustum, out, predicator, frustumTestEachObject, unused, fadeStep);
         else g_origGetNoCollFromGrid(self, frustum, out, predicator, frustumTestEachObject, unused, fadeStep);
@@ -659,6 +809,7 @@ void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const voi
     void* view = reinterpret_cast<FnGetView>(vtblOf(renderer)[0x48 / 4])(renderer);
     if (!view) {
         meta.valid = false;
+        markFlatBinCachesDirty();
         ++g_statGridFallbackCalls;
         if (collision) g_origGetFromGrid(self, frustum, out, predicator, frustumTestEachObject, unused, fadeStep);
         else g_origGetNoCollFromGrid(self, frustum, out, predicator, frustumTestEachObject, unused, fadeStep);
@@ -696,12 +847,21 @@ void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const voi
         g_gridNeedsDraw[w].v.clear();
         g_gridVisDist[w].v.clear();
         g_gridDeferMain[w].v.clear();
+        g_gridPreCullSkip[w].count = 0u;
     }
 
     const bool runParallel = poolActive && (btCount >= 4u) && (!predicator || predIsFlag);
 
     FusedGridCullCtx ctx{};
     ctx.frustumSse = frustumSse;
+    ctx.camX4 = _mm_set1_ps(baseConsts.cameraX);
+    ctx.camY4 = _mm_set1_ps(baseConsts.cameraY);
+    ctx.camZ4 = _mm_set1_ps(baseConsts.cameraZ);
+    ctx.piDc4 = _mm_set1_ps(3.1415927f * baseConsts.distanceCullConst);
+    ctx.minCull4 = _mm_set1_ps(baseConsts.minCullDistance);
+    ctx.radiusBias4 = _mm_set1_ps(baseConsts.radiusBias);
+    ctx.cullFactor4 = _mm_set1_ps(1.2f * kPreCullDistMargin);
+    ctx.outerFactor4 = _mm_set1_ps(kPreCullDistMargin);
     ctx.predicator = predicator;
     ctx.predIsFlag = predIsFlag;
     ctx.predMask = predMask;
@@ -715,6 +875,9 @@ void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const voi
     ctx.subMinCullVal = subConsts.minCullDistance;
     ctx.flatNodes = flatCache ? flatCache->nodes.data() : nullptr;
     ctx.flatLeaves = flatCache ? flatCache->leaves.data() : nullptr;
+    ctx.flatLeafSoA4 = (flatCache && !flatCache->leafSoA4.empty()) ? flatCache->leafSoA4.data() : nullptr;
+    ctx.flatPreCull = (flatCache && flatCache->leafPreCull.size() == flatCache->leaves.size() && !flatCache->leafPreCull.empty())
+                      ? flatCache->leafPreCull.data() : nullptr;
     ctx.flatTasks = g_flatTasks.data();
     ctx.isParallel = runParallel;
 
@@ -778,7 +941,7 @@ void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const voi
             if (i + 4u < extraCount && extraLeaves[i + 4u].obj) {
                 _mm_prefetch(static_cast<const char*>(extraLeaves[i + 4u].obj), _MM_HINT_T0);
             }
-            fastCullFlatLeaf(extraLeaves[i], false, &ctx, out0, draw0, vis0, nullptr);
+            fastCullFlatLeaf(extraLeaves[i], false, &ctx, out0, draw0, vis0, nullptr, nullptr);
         }
     }
 
@@ -786,11 +949,14 @@ void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const voi
     uint32_t totalOut = 0;
     uint32_t totalDraw = 0;
     uint32_t totalVis = 0;
+    uint32_t totalSkip = 0;
     for (uint32_t w = 0; w < numSlots; ++w) {
         totalOut  += static_cast<uint32_t>(g_gridVecOut[w].v.size());
         totalDraw += static_cast<uint32_t>(g_gridNeedsDraw[w].v.size());
         totalVis  += static_cast<uint32_t>(g_gridVisDist[w].v.size());
+        totalSkip += g_gridPreCullSkip[w].count;
     }
+    g_statGridPreCullSkipped += totalSkip;
 
     const size_t outCap = out->first ? static_cast<size_t>(out->end - out->first) : 0u;
     if (totalOut > outCap) {

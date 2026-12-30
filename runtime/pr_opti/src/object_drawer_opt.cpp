@@ -341,6 +341,10 @@ uint64_t g_statVisSoldOthVeh = 0;
 uint64_t g_statVisNonSoldiers = 0;
 uint64_t g_statVisParDispatches = 0;
 uint64_t g_statVisParSoldiers = 0;
+uint64_t g_statVisParRejVeh2 = 0;
+uint64_t g_statVisParRejIkExt = 0;
+uint64_t g_statVisParRejBounds = 0;
+uint64_t g_statVisParRejSmall = 0;
 uint64_t g_statDecalInline = 0;
 
 uint64_t g_statUpdateVisCalls = 0;
@@ -701,8 +705,10 @@ inline bool finalizeSkinnedMeshBounds(void* geom) {
     const auto* geomsBase = *reinterpret_cast<const uint8_t* const*>(skTmpl + 0xE0);
     const auto* geomsLast = *reinterpret_cast<const uint8_t* const*>(skTmpl + 0xE4);
     if (!geomsBase || geomsLast <= geomsBase) return true;
-    const size_t geomCount = static_cast<size_t>(geomsLast - geomsBase) / 32u;
-    if (geomCount > 8u) return false;
+    const size_t byteSpan = static_cast<size_t>(geomsLast - geomsBase);
+    if ((byteSpan & 31u) != 0u) return false;
+    const size_t geomCount = byteSpan / 32u;
+    if (geomCount > 32u) return false;
     for (size_t gIdx = 0u; gIdx < geomCount; ++gIdx) {
         const uint8_t* gEntry = geomsBase + (gIdx << 5);
         uint8_t* lod0 = *reinterpret_cast<uint8_t* const*>(gEntry + 0x04);
@@ -715,20 +721,47 @@ inline bool finalizeSkinnedMeshBounds(void* geom) {
     return true;
 }
 
-// Only unattached 3P live soldiers without vehicle refs or active IK are parallel-safe:
+// Walks Object::m_parent (+0x28) to prove `target` belongs exclusively to `soldier`'s subtree.
+inline bool isObjectOwnedBySoldier(const void* target, const void* soldier) noexcept {
+    if (!target || !soldier) return false;
+    const void* cur = target;
+    for (uint32_t depth = 0u; depth < 8u && cur; ++depth) {
+        if (cur == soldier) return true;
+        cur = *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(cur) + 0x28);
+    }
+    return false;
+}
+
+// Parallel-safe 3P live soldiers:
 //   - rej == 1 (1P) kept on main thread
 //   - rej == 2 (ragdoll) kept on main thread (RagDoll::applyOnSkeleton mutates global 0x00A261E4)
 //   - rej == 3 (parent/vehicle) kept on main thread (passengers share vehicle animation system)
+//   - sb+0x20C verified PRBF2.exe 0x0061F758 / 0x0061E664: fallback WeakPtr<IObject> vehicle ref
+//   - sb+0x298/0x29C (weapon left/right-hand IK) verified PRBF2.exe 0x0061F2ED..0x0061F468 & 0x007F5360/0x007F32A0:
+//     reads only ikObj->getAbsoluteTransformation() and read-only IkComponentTemplate getters, and writes only
+//     this soldier's own Skeleton::ikHandles (+0x1C) / bone flags (+0x04) with zero global writes.
+//     Safe whenever ikObj belongs exclusively to this soldier's own parent subtree.
 inline bool isParallelSafeSoldier(void* obj, const uint8_t* sb, int rej) {
     if (rej != 0) return false;
-    if (hasActiveWeakTarget(sb + kOff_Soldier_VehWeak2)) return false;
-    if (*reinterpret_cast<void* const*>(sb + proffsets::exe::kSoldier_IkObjectOff) != nullptr &&
-        *reinterpret_cast<void* const*>(sb + proffsets::exe::kSoldier_IkTmplCompOff) != nullptr) {
+    if (hasActiveWeakTarget(sb + kOff_Soldier_VehWeak2)) {
+        ++g_statVisParRejVeh2;
         return false;
     }
-    if (!finalizeSkinnedMeshBounds(objectGeometry(obj))) return false;
+    void* const ikObj = *reinterpret_cast<void* const*>(sb + proffsets::exe::kSoldier_IkObjectOff);
+    void* const ikTmpl = *reinterpret_cast<void* const*>(sb + proffsets::exe::kSoldier_IkTmplCompOff);
+    if (ikObj != nullptr && ikTmpl != nullptr && !isObjectOwnedBySoldier(ikObj, obj)) {
+        ++g_statVisParRejIkExt;
+        return false;
+    }
+    if (!finalizeSkinnedMeshBounds(objectGeometry(obj))) {
+        ++g_statVisParRejBounds;
+        return false;
+    }
     void* const kit = *reinterpret_cast<void* const*>(sb + kOff_Soldier_Kit);
-    if (kit && !finalizeSkinnedMeshBounds(objectGeometry(kit))) return false;
+    if (kit && !finalizeSkinnedMeshBounds(objectGeometry(kit))) {
+        ++g_statVisParRejBounds;
+        return false;
+    }
     return true;
 }
 
@@ -946,13 +979,14 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookVisualDistanceUpdate(ObjectDraw
         }
 
         const size_t parCount = g_parSoldiers.size();
-        if (parCount >= 4u && canParallel) {
+        if (parCount >= 3u && canParallel) {
             ++g_statVisParDispatches;
             g_statVisParSoldiers += parCount;
             g_inParVisDist.store(true, std::memory_order_release);
-            g_pool->parallelFor(static_cast<uint32_t>(parCount), 2u, &visDistSoldierWorkerSlice, g_parSoldiers.data());
+            g_pool->parallelFor(static_cast<uint32_t>(parCount), 1u, &visDistSoldierWorkerSlice, g_parSoldiers.data());
             g_inParVisDist.store(false, std::memory_order_release);
         } else {
+            if (parCount > 0u && canParallel) ++g_statVisParRejSmall;
             for (size_t i = 0u; i < parCount; ++i) {
                 const ParSoldierItem& it = g_parSoldiers[i];
                 objectHandleVisualUpdate(it.obj, it.dt, it.dist);
@@ -1118,7 +1152,7 @@ void resetObjectDrawerCachesImpl() {
 void logObjectDrawerStatsImpl(LogFn logFn) {
     if (!logFn || g_statCullCalls == 0) return;
     logFn("ObjectDrawer stats: sortCalls=%llu sort16=%llu sortObjs=%llu drawObjSkips=%llu decalInl=%llu buildCalls=%llu occluders=%llu "
-          "cullCalls=%llu tested=%llu hidden=%llu mtDispatches=%llu visPar=%llu/%llu",
+          "cullCalls=%llu tested=%llu hidden=%llu mtDispatches=%llu visPar=%llu/%llu visParRej=[v2=%llu,ik=%llu,bd=%llu,sm=%llu] preSkip=%llu",
           static_cast<unsigned long long>(g_statSortCalls),
           static_cast<unsigned long long>(g_statSort16Calls),
           static_cast<unsigned long long>(g_statSortObjects),
@@ -1131,7 +1165,12 @@ void logObjectDrawerStatsImpl(LogFn logFn) {
           static_cast<unsigned long long>(g_statCullHidden),
           static_cast<unsigned long long>(g_statMtCullDispatches),
           static_cast<unsigned long long>(g_statVisParDispatches),
-          static_cast<unsigned long long>(g_statVisParSoldiers));
+          static_cast<unsigned long long>(g_statVisParSoldiers),
+          static_cast<unsigned long long>(g_statVisParRejVeh2),
+          static_cast<unsigned long long>(g_statVisParRejIkExt),
+          static_cast<unsigned long long>(g_statVisParRejBounds),
+          static_cast<unsigned long long>(g_statVisParRejSmall),
+          static_cast<unsigned long long>(g_statGridPreCullSkipped));
     if (g_statUpdateVisCalls > 0) {
         const double toMs = 1000.0 / static_cast<double>(qpcFreq());
         const double inv = 1.0 / static_cast<double>(g_statUpdateVisCalls);

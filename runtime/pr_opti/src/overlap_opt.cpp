@@ -198,6 +198,8 @@ inline uint64_t mixOccKey(int32_t lx, int32_t ly, int32_t lz,
     return h;
 }
 
+void maybeSyncOpenALDedup() noexcept;
+
 inline void bumpSoundEvalTick(int64_t now) noexcept {
     g_sndEvalBudgetUsed = 0u;
     g_sndEvalLastTickQpc = now;
@@ -282,6 +284,7 @@ PR_HOOK_ALIGN float __attribute__((thiscall)) hookBfSoundEvaluate(
     const int64_t nowQpc = qpcNow();
     // Automatic QPC tick rollover ONLY when BfSound::updateDemo hook isn't driving ticks (mtOverlap=0).
     if (!g_enabled) {
+        maybeSyncOpenALDedup();
         if (g_sndEvalLastTickQpc == 0 || (nowQpc - g_sndEvalLastTickQpc) >= g_sndEvalAutoRollQpc) {
             bumpSoundEvalTick(nowQpc);
         }
@@ -805,8 +808,825 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookPsmQueueReclass(void* self, voi
 }
 
 // ---------------------------------------------------------------------------
+// Wave D2: BF2Audio.dll OpenAL / EAX dirty-state dedup
+// ---------------------------------------------------------------------------
+// BF2Audio.dll dynamically resolves all OpenAL entry points via GetProcAddress
+// into a contiguous global function-pointer table (.data RVA 0x46378..0x4640C)
+// and EAXSet via alGetProcAddress("EAXSet") (RVA 0x46428). Patching BF2Audio's
+// own table works identically with BOTH retail Creative BF2OpenAL.dll and
+// OpenAL-Soft (replacement BF2OpenAL.dll or system OpenAL32.dll), with zero
+// inline hooks in any OpenAL binary.
+
+constexpr uint32_t  kBfAudio_TimeDateStamp       = 0x49D09828u; // Mon Mar 30 14:00:08 2009
+constexpr uint32_t  kBfAudio_SizeOfImage         = 0x0004D000u;
+
+constexpr uintptr_t kRva_BfAudio_alListenerf     = 0x46390u;
+constexpr uintptr_t kRva_BfAudio_alListenerfv    = 0x46394u;
+constexpr uintptr_t kRva_BfAudio_alListener3f    = 0x46398u;
+constexpr uintptr_t kRva_BfAudio_alGenSources    = 0x463A0u;
+constexpr uintptr_t kRva_BfAudio_alDeleteSources = 0x463A4u;
+constexpr uintptr_t kRva_BfAudio_alSourcei       = 0x463A8u;
+constexpr uintptr_t kRva_BfAudio_alSourcef       = 0x463ACu;
+constexpr uintptr_t kRva_BfAudio_alSourcefv      = 0x463B0u;
+constexpr uintptr_t kRva_BfAudio_alSourceStop    = 0x463C4u;
+constexpr uintptr_t kRva_BfAudio_alSourceRewind  = 0x463C8u;
+constexpr uintptr_t kRva_BfAudio_alcMakeCtxCur   = 0x463F0u;
+constexpr uintptr_t kRva_BfAudio_alcDestroyCtx   = 0x463F4u;
+constexpr uintptr_t kRva_BfAudio_EAXSet          = 0x46428u;
+
+using OalEnum    = int;
+using OalInt     = int;
+using OalUint    = unsigned int;
+using OalSizei   = int;
+using OalFloat   = float;
+using OalBoolean = char;
+
+constexpr OalEnum kAl_SourceRelative    = 0x0202;
+constexpr OalEnum kAl_ConeInnerAngle    = 0x1001;
+constexpr OalEnum kAl_ConeOuterAngle    = 0x1002;
+constexpr OalEnum kAl_Pitch             = 0x1003;
+constexpr OalEnum kAl_Position          = 0x1004;
+constexpr OalEnum kAl_Direction         = 0x1005;
+constexpr OalEnum kAl_Velocity          = 0x1006;
+constexpr OalEnum kAl_Looping           = 0x1007;
+constexpr OalEnum kAl_Buffer            = 0x1009;
+constexpr OalEnum kAl_Gain              = 0x100A;
+constexpr OalEnum kAl_MinGain           = 0x100D;
+constexpr OalEnum kAl_MaxGain           = 0x100E;
+constexpr OalEnum kAl_Orientation       = 0x100F;
+constexpr OalEnum kAl_ReferenceDistance = 0x1020;
+constexpr OalEnum kAl_RolloffFactor     = 0x1021;
+constexpr OalEnum kAl_ConeOuterGain     = 0x1022;
+constexpr OalEnum kAl_MaxDistance       = 0x1023;
+
+using FnAlListenerf      = void (__cdecl *)(OalEnum, OalFloat);
+using FnAlListenerfv     = void (__cdecl *)(OalEnum, const OalFloat*);
+using FnAlListener3f     = void (__cdecl *)(OalEnum, OalFloat, OalFloat, OalFloat);
+using FnAlGenSources     = void (__cdecl *)(OalSizei, OalUint*);
+using FnAlDeleteSources  = void (__cdecl *)(OalSizei, const OalUint*);
+using FnAlSourcei        = void (__cdecl *)(OalUint, OalEnum, OalInt);
+using FnAlSourcef        = void (__cdecl *)(OalUint, OalEnum, OalFloat);
+using FnAlSourcefv       = void (__cdecl *)(OalUint, OalEnum, const OalFloat*);
+using FnAlSourceOp       = void (__cdecl *)(OalUint);
+using FnAlcMakeCtxCur    = OalBoolean (__cdecl *)(void*);
+using FnAlcDestroyCtx    = void (__cdecl *)(void*);
+using FnEaxSet           = OalEnum (__cdecl *)(const void*, OalUint, OalUint, void*, OalUint);
+
+constexpr uint32_t kOalSourceSlots = 512u; // power of two; BF2Audio caps at <=128 voices + 1 music
+constexpr uint32_t kOalSourceMask  = kOalSourceSlots - 1u;
+constexpr uint32_t kOalMaxEaxBytes = 128u; // EAXBUFFERPROPERTIES=72, EAXLISTENERPROPERTIES=112
+
+enum OalFieldBit : uint32_t {
+    kOalBit_Gain           = 1u << 0,
+    kOalBit_Pitch          = 1u << 1,
+    kOalBit_MinGain        = 1u << 2,
+    kOalBit_MaxGain        = 1u << 3,
+    kOalBit_RefDist        = 1u << 4,
+    kOalBit_Rolloff        = 1u << 5,
+    kOalBit_MaxDist        = 1u << 6,
+    kOalBit_ConeOuterGain  = 1u << 7,
+    kOalBit_ConeInnerAngle = 1u << 8,
+    kOalBit_ConeOuterAngle = 1u << 9,
+    kOalBit_Pos            = 1u << 10,
+    kOalBit_Vel            = 1u << 11,
+    kOalBit_Dir            = 1u << 12,
+    kOalBit_Looping        = 1u << 13,
+    kOalBit_SourceRelative = 1u << 14,
+    kOalBit_Eax            = 1u << 15,
+};
+
+struct OalSourceEntry {
+    OalUint  source;
+    uint32_t mask;
+    float    gain;
+    float    pitch;
+    float    minGain;
+    float    maxGain;
+    float    refDist;
+    float    rolloff;
+    float    maxDist;
+    float    coneOuterGain;
+    float    coneInnerAngle;
+    float    coneOuterAngle;
+    float    pos[3];
+    float    vel[3];
+    float    dir[3];
+    OalInt   looping;
+    OalInt   sourceRelative;
+    uint8_t  eaxGuid[16];
+    OalUint  eaxProp;
+    OalUint  eaxSize;
+    uint8_t  eaxData[kOalMaxEaxBytes];
+    bool     valid;
+};
+
+struct OalListenerState {
+    bool     hasGain;
+    bool     hasPos;
+    bool     hasVel;
+    bool     hasOri;
+    bool     hasEax;
+    float    gain;
+    float    pos[3];
+    float    vel[3];
+    float    ori[6];
+    uint8_t  eaxGuid[16];
+    OalUint  eaxProp;
+    OalUint  eaxSize;
+    uint8_t  eaxData[kOalMaxEaxBytes];
+};
+
+alignas(64) SRWLOCK g_oalLock = SRWLOCK_INIT;
+OalSourceEntry   g_oalSources[kOalSourceSlots] = {};
+uint32_t         g_oalSourceCount = 0u;
+OalListenerState g_oalListener{};
+
+bool     g_oalDedupEnabled = false;
+bool     g_oalDedupHooked  = false;
+bool     g_bfAudioRejected = false;
+HMODULE  g_bfAudioMod      = nullptr;
+uint8_t* g_bfAudioBase     = nullptr;
+uint32_t g_oalProbeTick    = 0u;
+
+std::atomic<void*> g_origAlListenerf{nullptr};
+std::atomic<void*> g_origAlListenerfv{nullptr};
+std::atomic<void*> g_origAlListener3f{nullptr};
+std::atomic<void*> g_origAlGenSources{nullptr};
+std::atomic<void*> g_origAlDeleteSources{nullptr};
+std::atomic<void*> g_origAlSourcei{nullptr};
+std::atomic<void*> g_origAlSourcef{nullptr};
+std::atomic<void*> g_origAlSourcefv{nullptr};
+std::atomic<void*> g_origAlSourceStop{nullptr};
+std::atomic<void*> g_origAlSourceRewind{nullptr};
+std::atomic<void*> g_origAlcMakeCtxCur{nullptr};
+std::atomic<void*> g_origAlcDestroyCtx{nullptr};
+std::atomic<void*> g_origEaxSet{nullptr};
+
+std::atomic<uint64_t> g_statOalSkip{0};
+std::atomic<uint64_t> g_statOalCall{0};
+std::atomic<uint64_t> g_statEaxSkip{0};
+std::atomic<uint64_t> g_statEaxCall{0};
+
+inline uint32_t hashOalSource(OalUint source) noexcept {
+    return (static_cast<uint32_t>(source) * 2654435761u) & kOalSourceMask;
+}
+
+inline bool floatBitsEqual(float a, float b) noexcept {
+    uint32_t ua = 0u, ub = 0u;
+    std::memcpy(&ua, &a, sizeof(ua));
+    std::memcpy(&ub, &b, sizeof(ub));
+    return ua == ub;
+}
+
+// Never skips a transition to or from 0.0f (mute/unmute or zero-pitch boundary).
+inline bool gainOrPitchNearEqual(float cur, float val) noexcept {
+    if (floatBitsEqual(cur, val)) return true;
+    if (cur > 0.0f && val > 0.0f) {
+        return std::fabs(val - cur) <= 1e-4f;
+    }
+    return false;
+}
+
+inline bool vec3NearEqual(const float a[3], const float b[3], float epsSq = 1e-4f) noexcept {
+    const float dx = a[0] - b[0];
+    const float dy = a[1] - b[1];
+    const float dz = a[2] - b[2];
+    return (dx * dx + dy * dy + dz * dz) <= epsSq;
+}
+
+void clearOalCacheLocked() noexcept {
+    std::memset(g_oalSources, 0, sizeof(g_oalSources));
+    g_oalSourceCount = 0u;
+    std::memset(&g_oalListener, 0, sizeof(g_oalListener));
+}
+
+void clearOalDedupCache() noexcept {
+    AcquireSRWLockExclusive(&g_oalLock);
+    clearOalCacheLocked();
+    ReleaseSRWLockExclusive(&g_oalLock);
+}
+
+OalSourceEntry* findOalSourceLocked(OalUint source) noexcept {
+    uint32_t idx = hashOalSource(source);
+    for (uint32_t i = 0u; i < kOalSourceSlots; ++i) {
+        OalSourceEntry& e = g_oalSources[idx];
+        if (!e.valid) return nullptr;
+        if (e.source == source) return &e;
+        idx = (idx + 1u) & kOalSourceMask;
+    }
+    return nullptr;
+}
+
+OalSourceEntry* findOrCreateOalSourceLocked(OalUint source) noexcept {
+    // Keep at least one empty slot so linear probing & backward-shift delete always terminate.
+    if (g_oalSourceCount >= kOalSourceSlots - 1u) {
+        clearOalCacheLocked();
+    }
+    uint32_t idx = hashOalSource(source);
+    for (uint32_t i = 0u; i < kOalSourceSlots; ++i) {
+        OalSourceEntry& e = g_oalSources[idx];
+        if (!e.valid) {
+            e.source = source;
+            e.mask   = 0u;
+            e.valid  = true;
+            ++g_oalSourceCount;
+            return &e;
+        }
+        if (e.source == source) return &e;
+        idx = (idx + 1u) & kOalSourceMask;
+    }
+    return nullptr;
+}
+
+void invalidateOalSourceLocked(OalUint source) noexcept {
+    if (source == 0u) return;
+    uint32_t idx = hashOalSource(source);
+    for (uint32_t i = 0u; i < kOalSourceSlots; ++i) {
+        if (!g_oalSources[idx].valid) return;
+        if (g_oalSources[idx].source == source) {
+            // Backward-shift deletion keeps the table tombstone-free indefinitely.
+            uint32_t hole = idx;
+            uint32_t cur = (hole + 1u) & kOalSourceMask;
+            while (g_oalSources[cur].valid) {
+                const uint32_t home = hashOalSource(g_oalSources[cur].source);
+                const bool inRange = (hole <= cur)
+                    ? (home <= hole || home > cur)
+                    : (home <= hole && home > cur);
+                if (inRange) {
+                    g_oalSources[hole] = g_oalSources[cur];
+                    hole = cur;
+                }
+                cur = (cur + 1u) & kOalSourceMask;
+            }
+            g_oalSources[hole].valid = false;
+            g_oalSources[hole].source = 0u;
+            g_oalSources[hole].mask = 0u;
+            if (g_oalSourceCount > 0u) --g_oalSourceCount;
+            return;
+        }
+        idx = (idx + 1u) & kOalSourceMask;
+    }
+}
+
+PR_HOOK_ALIGN void __cdecl hookAlSourcef(OalUint source, OalEnum param, OalFloat value) {
+    auto fn = reinterpret_cast<FnAlSourcef>(g_origAlSourcef.load(std::memory_order_acquire));
+    if (!fn) return;
+    if (source == 0u || !std::isfinite(value) ||
+        (param == kAl_Gain && value < 0.0f) ||
+        (param == kAl_Pitch && value <= 0.0f)) {
+        g_statOalCall.fetch_add(1u, std::memory_order_relaxed);
+        fn(source, param, value);
+        return;
+    }
+
+    uint32_t bit = 0u;
+    bool approx = false;
+    switch (param) {
+        case kAl_Gain:              bit = kOalBit_Gain;           approx = true;  break;
+        case kAl_Pitch:             bit = kOalBit_Pitch;          approx = true;  break;
+        case kAl_MinGain:           bit = kOalBit_MinGain;        break;
+        case kAl_MaxGain:           bit = kOalBit_MaxGain;        break;
+        case kAl_ReferenceDistance: bit = kOalBit_RefDist;        break;
+        case kAl_RolloffFactor:     bit = kOalBit_Rolloff;        break;
+        case kAl_MaxDistance:       bit = kOalBit_MaxDist;        break;
+        case kAl_ConeOuterGain:     bit = kOalBit_ConeOuterGain;  break;
+        case kAl_ConeInnerAngle:    bit = kOalBit_ConeInnerAngle; break;
+        case kAl_ConeOuterAngle:    bit = kOalBit_ConeOuterAngle; break;
+        default:
+            g_statOalCall.fetch_add(1u, std::memory_order_relaxed);
+            fn(source, param, value);
+            return;
+    }
+
+    bool skip = false;
+    AcquireSRWLockExclusive(&g_oalLock);
+    OalSourceEntry* e = findOrCreateOalSourceLocked(source);
+    if (e) {
+        float* field = nullptr;
+        switch (param) {
+            case kAl_Gain:              field = &e->gain;           break;
+            case kAl_Pitch:             field = &e->pitch;          break;
+            case kAl_MinGain:           field = &e->minGain;        break;
+            case kAl_MaxGain:           field = &e->maxGain;        break;
+            case kAl_ReferenceDistance: field = &e->refDist;        break;
+            case kAl_RolloffFactor:     field = &e->rolloff;        break;
+            case kAl_MaxDistance:       field = &e->maxDist;        break;
+            case kAl_ConeOuterGain:     field = &e->coneOuterGain;  break;
+            case kAl_ConeInnerAngle:    field = &e->coneInnerAngle; break;
+            case kAl_ConeOuterAngle:    field = &e->coneOuterAngle; break;
+            default: break;
+        }
+        if (field) {
+            if ((e->mask & bit) != 0u &&
+                (approx ? gainOrPitchNearEqual(*field, value) : floatBitsEqual(*field, value))) {
+                skip = true;
+            } else {
+                *field = value;
+                e->mask |= bit;
+            }
+        }
+    }
+    ReleaseSRWLockExclusive(&g_oalLock);
+
+    if (skip) {
+        g_statOalSkip.fetch_add(1u, std::memory_order_relaxed);
+        return;
+    }
+    g_statOalCall.fetch_add(1u, std::memory_order_relaxed);
+    fn(source, param, value);
+}
+
+PR_HOOK_ALIGN void __cdecl hookAlSourcefv(OalUint source, OalEnum param, const OalFloat* values) {
+    auto fn = reinterpret_cast<FnAlSourcefv>(g_origAlSourcefv.load(std::memory_order_acquire));
+    if (!fn) return;
+    if (source == 0u || !values ||
+        !std::isfinite(values[0]) || !std::isfinite(values[1]) || !std::isfinite(values[2])) {
+        g_statOalCall.fetch_add(1u, std::memory_order_relaxed);
+        fn(source, param, values);
+        return;
+    }
+
+    uint32_t bit = 0u;
+    switch (param) {
+        case kAl_Position:  bit = kOalBit_Pos; break;
+        case kAl_Velocity:  bit = kOalBit_Vel; break;
+        case kAl_Direction: bit = kOalBit_Dir; break;
+        default:
+            g_statOalCall.fetch_add(1u, std::memory_order_relaxed);
+            fn(source, param, values);
+            return;
+    }
+
+    bool skip = false;
+    AcquireSRWLockExclusive(&g_oalLock);
+    OalSourceEntry* e = findOrCreateOalSourceLocked(source);
+    if (e) {
+        float* field = (param == kAl_Position) ? e->pos
+                     : (param == kAl_Velocity) ? e->vel
+                     : e->dir;
+        if ((e->mask & bit) != 0u && vec3NearEqual(field, values)) {
+            skip = true;
+        } else {
+            field[0] = values[0];
+            field[1] = values[1];
+            field[2] = values[2];
+            e->mask |= bit;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_oalLock);
+
+    if (skip) {
+        g_statOalSkip.fetch_add(1u, std::memory_order_relaxed);
+        return;
+    }
+    g_statOalCall.fetch_add(1u, std::memory_order_relaxed);
+    fn(source, param, values);
+}
+
+PR_HOOK_ALIGN void __cdecl hookAlSourcei(OalUint source, OalEnum param, OalInt value) {
+    auto fn = reinterpret_cast<FnAlSourcei>(g_origAlSourcei.load(std::memory_order_acquire));
+    if (!fn) return;
+    if (source == 0u) {
+        g_statOalCall.fetch_add(1u, std::memory_order_relaxed);
+        fn(source, param, value);
+        return;
+    }
+
+    // NEVER skip AL_BUFFER — invalidate cached source state when buffer attachment changes.
+    if (param == kAl_Buffer) {
+        AcquireSRWLockExclusive(&g_oalLock);
+        invalidateOalSourceLocked(source);
+        ReleaseSRWLockExclusive(&g_oalLock);
+        g_statOalCall.fetch_add(1u, std::memory_order_relaxed);
+        fn(source, param, value);
+        return;
+    }
+
+    uint32_t bit = 0u;
+    if (param == kAl_Looping) {
+        bit = kOalBit_Looping;
+    } else if (param == kAl_SourceRelative) {
+        bit = kOalBit_SourceRelative;
+    } else {
+        g_statOalCall.fetch_add(1u, std::memory_order_relaxed);
+        fn(source, param, value);
+        return;
+    }
+
+    bool skip = false;
+    AcquireSRWLockExclusive(&g_oalLock);
+    OalSourceEntry* e = findOrCreateOalSourceLocked(source);
+    if (e) {
+        OalInt* field = (param == kAl_Looping) ? &e->looping : &e->sourceRelative;
+        if ((e->mask & bit) != 0u && *field == value) {
+            skip = true;
+        } else {
+            *field = value;
+            e->mask |= bit;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_oalLock);
+
+    if (skip) {
+        g_statOalSkip.fetch_add(1u, std::memory_order_relaxed);
+        return;
+    }
+    g_statOalCall.fetch_add(1u, std::memory_order_relaxed);
+    fn(source, param, value);
+}
+
+PR_HOOK_ALIGN void __cdecl hookAlListenerf(OalEnum param, OalFloat value) {
+    auto fn = reinterpret_cast<FnAlListenerf>(g_origAlListenerf.load(std::memory_order_acquire));
+    if (!fn) return;
+    if (param != kAl_Gain || !std::isfinite(value)) {
+        g_statOalCall.fetch_add(1u, std::memory_order_relaxed);
+        fn(param, value);
+        return;
+    }
+
+    bool skip = false;
+    AcquireSRWLockExclusive(&g_oalLock);
+    if (g_oalListener.hasGain && gainOrPitchNearEqual(g_oalListener.gain, value)) {
+        skip = true;
+    } else {
+        g_oalListener.gain = value;
+        g_oalListener.hasGain = true;
+    }
+    ReleaseSRWLockExclusive(&g_oalLock);
+
+    if (skip) {
+        g_statOalSkip.fetch_add(1u, std::memory_order_relaxed);
+        return;
+    }
+    g_statOalCall.fetch_add(1u, std::memory_order_relaxed);
+    fn(param, value);
+}
+
+PR_HOOK_ALIGN void __cdecl hookAlListenerfv(OalEnum param, const OalFloat* values) {
+    auto fn = reinterpret_cast<FnAlListenerfv>(g_origAlListenerfv.load(std::memory_order_acquire));
+    if (!fn) return;
+    if (!values) {
+        g_statOalCall.fetch_add(1u, std::memory_order_relaxed);
+        fn(param, values);
+        return;
+    }
+
+    bool skip = false;
+    if (param == kAl_Position || param == kAl_Velocity) {
+        if (!std::isfinite(values[0]) || !std::isfinite(values[1]) || !std::isfinite(values[2])) {
+            g_statOalCall.fetch_add(1u, std::memory_order_relaxed);
+            fn(param, values);
+            return;
+        }
+        AcquireSRWLockExclusive(&g_oalLock);
+        bool& has = (param == kAl_Position) ? g_oalListener.hasPos : g_oalListener.hasVel;
+        float* dst = (param == kAl_Position) ? g_oalListener.pos : g_oalListener.vel;
+        if (has && vec3NearEqual(dst, values)) {
+            skip = true;
+        } else {
+            dst[0] = values[0];
+            dst[1] = values[1];
+            dst[2] = values[2];
+            has = true;
+        }
+        ReleaseSRWLockExclusive(&g_oalLock);
+    } else if (param == kAl_Orientation) {
+        for (int i = 0; i < 6; ++i) {
+            if (!std::isfinite(values[i])) {
+                g_statOalCall.fetch_add(1u, std::memory_order_relaxed);
+                fn(param, values);
+                return;
+            }
+        }
+        AcquireSRWLockExclusive(&g_oalLock);
+        if (g_oalListener.hasOri &&
+            vec3NearEqual(g_oalListener.ori, values, 1e-6f) &&
+            vec3NearEqual(g_oalListener.ori + 3, values + 3, 1e-6f)) {
+            skip = true;
+        } else {
+            std::memcpy(g_oalListener.ori, values, sizeof(g_oalListener.ori));
+            g_oalListener.hasOri = true;
+        }
+        ReleaseSRWLockExclusive(&g_oalLock);
+    } else {
+        g_statOalCall.fetch_add(1u, std::memory_order_relaxed);
+        fn(param, values);
+        return;
+    }
+
+    if (skip) {
+        g_statOalSkip.fetch_add(1u, std::memory_order_relaxed);
+        return;
+    }
+    g_statOalCall.fetch_add(1u, std::memory_order_relaxed);
+    fn(param, values);
+}
+
+PR_HOOK_ALIGN void __cdecl hookAlListener3f(OalEnum param, OalFloat v1, OalFloat v2, OalFloat v3) {
+    auto fn = reinterpret_cast<FnAlListener3f>(g_origAlListener3f.load(std::memory_order_acquire));
+    if (!fn) return;
+    if ((param != kAl_Position && param != kAl_Velocity) ||
+        !std::isfinite(v1) || !std::isfinite(v2) || !std::isfinite(v3)) {
+        g_statOalCall.fetch_add(1u, std::memory_order_relaxed);
+        fn(param, v1, v2, v3);
+        return;
+    }
+
+    const float v[3] = { v1, v2, v3 };
+    bool skip = false;
+    AcquireSRWLockExclusive(&g_oalLock);
+    bool& has = (param == kAl_Position) ? g_oalListener.hasPos : g_oalListener.hasVel;
+    float* dst = (param == kAl_Position) ? g_oalListener.pos : g_oalListener.vel;
+    if (has && vec3NearEqual(dst, v)) {
+        skip = true;
+    } else {
+        dst[0] = v1;
+        dst[1] = v2;
+        dst[2] = v3;
+        has = true;
+    }
+    ReleaseSRWLockExclusive(&g_oalLock);
+
+    if (skip) {
+        g_statOalSkip.fetch_add(1u, std::memory_order_relaxed);
+        return;
+    }
+    g_statOalCall.fetch_add(1u, std::memory_order_relaxed);
+    fn(param, v1, v2, v3);
+}
+
+PR_HOOK_ALIGN OalEnum __cdecl hookEaxSet(
+    const void* propSetGuid, OalUint prop, OalUint source, void* value, OalUint size) {
+    auto fn = reinterpret_cast<FnEaxSet>(g_origEaxSet.load(std::memory_order_acquire));
+    if (!fn) return 0;
+    if (!propSetGuid || !value || size == 0u || size > kOalMaxEaxBytes ||
+        prop == 0u || (prop & 0x80000000u) != 0u) {
+        g_statEaxCall.fetch_add(1u, std::memory_order_relaxed);
+        return fn(propSetGuid, prop, source, value, size);
+    }
+
+    bool skip = false;
+    AcquireSRWLockExclusive(&g_oalLock);
+    if (source != 0u) {
+        OalSourceEntry* e = findOalSourceLocked(source);
+        if (e && (e->mask & kOalBit_Eax) != 0u &&
+            e->eaxProp == prop && e->eaxSize == size &&
+            std::memcmp(e->eaxGuid, propSetGuid, 16u) == 0 &&
+            std::memcmp(e->eaxData, value, size) == 0) {
+            skip = true;
+        }
+    } else {
+        if (g_oalListener.hasEax &&
+            g_oalListener.eaxProp == prop && g_oalListener.eaxSize == size &&
+            std::memcmp(g_oalListener.eaxGuid, propSetGuid, 16u) == 0 &&
+            std::memcmp(g_oalListener.eaxData, value, size) == 0) {
+            skip = true;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_oalLock);
+
+    if (skip) {
+        g_statEaxSkip.fetch_add(1u, std::memory_order_relaxed);
+        return 0; // AL_NO_ERROR
+    }
+
+    g_statEaxCall.fetch_add(1u, std::memory_order_relaxed);
+    const OalEnum res = fn(propSetGuid, prop, source, value, size);
+    if (res == 0) {
+        AcquireSRWLockExclusive(&g_oalLock);
+        if (source != 0u) {
+            OalSourceEntry* e = findOrCreateOalSourceLocked(source);
+            if (e) {
+                std::memcpy(e->eaxGuid, propSetGuid, 16u);
+                e->eaxProp = prop;
+                e->eaxSize = size;
+                std::memcpy(e->eaxData, value, size);
+                e->mask |= kOalBit_Eax;
+            }
+        } else {
+            std::memcpy(g_oalListener.eaxGuid, propSetGuid, 16u);
+            g_oalListener.eaxProp = prop;
+            g_oalListener.eaxSize = size;
+            std::memcpy(g_oalListener.eaxData, value, size);
+            g_oalListener.hasEax = true;
+        }
+        ReleaseSRWLockExclusive(&g_oalLock);
+    }
+    return res;
+}
+
+PR_HOOK_ALIGN void __cdecl hookAlGenSources(OalSizei n, OalUint* sources) {
+    auto fn = reinterpret_cast<FnAlGenSources>(g_origAlGenSources.load(std::memory_order_acquire));
+    if (!fn) return;
+    fn(n, sources);
+    if (n > 0 && sources) {
+        AcquireSRWLockExclusive(&g_oalLock);
+        for (OalSizei i = 0; i < n; ++i) {
+            invalidateOalSourceLocked(sources[i]);
+        }
+        ReleaseSRWLockExclusive(&g_oalLock);
+    }
+}
+
+PR_HOOK_ALIGN void __cdecl hookAlDeleteSources(OalSizei n, const OalUint* sources) {
+    auto fn = reinterpret_cast<FnAlDeleteSources>(g_origAlDeleteSources.load(std::memory_order_acquire));
+    if (n > 0 && sources) {
+        AcquireSRWLockExclusive(&g_oalLock);
+        for (OalSizei i = 0; i < n; ++i) {
+            invalidateOalSourceLocked(sources[i]);
+        }
+        ReleaseSRWLockExclusive(&g_oalLock);
+    }
+    if (fn) fn(n, sources);
+}
+
+PR_HOOK_ALIGN void __cdecl hookAlSourceStop(OalUint source) {
+    auto fn = reinterpret_cast<FnAlSourceOp>(g_origAlSourceStop.load(std::memory_order_acquire));
+    if (source != 0u) {
+        AcquireSRWLockExclusive(&g_oalLock);
+        invalidateOalSourceLocked(source);
+        ReleaseSRWLockExclusive(&g_oalLock);
+    }
+    if (fn) fn(source);
+}
+
+PR_HOOK_ALIGN void __cdecl hookAlSourceRewind(OalUint source) {
+    auto fn = reinterpret_cast<FnAlSourceOp>(g_origAlSourceRewind.load(std::memory_order_acquire));
+    if (source != 0u) {
+        AcquireSRWLockExclusive(&g_oalLock);
+        invalidateOalSourceLocked(source);
+        ReleaseSRWLockExclusive(&g_oalLock);
+    }
+    if (fn) fn(source);
+}
+
+PR_HOOK_ALIGN OalBoolean __cdecl hookAlcMakeCtxCur(void* ctx) {
+    auto fn = reinterpret_cast<FnAlcMakeCtxCur>(g_origAlcMakeCtxCur.load(std::memory_order_acquire));
+    clearOalDedupCache();
+    const OalBoolean res = fn ? fn(ctx) : 0;
+    clearOalDedupCache();
+    return res;
+}
+
+PR_HOOK_ALIGN void __cdecl hookAlcDestroyCtx(void* ctx) {
+    auto fn = reinterpret_cast<FnAlcDestroyCtx>(g_origAlcDestroyCtx.load(std::memory_order_acquire));
+    clearOalDedupCache();
+    if (fn) fn(ctx);
+    clearOalDedupCache();
+}
+
+bool validateBfAudioModule(HMODULE mod) noexcept {
+    if (!mod) return false;
+    const auto* base = reinterpret_cast<const uint8_t*>(mod);
+    if (!isReadable(base, sizeof(IMAGE_DOS_HEADER))) return false;
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew < 0 || dos->e_lfanew > 0x1000) return false;
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS32*>(base + dos->e_lfanew);
+    if (!isReadable(nt, sizeof(IMAGE_NT_HEADERS32))) return false;
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
+    return nt->FileHeader.TimeDateStamp == kBfAudio_TimeDateStamp &&
+           nt->OptionalHeader.SizeOfImage == kBfAudio_SizeOfImage;
+}
+
+bool patchOalTableSlot(uint8_t* base, uintptr_t rva, void* hookFn, std::atomic<void*>& origOut) noexcept {
+    void** slot = reinterpret_cast<void**>(base + rva);
+    if (!isReadable(slot, sizeof(void*))) return false;
+    void* cur = *slot;
+    if (!cur) return false;
+    if (cur == hookFn) return true;
+    origOut.store(cur, std::memory_order_release);
+    InterlockedExchangePointer(slot, hookFn);
+    return true;
+}
+
+void restoreOalTableSlot(uint8_t* base, uintptr_t rva, void* hookFn, std::atomic<void*>& origOut) noexcept {
+    void** slot = reinterpret_cast<void**>(base + rva);
+    void* orig = origOut.load(std::memory_order_acquire);
+    if (!orig || !isReadable(slot, sizeof(void*))) return;
+    if (*slot == hookFn) {
+        InterlockedExchangePointer(slot, orig);
+    }
+}
+
+bool ensureOpenALDedupHooked() {
+    if (!g_oalDedupEnabled || g_bfAudioRejected) return false;
+    if (!g_bfAudioBase) {
+        HMODULE mod = GetModuleHandleA("BF2Audio.dll");
+        if (!mod) return false;
+        if (!validateBfAudioModule(mod)) {
+            g_bfAudioRejected = true;
+            if (g_logFn) {
+                g_logFn("skip oalDedup: BF2Audio.dll PE header mismatch (mod=%p)", mod);
+            }
+            return false;
+        }
+        g_bfAudioMod  = mod;
+        g_bfAudioBase = reinterpret_cast<uint8_t*>(mod);
+    }
+
+    // Wait until OpenALProvider::open() has populated BF2Audio.dll's OpenAL function table.
+    void** sourcefSlot = reinterpret_cast<void**>(g_bfAudioBase + kRva_BfAudio_alSourcef);
+    if (!isReadable(sourcefSlot, sizeof(void*)) || !*sourcefSlot) {
+        return false;
+    }
+
+    AcquireSRWLockExclusive(&g_oalLock);
+    const bool needCore = (*sourcefSlot != reinterpret_cast<void*>(&hookAlSourcef));
+    void** eaxSlot = reinterpret_cast<void**>(g_bfAudioBase + kRva_BfAudio_EAXSet);
+    const bool hasEax = isReadable(eaxSlot, sizeof(void*)) && (*eaxSlot != nullptr);
+    const bool needEax = hasEax && (*eaxSlot != reinterpret_cast<void*>(&hookEaxSet));
+
+    if (!needCore && !needEax) {
+        ReleaseSRWLockExclusive(&g_oalLock);
+        return g_oalDedupHooked;
+    }
+
+    clearOalCacheLocked();
+
+    int coreOk = 0;
+    if (patchOalTableSlot(g_bfAudioBase, kRva_BfAudio_alListenerf,     reinterpret_cast<void*>(&hookAlListenerf),     g_origAlListenerf))     ++coreOk;
+    if (patchOalTableSlot(g_bfAudioBase, kRva_BfAudio_alListenerfv,    reinterpret_cast<void*>(&hookAlListenerfv),    g_origAlListenerfv))    ++coreOk;
+    if (patchOalTableSlot(g_bfAudioBase, kRva_BfAudio_alListener3f,    reinterpret_cast<void*>(&hookAlListener3f),    g_origAlListener3f))    ++coreOk;
+    if (patchOalTableSlot(g_bfAudioBase, kRva_BfAudio_alGenSources,    reinterpret_cast<void*>(&hookAlGenSources),    g_origAlGenSources))    ++coreOk;
+    if (patchOalTableSlot(g_bfAudioBase, kRva_BfAudio_alDeleteSources, reinterpret_cast<void*>(&hookAlDeleteSources), g_origAlDeleteSources)) ++coreOk;
+    if (patchOalTableSlot(g_bfAudioBase, kRva_BfAudio_alSourcei,       reinterpret_cast<void*>(&hookAlSourcei),       g_origAlSourcei))       ++coreOk;
+    if (patchOalTableSlot(g_bfAudioBase, kRva_BfAudio_alSourcef,       reinterpret_cast<void*>(&hookAlSourcef),       g_origAlSourcef))       ++coreOk;
+    if (patchOalTableSlot(g_bfAudioBase, kRva_BfAudio_alSourcefv,      reinterpret_cast<void*>(&hookAlSourcefv),      g_origAlSourcefv))      ++coreOk;
+    if (patchOalTableSlot(g_bfAudioBase, kRva_BfAudio_alSourceStop,    reinterpret_cast<void*>(&hookAlSourceStop),    g_origAlSourceStop))    ++coreOk;
+    if (patchOalTableSlot(g_bfAudioBase, kRva_BfAudio_alSourceRewind,  reinterpret_cast<void*>(&hookAlSourceRewind),  g_origAlSourceRewind))  ++coreOk;
+    if (patchOalTableSlot(g_bfAudioBase, kRva_BfAudio_alcMakeCtxCur,   reinterpret_cast<void*>(&hookAlcMakeCtxCur),   g_origAlcMakeCtxCur))   ++coreOk;
+    if (patchOalTableSlot(g_bfAudioBase, kRva_BfAudio_alcDestroyCtx,   reinterpret_cast<void*>(&hookAlcDestroyCtx),   g_origAlcDestroyCtx))   ++coreOk;
+
+    const bool eaxOk = hasEax &&
+        patchOalTableSlot(g_bfAudioBase, kRva_BfAudio_EAXSet, reinterpret_cast<void*>(&hookEaxSet), g_origEaxSet);
+
+    if (coreOk == 12) {
+        g_oalDedupHooked = true;
+    }
+    ReleaseSRWLockExclusive(&g_oalLock);
+
+    if (g_logFn && (needCore || needEax)) {
+        g_logFn("oalDedup hooks installed: BF2Audio=%p core=%d/12 eax=%d",
+                g_bfAudioBase, coreOk, eaxOk ? 1 : 0);
+    }
+    return g_oalDedupHooked;
+}
+
+void maybeSyncOpenALDedup() noexcept {
+    if (!g_oalDedupEnabled || g_bfAudioRejected) return;
+    if (!g_bfAudioBase) {
+        if ((++g_oalProbeTick & 63u) == 1u) {
+            ensureOpenALDedupHooked();
+        }
+        return;
+    }
+    void* cur = *reinterpret_cast<void* const*>(g_bfAudioBase + kRva_BfAudio_alSourcef);
+    if (!cur) return;
+    if (__builtin_expect(cur != reinterpret_cast<void*>(&hookAlSourcef), 0)) {
+        ensureOpenALDedupHooked();
+        return;
+    }
+    void* curEax = *reinterpret_cast<void* const*>(g_bfAudioBase + kRva_BfAudio_EAXSet);
+    if (__builtin_expect(curEax != nullptr && curEax != reinterpret_cast<void*>(&hookEaxSet), 0)) {
+        ensureOpenALDedupHooked();
+    }
+}
+
+void shutdownOpenALDedupHooks() noexcept {
+    g_oalDedupEnabled = false;
+    AcquireSRWLockExclusive(&g_oalLock);
+    if (g_bfAudioBase && GetModuleHandleA("BF2Audio.dll") == g_bfAudioMod) {
+        restoreOalTableSlot(g_bfAudioBase, kRva_BfAudio_alListenerf,     reinterpret_cast<void*>(&hookAlListenerf),     g_origAlListenerf);
+        restoreOalTableSlot(g_bfAudioBase, kRva_BfAudio_alListenerfv,    reinterpret_cast<void*>(&hookAlListenerfv),    g_origAlListenerfv);
+        restoreOalTableSlot(g_bfAudioBase, kRva_BfAudio_alListener3f,    reinterpret_cast<void*>(&hookAlListener3f),    g_origAlListener3f);
+        restoreOalTableSlot(g_bfAudioBase, kRva_BfAudio_alGenSources,    reinterpret_cast<void*>(&hookAlGenSources),    g_origAlGenSources);
+        restoreOalTableSlot(g_bfAudioBase, kRva_BfAudio_alDeleteSources, reinterpret_cast<void*>(&hookAlDeleteSources), g_origAlDeleteSources);
+        restoreOalTableSlot(g_bfAudioBase, kRva_BfAudio_alSourcei,       reinterpret_cast<void*>(&hookAlSourcei),       g_origAlSourcei);
+        restoreOalTableSlot(g_bfAudioBase, kRva_BfAudio_alSourcef,       reinterpret_cast<void*>(&hookAlSourcef),       g_origAlSourcef);
+        restoreOalTableSlot(g_bfAudioBase, kRva_BfAudio_alSourcefv,      reinterpret_cast<void*>(&hookAlSourcefv),      g_origAlSourcefv);
+        restoreOalTableSlot(g_bfAudioBase, kRva_BfAudio_alSourceStop,    reinterpret_cast<void*>(&hookAlSourceStop),    g_origAlSourceStop);
+        restoreOalTableSlot(g_bfAudioBase, kRva_BfAudio_alSourceRewind,  reinterpret_cast<void*>(&hookAlSourceRewind),  g_origAlSourceRewind);
+        restoreOalTableSlot(g_bfAudioBase, kRva_BfAudio_alcMakeCtxCur,   reinterpret_cast<void*>(&hookAlcMakeCtxCur),   g_origAlcMakeCtxCur);
+        restoreOalTableSlot(g_bfAudioBase, kRva_BfAudio_alcDestroyCtx,   reinterpret_cast<void*>(&hookAlcDestroyCtx),   g_origAlcDestroyCtx);
+        restoreOalTableSlot(g_bfAudioBase, kRva_BfAudio_EAXSet,          reinterpret_cast<void*>(&hookEaxSet),          g_origEaxSet);
+    }
+    clearOalCacheLocked();
+    ReleaseSRWLockExclusive(&g_oalLock);
+}
+
+// ---------------------------------------------------------------------------
 // BfSound hooks (slot 5 only + mutator join guards; slot 6 update(int) stays on main thread!)
 // ---------------------------------------------------------------------------
+
+PR_HOOK_ALIGN int __attribute__((thiscall)) hookBfSoundOpen(
+    void* self, int a0, const void* a1, int a2) {
+    joinSoundIfNeeded();
+    g_pendingSound.valid = false;
+    using Fn = int (__attribute__((thiscall)) *)(void*, int, const void*, int);
+    const int ret = reinterpret_cast<Fn>(g_origSoundGuards[7])(self, a0, a1, a2);
+    ensureOpenALDedupHooked();
+    return ret;
+}
 
 PR_HOOK_ALIGN void __attribute__((thiscall)) hookSoundUpdateDemo(void* self, int steps, const Mat4* listener,
                                                    const Vec3* velocity, bool windActive) {
@@ -815,6 +1635,8 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookSoundUpdateDemo(void* self, int
         g_origSoundUpdateDemo(self, steps, listener, velocity, windActive);
         return;
     }
+
+    maybeSyncOpenALDedup();
 
     joinSoundIfNeeded();
     if (g_pendingSound.valid) {
@@ -882,6 +1704,14 @@ bool installOverlapHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Log
     g_occEvalHooked = false;
     g_origBfSoundEvaluate = nullptr;
     g_psmDeferredJoinActive = false;
+    g_oalDedupEnabled = true;
+    g_oalDedupHooked = false;
+    g_bfAudioRejected = false;
+    g_bfAudioMod = nullptr;
+    g_bfAudioBase = nullptr;
+    g_oalProbeTick = 0u;
+    clearOalDedupCache();
+    ensureOpenALDedupHooked();
     if (!g_objMgrLockInit) {
         InitializeCriticalSectionAndSpinCount(&g_objMgrLock, 2000u);
         g_objMgrLockInit = true;
@@ -908,9 +1738,10 @@ bool installOverlapHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Log
         }
         if (!wantOverlap) {
             if (logFn) {
-                logFn("overlap hooks installed: mt_overlap=0 occEval=%d/1", g_occEvalHooked ? 1 : 0);
+                logFn("overlap hooks installed: mt_overlap=0 occEval=%d/1 oalDedup=%d",
+                      g_occEvalHooked ? 1 : 0, g_oalDedupHooked ? 1 : 0);
             }
-            return g_occEvalHooked;
+            return g_occEvalHooked || g_oalDedupHooked;
         }
     }
 
@@ -1006,7 +1837,7 @@ bool installOverlapHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Log
             { 11u, 0x3DE250u,         reinterpret_cast<const void*>(&soundGuardThunk< 4, false, void,    const void*>),           "BfSound::playStr" },
             { 12u, 0x3DE230u,         reinterpret_cast<const void*>(&soundGuardThunk< 5, false, void,    int>),                   "BfSound::stopInt" },
             { 13u, 0x3DE270u,         reinterpret_cast<const void*>(&soundGuardThunk< 6, false, void,    const void*>),           "BfSound::stopStr" },
-            { 19u, kFn_BF2Sound_Open, reinterpret_cast<const void*>(&soundGuardThunk< 7, true,  int,     int, const void*, int>), "BfSound::open" },
+            { 19u, kFn_BF2Sound_Open, reinterpret_cast<const void*>(&hookBfSoundOpen),                                             "BfSound::open" },
             { 29u, 0x3DE490u,         reinterpret_cast<const void*>(&soundGuardThunk< 8, false, void>),                           "BfSound::startTinnitus" },
             { 30u, 0x3DE4E0u,         reinterpret_cast<const void*>(&soundGuardThunk< 9, false, void>),                           "BfSound::stopTinnitus" },
             { 31u, 0x3DE520u,         reinterpret_cast<const void*>(&soundGuardThunk<10, false, void>),                           "BfSound::startManDown" },
@@ -1103,11 +1934,12 @@ bool installOverlapHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Log
 
     const int psmTarget = patchPsmGuards ? 8 : 2;
     g_enabled = (psmOk == psmTarget) || (soundOk == 1);
-    logFn("overlap hooks installed: psm=%d/%d reclass=%d/5 (lane=%d defer=%d wind=%d/3) sound=%d/1 guards=%d/19 (lane=%d) objMgr=%d/6 occEval=%d/1",
+    logFn("overlap hooks installed: psm=%d/%d reclass=%d/5 (lane=%d defer=%d wind=%d/3) sound=%d/1 guards=%d/19 (lane=%d) objMgr=%d/6 occEval=%d/1 oalDedup=%d",
           psmOk, psmTarget, psmReclassOk, g_psmLane.active() ? 1 : 0,
           g_psmDeferredJoinActive ? 1 : 0, windMgrOk, soundOk, soundGuardsOk,
-          g_soundLane.active() ? 1 : 0, objMgrOk, g_occEvalHooked ? 1 : 0);
-    return g_enabled || g_occEvalHooked;
+          g_soundLane.active() ? 1 : 0, objMgrOk, g_occEvalHooked ? 1 : 0,
+          g_oalDedupHooked ? 1 : 0);
+    return g_enabled || g_occEvalHooked || g_oalDedupHooked;
 }
 
 void setEnqueueBarrierActive(bool active) {
@@ -1177,6 +2009,7 @@ void resetOverlapCaches() {
     g_terrainHooked = false;
     g_hookedTerrainVtbl = nullptr;
     g_lastRejectedTerrainVtbl = nullptr;
+    clearOalDedupCache();
 }
 
 void shutdownOverlapHooks() {
@@ -1184,10 +2017,11 @@ void shutdownOverlapHooks() {
     g_psmLane.stop();
     g_soundLane.stop();
     g_pendingSound = SoundJobCtx{};
+    shutdownOpenALDedupHooks();
 }
 
 void logOverlapStats(LogFn logFn) {
-    if (!logFn || (!g_enabled && !g_occEvalHooked)) return;
+    if (!logFn || (!g_enabled && !g_occEvalHooked && !g_oalDedupHooked)) return;
     if (g_enabled) {
         const double toMs = 1000.0 / static_cast<double>(qpcFreq());
         const uint64_t psmWaits = g_statPsmJoinWaits.load(std::memory_order_relaxed);
@@ -1231,6 +2065,13 @@ void logOverlapStats(LogFn logFn) {
               static_cast<unsigned long long>(g_statOccMiss.load(std::memory_order_relaxed)),
               static_cast<unsigned long long>(g_statOccRetailSkip.load(std::memory_order_relaxed)),
               static_cast<unsigned long long>(g_statOccBudgetDefer.load(std::memory_order_relaxed)));
+    }
+    if (g_oalDedupHooked) {
+        logFn("overlap oalDedup(skip=%llu call=%llu eaxSkip=%llu eaxCall=%llu)",
+              static_cast<unsigned long long>(g_statOalSkip.load(std::memory_order_relaxed)),
+              static_cast<unsigned long long>(g_statOalCall.load(std::memory_order_relaxed)),
+              static_cast<unsigned long long>(g_statEaxSkip.load(std::memory_order_relaxed)),
+              static_cast<unsigned long long>(g_statEaxCall.load(std::memory_order_relaxed)));
     }
 }
 

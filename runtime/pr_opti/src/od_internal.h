@@ -337,6 +337,25 @@ struct FlatBinLeaf {
 };
 static_assert(sizeof(FlatBinLeaf) == 36, "FlatBinLeaf must be 36 bytes");
 
+// 4-wide SoA sphere bounds parallel to FlatBinCache::leaves (64 bytes = 1 cache line per 4 leaves).
+// Kept naturally 4-byte aligned because std::vector on x86-32 only guarantees 8-byte alignment;
+// readers use _mm_loadu_ps.
+struct FlatBinLeafSoA4 {
+    float posX[4];       // +0x00
+    float posY[4];       // +0x10
+    float posZ[4];       // +0x20
+    float scaledRad[4];  // +0x30 (leaf.cullScale * leaf.visRad)
+};
+static_assert(sizeof(FlatBinLeafSoA4) == 64, "FlatBinLeafSoA4 must be 64 bytes");
+
+// Per-leaf pre-cull byte state parallel to FlatBinCache::leaves:
+//   0 = ineligible (non-StaticMesh, PCO/soldier, missing fast getters, tombstoned, or geom swapped)
+//   1 = eligible static leaf, currently fadeState == kLeafFadeCulled (0.0f) -> skip leaf.obj/geom when beyond cullDist
+//   2 = eligible static leaf, currently fading/full/unknown -> must touch leaf.geom to fade out
+constexpr uint8_t kPreCullIneligible = 0u;
+constexpr uint8_t kPreCullCulled     = 1u;
+constexpr uint8_t kPreCullUnknown    = 2u;
+
 inline uint32_t leafFadeState(const FlatBinLeaf& leaf) noexcept {
     return (leaf.bits >> kLeafFadeShift) & 3u;
 }
@@ -360,6 +379,8 @@ struct FlatBinCache {
     bool dirty = true;
     std::vector<FlatBinNode> nodes;
     std::vector<FlatBinLeaf> leaves;
+    std::vector<FlatBinLeafSoA4> leafSoA4;
+    std::vector<uint8_t> leafPreCull;
     std::vector<FlatBinLeaf> extraLeaves;
     FlatPtrMap cullerObjToLeaf; // bit 31 => extraLeaves index
     uint32_t tombstones = 0;
@@ -562,6 +583,7 @@ extern uint64_t g_statGridFusedCalls;
 extern uint64_t g_statGridRootMobileCalls;
 extern uint64_t g_statGridRootFullCalls;
 extern uint64_t g_statGridFallbackCalls;
+extern uint64_t g_statGridPreCullSkipped;
 extern void* g_collGridCullerPtr;
 
 void reserveGridCullArenas();

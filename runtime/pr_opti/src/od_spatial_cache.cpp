@@ -150,6 +150,8 @@ inline void invalidateFlatCache(void* culler, bool remove) {
             if (remove) {
                 g_flatBinCaches[i].nodes.clear();
                 g_flatBinCaches[i].leaves.clear();
+                g_flatBinCaches[i].leafSoA4.clear();
+                g_flatBinCaches[i].leafPreCull.clear();
                 g_flatBinCaches[i].culler = nullptr;
             }
             return;
@@ -176,6 +178,9 @@ inline void* markLeafTombstone(FlatBinCache& cache, uint32_t encoded) {
         void* old = cache.leaves[encoded].obj;
         if (old != nullptr) {
             cache.leaves[encoded].obj = nullptr;
+            if (encoded < cache.leafPreCull.size()) {
+                cache.leafPreCull[encoded] = kPreCullIneligible;
+            }
             ++cache.tombstones;
         }
         return old;
@@ -645,6 +650,8 @@ FlatBinCache* ensureFlatBinTree(void* culler) {
     if (!root) {
         cache->nodes.clear();
         cache->leaves.clear();
+        cache->leafSoA4.clear();
+        cache->leafPreCull.clear();
         cache->extraLeaves.clear();
         cache->cullerObjToLeaf.clear();
         cache->tombstones = 0;
@@ -664,18 +671,50 @@ FlatBinCache* ensureFlatBinTree(void* culler) {
     }
     cache->nodes.clear();
     cache->leaves.clear();
+    cache->leafSoA4.clear();
+    cache->leafPreCull.clear();
     cache->extraLeaves.clear();
     cache->cullerObjToLeaf.clear();
     cache->tombstones = 0;
     cache->occluderLeafCount = 0;
     if (cache->nodes.capacity() < 4096) cache->nodes.reserve(16384);
     if (cache->leaves.capacity() < 2048) cache->leaves.reserve(8192);
+    if (cache->leafSoA4.capacity() < 512) cache->leafSoA4.reserve(2048);
+    if (cache->leafPreCull.capacity() < 2048) cache->leafPreCull.reserve(8192);
     if (cache->cullerObjToLeaf.capacity() < 4096) cache->cullerObjToLeaf.reserve(8192);
     uint32_t rootIdx = 0u;
     if (!buildFlatBinRec(root, *cache, 0u, rootIdx)) {
         invalidateFlatCache(culler, false);
         cache->buildFailedRoot = root;
         return nullptr;
+    }
+    const size_t leafCount = cache->leaves.size();
+    const size_t soaCount = (leafCount + 3u) >> 2;
+    cache->leafSoA4.resize(soaCount);
+    cache->leafPreCull.resize(leafCount, kPreCullIneligible);
+    constexpr uint32_t kPreCullReqBits = kLeafFastPos | kLeafFastRad | kLeafStaticMesh | kLeafSimpleStatic;
+    for (size_t i = 0u; i < leafCount; ++i) {
+        const FlatBinLeaf& leaf = cache->leaves[i];
+        FlatBinLeafSoA4& blk = cache->leafSoA4[i >> 2];
+        const size_t lane = i & 3u;
+        blk.posX[lane] = leaf.pos.x;
+        blk.posY[lane] = leaf.pos.y;
+        blk.posZ[lane] = leaf.pos.z;
+        blk.scaledRad[lane] = leaf.cullScale * leaf.visRad;
+        if (leaf.obj && leaf.geom &&
+            (leaf.bits & kPreCullReqBits) == kPreCullReqBits &&
+            (leaf.bits & kLeafPcoOrSoldier) == 0u &&
+            (objectFlags(leaf.obj) & 0x00800000u) == 0u) {
+            cache->leafPreCull[i] = kPreCullUnknown;
+        }
+    }
+    for (size_t i = leafCount; i < soaCount * 4u; ++i) {
+        FlatBinLeafSoA4& blk = cache->leafSoA4[i >> 2];
+        const size_t lane = i & 3u;
+        blk.posX[lane] = 0.0f;
+        blk.posY[lane] = 0.0f;
+        blk.posZ[lane] = 0.0f;
+        blk.scaledRad[lane] = 0.0f;
     }
     cache->buildFailedRoot = nullptr;
     cache->cachedRoot = root;

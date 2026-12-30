@@ -39,8 +39,15 @@ using FnObjMgrCheckMsgs     = void (__attribute__((thiscall)) *)(void*, float);
 using FnGetTickCount        = uint32_t (__cdecl *)();
 using FnEbTmplPropsUsed     = uint8_t (__attribute__((thiscall)) *)(const void*);
 
-// Verified retail PRBF2.exe v1.9.0.1 RVAs (Wave C4)
+// Verified retail PRBF2.exe v1.9.0.1 RVAs (Wave C4 + Wave D4)
 constexpr uintptr_t kFn_EbTmpl_PropsUsedRva            = 0x27EB30u; // 0x0067EB30
+constexpr uintptr_t kFn_FindOwningPCORva               = 0x040060u; // 0x00440060
+constexpr uintptr_t kFn_ObjMgr_FrameUpdatesRva         = 0x3266F0u; // 0x007266F0 (vtable +0x2C)
+constexpr uintptr_t kFn_ObjMgr_FrameUpdateHelperRva    = 0x326140u; // 0x00726140 ([om+0x14C] > 0)
+constexpr int       kSlot_ObjMgr_AddFrameUpdate        = 0xF8 / 4;
+constexpr uintptr_t kFn_ObjMgr_AddFrameUpdateRva       = 0x324720u; // 0x00724720
+constexpr int       kSlot_ObjMgr_RemFrameUpdate        = 0xFC / 4;
+constexpr uintptr_t kFn_ObjMgr_RemFrameUpdateRva       = 0x324760u; // 0x00724760
 constexpr int       kSlot_PhysNodeMgr_PostFrameUpdate  = 0x24 / 4;
 constexpr uintptr_t kFn_PhysNodeMgr_PostFrameUpdateRva = 0x2FED50u; // 0x006FED50
 constexpr uintptr_t kGlobal_PhysPostFrameFlagRva       = 0x579B8Cu; // 0x00979B8C (uint8_t)
@@ -48,6 +55,23 @@ constexpr uintptr_t kGlobal_PhysPostFrameAuxMgrRva     = 0x605F90u; // 0x00A05F9
 constexpr uintptr_t kFn_NullPredict1Rva                = 0x1AB2A0u; // 0x005AB2A0 (ICF ret 4: 0x008C7024, 0x008FCCFC)
 constexpr uintptr_t kFn_NullPredict2Rva                = 0x17F33Au; // 0x0057F33A (ICF ret 4: 0x008C718C)
 constexpr uintptr_t kGlobal_GameClockRva               = 0x5A7420u; // 0x009A7420 (double)
+
+// Verified retail concrete PhysicsNode vtables (PRBF2.exe v1.9.0.1)
+constexpr uintptr_t kVt_PhysNode_0Rva      = 0x50A788u; // 0x0090A788
+constexpr uintptr_t kVt_PhysNode_1Rva      = 0x50AB10u; // 0x0090AB10
+constexpr uintptr_t kVt_PhysNode_2Rva      = 0x50B050u; // 0x0090B050
+constexpr uintptr_t kVt_PhysNode_3Rva      = 0x517578u; // 0x00917578
+constexpr uintptr_t kVt_PhysNode_BaseRva   = 0x517DF8u; // 0x00917DF8 (Static/base: sep=0, upd=ret4)
+constexpr uintptr_t kVt_PhysNode_StdRva    = 0x517FD8u; // 0x00917FD8 (PhysicsNode)
+constexpr uintptr_t kVt_PhysNode_RotRva    = 0x518278u; // 0x00918278 (RotationalPointPhysicsNode)
+constexpr uintptr_t kVt_PhysNode_SolRva    = 0x5184D0u; // 0x009184D0 (Point/SoldierPhysicsNode)
+constexpr uintptr_t kFn_PhysGetEnabledRva  = 0x282A70u; // 0x00682A70: mov al, [ecx+0x0C]; ret
+constexpr uintptr_t kFn_PhysGetObjectRva   = 0x28ABC0u; // 0x0068ABC0: mov eax, [ecx+0x10]; ret
+constexpr uintptr_t kFn_PhysGetSepRva      = 0x282B40u; // 0x00682B40: mov al, [ecx+0x60]; ret
+constexpr uintptr_t kFn_PhysRetFalseRva    = 0x1AB2B0u; // 0x005AB2B0: xor al, al; ret
+constexpr uintptr_t kFn_PhysRetNoopRva     = 0x43D270u; // 0x0083D270: ret
+
+using FnFindOwningPCO = void* (__attribute__((thiscall)) *)(void*);
 
 FnObjMgrUpdateObjects g_origUpdateObjects = nullptr;
 FnObjMgrObjArg        g_origAddToUpdate = nullptr;
@@ -57,6 +81,7 @@ FnObjMgrVoid          g_origDeleteAllReg = nullptr;
 FnObjMgrCheckMsgs     g_fnCheckMessages = nullptr;
 FnGetTickCount        g_fnGetTickCount = nullptr;
 FnEbTmplPropsUsed     g_fnEbTmplPropsUsed = nullptr;
+FnFindOwningPCO       g_fnFindOwningPCO = nullptr;
 
 void* g_effectBundleVtbl = nullptr;
 void* g_fnObjGetAbsPos = nullptr;
@@ -168,6 +193,12 @@ uint64_t g_statUpdIncAdd = 0;
 uint64_t g_statUpdIncRem = 0;
 uint64_t g_statUpdEbDormantSkip = 0;
 uint64_t g_statUpdEbConstSkip = 0;
+uint64_t g_statUpdEbConstRejWater = 0;
+uint64_t g_statUpdEbConstRejProps = 0;
+uint64_t g_statUpdEbConstRejKeep = 0;
+uint64_t g_statUpdEbConstRejTtl = 0;
+uint64_t g_statUpdEbConstRejCache = 0;
+uint64_t g_statUpdEbConstRejInit = 0;
 uint64_t g_statUpdEbActiveCall = 0;
 uint64_t g_statUpdEbActWater = 0;
 uint64_t g_statUpdEbActKeep = 0;
@@ -409,27 +440,63 @@ inline bool isEffectBundleDormant(void* obj, EbMeta& e, uint32_t objFlags) {
 // Verified against PRBF2.exe EffectBundle::handleUpdate (0x00643400..0x0064362F)
 // and updateEffectProperties (0x00641BE0..0x00641CA8): after one retail tick applies
 // the compile-time constant range[i].x values, subsequent ticks are pure no-ops.
-inline bool trySkipConstantEffectBundle(void* obj, EbMeta& e, uint32_t flags) {
-    if (e.ebCanBeDormant != 1u || e.ebConstState == 1u) return false;
+inline bool trySkipConstantEffectBundle(void* obj, EbMeta& e, uint32_t flags, uint32_t objFlags) {
+    if (e.ebCanBeDormant != 1u) {
+        if (g_logEnabled) ++g_statUpdEbConstRejWater;
+        return false;
+    }
+    if (e.ebConstState == 1u) {
+        if (g_logEnabled) ++g_statUpdEbConstRejProps;
+        return false;
+    }
     const auto* eb = static_cast<const uint8_t*>(obj);
     if (eb[0x15C] != 0u) return false; // m_startOnNextUpdate
-    if (eb[0x15D] == 0u) return false; // !m_keepUpdating
-    if (*reinterpret_cast<const uint32_t*>(eb + 0x164) != 0xBF800000u) return false; // m_timeToLive != -1.0f
-    // 0x00643483..0x006434DE: getObjectCacheID() ([eb+0x24]) > 0 with m_numEmittersPlaying == 0
-    // checks root parent armor/alive and may deactivate the bundle.
-    if (*reinterpret_cast<const uint32_t*>(eb + 0x24) != 0u &&
-        *reinterpret_cast<const int32_t*>(eb + 0x160) == 0) {
-        return false;
+    if (*reinterpret_cast<const uint32_t*>(eb + 0x164) != 0xBF800000u) {
+        if (g_logEnabled) ++g_statUpdEbConstRejTtl;
+        return false; // m_timeToLive != -1.0f
     }
 
     const void* tmpl = *reinterpret_cast<const void* const*>(eb + 0x14);
     if (!tmpl) return false;
+    if (eb[0x15D] == 0u) {
+        // Retail 0x00643436..0x00643461: when !m_keepUpdating,
+        //   if (!tmpl[0x3C4]) updateFlags(1, 0);
+        //   updateFlags(0, 0x800);
+        // Pure no-op iff tmpl[0x3C4] != 0 && (objFlags & 0x800) == 0.
+        const auto* tb = static_cast<const uint8_t*>(tmpl);
+        if (tb[0x3C4] == 0u || (objFlags & 0x800u) != 0u) {
+            if (g_logEnabled) ++g_statUpdEbConstRejKeep;
+            return false;
+        }
+    }
+
+    // Retail 0x00643483..0x006434DE: getObjectCacheID() ([eb+0x24]) > 0 with m_numEmittersPlaying == 0
+    // sets m_timeToLive = -1.0f (already verified) and only calls updateFlags(1, 0) when
+    // findOwningPCO(root) != nullptr && !pco->isOccupied() && root->m_physicsNode->getIsSleeping().
+    if (*reinterpret_cast<const uint32_t*>(eb + 0x24) != 0u &&
+        *reinterpret_cast<const int32_t*>(eb + 0x160) == 0) {
+        if (!g_fnFindOwningPCO) return false;
+        void* root = getRootParentInline(obj);
+        void* pco = g_fnFindOwningPCO(root);
+        if (pco) {
+            using FnGetBool = uint8_t (__attribute__((thiscall)) *)(void*);
+            if (reinterpret_cast<FnGetBool>(vtblOf(pco)[0x18 / 4])(pco) == 0u) {
+                void* node = *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(root) + 0x44);
+                if (!node || reinterpret_cast<FnGetBool>(vtblOf(node)[0x118 / 4])(node) != 0u) {
+                    if (g_logEnabled) ++g_statUpdEbConstRejCache;
+                    return false;
+                }
+            }
+        }
+    }
+
     if (e.ebConstState == 0u || e.ebConstTmpl != tmpl) {
         e.ebConstTmpl = tmpl;
         e.ebConstInstFirst = nullptr;
         e.ebConstInstLast = nullptr;
         if (!queryEbTmplConstSkip(tmpl)) {
             e.ebConstState = 1u;
+            if (g_logEnabled) ++g_statUpdEbConstRejProps;
             return false;
         }
         e.ebConstState = 2u;
@@ -469,6 +536,7 @@ inline bool trySkipConstantEffectBundle(void* obj, EbMeta& e, uint32_t flags) {
     e.ebConstInstLast = instLast;
     e.ebConstInstHash = instHash;
     e.ebConstState = 3u;
+    if (g_logEnabled) ++g_statUpdEbConstRejInit;
     return false;
 }
 
@@ -582,13 +650,19 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookRemoveObjectFromUpdate(void* ob
     tombstoneById(id);
 }
 
+// Forward declaration for flat m_frameUpdateObjects tombstone in hookUnregisterObject
+void tombstoneFrameIfTracked(void* objMgr, uint32_t id);
+
 PR_HOOK_ALIGN void __attribute__((thiscall)) hookUnregisterObject(void* objMgr, void* obj) {
-    // Always tombstone even if g_flatDirty became true mid-hookUpdateObjects so remaining
-    // iterations of the active tick can never dereference a freed object!
-    if (obj && objMgr == g_trackedObjMgr && !g_flatUpdate.empty()) {
+    // Always tombstone even if g_flatDirty became true mid-hookUpdateObjects / hookFrameUpdates
+    // so remaining iterations of the active tick/frame can never dereference a freed object!
+    if (obj) {
         const uint32_t id = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(obj) + 0x10);
-        erasePendingMidAdd(id);
-        tombstoneById(id);
+        if (objMgr == g_trackedObjMgr && !g_flatUpdate.empty()) {
+            erasePendingMidAdd(id);
+            tombstoneById(id);
+        }
+        tombstoneFrameIfTracked(objMgr, id);
     }
     g_origUnregister(objMgr, obj);
 }
@@ -729,7 +803,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookUpdateObjects(void* objMgr, flo
                         ++localEbSkip;
                         continue;
                     }
-                    if (trySkipConstantEffectBundle(obj, meta, flags)) {
+                    if (trySkipConstantEffectBundle(obj, meta, flags, objFlags)) {
                         ++localEbConstSkip;
                         continue;
                     }
@@ -868,7 +942,246 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookUpdateObjects(void* objMgr, flo
 }
 
 // ===========================================================================
-// 2. Option 4A: Flat-array PhysicsNodeManager::update
+// 1b. Wave D4: Flat-array ObjectManager::handleFrameUpdates (0x007266F0)
+// ===========================================================================
+// Mirrors m_frameUpdateObjects (VC7.1 std::map at om+0x54, head=+0x58, size=+0x5C)
+// in ascending object-ID order. Detoured at entry so bench/hook's vtable slot
+// +0x2C hook (cpu_profiler ObjectMgr::frameUpdates) chains cleanly behind it.
+using FnObjMgrFrameUpdates = void (__attribute__((thiscall)) *)(void*, float);
+
+struct HotFrameEntry {
+    void* obj;
+    uint32_t id;
+};
+static_assert(sizeof(HotFrameEntry) == 8, "HotFrameEntry must be 8 bytes");
+
+FnObjMgrFrameUpdates g_origFrameUpdates = nullptr;
+FnObjMgrObjArg       g_origAddFrameUpdate = nullptr;
+FnObjMgrObjArg       g_origRemFrameUpdate = nullptr;
+FnObjMgrVoid         g_fnObjMgrFrameHelper = nullptr;
+uint8_t*             g_frameUpdStubPage = nullptr;
+size_t               g_frameUpdStubUsed = 0u;
+
+void* g_trackedFrameObjMgr = nullptr;
+std::vector<HotFrameEntry> g_flatFrameUpdate;
+bool g_flatFrameDirty = true;
+uint32_t g_flatFrameLiveCount = 0;
+uint32_t g_flatFrameTombstones = 0;
+
+uint64_t g_statFrameUpdTicks = 0;
+uint64_t g_statFrameUpdRebuilds = 0;
+uint64_t g_statFrameUpdObjs = 0;
+int64_t  g_ticksFrameUpdTotal = 0;
+
+void tombstoneFrameById(uint32_t id) {
+    if (g_flatFrameUpdate.empty()) return;
+    auto it = std::lower_bound(g_flatFrameUpdate.begin(), g_flatFrameUpdate.end(), id,
+                               [](const HotFrameEntry& e, uint32_t key) { return e.id < key; });
+    if (it != g_flatFrameUpdate.end() && it->id == id && it->obj != nullptr) {
+        it->obj = nullptr;
+        if (g_flatFrameLiveCount > 0) --g_flatFrameLiveCount;
+        ++g_flatFrameTombstones;
+    }
+}
+
+void tombstoneFrameIfTracked(void* objMgr, uint32_t id) {
+    if (objMgr == g_trackedFrameObjMgr && !g_flatFrameUpdate.empty()) {
+        tombstoneFrameById(id);
+    }
+}
+
+void rebuildFlatFrameUpdate(void* objMgr) {
+    g_trackedFrameObjMgr = objMgr;
+    g_flatFrameUpdate.clear();
+    const uint8_t* om = static_cast<const uint8_t*>(objMgr);
+    RbNode* head = *reinterpret_cast<RbNode* const*>(om + 0x58);
+    const uint32_t mapSize = *reinterpret_cast<const uint32_t*>(om + 0x5C);
+    if (!head) {
+        g_flatFrameDirty = true;
+        return;
+    }
+    if (g_flatFrameUpdate.capacity() < mapSize + 64u) {
+        g_flatFrameUpdate.reserve(mapSize + 128u);
+    }
+
+    const uint32_t maxIter = std::min<uint32_t>(
+        std::max<uint32_t>(mapSize * 2u + 64u, 4096u), 1048576u);
+    uint32_t guard = 0u;
+    RbNode* it = head->left;
+    while (it && it != head && guard < maxIter) {
+        ++guard;
+        if (it->value) {
+            g_flatFrameUpdate.push_back(HotFrameEntry{it->value, it->key});
+        }
+        if (!it->isnil) {
+            it = vc71NextNode<RbNode, &RbNode::isnil>(it);
+        } else {
+            break;
+        }
+    }
+    g_flatFrameLiveCount = static_cast<uint32_t>(g_flatFrameUpdate.size());
+    g_flatFrameTombstones = 0;
+    g_flatFrameDirty = false;
+    ++g_statFrameUpdRebuilds;
+}
+
+void compactFlatFrameUpdate() {
+    size_t dst = 0;
+    const size_t n = g_flatFrameUpdate.size();
+    for (size_t i = 0; i < n; ++i) {
+        if (g_flatFrameUpdate[i].obj != nullptr) {
+            if (dst != i) g_flatFrameUpdate[dst] = g_flatFrameUpdate[i];
+            ++dst;
+        }
+    }
+    g_flatFrameUpdate.resize(dst);
+    g_flatFrameLiveCount = static_cast<uint32_t>(dst);
+    g_flatFrameTombstones = 0;
+}
+
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookAddFrameUpdate(void* objMgr, void* obj) {
+    const uint32_t before = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(objMgr) + 0x5C);
+    g_origAddFrameUpdate(objMgr, obj);
+    if (!obj || objMgr != g_trackedFrameObjMgr || g_flatFrameDirty) return;
+    const uint8_t* om = static_cast<const uint8_t*>(objMgr);
+    const uint32_t after = *reinterpret_cast<const uint32_t*>(om + 0x5C);
+    if (after == before) {
+        // When om[0x70] != 0, retail deferred into om+0x74; map unchanged.
+        if (om[0x70] != 0u) return;
+        const uint32_t id = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(obj) + 0x10);
+        auto it = std::lower_bound(g_flatFrameUpdate.begin(), g_flatFrameUpdate.end(), id,
+                                   [](const HotFrameEntry& e, uint32_t key) { return e.id < key; });
+        if (it != g_flatFrameUpdate.end() && it->id == id) {
+            if (it->obj == nullptr) {
+                ++g_flatFrameLiveCount;
+                if (g_flatFrameTombstones > 0) --g_flatFrameTombstones;
+            }
+            it->obj = obj;
+        } else {
+            g_flatFrameDirty = true;
+        }
+        return;
+    }
+    if (after != before + 1u) {
+        g_flatFrameDirty = true;
+        return;
+    }
+
+    const uint32_t id = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(obj) + 0x10);
+    if (g_flatFrameUpdate.empty() || id > g_flatFrameUpdate.back().id) {
+        g_flatFrameUpdate.push_back(HotFrameEntry{obj, id});
+        ++g_flatFrameLiveCount;
+        return;
+    }
+    auto it = std::lower_bound(g_flatFrameUpdate.begin(), g_flatFrameUpdate.end(), id,
+                               [](const HotFrameEntry& e, uint32_t key) { return e.id < key; });
+    if (it != g_flatFrameUpdate.end() && it->id == id) {
+        if (it->obj == nullptr) {
+            ++g_flatFrameLiveCount;
+            if (g_flatFrameTombstones > 0) --g_flatFrameTombstones;
+        }
+        it->obj = obj;
+    } else {
+        g_flatFrameUpdate.insert(it, HotFrameEntry{obj, id});
+        ++g_flatFrameLiveCount;
+    }
+}
+
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookRemoveFrameUpdate(void* objMgr, void* obj) {
+    const bool inLoop = (static_cast<const uint8_t*>(objMgr)[0x70] != 0u);
+    g_origRemFrameUpdate(objMgr, obj);
+    if (!obj || objMgr != g_trackedFrameObjMgr || g_flatFrameUpdate.empty()) return;
+    if (inLoop) return; // deferred into om+0x84, drained at end of hookFrameUpdates
+    const uint32_t id = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(obj) + 0x10);
+    tombstoneFrameById(id);
+}
+
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookFrameUpdates(void* objMgr, float dt) {
+    void* gameLogic = g_gameLogicPtr ? *g_gameLogicPtr : nullptr;
+    if (gameLogic) {
+        using FnIsServer = uint8_t (__attribute__((thiscall)) *)(void*);
+        if (reinterpret_cast<FnIsServer>(vtblOf(gameLogic)[0x13C / 4])(gameLogic) != 0) {
+            g_origFrameUpdates(objMgr, dt);
+            return;
+        }
+    }
+
+    const int64_t t0 = g_logEnabled ? qpcNow() : 0;
+    uint8_t* om = static_cast<uint8_t*>(objMgr);
+    if (*reinterpret_cast<const int32_t*>(om + 0x14C) > 0 && g_fnObjMgrFrameHelper) {
+        g_fnObjMgrFrameHelper(objMgr);
+    }
+
+    const uint32_t mapSize = *reinterpret_cast<const uint32_t*>(om + 0x5C);
+    if (objMgr != g_trackedFrameObjMgr || g_flatFrameDirty || mapSize != g_flatFrameLiveCount) {
+        rebuildFlatFrameUpdate(objMgr);
+    } else if (g_flatFrameTombstones >= 64u) {
+        compactFlatFrameUpdate();
+    }
+
+    om[0x70] = 1u; // m_isFrameUpdatingObjects = true
+    uint64_t localObjs = 0u;
+    using FnHandleFrameUpd = void (__attribute__((thiscall)) *)(void*, float);
+
+    if (!g_flatFrameDirty) {
+        const size_t n = g_flatFrameUpdate.size();
+        for (size_t i = 0; i < n && i < g_flatFrameUpdate.size(); ++i) {
+            if (i + 4u < n && i + 4u < g_flatFrameUpdate.size()) {
+                void* pObj = g_flatFrameUpdate[i + 4u].obj;
+                if (pObj) __builtin_prefetch(pObj, 0, 1);
+            }
+            void* obj = g_flatFrameUpdate[i].obj;
+            if (!obj) continue;
+            if ((*reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(obj) + 0x04) & 1u) != 0u) {
+                continue;
+            }
+            reinterpret_cast<FnHandleFrameUpd>(vtblOf(obj)[0xA8 / 4])(obj, dt);
+            ++localObjs;
+        }
+    } else {
+        // Unlikely fallback if head == nullptr during rebuild
+        RbNode* head = *reinterpret_cast<RbNode* const*>(om + 0x58);
+        RbNode* it = head ? head->left : nullptr;
+        while (it && it != head) {
+            void* obj = it->value;
+            if (obj && (*reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(obj) + 0x04) & 1u) == 0u) {
+                reinterpret_cast<FnHandleFrameUpd>(vtblOf(obj)[0xA8 / 4])(obj, dt);
+                ++localObjs;
+            }
+            if (!it->isnil) {
+                it = vc71NextNode<RbNode, &RbNode::isnil>(it);
+            } else {
+                break;
+            }
+        }
+    }
+
+    om[0x70] = 0u; // m_isFrameUpdatingObjects = false
+
+    // Drain m_addToFrameUpdateList (+0x74)
+    void** omVt = vtblOf(objMgr);
+    void** addFirst = *reinterpret_cast<void***>(om + 0x78);
+    void** addLast  = *reinterpret_cast<void***>(om + 0x7C);
+    for (void** p = addFirst; p != addLast; ++p) {
+        reinterpret_cast<FnObjMgrObjArg>(omVt[0xF8 / 4])(objMgr, *p);
+    }
+    g_fnPtrVecResize(om + 0x74, 0u, 0u);
+
+    // Drain m_removeFromFrameUpdateList (+0x84)
+    void** remFirst = *reinterpret_cast<void***>(om + 0x88);
+    void** remLast  = *reinterpret_cast<void***>(om + 0x8C);
+    for (void** p = remFirst; p != remLast; ++p) {
+        reinterpret_cast<FnObjMgrObjArg>(omVt[0xFC / 4])(objMgr, *p);
+    }
+    g_fnPtrVecResize(om + 0x84, 0u, 0u);
+
+    ++g_statFrameUpdTicks;
+    g_statFrameUpdObjs += localObjs;
+    if (g_logEnabled) g_ticksFrameUpdTotal += (qpcNow() - t0);
+}
+
+// ===========================================================================
+// 2. Option 4A: Flat-array PhysicsNodeManager::update (devirtualized filters)
 // ===========================================================================
 
 using FnPhysNodeAddRem = void (__attribute__((thiscall)) *)(void*, void*);
@@ -893,7 +1206,26 @@ uint64_t g_statPhysTicks = 0;
 uint64_t g_statPhysRebuilds = 0;
 uint64_t g_statPhysUpdated = 0;
 uint64_t g_statPhysSkipped = 0;
+uint64_t g_statPhysDevirt = 0;
+uint64_t g_statPhysVcall = 0;
 int64_t  g_ticksPhysTotal = 0;
+
+// Verified concrete PhysicsNode vtable pointers for zero-vcall filter reads
+void** g_vtPhys0 = nullptr;
+void** g_vtPhys1 = nullptr;
+void** g_vtPhys2 = nullptr;
+void** g_vtPhys3 = nullptr;
+void** g_vtPhysBase = nullptr;
+void** g_vtPhysStd = nullptr;
+void** g_vtPhysRot = nullptr;
+void** g_vtPhysSol = nullptr;
+bool   g_physVtblDevirtOk = false;
+
+inline bool isKnownStdPhysVtbl(void** vt) noexcept {
+    return vt == g_vtPhysStd || vt == g_vtPhysSol || vt == g_vtPhysRot ||
+           vt == g_vtPhys0   || vt == g_vtPhys1   || vt == g_vtPhys2   ||
+           vt == g_vtPhys3;
+}
 
 void rebuildFlatPhysNodes(void* mgr) {
     g_trackedPhysMgr = mgr;
@@ -1015,6 +1347,8 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookPhysUpdate(void* mgr, float dt,
 
     uint64_t updated = 0;
     uint64_t skipped = 0;
+    uint64_t localDevirt = 0;
+    uint64_t localVcall = 0;
     for (size_t i = g_flatPhysNodes.size(); i-- > 0; ) {
         if (i >= 4u) {
             void* pNode = g_flatPhysNodes[i - 4u];
@@ -1023,7 +1357,17 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookPhysUpdate(void* mgr, float dt,
         void* node = g_flatPhysNodes[i];
         if (!node) continue;
         void** nVt = vtblOf(node);
-        void* obj = reinterpret_cast<FnGetObj>(nVt[0x28 / 4])(node);
+        const uint8_t* nb = static_cast<const uint8_t*>(node);
+        const bool isStd  = g_physVtblDevirtOk && isKnownStdPhysVtbl(nVt);
+        const bool isBase = g_physVtblDevirtOk && (nVt == g_vtPhysBase);
+        if (isStd || isBase) {
+            ++localDevirt;
+        } else {
+            ++localVcall;
+        }
+        void* obj = (isStd || isBase)
+            ? *reinterpret_cast<void* const*>(nb + 0x10)
+            : reinterpret_cast<FnGetObj>(nVt[0x28 / 4])(node);
         if (!obj) {
             ++skipped;
             continue;
@@ -1037,11 +1381,26 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookPhysUpdate(void* mgr, float dt,
             ++skipped;
             continue;
         }
-        if (reinterpret_cast<FnGetBool>(nVt[0x100 / 4])(node) != 0) {
+        if (isBase) {
+            // Static/base PhysicsNode: getHasSeparatePhysicsUpdate()==0, updatePhysics()==ret 4 no-op.
+            if (nb[0x0C] == 0u) {
+                ++skipped;
+                continue;
+            }
+            ++updated;
+            continue;
+        }
+        const uint8_t hasSep = isStd
+            ? nb[0x60]
+            : reinterpret_cast<FnGetBool>(nVt[0x100 / 4])(node);
+        if (hasSep != 0u) {
             ++skipped;
             continue;
         }
-        if (reinterpret_cast<FnGetBool>(nVt[0x18 / 4])(node) == 0u) {
+        const uint8_t enabled = isStd
+            ? nb[0x0C]
+            : reinterpret_cast<FnGetBool>(nVt[0x18 / 4])(node);
+        if (enabled == 0u) {
             ++skipped;
             continue;
         }
@@ -1052,6 +1411,8 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookPhysUpdate(void* mgr, float dt,
     ++g_statPhysTicks;
     g_statPhysUpdated += updated;
     g_statPhysSkipped += skipped;
+    g_statPhysDevirt += localDevirt;
+    g_statPhysVcall += localVcall;
     if (g_logEnabled) g_ticksPhysTotal += (qpcNow() - t0);
 }
 
@@ -1090,9 +1451,17 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookPhysPostFrameUpdate(void* mgr) 
         void* node = g_flatPhysNodes[i];
         if (!node) continue;
         void** nVt = vtblOf(node);
-        void* obj = reinterpret_cast<FnGetObj>(nVt[0x28 / 4])(node);
+        const bool isStd  = g_physVtblDevirtOk && isKnownStdPhysVtbl(nVt);
+        const bool isBase = g_physVtblDevirtOk && (nVt == g_vtPhysBase);
+        void* obj = (isStd || isBase)
+            ? *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(node) + 0x10)
+            : reinterpret_cast<FnGetObj>(nVt[0x28 / 4])(node);
+        if (!obj) continue;
         if ((*reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(obj) + 0x04) & 1u) != 0u) {
             continue;
+        }
+        if (isBase) {
+            continue; // verified slots +0x140 and +0x180 are both ret no-ops
         }
         if (flag != 0u) {
             reinterpret_cast<FnVoid>(nVt[0x140 / 4])(node);
@@ -1428,6 +1797,8 @@ void initSimPhysNodes(uint8_t* exeBase) {
     g_fnGetTickCount      = reinterpret_cast<FnGetTickCount>(exeBase + kFn_WorldPref_GetTickCount);
     g_fnCheckMessages     = reinterpret_cast<FnObjMgrCheckMsgs>(exeBase + kFn_ObjMgr_CheckMessages);
     g_fnEbTmplPropsUsed   = reinterpret_cast<FnEbTmplPropsUsed>(exeBase + kFn_EbTmpl_PropsUsedRva);
+    g_fnFindOwningPCO     = reinterpret_cast<FnFindOwningPCO>(exeBase + kFn_FindOwningPCORva);
+    g_fnObjMgrFrameHelper = reinterpret_cast<FnObjMgrVoid>(exeBase + kFn_ObjMgr_FrameUpdateHelperRva);
     g_effectBundleVtbl       = exeBase + kVtable_EffectBundle;
     g_fnObjGetAbsPos         = exeBase + kFn_Obj_GetAbsPos;
     g_fnObjGetUpdateFreqType = exeBase + kFn_Obj_GetUpdateFreqType;
@@ -1444,6 +1815,55 @@ void initSimPhysNodes(uint8_t* exeBase) {
     g_netMgrPtr              = reinterpret_cast<void**>(exeBase + kGlobal_NetworkManager);
     g_playerMgrPtrPred       = reinterpret_cast<void**>(exeBase + kGlobal_PlayerManager);
     g_gameClockPtr           = reinterpret_cast<double*>(exeBase + kGlobal_GameClockRva);
+
+    // Verify exact machine-code bytes & vtable slots before enabling PhysicsNode devirtualization.
+    static const uint8_t kGetEnBytes[4]  = {0x8A, 0x41, 0x0C, 0xC3};
+    static const uint8_t kGetObjBytes[4] = {0x8B, 0x41, 0x10, 0xC3};
+    static const uint8_t kGetSepBytes[4] = {0x8A, 0x41, 0x60, 0xC3};
+    static const uint8_t kRetFalse[3]    = {0x32, 0xC0, 0xC3};
+    static const uint8_t kRet4[3]        = {0xC2, 0x04, 0x00};
+    static const uint8_t kRetNoop[1]     = {0xC3};
+
+    void* fnEn   = exeBase + kFn_PhysGetEnabledRva;
+    void* fnObj  = exeBase + kFn_PhysGetObjectRva;
+    void* fnSep  = exeBase + kFn_PhysGetSepRva;
+    void* fnFls  = exeBase + kFn_PhysRetFalseRva;
+    void* fnNo4  = exeBase + kFn_NullPredict1Rva;
+    void* fnNoop = exeBase + kFn_PhysRetNoopRva;
+
+    const bool gettersOk =
+        (std::memcmp(fnEn,   kGetEnBytes,  sizeof(kGetEnBytes))  == 0) &&
+        (std::memcmp(fnObj,  kGetObjBytes, sizeof(kGetObjBytes)) == 0) &&
+        (std::memcmp(fnSep,  kGetSepBytes, sizeof(kGetSepBytes)) == 0) &&
+        (std::memcmp(fnFls,  kRetFalse,    sizeof(kRetFalse))    == 0) &&
+        (std::memcmp(fnNo4,  kRet4,        sizeof(kRet4))        == 0) &&
+        (std::memcmp(fnNoop, kRetNoop,     sizeof(kRetNoop))     == 0);
+
+    g_vtPhys0    = reinterpret_cast<void**>(exeBase + kVt_PhysNode_0Rva);
+    g_vtPhys1    = reinterpret_cast<void**>(exeBase + kVt_PhysNode_1Rva);
+    g_vtPhys2    = reinterpret_cast<void**>(exeBase + kVt_PhysNode_2Rva);
+    g_vtPhys3    = reinterpret_cast<void**>(exeBase + kVt_PhysNode_3Rva);
+    g_vtPhysBase = reinterpret_cast<void**>(exeBase + kVt_PhysNode_BaseRva);
+    g_vtPhysStd  = reinterpret_cast<void**>(exeBase + kVt_PhysNode_StdRva);
+    g_vtPhysRot  = reinterpret_cast<void**>(exeBase + kVt_PhysNode_RotRva);
+    g_vtPhysSol  = reinterpret_cast<void**>(exeBase + kVt_PhysNode_SolRva);
+
+    bool vtblsOk = gettersOk;
+    if (vtblsOk) {
+        void** const stdVtbls[] = {g_vtPhys0, g_vtPhys1, g_vtPhys2, g_vtPhys3, g_vtPhysStd, g_vtPhysRot, g_vtPhysSol};
+        for (void** vt : stdVtbls) {
+            if (vt[0x18 / 4] != fnEn || vt[0x28 / 4] != fnObj || vt[0x100 / 4] != fnSep) {
+                vtblsOk = false;
+                break;
+            }
+        }
+        if (vtblsOk && (g_vtPhysBase[0x18 / 4] != fnEn || g_vtPhysBase[0x28 / 4] != fnObj ||
+                        g_vtPhysBase[0x100 / 4] != fnFls || g_vtPhysBase[0xB8 / 4] != fnNo4 ||
+                        g_vtPhysBase[0x140 / 4] != fnNoop || g_vtPhysBase[0x180 / 4] != fnNoop)) {
+            vtblsOk = false;
+        }
+    }
+    g_physVtblDevirtOk = vtblsOk;
 }
 
 int installObjMgrUpdateHooks(uint8_t* exeBase, SimOptLogFn logFn) {
@@ -1476,6 +1896,38 @@ int installObjMgrUpdateHooks(uint8_t* exeBase, SimOptLogFn logFn) {
                            reinterpret_cast<const void*>(&hookUpdateObjects), &orig, logFn, "ObjMgr::updateObjects")) {
         g_origUpdateObjects = reinterpret_cast<FnObjMgrUpdateObjects>(orig);
         ++omOk;
+    }
+
+    int frameUpdOk = 0;
+    if (patchVtableSlotRva(vtObjMgr, kSlot_ObjMgr_AddFrameUpdate, exeBase, kFn_ObjMgr_AddFrameUpdateRva,
+                           reinterpret_cast<const void*>(&hookAddFrameUpdate), &orig, logFn, "ObjMgr::addFrameUpdate")) {
+        g_origAddFrameUpdate = reinterpret_cast<FnObjMgrObjArg>(orig);
+        ++frameUpdOk;
+    }
+    if (patchVtableSlotRva(vtObjMgr, kSlot_ObjMgr_RemFrameUpdate, exeBase, kFn_ObjMgr_RemFrameUpdateRva,
+                           reinterpret_cast<const void*>(&hookRemoveFrameUpdate), &orig, logFn, "ObjMgr::remFrameUpdate")) {
+        g_origRemFrameUpdate = reinterpret_cast<FnObjMgrObjArg>(orig);
+        ++frameUpdOk;
+    }
+    if (frameUpdOk == 2 && g_origUnregister != nullptr) {
+        static const uint8_t kFrameUpdPrologue[7] = {0x55, 0x8B, 0xEC, 0x56, 0x57, 0x8B, 0xF9};
+        if (patchDetourWithTrampoline(
+                exeBase + kFn_ObjMgr_FrameUpdatesRva,
+                kFrameUpdPrologue, sizeof(kFrameUpdPrologue),
+                reinterpret_cast<const void*>(&hookFrameUpdates),
+                reinterpret_cast<void**>(&g_origFrameUpdates),
+                g_frameUpdStubPage, g_frameUpdStubUsed,
+                logFn,
+                "ObjMgr::handleFrameUpdates")) {
+            ++frameUpdOk;
+            if (g_frameUpdStubPage) {
+                protectExecStubReadOnly(g_frameUpdStubPage);
+            }
+        }
+    }
+    if (logFn) {
+        logFn("sim_opt Wave D4 hooks installed: frameUpd=%d/3 physDevirt=%d",
+              frameUpdOk, g_physVtblDevirtOk ? 1 : 0);
     }
     return omOk;
 }
@@ -1561,11 +2013,17 @@ void resetSimPhysNodeCaches() {
     g_physDirty = true;
     g_trackedPhysMgr = nullptr;
     g_trackedObjMgr = nullptr;
+    g_flatFrameUpdate.clear();
+    g_flatFrameLiveCount = 0;
+    g_flatFrameTombstones = 0;
+    g_flatFrameDirty = true;
+    g_trackedFrameObjMgr = nullptr;
     g_playerSortBuf.clear();
 }
 
 bool hasSimPhysNodeStats() noexcept {
     return g_statUpdTicks != 0 || g_statPhysTicks != 0 ||
+           g_statFrameUpdTicks != 0 ||
            g_statPredRemoteTicks != 0 ||
            g_statSortByScoreFast != 0 || g_statSortByScoreFb != 0 ||
            g_statSortByRankFast != 0 || g_statSortByRankFb != 0;
@@ -1574,13 +2032,19 @@ bool hasSimPhysNodeStats() noexcept {
 void logSimPhysNodeStats(SimOptLogFn logFn, double toMs) {
     const double updMsPerTick = g_statUpdTicks ? (g_ticksUpdTotal * toMs / g_statUpdTicks) : 0.0;
 
-    logFn("sim_opt updateObjects: ticks=%llu avg=%.3fms/t rebuilds=%llu incAdd=%llu incRem=%llu | ebDormantSkip=%.1f/t ebConstSkip=%.1f/t ebActiveCall=%.1f/t (water=%.1f keep=%.1f ttl=%.1f inst=%.1f play=%.1f) otherCall=%.1f/t distSkip=%.1f/t flag1Skip=%.1f/t",
+    logFn("sim_opt updateObjects: ticks=%llu avg=%.3fms/t rebuilds=%llu incAdd=%llu incRem=%llu | ebDormantSkip=%.1f/t ebConstSkip=%.1f/t ebConstRej(w=%.1f p=%.1f k=%.1f t=%.1f c=%.1f i=%.1f) ebActiveCall=%.1f/t (water=%.1f keep=%.1f ttl=%.1f inst=%.1f play=%.1f) otherCall=%.1f/t distSkip=%.1f/t flag1Skip=%.1f/t",
           static_cast<unsigned long long>(g_statUpdTicks), updMsPerTick,
           static_cast<unsigned long long>(g_statUpdRebuilds),
           static_cast<unsigned long long>(g_statUpdIncAdd),
           static_cast<unsigned long long>(g_statUpdIncRem),
           g_statUpdTicks ? (static_cast<double>(g_statUpdEbDormantSkip) / g_statUpdTicks) : 0.0,
           g_statUpdTicks ? (static_cast<double>(g_statUpdEbConstSkip) / g_statUpdTicks) : 0.0,
+          g_statUpdTicks ? (static_cast<double>(g_statUpdEbConstRejWater) / g_statUpdTicks) : 0.0,
+          g_statUpdTicks ? (static_cast<double>(g_statUpdEbConstRejProps) / g_statUpdTicks) : 0.0,
+          g_statUpdTicks ? (static_cast<double>(g_statUpdEbConstRejKeep) / g_statUpdTicks) : 0.0,
+          g_statUpdTicks ? (static_cast<double>(g_statUpdEbConstRejTtl) / g_statUpdTicks) : 0.0,
+          g_statUpdTicks ? (static_cast<double>(g_statUpdEbConstRejCache) / g_statUpdTicks) : 0.0,
+          g_statUpdTicks ? (static_cast<double>(g_statUpdEbConstRejInit) / g_statUpdTicks) : 0.0,
           g_statUpdTicks ? (static_cast<double>(g_statUpdEbActiveCall) / g_statUpdTicks) : 0.0,
           g_statUpdTicks ? (static_cast<double>(g_statUpdEbActWater) / g_statUpdTicks) : 0.0,
           g_statUpdTicks ? (static_cast<double>(g_statUpdEbActKeep) / g_statUpdTicks) : 0.0,
@@ -1590,6 +2054,14 @@ void logSimPhysNodeStats(SimOptLogFn logFn, double toMs) {
           g_statUpdTicks ? (static_cast<double>(g_statUpdOtherCall) / g_statUpdTicks) : 0.0,
           g_statUpdTicks ? (static_cast<double>(g_statUpdDistSkip) / g_statUpdTicks) : 0.0,
           g_statUpdTicks ? (static_cast<double>(g_statUpdFlag1Skip) / g_statUpdTicks) : 0.0);
+
+    if (g_statFrameUpdTicks) {
+        logFn("sim_opt frameUpd: ticks=%llu avg=%.3fms/t avgObjs=%.1f/t reb=%llu",
+              static_cast<unsigned long long>(g_statFrameUpdTicks),
+              g_ticksFrameUpdTotal * toMs / g_statFrameUpdTicks,
+              static_cast<double>(g_statFrameUpdObjs) / g_statFrameUpdTicks,
+              static_cast<unsigned long long>(g_statFrameUpdRebuilds));
+    }
 
     if (g_statPredRemoteTicks) {
         logFn("sim_opt predictRemote: ticks=%llu predNullSkip=%.1f/t",
@@ -1613,11 +2085,13 @@ void logSimPhysNodeAndFiStats(SimOptLogFn logFn, double toMs,
                               uint64_t fiStationaryPcos) {
     const double physMsPerTick = g_statPhysTicks ? (g_ticksPhysTotal * toMs / g_statPhysTicks) : 0.0;
     const double fiMsPerTick = fiUpdates ? (fiTicks * toMs / fiUpdates) : 0.0;
-    logFn("sim_opt physNode: ticks=%llu avg=%.3fms/t rebuilds=%llu updated=%.1f/t skipped=%.1f/t | frameInterpUpd: ticks=%llu avg=%.3fms/t nodes=%.1f/t snaps=%.1f/t parentSoldiers=%llu stationaryPcos=%llu",
+    logFn("sim_opt physNode: ticks=%llu avg=%.3fms/t rebuilds=%llu updated=%.1f/t skipped=%.1f/t devirt=%.1f/t vcall=%.1f/t | frameInterpUpd: ticks=%llu avg=%.3fms/t nodes=%.1f/t snaps=%.1f/t parentSoldiers=%llu stationaryPcos=%llu",
           static_cast<unsigned long long>(g_statPhysTicks), physMsPerTick,
           static_cast<unsigned long long>(g_statPhysRebuilds),
           g_statPhysTicks ? (static_cast<double>(g_statPhysUpdated) / g_statPhysTicks) : 0.0,
           g_statPhysTicks ? (static_cast<double>(g_statPhysSkipped) / g_statPhysTicks) : 0.0,
+          g_statPhysTicks ? (static_cast<double>(g_statPhysDevirt) / g_statPhysTicks) : 0.0,
+          g_statPhysTicks ? (static_cast<double>(g_statPhysVcall) / g_statPhysTicks) : 0.0,
           static_cast<unsigned long long>(fiUpdates), fiMsPerTick,
           fiUpdates ? (static_cast<double>(fiNodes) / fiUpdates) : 0.0,
           fiUpdates ? (static_cast<double>(fiSnapshots) / fiUpdates) : 0.0,
