@@ -1,4 +1,5 @@
 #include "overlay.h"
+#include "recoil_showcase.h"
 #include "pr_offsets.h"
 
 #include "imgui.h"
@@ -45,8 +46,12 @@ bool __fastcall hookLoadGameLogicIsDone(void* self, void* /*edx*/) {
             if (loading1 || loading2) {
                 s_sawLoadingFlag = true;
             } else {
+                const bool oneShot = prbench::recoilShowcaseEnabled();
+                if (oneShot && !s_sawLoadingFlag) {
+                    return g_origLoadLogicIsDone ? g_origLoadLogicIsDone(self) : false;
+                }
                 DWORD now = GetTickCount();
-                if (now - s_lastPushMs >= 200) {
+                if (now - s_lastPushMs >= (oneShot ? 3000u : 200u)) {
                     void** hvt = *reinterpret_cast<void***>(host);
                     if (hvt) {
                         auto fnPush = reinterpret_cast<FnSwiffPushEvent>(hvt[0x2C / 4]);
@@ -54,6 +59,9 @@ bool __fastcall hookLoadGameLogicIsDone(void* self, void* /*edx*/) {
                             Vc71MenuEvent ev{15, 0, 0, 0, 0};
                             fnPush(host, &ev);
                             s_lastPushMs = now;
+                            if (oneShot) {
+                                g_directAutoReadyArmed = false;
+                            }
                         }
                     }
                 }
@@ -382,6 +390,9 @@ void Overlay::render(IDirect3DDevice9* realDev) {
         if (metrics_->is3dActive()) {
             removeDirectAutoReadyHook();
             autoJoin_ = false;
+        } else if (prbench::recoilShowcaseEnabled()) {
+            // In live multiplayer recoil showcase, hookLoadGameLogicIsDone fires MenuEvent(15)
+            // once after loading flags clear; avoid duplicate pushEvent(15) retries.
         } else if (!autoJoinLoadReady_) {
             const FrameRecord& lf = metrics_->lastFrame();
             static bool s_sawLoadBar = false;
@@ -483,10 +494,23 @@ void Overlay::render(IDirect3DDevice9* realDev) {
         }
     }
 
+    const bool showcaseMode = prbench::recoilShowcaseEnabled();
+    if (showcaseMode) {
+        prbench::recoilShowcaseTickFrame(realDev, metrics_->lastFrame().frameIndex);
+    }
+
     // Frame-locked raw BGRX video capture for every recorded 3D frame (pre-overlay)
-    if (!videoFailed_ && !metrics_->config().videoOutPath.empty() &&
-        metrics_->isRecording() && metrics_->is3dActive() && metrics_->warmupRemaining() == 0) {
-        captureVideoFrame(realDev);
+    const bool captureThisFrame = showcaseMode
+        ? prbench::recoilShowcaseShouldCaptureFrame()
+        : (metrics_->isRecording() && metrics_->is3dActive() && metrics_->warmupRemaining() == 0);
+    if (!videoFailed_ && !metrics_->config().videoOutPath.empty() && captureThisFrame) {
+        if (captureVideoFrame(realDev) && showcaseMode) {
+            prbench::recoilShowcaseOnVideoFrameWritten();
+        }
+    }
+    if (showcaseMode && prbench::recoilShowcaseWantsExit()) {
+        closeVideo();
+        ExitProcess(0);
     }
 
     // Zero overhead when overlay is hidden (e.g. timedemo benchmark mode)

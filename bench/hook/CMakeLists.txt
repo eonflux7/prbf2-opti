@@ -25,6 +25,7 @@ add_library(bench_d3d9 SHARED
   src/metrics.cpp
   src/overlay.cpp
   src/proxy_d3d9.cpp
+  src/recoil_showcase.cpp
   src/win_sandbox.cpp
   third_party/imgui/imgui.cpp
   third_party/imgui/imgui_draw.cpp

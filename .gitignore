@@ -37,6 +37,7 @@ bench_tool/dist/
 # Benchmark build, shadow runtime, and output artifacts
 bench/build/
 bench/runtime/
+bench/runtime_*/
 bench/results/
 bench/videos/
 bench/demos/battle/*.bf2demo

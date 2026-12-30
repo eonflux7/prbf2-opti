@@ -8,6 +8,7 @@
 
 #include "proxy_d3d9.h"
 #include "load_profiler.h"
+#include "recoil_showcase.h"
 #include "win_sandbox.h"
 
 namespace {
@@ -135,6 +136,7 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
             g_assertThread = nullptr;
         }
         prbench::flushActiveMetricsOnExit();
+        prbench::shutdownRecoilShowcase();
         HMODULE qolMod = g_qolDll ? g_qolDll : g_optDll;
         if (qolMod) {
             using FnVoid = void(WINAPI*)();
@@ -181,6 +183,7 @@ IDirect3D9* WINAPI Direct3DCreate9(UINT SDKVersion) {
     prbench::applyDpiAwarenessFromEnv();
     prbench::installDocsRedirectFromEnv();
     prbench::LoadProfiler::initAtDirect3DCreate9();
+    prbench::initRecoilShowcaseAtDirect3DCreate9();
     loadOptDllOnce();
     if (!loadRealD3D9()) return nullptr;
     IDirect3D9* realD3D = pDirect3DCreate9(SDKVersion);
