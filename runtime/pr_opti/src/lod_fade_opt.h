@@ -27,7 +27,7 @@ float getLodScale() noexcept;
 
 // Begin a new frame on the main thread inside ObjectDrawer::enqueue.
 // Clears the per-frame entry dither map, advances timing, and detects optic zoom snaps.
-void beginFrame(uint32_t frameOrdinal, float invZoom) noexcept;
+void beginFrame(uint32_t frameOrdinal, float invZoom, float frameDtSec) noexcept;
 
 // Fast O(1) check: true if any mesh has an active transition tracked right now.
 // Used in classifySet to avoid hashing when no transitions are active.

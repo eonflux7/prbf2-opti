@@ -387,7 +387,7 @@ float getLodScale() noexcept {
     return g_lodScale;
 }
 
-void beginFrame(uint32_t frameOrdinal, float invZoom) noexcept {
+void beginFrame(uint32_t frameOrdinal, float invZoom, float frameDtSec) noexcept {
     g_frameOrdinal = frameOrdinal;
     g_taggedCountThisFrame = 0;
     g_bmArenaUsed = 0;
@@ -398,9 +398,13 @@ void beginFrame(uint32_t frameOrdinal, float invZoom) noexcept {
     }
 
     const int64_t now = qpcNow();
-    if (g_lastQpc != 0 && now > g_lastQpc) {
+    if (frameDtSec > 0.0f && frameDtSec < 0.25f) {
+        // Use engine's exact render frame delta (matches OverGrowth::render and stays
+        // frame-locked during timedemo / video-out capture).
+        g_dtSec = std::clamp(frameDtSec, 0.0f, 0.05f);
+    } else if (g_lastQpc != 0 && now > g_lastQpc) {
         const float rawDt = static_cast<float>(qpcToMs(now - g_lastQpc) * 0.001);
-        g_dtSec = std::clamp(rawDt, 0.0f, 0.05f); // clamp hitches to 50ms so fades stay visible
+        g_dtSec = std::clamp(rawDt, 0.0f, 0.05f);
     } else {
         g_dtSec = 0.016f;
     }

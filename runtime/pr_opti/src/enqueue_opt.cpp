@@ -466,7 +466,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookObjectDrawerEnqueue(ObjectDrawe
     }
 
     if (lodfade::isEnabled()) {
-        lodfade::beginFrame(snap.frameOrdinal, snap.invZoom);
+        lodfade::beginFrame(snap.frameOrdinal, snap.invZoom, time);
     }
 
     // Consume completion flags exactly as retail slot_0x18 does.
