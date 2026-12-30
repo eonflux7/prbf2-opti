@@ -1,4 +1,5 @@
 #include <windows.h>
+#include <d3d9.h>
 
 #include <atomic>
 #include <cstdarg>
@@ -35,6 +36,7 @@
 namespace {
 
 HMODULE g_self = nullptr;
+HMODULE g_rendMod = nullptr;
 propti::Config g_cfg{};
 propti::ThreadPool g_pool;
 INIT_ONCE g_initOnce = INIT_ONCE_STATIC_INIT;
@@ -111,6 +113,7 @@ PR_HOOK_ALIGN BOOL CALLBACK initOnceCallback(PINIT_ONCE, PVOID, PVOID*) {
 
     HMODULE exeMod = GetModuleHandleA(nullptr);
     HMODULE rendMod = GetModuleHandleA("RendDX9.dll");
+    g_rendMod = rendMod;
     HMODULE memMod = GetModuleHandleA("Memory.dll");
 
 #ifndef PR_OPTI_VERSION_STR
@@ -405,12 +408,33 @@ void notifyLevelReset() {
     reclaimEmptyMemorySlabs(true);
 }
 
+void unbindDirectDeviceResources() {
+    if (!g_rendMod) return;
+    auto* rendBase = reinterpret_cast<uint8_t*>(g_rendMod);
+    auto** pRendObj = reinterpret_cast<void**>(rendBase + proffsets::renddx9::kGlobal_RendererBase);
+    if (!propti::isReadable(pRendObj, sizeof(void*)) || !*pRendObj) return;
+    auto** pDev = reinterpret_cast<IDirect3DDevice9**>(static_cast<uint8_t*>(*pRendObj) + 0x0C);
+    if (!propti::isReadable(pDev, sizeof(void*)) || !*pDev) return;
+    IDirect3DDevice9* dev = *pDev;
+    // Unbind any direct-D3D textures, instancing VB streams, and index buffer before
+    // StateManager::onLostDevice / IDirect3DDevice9::Reset so no device or wrapper layer
+    // holds a lingering reference to a D3DPOOL_DEFAULT resource.
+    for (UINT stage = 0; stage < 16; ++stage) {
+        dev->SetTexture(stage, nullptr);
+    }
+    for (UINT stream = 0; stream < 8; ++stream) {
+        dev->SetStreamSource(stream, nullptr, 0, 0);
+    }
+    dev->SetIndices(nullptr);
+}
+
 void notifyDeviceLost() {
     prdiag::noteDeviceReset();
     const uint32_t n = g_deviceResetCount.fetch_add(1, std::memory_order_relaxed) + 1;
     if (n <= 32) {
         logLine("event: device_lost #%u", static_cast<unsigned>(n));
     }
+    unbindDirectDeviceResources();
     resetOverlapCaches();
     resetRaShaderCaches();
     resetTerrainCaches();

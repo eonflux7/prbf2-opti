@@ -97,7 +97,8 @@ ID3DXFont* g_d3dxFont = nullptr;
 ID3DXSprite* g_d3dxSprite = nullptr;
 int g_d3dxFontPx = 0;
 bool g_d3dxDeviceLost = false;
-bool g_d3dxFailed = false;
+bool g_d3dxUnavailable = false;
+DWORD g_d3dxNextRetryTick = 0;
 
 prloader::LoaderStatus* g_loaderStatus = nullptr;
 prloader::LoaderStatus g_fallbackStatus{};
@@ -384,7 +385,6 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookStateMgrOnLost(void* self) {
 
 PR_HOOK_ALIGN void __attribute__((thiscall)) hookStateMgrOnReset(void* self) {
     if (g_origOnReset) g_origOnReset(self);
-    g_probedDisplayDev = nullptr;
     onDeviceReset();
 }
 
@@ -434,7 +434,7 @@ void restoreDeviceLifecycleHooks() {
 }
 
 bool ensureD3dxFont(IDirect3DDevice9* dev, int desiredPx) {
-    if (g_d3dxFailed || g_d3dxDeviceLost || !dev) return false;
+    if (g_d3dxUnavailable || g_d3dxDeviceLost || !dev) return false;
     if (!g_d3dxProbed) {
         g_d3dxProbed = true;
         HMODULE hD3dx = GetModuleHandleA("d3dx9_43.dll");
@@ -446,7 +446,7 @@ bool ensureD3dxFont(IDirect3DDevice9* dev, int desiredPx) {
                 reinterpret_cast<void*>(GetProcAddress(hD3dx, "D3DXCreateSprite")));
         }
         if (!g_fnCreateFontW || !g_fnCreateSprite) {
-            g_d3dxFailed = true;
+            g_d3dxUnavailable = true;
             return false;
         }
         if (g_manageDeviceHooks) {
@@ -458,11 +458,16 @@ bool ensureD3dxFont(IDirect3DDevice9* dev, int desiredPx) {
         return true;
     }
 
+    const DWORD now = GetTickCount();
+    if (g_d3dxNextRetryTick != 0 && static_cast<int32_t>(now - g_d3dxNextRetryTick) < 0) {
+        return false;
+    }
+
     releaseD3dxResources();
 
     ID3DXSprite* spr = nullptr;
     if (FAILED(g_fnCreateSprite(dev, &spr)) || !spr) {
-        g_d3dxFailed = true;
+        g_d3dxNextRetryTick = now + 1000u;
         return false;
     }
 
@@ -475,10 +480,11 @@ bool ensureD3dxFont(IDirect3DDevice9* dev, int desiredPx) {
         DEFAULT_PITCH | FF_SWISS, L"Arial", &fnt);
     if (FAILED(hr) || !fnt) {
         spr->Release();
-        g_d3dxFailed = true;
+        g_d3dxNextRetryTick = now + 1000u;
         return false;
     }
 
+    g_d3dxNextRetryTick = 0;
     g_d3dxDev = dev;
     g_d3dxSprite = spr;
     g_d3dxFont = fnt;
@@ -834,6 +840,8 @@ void onDeviceLost() {
 }
 
 void onDeviceReset() {
+    g_probedDisplayDev = nullptr;
+    g_d3dxNextRetryTick = 0;
     if (!g_d3dxDeviceLost) return;
     bool resetOk = true;
     if (g_d3dxSprite && FAILED(g_d3dxSprite->OnResetDevice())) {
