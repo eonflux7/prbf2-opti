@@ -19,11 +19,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install 32-bit MinGW toolchain
+      - name: Install build tools (CMake + Ninja)
         run: |
           sudo apt-get update
-          sudo apt-get install -y g++-mingw-w64-i686-win32 binutils-mingw-w64-i686
-      - name: Build 32-bit runtime DLLs
+          sudo apt-get install -y cmake ninja-build
+      - name: Cache pinned llvm-mingw toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/prbf2-opti
+          key: llvm-mingw-20261215-ucrt-${{ runner.arch }}
+      - name: Build 32-bit runtime DLLs (LLVM-MinGW + ThinLTO + PDB)
         run: bash runtime/build.sh
       - uses: actions/upload-artifact@v4
         with:
@@ -36,19 +41,22 @@ jobs:
             runtime/build/qol_version.txt
             runtime/build/git_sha.txt
             runtime/build/symbols/*.map
-            runtime/build/symbols/*.debug
+            runtime/build/symbols/*.pdb
 
   build-openal-dll:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install 32-bit MinGW (POSIX threads) + CMake + Ninja
+      - name: Install build tools (CMake + Ninja + patch)
         run: |
           sudo apt-get update
-          sudo apt-get install -y g++-mingw-w64-i686-posix binutils-mingw-w64-i686 cmake ninja-build bzip2 patch
-          sudo update-alternatives --set i686-w64-mingw32-gcc /usr/bin/i686-w64-mingw32-gcc-posix
-          sudo update-alternatives --set i686-w64-mingw32-g++ /usr/bin/i686-w64-mingw32-g++-posix
-      - name: Build 32-bit OpenAL Soft BF2OpenAL.dll
+          sudo apt-get install -y cmake ninja-build bzip2 patch
+      - name: Cache pinned llvm-mingw toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/prbf2-opti
+          key: llvm-mingw-20261215-ucrt-${{ runner.arch }}
+      - name: Build 32-bit OpenAL Soft BF2OpenAL.dll (LLVM-MinGW)
         run: bash runtime/openal/build_openal.sh
       - uses: actions/upload-artifact@v4
         with:

@@ -1,9 +1,27 @@
-FROM f8e0bcc84259
+FROM ubuntu:22.04
 
 ENV DEBIAN_FRONTEND=noninteractive
+ARG LLVM_MINGW_TAG=20261215
+ARG LLVM_MINGW_FLAVOR=ucrt
+ARG LLVM_MINGW_SHA256=7f4e94c4c3a22644d55d161c15c3c0cb4aae2373a83af87e460bb8c0af7058be
+
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
-        g++-mingw-w64-i686-win32 \
-        binutils-mingw-w64-i686 \
-        make && \
-    rm -rf /var/lib/apt/lists/*
+        ca-certificates \
+        cmake \
+        curl \
+        git \
+        ninja-build \
+        patch \
+        xz-utils && \
+    rm -rf /var/lib/apt/lists/* && \
+    ARCHIVE="llvm-mingw-${LLVM_MINGW_TAG}-${LLVM_MINGW_FLAVOR}-ubuntu-22.04-x86_64.tar.xz" && \
+    curl -fsSL -o "/tmp/${ARCHIVE}" \
+      "https://github.com/mstorsjo/llvm-mingw/releases/download/${LLVM_MINGW_TAG}/${ARCHIVE}" && \
+    echo "${LLVM_MINGW_SHA256}  /tmp/${ARCHIVE}" | sha256sum -c - && \
+    mkdir -p /opt/llvm-mingw && \
+    tar -xJf "/tmp/${ARCHIVE}" -C /opt/llvm-mingw --strip-components=1 && \
+    rm -f "/tmp/${ARCHIVE}"
+
+ENV LLVM_MINGW_DIR=/opt/llvm-mingw
+ENV PATH="/opt/llvm-mingw/bin:${PATH}"

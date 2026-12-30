@@ -70,11 +70,11 @@ Measured on real 100-player multiplayer `.bf2demo` combat windows via the zero-o
 ## Building from Source
 
 ```bash
-# 1. Runtime DLLs (32-bit Windows via native i686-w64-mingw32-g++ or podman container)
+# 1. Runtime DLLs (32-bit Windows via CMake + Ninja + auto-cached pinned LLVM-MinGW; optional PR_TOOLCHAIN=gcc)
 bash runtime/build.sh
-# Outputs: runtime/build/{pr_opti.dll, pr_qol.dll, Memory.dll, d3d9.dll, version.txt, qol_version.txt}
+# Outputs: runtime/build/{pr_opti.dll, pr_qol.dll, Memory.dll, d3d9.dll, version.txt, qol_version.txt, symbols/*.pdb}
 
-# 1b. Optional: OpenAL Soft 1.25.2 BF2OpenAL.dll (32-bit Windows, CMake + Ninja + MinGW POSIX threads)
+# 1b. Optional: OpenAL Soft 1.25.2 BF2OpenAL.dll (32-bit Windows, uses the same pinned LLVM-MinGW toolchain)
 bash runtime/openal/build_openal.sh
 # Outputs: runtime/build/{BF2OpenAL.dll, OpenAL-Soft-COPYING.txt, OpenAL-Soft-NOTICE.txt}
 

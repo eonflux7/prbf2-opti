@@ -1,42 +1,89 @@
-cmake_minimum_required(VERSION 3.16)
-project(prbench_d3d9 LANGUAGES CXX)
+cmake_minimum_required(VERSION 3.20)
+project(prbench_hook LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-add_library(d3d9 SHARED
-    src/dllmain.cpp
-    src/metrics.cpp
-    src/overlay.cpp
-    src/proxy_d3d9.cpp
-    d3d9.def
-    third_party/imgui/imgui.cpp
-    third_party/imgui/imgui_draw.cpp
-    third_party/imgui/imgui_tables.cpp
-    third_party/imgui/imgui_widgets.cpp
-    third_party/imgui/backends/imgui_impl_dx9.cpp
-    third_party/imgui/backends/imgui_impl_win32.cpp
-)
+set(PRBENCH_OUT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../build" CACHE PATH "Output directory for bench hook d3d9.dll")
+set(PRBENCH_SYMBOLS_DIR "${PRBENCH_OUT_DIR}/symbols")
+file(MAKE_DIRECTORY "${PRBENCH_OUT_DIR}" "${PRBENCH_SYMBOLS_DIR}")
 
-target_include_directories(d3d9 PRIVATE
-    src
-    third_party/imgui
-    third_party/imgui/backends
-)
+set(PR_INC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../runtime/pr_opti/include")
 
-target_compile_definitions(d3d9 PRIVATE
-    WIN32_LEAN_AND_MEAN
-    NOMINMAX
-    IMGUI_DISABLE_OBSOLETE_FUNCTIONS
-)
-
-target_link_libraries(d3d9 PRIVATE user32 gdi32 dwmapi uuid)
-
-if(MINGW)
-    target_link_options(d3d9 PRIVATE
-        -static -static-libgcc -static-libstdc++
-        -Wl,--enable-stdcall-fixup -Wl,--kill-at
-    )
+set(PR_IS_CLANG FALSE)
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+  set(PR_IS_CLANG TRUE)
 endif()
 
-set_target_properties(d3d9 PROPERTIES PREFIX "" OUTPUT_NAME "d3d9")
+add_library(bench_d3d9 SHARED
+  src/cpu_profiler.cpp
+  src/dllmain.cpp
+  src/fast_forward.cpp
+  src/load_profiler.cpp
+  src/metrics.cpp
+  src/overlay.cpp
+  src/proxy_d3d9.cpp
+  src/win_sandbox.cpp
+  third_party/imgui/imgui.cpp
+  third_party/imgui/imgui_draw.cpp
+  third_party/imgui/imgui_tables.cpp
+  third_party/imgui/imgui_widgets.cpp
+  third_party/imgui/backends/imgui_impl_dx9.cpp
+  third_party/imgui/backends/imgui_impl_win32.cpp
+  d3d9.def
+)
+
+set_target_properties(bench_d3d9 PROPERTIES
+  PREFIX ""
+  OUTPUT_NAME "d3d9"
+  SUFFIX ".dll"
+  RUNTIME_OUTPUT_DIRECTORY "${PRBENCH_OUT_DIR}"
+  ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/implib"
+)
+
+target_include_directories(bench_d3d9 PRIVATE
+  src
+  "${PR_INC_DIR}"
+  third_party/imgui
+  third_party/imgui/backends
+)
+
+target_compile_definitions(bench_d3d9 PRIVATE
+  WIN32_LEAN_AND_MEAN
+  NOMINMAX
+  IMGUI_DISABLE_OBSOLETE_FUNCTIONS
+)
+
+set(HOOK_CXXFLAGS
+  -O2
+  -g
+  -msse2
+  -mfpmath=sse
+  -Wall
+  -Wextra
+  -Wno-unused-parameter
+)
+
+set(HOOK_LINKFLAGS
+  -Wl,--enable-stdcall-fixup
+  -Wl,--kill-at
+  -Wl,--gc-sections
+)
+
+if(PR_IS_CLANG)
+  list(APPEND HOOK_CXXFLAGS -gcodeview -ffunction-sections -fdata-sections -Wno-microsoft-exception-spec "-ffile-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}=bench/hook")
+  list(APPEND HOOK_LINKFLAGS -static -fuse-ld=lld "-Wl,--pdb=${PRBENCH_SYMBOLS_DIR}/d3d9.pdb" "-Wl,--Xlink=-pdbaltpath:d3d9.pdb")
+else()
+  list(APPEND HOOK_LINKFLAGS -m32 -static -static-libgcc -static-libstdc++)
+endif()
+
+target_compile_options(bench_d3d9 PRIVATE ${HOOK_CXXFLAGS})
+target_link_options(bench_d3d9 PRIVATE ${HOOK_LINKFLAGS})
+target_link_libraries(bench_d3d9 PRIVATE gdi32 user32 dwmapi uuid psapi ole32)
+
+add_custom_command(TARGET bench_d3d9 POST_BUILD
+  COMMAND "${CMAKE_STRIP}" --strip-unneeded "$<TARGET_FILE:bench_d3d9>"
+  COMMENT "Stripping bench d3d9.dll"
+)

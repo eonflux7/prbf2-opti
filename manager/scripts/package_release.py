@@ -109,10 +109,10 @@ def main() -> int:
                 zf.write(ep, arcname=extra)
     zip_sha = sha256_file(zip_path)
 
-    # Optionally bundle debug symbols (.debug + .map) into a separate developer archive for crash symbolization
+    # Optionally bundle debug symbols (.pdb / .debug + .map) into a separate developer archive for crash symbolization
     symbols_dir = runtime_dir / "symbols"
     if symbols_dir.is_dir():
-        sym_files = sorted(p for p in symbols_dir.iterdir() if p.is_file() and p.suffix in (".debug", ".map"))
+        sym_files = sorted(p for p in symbols_dir.iterdir() if p.is_file() and p.suffix in (".pdb", ".debug", ".map"))
         if sym_files:
             sym_zip = out_dir / f"pr-opti-symbols-{tag}.zip"
             with zipfile.ZipFile(sym_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as szf:

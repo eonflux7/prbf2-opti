@@ -6,6 +6,7 @@
 #include "backends/imgui_impl_win32.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 

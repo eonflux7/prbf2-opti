@@ -1,0 +1,21 @@
+PR-Opti libc++ 23 compatibility change to OpenAL Soft 1.25.2.
+
+Taking the address of std::unique_ptr::operator* is non-portable under C++20/23
+libc++ (where operator* may be constrained/overloaded, preventing template
+argument deduction in std::views::transform). Replace the member-function
+pointer with a transparent dereferencing lambda.
+
+This change is licensed under the same terms as OpenAL Soft (GNU Library
+General Public License, version 2 or any later version).
+
+--- a/alc/alc.cpp
++++ b/alc/alc.cpp
+@@ -1781,7 +1781,7 @@
+          * configuration in aluInitEffectPanning.
+          */
+         std::ranges::for_each(context->mEffectSlotClusters
+-            | std::views::transform(&ContextBase::EffectSlotCluster::operator*)
++            | std::views::transform([](auto &cluster) -> auto& { return *cluster; })
+             | std::views::join, [](EffectSlotBase &slot)
+         {
+             slot.mWetBuffer.clear();

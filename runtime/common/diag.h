@@ -17,7 +17,7 @@
 #include <string>
 
 #if defined(__GNUC__) || defined(__clang__)
-#ifdef __MINGW32__
+#if defined(__MINGW32__) && !defined(__clang__)
 #define PR_PRINTF_ATTR(fmtIdx, firstArg) __attribute__((format(gnu_printf, fmtIdx, firstArg)))
 #else
 #define PR_PRINTF_ATTR(fmtIdx, firstArg) __attribute__((format(printf, fmtIdx, firstArg)))

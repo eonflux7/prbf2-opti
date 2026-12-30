@@ -6,7 +6,7 @@ Runtime CPU/renderer optimization DLLs, client-side QoL DLL, cross-platform Rust
 - **Retail PR:BF2 data (READ-ONLY):** Configure via `PRBF2_DIR=/path/to/prbf2/mods/pr` (`--pr-dir`) and `PRBENCH_PR_ROOT=/path/to/prbf2` (`--pr-root`) — **never mutate retail files in place**; all offline passes write non-destructively to `--out staging/...`.
 - **Engine reference:** Verify Refractor 2 engine behavior, caps, and struct layouts against OpenBF2 source before assuming.
 - **Offline Runtime:** Python 3.11+ stdlib core (`unittest` for tests) with an optional C++20 `pybind11` native accelerator (`offline.core._prnative` via `bash offline/native/build.sh`, embedding `zeux/meshoptimizer` + `richgel999/rgbcx`, plus `numpy`/`Pillow` for `hlod --bake-albedo`). Core passes keep a graceful pure-Python fallback when `_prnative` is unbuilt.
-- **Windows 32-bit Cross-Toolchain:** `i686-w64-mingw32-g++` (native or `localhost/prbench-mingw:latest` podman image from `bench/hook/Containerfile`), used by both `bench/hook/build.sh` and `runtime/build.sh`.
+- **Windows 32-bit Cross-Toolchain:** Pinned **LLVM-MinGW** (`20261215` / Clang 23.1.8 + LLD + UCRT, auto-cached via `cmake/ensure_llvm_mingw.sh`) with CMake + Ninja (`cmake/toolchain-llvm-mingw32.cmake`), used uniformly by `runtime/build.sh`, `runtime/openal/build_openal.sh`, and `bench/hook/build.sh` (emitting ThinLTO DLLs + native CodeView `.pdb` symbols). Optional `PR_TOOLCHAIN=gcc` fallback uses `i686-w64-mingw32-g++` (`cmake/toolchain-gcc-mingw32.cmake`).
 
 ## Layout
 - `cli.py` — Thin root CLI shim delegating to `offline.cli:main`.

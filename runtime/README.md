@@ -18,15 +18,16 @@ All hooks are **100% client-side** (CPU, rendering, load-time, input, and verifi
 ```bash
 bash runtime/build.sh
 # Outputs in runtime/build/:
-#   pr_opti.dll, pr_qol.dll, Memory.dll, d3d9.dll, version.txt, qol_version.txt
+#   pr_opti.dll, pr_qol.dll, Memory.dll, d3d9.dll, version.txt, qol_version.txt,
+#   symbols/{pr_opti,pr_qol,Memory,d3d9}.{pdb,dll.map}
 
-# Optional: build patched OpenAL Soft 1.25.2 BF2OpenAL.dll (requires CMake, Ninja, MinGW POSIX threads)
+# Optional: build patched OpenAL Soft 1.25.2 BF2OpenAL.dll (uses the same pinned LLVM-MinGW toolchain)
 bash runtime/openal/build_openal.sh
 # Outputs in runtime/build/:
 #   BF2OpenAL.dll, OpenAL-Soft-COPYING.txt, OpenAL-Soft-NOTICE.txt
 ```
 
-Uses `i686-w64-mingw32-g++` natively if installed, or automatically falls back to the `localhost/prbench-mingw:latest` container built from [`bench/hook/Containerfile`](../bench/hook/Containerfile).
+Uses **CMake + Ninja** with a pinned, SHA-256-verified **LLVM-MinGW** (`Clang 23.1.8 + LLD + UCRT`, auto-cached in `~/.cache/prbf2-opti` via [`cmake/ensure_llvm_mingw.sh`](../cmake/ensure_llvm_mingw.sh)) for identical local and CI builds with ThinLTO and native CodeView `.pdb` symbols. Set `PR_TOOLCHAIN=gcc` to build with system `i686-w64-mingw32-g++` for A/B comparison.
 
 ## Configuration
 
