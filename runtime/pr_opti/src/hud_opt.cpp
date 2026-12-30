@@ -509,7 +509,7 @@ using FnVbLock          = void* (__attribute__((thiscall)) *)(void* vb, uint32_t
 using FnVbUnlock        = uint8_t (__attribute__((thiscall)) *)(void* vb);
 using FnStateMgrPreDraw = void (__attribute__((thiscall)) *)(void* sm);
 using FnRendGetView     = void* (__attribute__((thiscall)) *)(void* rendBase);
-using FnViewGetMat      = const float* (__attribute__((thiscall)) *)(void* view, int idx);
+using FnViewGetMat      = const float* (__attribute__((thiscall)) *)(void* view);
 
 enum class QdVsMode : uint8_t {
     None = 0,
@@ -984,8 +984,8 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookQuadDrawerFlush(void* self) {
         return;
     }
     void** rvVt = *reinterpret_cast<void***>(renderView);
-    const float* matWorld = reinterpret_cast<FnViewGetMat>(rvVt[0x64 / 4])(renderView, 0);
-    const float* matProj  = reinterpret_cast<FnViewGetMat>(rvVt[0x6C / 4])(renderView, 0);
+    const float* matWorld = reinterpret_cast<FnViewGetMat>(rvVt[0x64 / 4])(renderView);
+    const float* matProj  = reinterpret_cast<FnViewGetMat>(rvVt[0x6C / 4])(renderView);
     if (!matWorld || !matProj) {
         ++g_hudQuadFb;
         g_origQuadFlush(self);
