@@ -408,11 +408,13 @@ std::string classifyCtabSymbols(const std::string& lowerSymbols) {
     if (containsAny(lowerSymbols, {"undergrowth", "grasssway", "ug_", "m_faderange", "_swayoffsets", "_fadeandheightscaleoffset"})) return "Undergrowth";
     if (containsAny(lowerSymbols, {"overgrowth", "leafmap", "sampleleaf", "trunk", "treefade", "sway"})) return "OverGrowth";
     if (containsAny(lowerSymbols, {"roadfade", "roadlightmap", "fadevalues"})) return "Road";
+    // Check Particles/SkinnedMesh/BundledMesh BEFORE generic "terrain"/"shadow" because
+    // RaShaderSM/BM declare HeightOverTerrain and Particles.fx PS declares _EffectShadowColor.
+    if (containsAny(lowerSymbols, {"_hemishadowaltitude", "_effectshadowcolor", "particle", "billboard", "emissive"})) return "Particle/FX";
+    if (containsAny(lowerSymbols, {"matbones", "mbonematrices", "bonematrix", "skin"})) return "SkinnedMesh";
+    if (containsAny(lowerSymbols, {"geombones", "geombonematrix", "samplewreck", "bundledmesh", "bmlight"})) return "BundledMesh";
     if (containsAny(lowerSymbols, {"lowdetail", "yplane", "xplane", "zplane", "morphdelta", "componentselector", "detailtex", "terrain"})) return "Terrain";
     if (containsAny(lowerSymbols, {"waterheight", "wavedir", "wateranim", "waterfog", "refraction", "foam"})) return "Water";
-    if (containsAny(lowerSymbols, {"_hemishadowaltitude", "particle", "billboard", "emissive"})) return "Particle/FX";
-    if (containsAny(lowerSymbols, {"matbones", "samplewreck", "bundledmesh", "bmlight"})) return "BundledMesh";
-    if (containsAny(lowerSymbols, {"geombones", "geombonematrix", "mbonematrices", "bonematrix", "skin"})) return "SkinnedMesh";
     if (containsAny(lowerSymbols, {"shadowmap", "lightviewproj", "zbias", "depthbias", "shadow"})) return "ShadowMap";
     if (containsAny(lowerSymbols, {"skydome", "cloud", "flare", "bloom", "postprocess", "nvg", "thermal"})) return "Sky/Post";
     if (containsAny(lowerSymbols, {"sampledetailmap", "samplebasemap", "samplecolormap"})) return "StaticMesh";

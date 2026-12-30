@@ -16,6 +16,8 @@ using FnEffectSetTechnique = uint8_t(__attribute__((thiscall))*)(void* self, con
 using FnEffectSetTechniqueRecord = uint8_t(__attribute__((thiscall))*)(void* self, const void* techPtr);
 using FnParamSetPtr = void(__attribute__((thiscall))*)(void* param, const void* val, uint32_t unused0);
 using FnParamSetFloat = void(__attribute__((thiscall))*)(void* param, float val);
+using FnD3dxGetCurrentTechnique = const void*(__stdcall*)(const void* d3dx);
+using FnD3dxSetTechnique = HRESULT(__stdcall*)(const void* d3dx, const void* techHandle);
 
 uint8_t* g_stubPage = nullptr;
 size_t g_stubOffset = 0;
@@ -111,13 +113,28 @@ PR_HOOK_ALIGN uint8_t __attribute__((thiscall)) hookEffectSetTechnique(void* sel
     const uint32_t techMapSize = *reinterpret_cast<const uint32_t*>(bytes + 0x30);
     const void* techPtr = *reinterpret_cast<void* const*>(bytes + 0x34);
 
-    // Fast-path 1 (already active): zero fnv1a64 hash, zero table probe, zero COM call.
-    // Guard techPtr->handle (+0x1C) != nullptr against Effect::resetTechniqueRecords().
+    // Fast-path 1 (already active): check Effect::m_currentTechniqueName (+0x38) AND verify
+    // ID3DXEffect::GetCurrentTechnique() actually matches techPtr->handle (+0x1C).
+    // Retail calls ID3DXEffect::SetTechnique directly (e.g., state techniques / PostProduction)
+    // without updating Effect+0x38; skipping SetTechnique when D3DX diverged causes a black screen!
     if (d3dx && techPtr &&
-        *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(techPtr) + 0x1C) != nullptr &&
         vc71StringEquals(reinterpret_cast<const VC71String*>(bytes + 0x38), name)) {
-        ++g_techSkip;
-        return 1;
+        const void* wantHandle = *reinterpret_cast<void* const*>(
+            static_cast<const uint8_t*>(techPtr) + 0x1C);
+        void** d3dxVtbl = *reinterpret_cast<void***>(const_cast<void*>(d3dx));
+        if (wantHandle && d3dxVtbl) {
+            // ID3DXEffect::SetTechnique is at +0xE8, GetCurrentTechnique at +0xEC (d3dx9effect.h).
+            auto getCurTech = reinterpret_cast<FnD3dxGetCurrentTechnique>(d3dxVtbl[0xEC / 4]);
+            if (getCurTech(d3dx) == wantHandle) {
+                ++g_techSkip;
+                return 1;
+            }
+            auto setTech = reinterpret_cast<FnD3dxSetTechnique>(d3dxVtbl[0xE8 / 4]);
+            if (SUCCEEDED(setTech(d3dx, wantHandle))) {
+                ++g_techFastSet;
+                return 1;
+            }
+        }
     }
 
     // Fast-path 2 (cached technique switch): hit (self, d3dx, techMapHead, techMapSize, nameHash) and call
