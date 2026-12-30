@@ -56,7 +56,7 @@ struct QolConfig {
     bool fixLogoUrl = true;
     bool fixFirstSpawnKit = true;
     bool fixLargeMapJitter = true; // double-precision camera-relative WorldViewProj for 4km/8km borders
-    int anisotropy = 16;           // 0 = vanilla (2x terrain/static, 4x bundled/road); 2..16 = forced world AF
+    int anisotropy = 0;            // 0 = vanilla (2x terrain/static, 4x bundled/road); 2..16 = opt-in forced world AF
     float anisoLodBias = 0.0f;     // [-1.0, 0.0]; opt-in negative mipmap LOD bias on world AF samplers (0.0 = stock)
     bool msaaAtoc = false;         // opt-in: fix AMD/Intel ATOC vendor bug + enable MSAA Alpha-to-Coverage on cutouts
     int shadowMapSize = 0;         // 0 = stock 1024; 1024/2048/4096 = dynamic shadow map resolution (clamped to GPU max)

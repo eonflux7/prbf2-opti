@@ -141,7 +141,7 @@ impl PrQolConfig {
             fix_logo_url: true,
             fix_first_spawn_kit: true,
             fix_large_map_jitter: true,
-            anisotropy: 16,
+            anisotropy: 0,
             aniso_lod_bias: 0.0,
             msaa_atoc: false,
             shadow_map_size: 0,
@@ -766,6 +766,7 @@ mod tests {
             assert!(!cfg.net_qos_priority);
             assert!(!cfg.fix_remote_vehicle_interp);
             assert!(!cfg.fix_remote_projectile_interp);
+            assert_eq!(cfg.anisotropy, 0);
             assert!(!cfg.msaa_atoc);
             assert_eq!(cfg.shadow_map_size, 0);
             assert!(!cfg.shadow_stabilize);

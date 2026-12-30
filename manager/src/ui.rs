@@ -3823,7 +3823,7 @@ impl ManagerApp {
                                                     (0, s.combo_vanilla_af),
                                                     (4, "4x AF"),
                                                     (8, "8x AF"),
-                                                    (16, s.combo_16x_rec),
+                                                    (16, "16x AF"),
                                                 ] {
                                                     changed |= ui
                                                         .selectable_value(
