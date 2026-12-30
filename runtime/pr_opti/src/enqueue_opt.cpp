@@ -213,9 +213,10 @@ bool tryDrawSmoothStaticMesh(uint8_t* sm, void* renderView, void* occluder,
 
     const uint8_t* tmpl = cfieldAt<const uint8_t*>(sm, 0x280);
     if (!tmpl || !cfieldAt<void*>(tmpl, 0x154)) return false;
-    // Skip roads (+0x29C), vegetation/Overgrowth (+0x29E), water (+0x2A4), glowing (+0x2A5)
+    // Skip roads (+0x29C), water (+0x2A4), glowing (+0x2A5).
+    // Note: StaticObjects.con trees/bushes (m_isVegetation +0x29E) ARE allowed here because
+    // Overgrowth trees never pass through ObjectDrawer::enqueue (OverGrowth::render draws them).
     if (cfieldAt<uint8_t>(tmpl, 0x29C) != 0 ||
-        cfieldAt<uint8_t>(tmpl, 0x29E) != 0 ||
         cfieldAt<uint8_t>(tmpl, 0x2A4) != 0 ||
         cfieldAt<uint8_t>(tmpl, 0x2A5) != 0) {
         return false;
@@ -229,9 +230,10 @@ bool tryDrawSmoothStaticMesh(uint8_t* sm, void* renderView, void* occluder,
     const uint32_t curLod  = cfieldAt<uint32_t>(sm, 0x318);
     const uint32_t lastFrameDrawn = cfieldAt<uint32_t>(sm, 0x20);
 
-    const float dx = snap.camMat.m[12] - transform->m[12];
-    const float dy = snap.camMat.m[13] - transform->m[13];
-    const float dz = snap.camMat.m[14] - transform->m[14];
+    const float worldPos[3] = { transform->m[12], transform->m[13], transform->m[14] };
+    const float dx = snap.camMat.m[12] - worldPos[0];
+    const float dy = snap.camMat.m[13] - worldPos[1];
+    const float dz = snap.camMat.m[14] - worldPos[2];
     const float distance = std::sqrt(dx * dx + dy * dy + dz * dz);
     const float lodDistance = snap.invZoom * distance - radii[geomIdx];
 
@@ -246,7 +248,8 @@ bool tryDrawSmoothStaticMesh(uint8_t* sm, void* renderView, void* occluder,
     uint32_t toLod = 0;
     float progress = 0.0f;
     if (!lodfade::evaluateTransition(sm, geomIdx, curLod, desiredLod, lastFrameDrawn,
-                                     /*isBundledMesh=*/false, fromLod, toLod, progress)) {
+                                     /*isBundledMesh=*/false, distance, worldPos, snap.viewProj.m,
+                                     fromLod, toLod, progress)) {
         return false;
     }
 
@@ -254,6 +257,30 @@ bool tryDrawSmoothStaticMesh(uint8_t* sm, void* renderView, void* occluder,
     auto fnSetLod = reinterpret_cast<FnSetLod>(vtblOf(sm)[0x78 / 4]);
     auto fnDraw   = reinterpret_cast<FnGeomDraw>(vtblOf(sm)[0x18 / 4]);
     VC71Vector<void*>* tvec = getTransQueueVec(snap.transparencyQueue);
+
+    if (fromLod == lodfade::kCullFadeInLod) {
+        // Single-pass 0% -> 100% cull-distance fade-in (e.g. StaticObjects.con trees/props/buildings)
+        const uint32_t poolBefore = pool->next;
+        const size_t transBefore = tvec ? tvec->size() : 0u;
+        fnSetLod(sm, static_cast<int>(toLod));
+        fnDraw(sm, renderView, occluder, 1);
+        const uint32_t poolAfter = pool->next;
+        const size_t transAfter = tvec ? tvec->size() : 0u;
+
+        if (pool->entries.first) {
+            for (uint32_t s = poolBefore; s < poolAfter; ++s) {
+                uint8_t* entry = pool->entries.first[s];
+                if (!entry) continue;
+                if (isEntryInTransSlice(entry, tvec, transBefore, transAfter)) continue;
+                if (cfieldAt<void*>(entry, 0x000) && cfieldAt<void*>(entry, 0x138) &&
+                    cfieldAt<uint32_t>(entry, 0x13C) == 0u) {
+                    lodfade::tagEntryFade(entry, progress);
+                }
+            }
+        }
+        fieldAt<uint8_t>(sm, 0x357) = 0u;
+        return true;
+    }
 
     // Pass 1: Outgoing LOD (fromLod) -> signedFade = -progress
     const uint32_t poolBefore1 = pool->next;
@@ -347,11 +374,13 @@ bool tryDrawSmoothBundledMesh(uint8_t* bm, void* renderView, void* occluder,
         return false;
     }
 
+    const float bmWorldPos[3] = { rootMat->m[12], rootMat->m[13], rootMat->m[14] };
     uint32_t fromLod = 0;
     uint32_t toLod = 0;
     float progress = 0.0f;
     if (!lodfade::evaluateTransition(bm, geomIdx, curLod, desiredLod, lastFrameDrawn,
-                                     /*isBundledMesh=*/true, fromLod, toLod, progress)) {
+                                     /*isBundledMesh=*/true, distance, bmWorldPos, snap.viewProj.m,
+                                     fromLod, toLod, progress)) {
         return false;
     }
 
@@ -466,7 +495,8 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookObjectDrawerEnqueue(ObjectDrawe
     }
 
     if (lodfade::isEnabled()) {
-        lodfade::beginFrame(snap.frameOrdinal, snap.invZoom, time);
+        lodfade::beginFrame(snap.frameOrdinal, snap.invZoom, time,
+                            snap.camMat.m[8], snap.camMat.m[9], snap.camMat.m[10]);
     }
 
     // Consume completion flags exactly as retail slot_0x18 does.

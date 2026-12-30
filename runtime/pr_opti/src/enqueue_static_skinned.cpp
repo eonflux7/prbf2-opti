@@ -1,4 +1,5 @@
 #include "enqueue_internal.h"
+#include "lod_fade_opt.h"
 
 #include <algorithm>
 
@@ -273,6 +274,16 @@ void processStaticMeshOnWorker(uint8_t* sm, const FrameSnapshot& snap, WorkerScr
     const float distance = std::sqrt(dz * dz + dy * dy + dx * dx);
     fieldAt<float>(sm, 0x288) = distance;
     fieldAt<float>(sm, 0x258) = distance; // op.tail220 (+0x38 + 0x220)
+
+    // Smooth cull-distance fade-in: if a distant StaticMesh newly appeared this frame,
+    // send it to main-thread fallback so tryDrawSmoothStaticMesh can start a 0%->100% fade.
+    if (__builtin_expect(lodfade::shouldCheckCullFadeIn(), 0) && distance >= 45.0f) {
+        const uint32_t lastDrawn = cfieldAt<uint32_t>(sm, 0x20);
+        if (lastDrawn == 0u || snap.frameOrdinal <= lastDrawn || (snap.frameOrdinal - lastDrawn) > 8u) {
+            scratch.fallbackStatic.push_back(sm);
+            return;
+        }
+    }
 
     // 2. LOD selection (identical math to StaticMesh::drawVanilla)
     const uint32_t geomIdx = cfieldAt<uint32_t>(sm, 0x314);

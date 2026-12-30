@@ -24,13 +24,17 @@ float g_durationSec = 0.25f;
 float g_lodScale = 1.0f;
 LodFadeLogFn g_logFn = nullptr;
 
-// Per-frame timing & zoom-snap state
+// Per-frame timing, zoom-snap & camera stability state
 uint32_t g_frameOrdinal = 0;
+uint32_t g_framesSinceReset = 0;
 int64_t g_lastQpc = 0;
 float g_dtSec = 0.016f;
 float g_prevInvZoom = 1.0f;
 bool g_hasPrevInvZoom = false;
 bool g_zoomSnapped = false;
+float g_prevCamFwd[3] = {0.0f, 0.0f, 1.0f};
+bool g_hasPrevCamFwd = false;
+bool g_allowCullFadeIn = false;
 
 // Active per-mesh transitions (only meshes currently mid-fade live here!)
 struct ActiveTransition {
@@ -70,6 +74,7 @@ std::unordered_map<IDirect3DPixelShader9*, CachedDitherPs> g_psCache;
 // Telemetry counters
 uint64_t g_statSmStarts = 0;
 uint64_t g_statBmStarts = 0;
+uint64_t g_statCullFadeIns = 0;
 uint64_t g_statReversals = 0;
 uint64_t g_statZoomSnaps = 0;
 uint64_t g_statDualDraws = 0;
@@ -383,12 +388,18 @@ bool isEnabled() noexcept {
     return g_enabled;
 }
 
+bool shouldCheckCullFadeIn() noexcept {
+    return g_allowCullFadeIn;
+}
+
 float getLodScale() noexcept {
     return g_lodScale;
 }
 
-void beginFrame(uint32_t frameOrdinal, float invZoom, float frameDtSec) noexcept {
+void beginFrame(uint32_t frameOrdinal, float invZoom, float frameDtSec,
+                float camFwdX, float camFwdY, float camFwdZ) noexcept {
     g_frameOrdinal = frameOrdinal;
+    ++g_framesSinceReset;
     g_taggedCountThisFrame = 0;
     g_bmArenaUsed = 0;
 
@@ -423,6 +434,26 @@ void beginFrame(uint32_t frameOrdinal, float invZoom, float frameDtSec) noexcept
     g_prevInvZoom = invZoom;
     g_hasPrevInvZoom = true;
 
+    // Detect fast camera rotation (suppress 0%->100% cull fade-in during rapid mouse turns)
+    bool camStable = false;
+    const float fwdLenSq = camFwdX * camFwdX + camFwdY * camFwdY + camFwdZ * camFwdZ;
+    if (fwdLenSq > 1e-6f) {
+        const float invLen = 1.0f / std::sqrt(fwdLenSq);
+        const float fx = camFwdX * invLen;
+        const float fy = camFwdY * invLen;
+        const float fz = camFwdZ * invLen;
+        if (g_hasPrevCamFwd) {
+            const float dot = fx * g_prevCamFwd[0] + fy * g_prevCamFwd[1] + fz * g_prevCamFwd[2];
+            camStable = (dot > 0.9985f); // < ~3.1 deg/frame turn
+        }
+        g_prevCamFwd[0] = fx;
+        g_prevCamFwd[1] = fy;
+        g_prevCamFwd[2] = fz;
+        g_hasPrevCamFwd = true;
+    }
+
+    g_allowCullFadeIn = g_enabled && !g_zoomSnapped && camStable && (g_framesSinceReset > 15u);
+
     if (g_zoomSnapped) {
         // Snap any in-progress transitions immediately so scoped targets/cover never shimmer.
         g_activeTransitions.clear();
@@ -453,6 +484,9 @@ bool evaluateTransition(void* mesh,
                         uint32_t desiredLod,
                         uint32_t lastFrameDrawn,
                         bool isBundledMesh,
+                        float distance,
+                        const float worldPos[3],
+                        const float viewProj[16],
                         uint32_t& outFromLod,
                         uint32_t& outToLod,
                         float& outProgress) noexcept {
@@ -472,7 +506,11 @@ bool evaluateTransition(void* mesh,
         }
         tr.lastSeenFrame = g_frameOrdinal;
 
-        if (desiredLod == tr.toLod) {
+        if (tr.fromLod == kCullFadeInLod) {
+            // Single-pass 0% -> 100% cull-distance fade-in
+            tr.toLod = desiredLod;
+            tr.progress += step;
+        } else if (desiredLod == tr.toLod) {
             tr.progress += step;
         } else if (desiredLod == tr.fromLod) {
             // Smooth mid-fade reversal when walking back across a LOD boundary
@@ -498,16 +536,52 @@ bool evaluateTransition(void* mesh,
         return true;
     }
 
-    // Not currently transitioning: only start if LOD actually changed on a recently-visible mesh
-    if (desiredLod == curLod || g_zoomSnapped) {
+    if (g_zoomSnapped || step >= 1.0f) {
         return false;
     }
-    if (lastFrameDrawn == 0u || g_frameOrdinal <= lastFrameDrawn ||
-        (g_frameOrdinal - lastFrameDrawn) > 4u) {
-        // First time visible (or re-entering frustum/occluder): snap cleanly without dithering
+
+    const bool newlyAppeared = (lastFrameDrawn == 0u || g_frameOrdinal <= lastFrameDrawn ||
+                                (g_frameOrdinal - lastFrameDrawn) > 8u);
+    if (newlyAppeared) {
+        // Check for far cull-distance pop-in (0% -> 100% fade-in) on distant objects
+        // appearing inside the viewport (not sweeping in across the screen edges).
+        if (!isBundledMesh && g_allowCullFadeIn && distance >= 45.0f && worldPos && viewProj) {
+            const float x = worldPos[0];
+            const float y = worldPos[1];
+            const float z = worldPos[2];
+            const float cx = x * viewProj[0] + y * viewProj[4] + z * viewProj[8]  + viewProj[12];
+            const float cy = x * viewProj[1] + y * viewProj[5] + z * viewProj[9]  + viewProj[13];
+            const float cw = x * viewProj[3] + y * viewProj[7] + z * viewProj[11] + viewProj[15];
+            if (cw > 1.0f) {
+                const float invW = 1.0f / cw;
+                const float ndcX = cx * invW;
+                const float ndcY = cy * invW;
+                if (std::fabs(ndcX) < 0.90f && std::fabs(ndcY) < 0.90f) {
+                    ActiveTransition tr{};
+                    tr.geomIdx = geomIdx;
+                    tr.fromLod = kCullFadeInLod;
+                    tr.toLod = desiredLod;
+                    tr.lastSeenFrame = g_frameOrdinal;
+                    tr.progress = step;
+                    tr.isBundled = false;
+                    g_activeTransitions[mesh] = tr;
+                    ++g_statCullFadeIns;
+                    const uint32_t sz = static_cast<uint32_t>(g_activeTransitions.size());
+                    if (sz > g_statMaxConcurrent) g_statMaxConcurrent = sz;
+
+                    outFromLod = kCullFadeInLod;
+                    outToLod = desiredLod;
+                    outProgress = std::clamp(tr.progress, 0.02f, 0.98f);
+                    ++g_statDualDraws;
+                    return true;
+                }
+            }
+        }
         return false;
     }
-    if (step >= 1.0f) {
+
+    // Recently visible mesh: only start dual-LOD cross-fade if LOD changed
+    if (desiredLod == curLod || (g_frameOrdinal - lastFrameDrawn) > 4u) {
         return false;
     }
 
@@ -707,7 +781,10 @@ void resetLevelCaches() noexcept {
     g_activeTransitions.clear();
     g_taggedCountThisFrame = 0;
     g_bmArenaUsed = 0;
+    g_framesSinceReset = 0;
     g_hasPrevInvZoom = false;
+    g_hasPrevCamFwd = false;
+    g_allowCullFadeIn = false;
     g_lastQpc = 0;
     resetDeviceCaches();
 }
@@ -726,13 +803,14 @@ void logStats(LodFadeLogFn logFn) {
     if (!logFn) return;
     if (!g_enabled && std::fabs(g_lodScale - 1.0f) <= 1e-4f) return;
     logFn("lod_fade stats: enabled=%d dur_ms=%d lod_scale=%.2f sm_starts=%llu bm_starts=%llu "
-          "reversals=%llu zoom_snaps=%llu dual_draws=%llu max_concurrent=%u "
+          "cull_fade_ins=%llu reversals=%llu zoom_snaps=%llu dual_draws=%llu max_concurrent=%u "
           "entries_tagged=%llu ps_ok=%llu ps_fail=%llu",
           g_enabled ? 1 : 0,
           static_cast<int>(g_durationSec * 1000.0f + 0.5f),
           static_cast<double>(g_lodScale),
           static_cast<unsigned long long>(g_statSmStarts),
           static_cast<unsigned long long>(g_statBmStarts),
+          static_cast<unsigned long long>(g_statCullFadeIns),
           static_cast<unsigned long long>(g_statReversals),
           static_cast<unsigned long long>(g_statZoomSnaps),
           static_cast<unsigned long long>(g_statDualDraws),

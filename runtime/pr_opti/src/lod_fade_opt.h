@@ -11,6 +11,8 @@ using LodFadeLogFn = void (*)(const char* fmt, ...);
 
 namespace lodfade {
 
+constexpr uint32_t kCullFadeInLod = 0xFFFFFFFFu; // sentinel for 0% -> 100% cull-distance fade-in
+
 struct DitherPsInfo {
     IDirect3DPixelShader9* ditherPs = nullptr;
     uint16_t paramReg = 0;
@@ -22,12 +24,16 @@ void init(const Config& cfg, LodFadeLogFn logFn);
 // True if smooth LOD transitions are enabled (requires optRaShader).
 bool isEnabled() noexcept;
 
+// True if newly appearing distant StaticMeshes should be checked for 0% -> 100% cull fade-in.
+bool shouldCheckCullFadeIn() noexcept;
+
 // Optional StaticMesh/BundledMesh LOD distance multiplier (1.0f = retail / disabled).
 float getLodScale() noexcept;
 
 // Begin a new frame on the main thread inside ObjectDrawer::enqueue.
-// Clears the per-frame entry dither map, advances timing, and detects optic zoom snaps.
-void beginFrame(uint32_t frameOrdinal, float invZoom, float frameDtSec) noexcept;
+// Clears the per-frame entry dither map, advances timing, and detects optic zoom snaps / fast turns.
+void beginFrame(uint32_t frameOrdinal, float invZoom, float frameDtSec,
+                float camFwdX, float camFwdY, float camFwdZ) noexcept;
 
 // Fast O(1) check: true if any mesh has an active transition tracked right now.
 // Used in classifySet to avoid hashing when no transitions are active.
@@ -37,8 +43,8 @@ bool hasActiveMeshTransitions() noexcept;
 bool isMeshTransitionActive(const void* mesh) noexcept;
 
 // Update / advance transition state for a mesh (StaticMesh or BundledMesh).
-// Returns true iff the mesh should be dual-LOD cross-faded this frame, outputting
-// outFromLod, outToLod, and outProgress in (0, 1).
+// Returns true iff the mesh should be cross-faded (or faded in from nothing when
+// outFromLod == kCullFadeInLod) this frame, outputting outFromLod, outToLod, and outProgress in (0, 1).
 // If returning false, caller should draw normally with single LOD (no dither).
 bool evaluateTransition(void* mesh,
                         uint32_t geomIdx,
@@ -46,6 +52,9 @@ bool evaluateTransition(void* mesh,
                         uint32_t desiredLod,
                         uint32_t lastFrameDrawn,
                         bool isBundledMesh,
+                        float distance,
+                        const float worldPos[3],
+                        const float viewProj[16],
                         uint32_t& outFromLod,
                         uint32_t& outToLod,
                         float& outProgress) noexcept;

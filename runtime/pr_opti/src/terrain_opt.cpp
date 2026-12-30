@@ -1,4 +1,5 @@
 #include "terrain_opt.h"
+#include "lod_fade_opt.h"
 
 #include <d3d9.h>
 
@@ -1978,6 +1979,20 @@ bool installEffectSetTechniqueDetour(uint8_t* rendBase, TerrainOptLogFn logFn) {
 // T3 + Wave D1: Per-patch EffectParameter dedup & Direct-D3D drawMain/drawFinal
 // ---------------------------------------------------------------------------
 PR_HOOK_ALIGN void __attribute__((thiscall)) hookTerrainDrawMain(void* self) {
+    if (propti::lodfade::isEnabled() && self) {
+        // PR's TerrainShader_Hi.fxh hardcodes FullDetail->LowDetail fade Boundary = 300.0m,
+        // while retail TerrainCuller switches patches from lod 0 to lod 1 at ~75m (param18=100*0.75).
+        // Raising the floor to 320m (and zoomScale to 430) keeps patches in FullDetail until
+        // smoothstep(0, 300, dist) reaches 1.0, eliminating terrain texture LOD patch pops.
+        auto* terr = static_cast<uint8_t*>(self);
+        auto* culler = *reinterpret_cast<uint8_t**>(terr + 0x3BC);
+        if (culler) {
+            auto& floorDist = *reinterpret_cast<int32_t*>(culler + 0x14);
+            auto& zoomScale = *reinterpret_cast<int32_t*>(culler + 0x18);
+            if (floorDist < 320) floorDist = 320;
+            if (zoomScale < 430) zoomScale = 430;
+        }
+    }
     TerrainDirectScope scope(self, TerrainDrawMode::Main);
     g_origDrawMain(self);
 }
