@@ -209,6 +209,8 @@ pub struct Strings {
     pub opti_sec_tier2_sub: &'static str,
     pub opti_sec_load: &'static str,
     pub opti_sec_load_sub: &'static str,
+    pub opti_sec_visual: &'static str,
+    pub opti_sec_visual_sub: &'static str,
     pub opti_general: [SettingText; 4],
     pub opti_status_overlay: SettingText,
     pub combo_overlay_off: &'static str,
@@ -218,6 +220,7 @@ pub struct Strings {
     pub opti_tier2_bools: [SettingText; 4],
     pub opti_threads: SettingText,
     pub opti_load: [SettingText; 13],
+    pub opti_visual: [SettingText; 4],
 
     // QoL sections & warnings
     pub qol_master_disabled: &'static str,
@@ -595,6 +598,8 @@ pub const EN: Strings = Strings {
     opti_sec_tier2_sub: "Physical-core-aware worker pool",
     opti_sec_load: "Load-Time, Disconnect & 32-Bit Memory",
     opti_sec_load_sub: "~80s -> ~19s loads · <1s disconnect · OOM relief",
+    opti_sec_visual: "Visual Polish (Opt-In)",
+    opti_sec_visual_sub: "Off by default · smooth LOD transitions & extended terrain detail",
     opti_general: [
         SettingText { title: "Enable PR Opti runtime hooks", desc: "Master switch for all CPU, renderer, and load-time hooks in pr_opti.dll." },
         SettingText { title: "Write startup & shutdown stats to pr_opti.log", desc: "Logs active hooks, hardware/overlay census, and load timings (rotates per session)." },
@@ -641,6 +646,12 @@ pub const EN: Strings = Strings {
         SettingText { title: "Fast disconnect & level unload", desc: "Replaces retail's O(N²) template teardown (~10s) and 3s network thread wait with <1s disconnect." },
         SettingText { title: "D3DPOOL_DEFAULT static world textures (OOM relief)", desc: "Moves static 2D .dds textures out of 32-bit managed RAM mirrors (~700-980 MB saved); disable if exclusive-fullscreen Alt-Tab reloads or overlays misbehave." },
         SettingText { title: "Lazy deferred shader compile (opt-in)", desc: "Off by default to prevent mid-match shader compilation hitches." },
+    ],
+    opti_visual: [
+        SettingText { title: "Smooth dithered LOD & cull-in transitions", desc: "Complementary IGN screen-door cross-fades for StaticMesh/BundledMesh LOD switches and distant tree/prop cull-in (negligible GPU cost)." },
+        SettingText { title: "Smooth LOD transition duration (ms)", desc: "Length of each IGN LOD cross-fade / cull-in dissolve in milliseconds (default 250ms)." },
+        SettingText { title: "Extended terrain full-detail range (320m, dGPU)", desc: "Raises TerrainCuller lod0 floor from ~75m to 320m to match the 300m shader fade and eliminate terrain texture patch pops (heavier GPU fillrate — keep off on iGPUs)." },
+        SettingText { title: "Static & Bundled mesh LOD distance scale", desc: "Optional distance multiplier for building/prop/vehicle LOD switches (1.00 = stock retail; higher values increase GPU load)." },
     ],
 
     qol_master_disabled: "PR QoL master switch is disabled — enable it in [ ALL ] -> General for changes to take effect.",
@@ -983,6 +994,8 @@ pub const PT: Strings = Strings {
     opti_sec_tier2_sub: "Pool otimizado para núcleos físicos",
     opti_sec_load: "Carregamento, Desconexão e Memória 32-bit",
     opti_sec_load_sub: "Mapas ~80s -> ~19s · desconexão <1s · alívio OOM",
+    opti_sec_visual: "Polimento Visual (Opcional)",
+    opti_sec_visual_sub: "Desligado por padrão · transições suaves de LOD e terreno detalhado",
     opti_general: [
         SettingText { title: "Ativar hooks de runtime do PR Opti", desc: "Chave geral para todos os hooks de CPU, renderizador e carregamento do pr_opti.dll." },
         SettingText { title: "Gravar estatísticas em pr_opti.log", desc: "Registra hooks ativos, censo de hardware/overlays e tempos de carregamento (rotaciona por sessão)." },
@@ -1029,6 +1042,12 @@ pub const PT: Strings = Strings {
         SettingText { title: "Desconexão rápida e descarregamento de mapa", desc: "Substitui a limpeza O(N²) de templates (~10s) e a espera de 3s da thread de rede por desconexão em <1s." },
         SettingText { title: "Texturas estáticas em D3DPOOL_DEFAULT (alívio de OOM)", desc: "Move texturas 2D .dds estáticas para fora do espelho de RAM 32-bit (~700-980 MB livres); desative se houver problemas em Alt-Tab tela cheia ou overlays." },
         SettingText { title: "Compilação tardia de shaders sob demanda (opcional)", desc: "Desligado por padrão para evitar engasgos durante a partida." },
+    ],
+    opti_visual: [
+        SettingText { title: "Transições suaves de LOD e fade-in (IGN)", desc: "Cross-fade complementar por dithering IGN em StaticMesh/BundledMesh e fade-in de árvores/objetos distantes (custo mínimo de GPU)." },
+        SettingText { title: "Duração da transição de LOD (ms)", desc: "Tempo em milissegundos de cada transição suave de LOD / fade-in (padrão 250ms)." },
+        SettingText { title: "Detalhe completo do terreno até 320m (GPU dedicada)", desc: "Eleva o limite lod0 do terreno de ~75m para 320m para eliminar o pop-in de textura do solo (maior uso de GPU — deixe desligado em iGPUs)." },
+        SettingText { title: "Multiplicador de distância de LOD (estáticos/veículos)", desc: "Escala opcional da distância de troca de LOD (1.00 = padrão original; valores maiores exigem mais da GPU)." },
     ],
 
     qol_master_disabled: "A chave geral do PR QoL está desativada — ative-a em [ TODOS ] -> Geral para aplicar alterações.",
@@ -1371,6 +1390,8 @@ pub const RU: Strings = Strings {
     opti_sec_tier2_sub: "Пул потоков с учётом физических ядер",
     opti_sec_load: "Загрузка, выход с сервера и память 32-бит",
     opti_sec_load_sub: "Загрузка ~80 с -> ~19 с · выход <1 с · защита от OOM",
+    opti_sec_visual: "Визуальная полировка (опционально)",
+    opti_sec_visual_sub: "Отключено по умолчанию · плавные LOD и дальность деталей ландшафта",
     opti_general: [
         SettingText { title: "Включить runtime-хуки PR Opti", desc: "Главный переключатель всех оптимизаций CPU, рендера и загрузки в pr_opti.dll." },
         SettingText { title: "Писать статистику запуска и работы в pr_opti.log", desc: "Логирует активные хуки, железо/оверлеи и время загрузки (ротация каждый запуск)." },
@@ -1417,6 +1438,12 @@ pub const RU: Strings = Strings {
         SettingText { title: "Быстрый выход с сервера и выгрузка карты", desc: "Устраняет квадратичную очистку шаблонов (~10 с) и 3-секундное ожидание сетевого потока (выход <1 с)." },
         SettingText { title: "Статические текстуры в D3DPOOL_DEFAULT (защита от OOM)", desc: "Убирает 32-битные копии статических 2D .dds из ОЗУ (~700–980 МБ экономии); отключите при проблемах Alt-Tab в полном экране или с оверлеями." },
         SettingText { title: "Отложенная ленивая компиляция шейдеров (опция)", desc: "Отключено по умолчанию во избежание фризов в середине матча." },
+    ],
+    opti_visual: [
+        SettingText { title: "Плавные переходы LOD и появление объектов (IGN)", desc: "Комплементарный IGN-дизеринг переходов LOD для зданий/техники и плавное появление дальних деревьев (минимальная нагрузка на GPU)." },
+        SettingText { title: "Длительность перехода LOD (мс)", desc: "Время плавного растворения при смене LOD / появлении объекта в миллисекундах (по умолчанию 250 мс)." },
+        SettingText { title: "Детальный ландшафт до 320 м (для дискретных GPU)", desc: "Поднимает порог lod0 ландшафта с ~75 м до 320 м под 300-метровый шейдер, убирая скачки текстур земли (повышенная нагрузка на GPU — не для iGPU)." },
+        SettingText { title: "Множитель дистанции LOD статики и техники", desc: "Опциональный множитель дистанции переключения LOD (1.00 = оригинал; значения выше увеличивают нагрузку на GPU)." },
     ],
 
     qol_master_disabled: "Главный переключатель PR QoL отключён — включите его в [ ВСЕ ] -> Общие для применения настроек.",
@@ -1615,6 +1642,7 @@ mod tests {
                 .chain(s.opti_tier1.iter())
                 .chain(s.opti_tier2_bools.iter())
                 .chain(s.opti_load.iter())
+                .chain(s.opti_visual.iter())
                 .chain(s.qol_general.iter())
                 .chain(s.qol_graphics.iter())
                 .chain(s.qol_pacing.iter())

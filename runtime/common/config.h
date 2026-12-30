@@ -51,8 +51,9 @@ struct Config {
     bool optDefaultPoolTextures = true;   // Selective D3DPOOL_DEFAULT upload for static 2D .dds textures (eliminates 32-bit VA mirrors)
 
     // Visual polish prototypes (100% client-side, opt-in / neutral by default)
-    bool optSmoothLod = false;            // Complementary screen-door dithered LOD transitions on StaticMesh & opaque BundledMesh
+    bool optSmoothLod = false;            // Complementary IGN screen-door dithered LOD & cull-in transitions on StaticMesh & opaque BundledMesh
     int smoothLodMs = 250;                // Transition duration in ms [50, 2000]
+    bool optTerrainDetailLod = false;     // Raise TerrainCuller lod0 floor to 320m to match 300m FullDetail fade (dGPU recommended)
     float lodScale = 1.0f;                // Optional StaticMesh/BundledMesh LOD distance multiplier [0.5, 4.0] (1.0 = retail)
 
     int workerThreads = 0;       // 0 = auto (physical-core-aware, max 4)

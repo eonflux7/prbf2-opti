@@ -98,6 +98,7 @@ void applyKeyValue(Config& cfg, const std::string& rawKey, const std::string& ra
             cfg.smoothLodMs = static_cast<int>(std::clamp(n, 50L, 2000L));
         }
     }
+    else if (k == "terrain_detail_lod" || k == "smooth_terrain_lod") cfg.optTerrainDetailLod = parseBool(v);
     else if (k == "lod_scale" || k == "lod_dist_scale") {
         errno = 0;
         char* end = nullptr;

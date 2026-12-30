@@ -3443,6 +3443,83 @@ impl ManagerApp {
                     });
                 }
             }
+
+            // Visual Polish (Opt-In)
+            {
+                let s_smooth = matches_setting(&q, s.opti_visual[0], EN.opti_visual[0], "smooth_lod");
+                let s_ms = self.ini_cfg.smooth_lod
+                    && matches_setting(&q, s.opti_visual[1], EN.opti_visual[1], "smooth_lod_ms");
+                let s_terr = matches_setting(
+                    &q,
+                    s.opti_visual[2],
+                    EN.opti_visual[2],
+                    "terrain_detail_lod",
+                );
+                let s_scale = matches_setting(&q, s.opti_visual[3], EN.opti_visual[3], "lod_scale");
+                if s_smooth || s_ms || s_terr || s_scale {
+                    any_shown = true;
+                    section_box(
+                        ui,
+                        s.opti_sec_visual,
+                        Some(s.opti_sec_visual_sub),
+                        |_| {},
+                        |ui| {
+                            let mut n = 0usize;
+                            if s_smooth {
+                                changed |= setting_toggle(
+                                    ui,
+                                    &mut self.ini_cfg.smooth_lod,
+                                    s.opti_visual[0].title,
+                                    s.opti_visual[0].desc,
+                                    "smooth_lod",
+                                );
+                                n += 1;
+                            }
+                            if s_ms {
+                                if n > 0 {
+                                    row_spacer(ui);
+                                }
+                                changed |= setting_slider_i32(
+                                    ui,
+                                    &mut self.ini_cfg.smooth_lod_ms,
+                                    50..=1000,
+                                    s.opti_visual[1].title,
+                                    s.opti_visual[1].desc,
+                                    "smooth_lod_ms",
+                                    " ms",
+                                );
+                                n += 1;
+                            }
+                            if s_terr {
+                                if n > 0 {
+                                    row_spacer(ui);
+                                }
+                                changed |= setting_toggle(
+                                    ui,
+                                    &mut self.ini_cfg.terrain_detail_lod,
+                                    s.opti_visual[2].title,
+                                    s.opti_visual[2].desc,
+                                    "terrain_detail_lod",
+                                );
+                                n += 1;
+                            }
+                            if s_scale {
+                                if n > 0 {
+                                    row_spacer(ui);
+                                }
+                                changed |= setting_slider_f32(
+                                    ui,
+                                    &mut self.ini_cfg.lod_scale,
+                                    0.5..=3.0,
+                                    s.opti_visual[3].title,
+                                    s.opti_visual[3].desc,
+                                    "lod_scale",
+                                );
+                            }
+                        },
+                    );
+                }
+            }
         });
 
         if !any_shown {

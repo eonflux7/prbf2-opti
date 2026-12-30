@@ -1,5 +1,4 @@
 #include "terrain_opt.h"
-#include "lod_fade_opt.h"
 
 #include <d3d9.h>
 
@@ -1978,8 +1977,10 @@ bool installEffectSetTechniqueDetour(uint8_t* rendBase, TerrainOptLogFn logFn) {
 // ---------------------------------------------------------------------------
 // T3 + Wave D1: Per-patch EffectParameter dedup & Direct-D3D drawMain/drawFinal
 // ---------------------------------------------------------------------------
+bool g_optTerrainDetailLod = false;
+
 PR_HOOK_ALIGN void __attribute__((thiscall)) hookTerrainDrawMain(void* self) {
-    if (propti::lodfade::isEnabled() && self) {
+    if (g_optTerrainDetailLod && self) {
         // PR's TerrainShader_Hi.fxh hardcodes FullDetail->LowDetail fade Boundary = 300.0m,
         // while retail TerrainCuller switches patches from lod 0 to lod 1 at ~75m (param18=100*0.75).
         // Raising the floor to 320m (and zoomScale to 430) keeps patches in FullDetail until
@@ -2274,6 +2275,7 @@ int installParamDedupHooks(uint8_t* rendBase, TerrainOptLogFn logFn, int& outDir
 bool installTerrainOptHooks(HMODULE rendMod, const Config& cfg, TerrainOptLogFn logFn) {
     if (!rendMod || !cfg.optTerrain) return false;
 
+    g_optTerrainDetailLod = cfg.optTerrainDetailLod;
     uint8_t* rendBase = reinterpret_cast<uint8_t*>(rendMod);
     g_rendBase = rendBase;
     g_fnGetVisibleNodes = reinterpret_cast<FnQuadTreeGetVis>(rendBase + kFn_QuadTree_GetVisibleNodes);
@@ -2298,8 +2300,8 @@ bool installTerrainOptHooks(HMODULE rendMod, const Config& cfg, TerrainOptLogFn 
     protectExecStubReadOnly(g_stubPage);
 
     if (logFn) {
-        logFn("terrain_opt hooks installed: t2_tech=%d t3_params=%d/7 direct=%d/2 hmc=%d/3",
-              t2Ok ? 1 : 0, t3Ok, directHooks, hmcOk);
+        logFn("terrain_opt hooks installed: t2_tech=%d t3_params=%d/7 direct=%d/2 hmc=%d/3 detail_lod=%d",
+              t2Ok ? 1 : 0, t3Ok, directHooks, hmcOk, g_optTerrainDetailLod ? 1 : 0);
     }
     return t2Ok || (t3Ok > 0) || (hmcOk > 0);
 }

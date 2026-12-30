@@ -162,4 +162,10 @@ Following Phase E (`24acdfa`), Tracks 1–4 landed correctness fixes, untouched 
 
 ## 7. Configuration (`pr_opti.ini`) & OpenBF2 Porting
 
-All passes are individually toggleable via `pr_opti.ini` (matching [`runtime/common/config.h`](../../runtime/common/config.h)) or `PR_OPTI_FLAGS` (e.g. `cull=1,sim=1,rashader=1,mt_cull=1,mt_enq=1,mt_ovl=1,mt_og=1,threads=4`), and `L1`–`L11` load-time optimizations are documented in [load_time_optimization.md](load_time_optimization.md). For direct C++ source integration into OpenBF2, see [`runtime/openbf2/README.md`](../../runtime/openbf2/README.md).
+All passes are individually toggleable via `pr_opti.ini` (matching [`runtime/common/config.h`](../../runtime/common/config.h)) or `PR_OPTI_FLAGS` (e.g. `cull=1,sim=1,rashader=1,mt_cull=1,mt_enq=1,mt_ovl=1,mt_og=1,threads=4`), and `L1`–`L11` load-time optimizations are documented in [load_time_optimization.md](load_time_optimization.md). Opt-in visual polish flags (all off / neutral by default to preserve `MAE = 0.000` parity and protect fillrate-limited iGPUs):
+
+- `smooth_lod=0` / `smooth_lod_ms=250` (`lod_fade_opt.{h,cpp}`): complementary Interleaved Gradient Noise (IGN) screen-door `ps_3_0` cross-fades for `StaticMesh` and opaque `BundledMesh` LOD transitions plus single-pass `0% -> 100%` cull-distance fade-in for distant `StaticMesh` objects/trees (`StaticObjects.con`). Negligible GPU impact (non-transitioning meshes stay on the hardware-instanced fast path).
+- `terrain_detail_lod=0` (`terrain_opt.cpp`): raises `TerrainCuller::param14` (`lod 0` floor) from ~75 m to 320 m (`param18 = 430`) to match `TerrainShader_Hi.fxh`'s hardcoded 300 m `FullDetail -> LowDetail` fade boundary with zero shader edits (recommended for dedicated GPUs; heavier midground terrain fillrate on iGPUs).
+- `lod_scale=1.0` (`enqueue_opt.cpp`): optional RAII-scoped LOD distance multiplier (`[0.5, 4.0]`) for `StaticMesh` (`Renderer+0x8B0`) and `BundledMesh` (`Renderer+0x8B4`), leaving `SkinnedMesh` untouched.
+
+For direct C++ source integration into OpenBF2, see [`runtime/openbf2/README.md`](../../runtime/openbf2/README.md).
