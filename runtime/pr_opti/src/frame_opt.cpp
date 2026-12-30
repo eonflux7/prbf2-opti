@@ -282,6 +282,7 @@ uint8_t* g_pfuIsDedPtr     = nullptr;
 
 uint32_t g_pfuCacheFrame     = 0xFFFFFFFFu;
 bool     g_pfuIsDed          = false;
+bool     g_pfuContextReady   = false;
 bool     g_pfuCommanderShown = false;
 bool     g_pfuHasNvMax       = false;
 void*    g_pfuLocalPlayer    = nullptr;
@@ -340,15 +341,13 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookPlayerFrameUpdate(void* player,
                 }
             }
         }
-        if (!hasExactTime || !hasHudMgr) {
-            g_pfuLocalPlayer = nullptr;
-        }
+        g_pfuContextReady = (!g_pfuIsDed && hasExactTime && hasHudMgr);
     }
 
     auto* pb = static_cast<uint8_t*>(player);
     const uint8_t cmdByte = g_pfuCommanderShown ? 1u : 0u;
     const float lastNvTime = *reinterpret_cast<const float*>(pb + 0x364);
-    if (g_pfuIsDed || !g_pfuLocalPlayer || player == g_pfuLocalPlayer ||
+    if (!g_pfuContextReady || (g_pfuLocalPlayer != nullptr && player == g_pfuLocalPlayer) ||
         pb[0x370] != cmdByte || pb[0x368] != 0u || pb[0x371] != 0u ||
         (g_pfuExactTime - static_cast<double>(lastNvTime)) >= 1.0) {
         ++g_statPfuFallback;
@@ -597,6 +596,7 @@ void setFrameOptInterpGuards(bool enabled) {
 void resetFrameCaches() {
     frame::resetInterpSkelCaches();
     frame::resetAnimLodCaches();
+    frame::resetSpriteOptCaches();
     frame::g_streamHasLast = false;
     frame::g_lastStreamTs = 0u;
     frame::g_gasClouds.clear();
@@ -604,6 +604,7 @@ void resetFrameCaches() {
     frame::g_lastGasVecFirst = nullptr;
     frame::g_lastGasVecLast = nullptr;
     frame::g_pfuCacheFrame = 0xFFFFFFFFu;
+    frame::g_pfuContextReady = false;
     frame::g_pfuLocalPlayer = nullptr;
 }
 
@@ -655,6 +656,7 @@ void logFrameOptStats(LogFn logFn) {
           static_cast<unsigned long long>(al.ragSkipSleep));
     frame::logAnimLodExtraStats(logFn);
     frame::logFrameInterpExtraStats(logFn);
+    frame::logSpriteOptStats(logFn);
     logFn("waveB4 playerFrameUpdate stats: calls=%llu fast=%llu fallback=%llu",
           static_cast<unsigned long long>(frame::g_statPfuCalls),
           static_cast<unsigned long long>(frame::g_statPfuFastPath),

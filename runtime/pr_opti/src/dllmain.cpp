@@ -370,6 +370,7 @@ void shutdownOnce(bool inDllMain) {
     propti::shutdownTexPrefetch();
     propti::resetTexVaOptCaches();
     propti::resetRaShaderCaches();
+    propti::resetHudOptCaches();
     propti::drainMemoryOptDeferredFrees();
     logAllStatsOnce();
 }
@@ -416,6 +417,7 @@ void notifyDeviceLost() {
     resetEnqueueCaches();
     resetOverGrowthCaches();
     resetHudOptCaches();
+    resetFrameCaches();
     resetLightManagerCaches();
     resetTexVaOptCaches();
     prstatus::onDeviceLost();
@@ -434,6 +436,7 @@ void notifyDeviceReset() {
     resetObjectDrawerCaches();
     resetOverGrowthCaches();
     resetHudOptCaches();
+    resetFrameCaches();
     resetLightManagerCaches();
     resetTexVaOptCaches();
 }

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 #include "lifecycle.h"
@@ -36,6 +37,17 @@ using FnObjMgrObjArg        = void (__attribute__((thiscall)) *)(void*, void*);
 using FnObjMgrVoid          = void (__attribute__((thiscall)) *)(void*);
 using FnObjMgrCheckMsgs     = void (__attribute__((thiscall)) *)(void*, float);
 using FnGetTickCount        = uint32_t (__cdecl *)();
+using FnEbTmplPropsUsed     = uint8_t (__attribute__((thiscall)) *)(const void*);
+
+// Verified retail PRBF2.exe v1.9.0.1 RVAs (Wave C4)
+constexpr uintptr_t kFn_EbTmpl_PropsUsedRva            = 0x27EB30u; // 0x0067EB30
+constexpr int       kSlot_PhysNodeMgr_PostFrameUpdate  = 0x24 / 4;
+constexpr uintptr_t kFn_PhysNodeMgr_PostFrameUpdateRva = 0x2FED50u; // 0x006FED50
+constexpr uintptr_t kGlobal_PhysPostFrameFlagRva       = 0x579B8Cu; // 0x00979B8C (uint8_t)
+constexpr uintptr_t kGlobal_PhysPostFrameAuxMgrRva     = 0x605F90u; // 0x00A05F90 (void*)
+constexpr uintptr_t kFn_NullPredict1Rva                = 0x1AB2A0u; // 0x005AB2A0 (ICF ret 4: 0x008C7024, 0x008FCCFC)
+constexpr uintptr_t kFn_NullPredict2Rva                = 0x17F33Au; // 0x0057F33A (ICF ret 4: 0x008C718C)
+constexpr uintptr_t kGlobal_GameClockRva               = 0x5A7420u; // 0x009A7420 (double)
 
 FnObjMgrUpdateObjects g_origUpdateObjects = nullptr;
 FnObjMgrObjArg        g_origAddToUpdate = nullptr;
@@ -44,6 +56,7 @@ FnObjMgrObjArg        g_origUnregister = nullptr;
 FnObjMgrVoid          g_origDeleteAllReg = nullptr;
 FnObjMgrCheckMsgs     g_fnCheckMessages = nullptr;
 FnGetTickCount        g_fnGetTickCount = nullptr;
+FnEbTmplPropsUsed     g_fnEbTmplPropsUsed = nullptr;
 
 void* g_effectBundleVtbl = nullptr;
 void* g_fnObjGetAbsPos = nullptr;
@@ -69,6 +82,10 @@ static_assert(sizeof(HotUpdateEntry) == 16, "HotUpdateEntry must be 16 bytes");
 
 struct EbMeta {
     void* ebExpectedParent; // for EffectBundle reparent guard
+    const void* ebConstTmpl;
+    void* ebConstInstFirst;
+    void* ebConstInstLast;
+    uintptr_t ebConstInstHash;
     float ebWaterMin;       // tmpl +0x388 (valid when ebWaterMode == 2)
     float ebWaterMax;       // tmpl +0x38C
     float ebLastX;          // cached dry-land position
@@ -77,8 +94,52 @@ struct EbMeta {
     uint8_t ebCanBeDormant; // 0=never, 1=water disabled (waterMin<0), 2=water enabled + !tmpl[0x3F0]
     uint8_t ebParentIsSoldier;
     uint8_t ebWaterDryCached;
-    uint8_t pad;
+    uint8_t ebConstState;   // 0=unknown, 1=not eligible, 2=eligible (need 1 init tick), 3=eligible & applied
 };
+
+struct EbTmplPropsCacheSlot {
+    const void* tmpl;
+    uint8_t canSkipConst; // 1 iff waterMin < 0.0f && tmpl[0x3F0] == 0 && !effectPropertiesUsed(tmpl+0x22C)
+};
+
+std::vector<EbTmplPropsCacheSlot> g_ebTmplPropsCache;
+size_t g_ebTmplPropsCacheCount = 0;
+
+bool queryEbTmplConstSkip(const void* tmpl) {
+    if (!tmpl || !g_fnEbTmplPropsUsed) return false;
+    if (g_ebTmplPropsCache.empty()) {
+        g_ebTmplPropsCache.resize(256u);
+        g_ebTmplPropsCacheCount = 0;
+    } else if (g_ebTmplPropsCacheCount * 2u >= g_ebTmplPropsCache.size()) {
+        const size_t newCap = g_ebTmplPropsCache.size() * 2u;
+        std::vector<EbTmplPropsCacheSlot> grown(newCap);
+        const size_t newMask = newCap - 1u;
+        for (const auto& s : g_ebTmplPropsCache) {
+            if (!s.tmpl) continue;
+            size_t idx = ((reinterpret_cast<uintptr_t>(s.tmpl) >> 4) * 2654435761u) & newMask;
+            while (grown[idx].tmpl) idx = (idx + 1u) & newMask;
+            grown[idx] = s;
+        }
+        g_ebTmplPropsCache.swap(grown);
+    }
+
+    const size_t mask = g_ebTmplPropsCache.size() - 1u;
+    size_t idx = ((reinterpret_cast<uintptr_t>(tmpl) >> 4) * 2654435761u) & mask;
+    while (g_ebTmplPropsCache[idx].tmpl != nullptr) {
+        if (g_ebTmplPropsCache[idx].tmpl == tmpl) {
+            return g_ebTmplPropsCache[idx].canSkipConst != 0u;
+        }
+        idx = (idx + 1u) & mask;
+    }
+
+    const auto* tb = static_cast<const uint8_t*>(tmpl);
+    const float waterMin = *reinterpret_cast<const float*>(tb + 0x388);
+    const bool ok = (waterMin < 0.0f) && (tb[0x3F0] == 0u) && (g_fnEbTmplPropsUsed(tb + 0x22C) == 0u);
+    g_ebTmplPropsCache[idx].tmpl = tmpl;
+    g_ebTmplPropsCache[idx].canSkipConst = ok ? 1u : 0u;
+    ++g_ebTmplPropsCacheCount;
+    return ok;
+}
 
 struct PendingMidAdd {
     uint32_t id;
@@ -106,6 +167,7 @@ uint64_t g_statUpdRebuilds = 0;
 uint64_t g_statUpdIncAdd = 0;
 uint64_t g_statUpdIncRem = 0;
 uint64_t g_statUpdEbDormantSkip = 0;
+uint64_t g_statUpdEbConstSkip = 0;
 uint64_t g_statUpdEbActiveCall = 0;
 uint64_t g_statUpdEbActWater = 0;
 uint64_t g_statUpdEbActKeep = 0;
@@ -192,6 +254,8 @@ void rebuildFlatUpdate(void* objMgr) {
     g_trackedObjMgr = objMgr;
     g_flatUpdate.clear();
     g_ebMeta.clear();
+    g_ebTmplPropsCache.clear();
+    g_ebTmplPropsCacheCount = 0;
     g_nonEbIndices.clear();
     const uint8_t* om = static_cast<const uint8_t*>(objMgr);
     RbNode* head = *reinterpret_cast<RbNode* const*>(om + 0x4C);
@@ -288,6 +352,7 @@ inline bool isEffectBundleDormant(void* obj, EbMeta& e, uint32_t objFlags) {
         e.ebExpectedParent = curParent;
         e.ebWaterDryCached = 0u;
         e.ebParentIsSoldier = 0u;
+        if (e.ebConstState == 3u) e.ebConstState = 2u;
         if (e.ebCanBeDormant == 2u && curParent && g_cidSoldierPtr) {
             void* pTmpl = *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(curParent) + 0x14);
             if (pTmpl) {
@@ -337,6 +402,74 @@ inline bool isEffectBundleDormant(void* obj, EbMeta& e, uint32_t objFlags) {
         return true;
     }
     return true;
+}
+
+// 100% lossless fast-skip for permanent playing EffectBundles whose template has
+// waterMin < 0, tmpl[0x3F0] == 0, and !effectPropertiesUsed(tmpl+0x22C).
+// Verified against PRBF2.exe EffectBundle::handleUpdate (0x00643400..0x0064362F)
+// and updateEffectProperties (0x00641BE0..0x00641CA8): after one retail tick applies
+// the compile-time constant range[i].x values, subsequent ticks are pure no-ops.
+inline bool trySkipConstantEffectBundle(void* obj, EbMeta& e, uint32_t flags) {
+    if (e.ebCanBeDormant != 1u || e.ebConstState == 1u) return false;
+    const auto* eb = static_cast<const uint8_t*>(obj);
+    if (eb[0x15C] != 0u) return false; // m_startOnNextUpdate
+    if (eb[0x15D] == 0u) return false; // !m_keepUpdating
+    if (*reinterpret_cast<const uint32_t*>(eb + 0x164) != 0xBF800000u) return false; // m_timeToLive != -1.0f
+    // 0x00643483..0x006434DE: getObjectCacheID() ([eb+0x24]) > 0 with m_numEmittersPlaying == 0
+    // checks root parent armor/alive and may deactivate the bundle.
+    if (*reinterpret_cast<const uint32_t*>(eb + 0x24) != 0u &&
+        *reinterpret_cast<const int32_t*>(eb + 0x160) == 0) {
+        return false;
+    }
+
+    const void* tmpl = *reinterpret_cast<const void* const*>(eb + 0x14);
+    if (!tmpl) return false;
+    if (e.ebConstState == 0u || e.ebConstTmpl != tmpl) {
+        e.ebConstTmpl = tmpl;
+        e.ebConstInstFirst = nullptr;
+        e.ebConstInstLast = nullptr;
+        if (!queryEbTmplConstSkip(tmpl)) {
+            e.ebConstState = 1u;
+            return false;
+        }
+        e.ebConstState = 2u;
+    }
+
+    void* const instFirst = *reinterpret_cast<void* const*>(eb + 0x174);
+    void* const instLast  = *reinterpret_cast<void* const*>(eb + 0x178);
+    if (instFirst == instLast) {
+        if (e.ebConstState == 3u) e.ebConstState = 2u;
+        return false;
+    }
+
+    if ((flags & 4u) != 0u) {
+        // Retail 0x00643404: handleUpdate returns immediately when (flags & 4).
+        return true;
+    }
+
+    uintptr_t instHash = 0u;
+    auto* const pBegin = reinterpret_cast<void* const*>(instFirst);
+    auto* const pEnd   = reinterpret_cast<void* const*>(instLast);
+    if (pEnd <= pBegin || static_cast<size_t>(pEnd - pBegin) > 64u) {
+        return false;
+    }
+    for (void* const* p = pBegin; p != pEnd; ++p) {
+        instHash = (instHash * 1315423911u) ^ reinterpret_cast<uintptr_t>(*p);
+    }
+
+    if (e.ebConstState == 3u &&
+        e.ebConstInstFirst == instFirst &&
+        e.ebConstInstLast == instLast &&
+        e.ebConstInstHash == instHash) {
+        return true;
+    }
+
+    // Run one retail tick to guarantee all constant properties are applied to this instance set.
+    e.ebConstInstFirst = instFirst;
+    e.ebConstInstLast = instLast;
+    e.ebConstInstHash = instHash;
+    e.ebConstState = 3u;
+    return false;
 }
 
 inline void insertSortedFlatEntry(uint32_t id, void* obj) {
@@ -512,6 +645,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookUpdateObjects(void* objMgr, flo
     using FnHandleUpd = void (__attribute__((thiscall)) *)(void*, float, uint32_t);
 
     uint64_t localEbSkip = 0;
+    uint64_t localEbConstSkip = 0;
     uint64_t localEbCall = 0;
     uint64_t localOtherCall = 0;
     uint64_t localDistSkip = 0;
@@ -589,9 +723,16 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookUpdateObjects(void* objMgr, flo
                     continue;
                 }
                 const uint32_t metaIdx = e.metaIdx;
-                if (metaIdx < g_ebMeta.size() && isEffectBundleDormant(obj, g_ebMeta[metaIdx], objFlags)) {
-                    ++localEbSkip;
-                    continue;
+                if (metaIdx < g_ebMeta.size()) {
+                    EbMeta& meta = g_ebMeta[metaIdx];
+                    if (isEffectBundleDormant(obj, meta, objFlags)) {
+                        ++localEbSkip;
+                        continue;
+                    }
+                    if (trySkipConstantEffectBundle(obj, meta, flags)) {
+                        ++localEbConstSkip;
+                        continue;
+                    }
                 }
                 // EffectBundle is exempt from client distance culling -> dispatch directly
                 reinterpret_cast<FnHandleUpd>(vtblOf(obj)[0xAC / 4])(obj, dt, flags);
@@ -718,6 +859,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookUpdateObjects(void* objMgr, flo
 
     ++g_statUpdTicks;
     g_statUpdEbDormantSkip += localEbSkip;
+    g_statUpdEbConstSkip   += localEbConstSkip;
     g_statUpdEbActiveCall  += localEbCall;
     g_statUpdOtherCall     += localOtherCall;
     g_statUpdDistSkip      += localDistSkip;
@@ -731,11 +873,15 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookUpdateObjects(void* objMgr, flo
 
 using FnPhysNodeAddRem = void (__attribute__((thiscall)) *)(void*, void*);
 using FnPhysNodeUpdate = void (__attribute__((thiscall)) *)(void*, float, int, void*);
+using FnPhysNodeVoid   = void (__attribute__((thiscall)) *)(void*);
 
 FnPhysNodeAddRem g_origPhysAdd = nullptr;
 FnPhysNodeAddRem g_origPhysRem = nullptr;
 FnPhysNodeUpdate g_origPhysUpdate = nullptr;
+FnPhysNodeVoid   g_origPhysPostFrameUpdate = nullptr;
 void** g_basicPhysSysPtr = nullptr;
+uint8_t* g_physPostFrameFlagPtr = nullptr;
+void** g_physPostFrameAuxMgrPtr = nullptr;
 
 void* g_trackedPhysMgr = nullptr;
 std::vector<void*> g_flatPhysNodes;
@@ -907,6 +1053,155 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookPhysUpdate(void* mgr, float dt,
     g_statPhysUpdated += updated;
     g_statPhysSkipped += skipped;
     if (g_logEnabled) g_ticksPhysTotal += (qpcNow() - t0);
+}
+
+// Flat PhysicsNodeManager::postFrameUpdate (0x006FED50, vtable 0x009193B0 slot +0x24).
+// Retail walks m_physicsNodeList forward (head->next = newest-to-oldest). Since
+// g_flatPhysNodes stores oldest-to-newest (push_back on front-insert), reverse iteration
+// preserves the exact retail node order. Falls back verbatim when g_physDirty is set.
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookPhysPostFrameUpdate(void* mgr) {
+    void* gameLogic = g_gameLogicPtr ? *g_gameLogicPtr : nullptr;
+    if (gameLogic) {
+        using FnIsServer = uint8_t (__attribute__((thiscall)) *)(void*);
+        if (reinterpret_cast<FnIsServer>(vtblOf(gameLogic)[0x13C / 4])(gameLogic) != 0) {
+            g_origPhysPostFrameUpdate(mgr);
+            return;
+        }
+    }
+
+    const uint32_t listSize = mgr
+        ? *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(mgr) + 0x10)
+        : 0u;
+    if (!mgr || mgr != g_trackedPhysMgr || g_physDirty || listSize != g_physLiveCount) {
+        g_origPhysPostFrameUpdate(mgr);
+        return;
+    }
+
+    const uint8_t flag = g_physPostFrameFlagPtr ? *g_physPostFrameFlagPtr : 0u;
+    using FnGetObj = void* (__attribute__((thiscall)) *)(void*);
+    using FnVoid   = void (__attribute__((thiscall)) *)(void*);
+
+    const size_t n = g_flatPhysNodes.size();
+    for (size_t i = n; i-- > 0; ) {
+        if (i >= 4u) {
+            void* pNode = g_flatPhysNodes[i - 4u];
+            if (pNode) __builtin_prefetch(pNode, 0, 1);
+        }
+        void* node = g_flatPhysNodes[i];
+        if (!node) continue;
+        void** nVt = vtblOf(node);
+        void* obj = reinterpret_cast<FnGetObj>(nVt[0x28 / 4])(node);
+        if ((*reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(obj) + 0x04) & 1u) != 0u) {
+            continue;
+        }
+        if (flag != 0u) {
+            reinterpret_cast<FnVoid>(nVt[0x140 / 4])(node);
+        }
+        reinterpret_cast<FnVoid>(nVt[0x180 / 4])(node);
+    }
+
+    void* auxMgr = g_physPostFrameAuxMgrPtr ? *g_physPostFrameAuxMgrPtr : nullptr;
+    if (auxMgr) {
+        reinterpret_cast<FnVoid>(vtblOf(auxMgr)[0x34 / 4])(auxMgr);
+    }
+}
+
+// ===========================================================================
+// 2b. Wave C4: GameClient::predictRemoteObjects (0x004D5460) nullsub skips
+// ===========================================================================
+// Walks NetworkManager::m_activeDescriptors (+0x44) in exact VC7.1 RB-tree order,
+// clearing netObj[0x0C] identically, and skips indirect calls to verified ICF-folded
+// `ret 4` nullsub ::predict implementations (0x005AB2A0, 0x0057F33A).
+// Detoured at function entry so bench/hook's callsite hook at 0x1C060E chains cleanly.
+using FnPredictRemote = uint8_t (__attribute__((thiscall)) *)(void*, float);
+using FnNetObjPredict = void (__attribute__((thiscall)) *)(void*, float);
+
+FnPredictRemote g_origPredictRemote = nullptr;
+uint8_t* g_predRemoteStubPage = nullptr;
+size_t   g_predRemoteStubUsed = 0u;
+void**   g_netMgrPtr = nullptr;
+void**   g_playerMgrPtrPred = nullptr;
+double*  g_gameClockPtr = nullptr;
+void*    g_nullPredictFn1 = nullptr;
+void*    g_nullPredictFn2 = nullptr;
+
+uint64_t g_statPredRemoteTicks = 0;
+uint64_t g_statPredNullSkip = 0;
+
+PR_HOOK_ALIGN uint8_t __attribute__((thiscall)) hookPredictRemoteObjects(void* gameClient, float unusedDt) {
+    void* netMgr = g_netMgrPtr ? *g_netMgrPtr : nullptr;
+    void* playerMgr = g_playerMgrPtrPred ? *g_playerMgrPtrPred : nullptr;
+    if (!netMgr || !playerMgr || !g_gameClockPtr) {
+        return g_origPredictRemote(gameClient, unusedDt);
+    }
+
+    const float now = static_cast<float>((*g_gameClockPtr) * 1000.0);
+    uint16_t skipId1 = 0u;
+    uint16_t skipId2 = 0u;
+
+    using FnGetPtr = void* (__attribute__((thiscall)) *)(void*);
+    void* localPlayer = reinterpret_cast<FnGetPtr>(vtblOf(playerMgr)[0x30 / 4])(playerMgr);
+    if (localPlayer) {
+        void** pVt = vtblOf(localPlayer);
+        void* veh1 = reinterpret_cast<FnGetPtr>(pVt[0x44 / 4])(localPlayer);
+        if (veh1) {
+            void* no1 = reinterpret_cast<FnGetPtr>(vtblOf(veh1)[0xD4 / 4])(veh1);
+            if (no1) skipId1 = *reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(no1) + 0x04);
+        }
+        void* veh2 = reinterpret_cast<FnGetPtr>(pVt[0xA0 / 4])(localPlayer);
+        if (veh2) {
+            void* no2 = reinterpret_cast<FnGetPtr>(vtblOf(veh2)[0xD4 / 4])(veh2);
+            if (no2) skipId2 = *reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(no2) + 0x04);
+        }
+    }
+
+    const auto* mapBase = static_cast<const uint8_t*>(netMgr) + 0x44;
+    RbNode* head = *reinterpret_cast<RbNode* const*>(mapBase + 0x04);
+    RbNode* it = head ? head->left : nullptr;
+    uint64_t localNullSkip = 0;
+
+    while (it && it != head) {
+        const auto* desc = static_cast<const uint8_t*>(it->value);
+        if (desc) {
+            const uint8_t* grpBegin = *reinterpret_cast<const uint8_t* const*>(desc + 0x10);
+            const uint8_t* grpEnd   = *reinterpret_cast<const uint8_t* const*>(desc + 0x14);
+            if (grpBegin && grpBegin != grpEnd) {
+                void* const* firstVec    = *reinterpret_cast<void* const* const*>(grpBegin + 0x04);
+                void* const* firstVecEnd = *reinterpret_cast<void* const* const*>(grpBegin + 0x08);
+                if (firstVec && firstVec != firstVecEnd && *firstVec &&
+                    static_cast<const uint8_t*>(*firstVec)[0x0C] != 0u) {
+                    const uint16_t gid = *reinterpret_cast<const uint16_t*>(desc + 0x04);
+                    if (gid != skipId1 && gid != skipId2) {
+                        for (const uint8_t* grp = grpBegin; grp != grpEnd; grp += 0x10) {
+                            void* const* cur  = *reinterpret_cast<void* const* const*>(grp + 0x04);
+                            void* const* last = *reinterpret_cast<void* const* const*>(grp + 0x08);
+                            for (; cur != last; ++cur) {
+                                auto* obj = static_cast<uint8_t*>(*cur);
+                                auto* netObj = *reinterpret_cast<uint8_t* const*>(obj + 0x18);
+                                if (!netObj) continue;
+                                netObj[0x0C] = 0u;
+                                void* predFn = vtblOf(netObj)[0x14 / 4];
+                                if (predFn == g_nullPredictFn1 || predFn == g_nullPredictFn2) {
+                                    ++localNullSkip;
+                                    continue;
+                                }
+                                reinterpret_cast<FnNetObjPredict>(predFn)(netObj, now);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (!it->isnil) {
+            it = vc71NextNode<RbNode, &RbNode::isnil>(it);
+        } else {
+            break;
+        }
+    }
+
+    ++g_statPredRemoteTicks;
+    g_statPredNullSkip += localNullSkip;
+    return 1u;
 }
 
 // ===========================================================================
@@ -1132,6 +1427,7 @@ void initSimPhysNodes(uint8_t* exeBase) {
     using namespace proffsets::exe;
     g_fnGetTickCount      = reinterpret_cast<FnGetTickCount>(exeBase + kFn_WorldPref_GetTickCount);
     g_fnCheckMessages     = reinterpret_cast<FnObjMgrCheckMsgs>(exeBase + kFn_ObjMgr_CheckMessages);
+    g_fnEbTmplPropsUsed   = reinterpret_cast<FnEbTmplPropsUsed>(exeBase + kFn_EbTmpl_PropsUsedRva);
     g_effectBundleVtbl       = exeBase + kVtable_EffectBundle;
     g_fnObjGetAbsPos         = exeBase + kFn_Obj_GetAbsPos;
     g_fnObjGetUpdateFreqType = exeBase + kFn_Obj_GetUpdateFreqType;
@@ -1142,7 +1438,12 @@ void initSimPhysNodes(uint8_t* exeBase) {
     g_cidEffectBundle     = *reinterpret_cast<const uint32_t*>(exeBase + kGlobal_CID_EffectBundleTmpl);
     g_cidAirDraftEff      = *reinterpret_cast<const uint32_t*>(exeBase + kGlobal_CID_AirDraftEffTmpl);
     g_cidWheelEff         = *reinterpret_cast<const uint32_t*>(exeBase + kGlobal_CID_WheelEffTmpl);
-    g_basicPhysSysPtr     = reinterpret_cast<void**>(exeBase + kGlobal_BasicPhysicsSystem);
+    g_basicPhysSysPtr        = reinterpret_cast<void**>(exeBase + kGlobal_BasicPhysicsSystem);
+    g_physPostFrameFlagPtr   = exeBase + kGlobal_PhysPostFrameFlagRva;
+    g_physPostFrameAuxMgrPtr = reinterpret_cast<void**>(exeBase + kGlobal_PhysPostFrameAuxMgrRva);
+    g_netMgrPtr              = reinterpret_cast<void**>(exeBase + kGlobal_NetworkManager);
+    g_playerMgrPtrPred       = reinterpret_cast<void**>(exeBase + kGlobal_PlayerManager);
+    g_gameClockPtr           = reinterpret_cast<double*>(exeBase + kGlobal_GameClockRva);
 }
 
 int installObjMgrUpdateHooks(uint8_t* exeBase, SimOptLogFn logFn) {
@@ -1194,12 +1495,47 @@ int installPhysNodeMgrHooks(uint8_t* exeBase, SimOptLogFn logFn) {
         g_origPhysRem = reinterpret_cast<FnPhysNodeAddRem>(orig);
         ++pnOk;
     }
+    int postFrameOk = 0;
     if (pnOk == 2 &&
         patchVtableSlotRva(vtPhysMgr, kSlot_PhysicsNodeMgr_Update, exeBase, kFn_PhysNodeMgr_Update,
                            reinterpret_cast<const void*>(&hookPhysUpdate), &orig, logFn, "PhysNodeMgr::update")) {
         g_origPhysUpdate = reinterpret_cast<FnPhysNodeUpdate>(orig);
         ++pnOk;
     }
+    if (g_origPhysAdd && g_origPhysRem &&
+        patchVtableSlotRva(vtPhysMgr, kSlot_PhysNodeMgr_PostFrameUpdate, exeBase, kFn_PhysNodeMgr_PostFrameUpdateRva,
+                           reinterpret_cast<const void*>(&hookPhysPostFrameUpdate), &orig, logFn, "PhysNodeMgr::postFrameUpdate")) {
+        g_origPhysPostFrameUpdate = reinterpret_cast<FnPhysNodeVoid>(orig);
+        postFrameOk = 1;
+    }
+
+    int predNullOk = 0;
+    static const uint8_t kRet4Bytes[3] = {0xC2, 0x04, 0x00};
+    uint8_t* null1 = exeBase + kFn_NullPredict1Rva;
+    uint8_t* null2 = exeBase + kFn_NullPredict2Rva;
+    g_nullPredictFn1 = (std::memcmp(null1, kRet4Bytes, sizeof(kRet4Bytes)) == 0) ? null1 : nullptr;
+    g_nullPredictFn2 = (std::memcmp(null2, kRet4Bytes, sizeof(kRet4Bytes)) == 0) ? null2 : nullptr;
+    if (g_nullPredictFn1 || g_nullPredictFn2) {
+        static const uint8_t kPredRemoteExpected[6] = {0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x14};
+        if (patchDetourWithTrampoline(
+                exeBase + kFn_PredictRemote,
+                kPredRemoteExpected, sizeof(kPredRemoteExpected),
+                reinterpret_cast<const void*>(&hookPredictRemoteObjects),
+                reinterpret_cast<void**>(&g_origPredictRemote),
+                g_predRemoteStubPage, g_predRemoteStubUsed,
+                logFn,
+                "GameClient::predictRemoteObjects")) {
+            predNullOk = 1;
+            if (g_predRemoteStubPage) {
+                protectExecStubReadOnly(g_predRemoteStubPage);
+            }
+        }
+    }
+    if (logFn) {
+        logFn("sim_opt Wave C4 hooks installed: postFrameUpdate=%d/1 predictRemote=%d/1 (null1=%p null2=%p)",
+              postFrameOk, predNullOk, g_nullPredictFn1, g_nullPredictFn2);
+    }
+
     installPlayerMgrSortHooks(exeBase, logFn);
     return pnOk;
 }
@@ -1207,6 +1543,8 @@ int installPhysNodeMgrHooks(uint8_t* exeBase, SimOptLogFn logFn) {
 void resetSimPhysNodeCaches() {
     g_flatUpdate.clear();
     g_ebMeta.clear();
+    g_ebTmplPropsCache.clear();
+    g_ebTmplPropsCacheCount = 0;
     g_nonEbIndices.clear();
     g_pendingMidAdds.clear();
     g_pendingMidAddSeq = 0;
@@ -1228,6 +1566,7 @@ void resetSimPhysNodeCaches() {
 
 bool hasSimPhysNodeStats() noexcept {
     return g_statUpdTicks != 0 || g_statPhysTicks != 0 ||
+           g_statPredRemoteTicks != 0 ||
            g_statSortByScoreFast != 0 || g_statSortByScoreFb != 0 ||
            g_statSortByRankFast != 0 || g_statSortByRankFb != 0;
 }
@@ -1235,12 +1574,13 @@ bool hasSimPhysNodeStats() noexcept {
 void logSimPhysNodeStats(SimOptLogFn logFn, double toMs) {
     const double updMsPerTick = g_statUpdTicks ? (g_ticksUpdTotal * toMs / g_statUpdTicks) : 0.0;
 
-    logFn("sim_opt updateObjects: ticks=%llu avg=%.3fms/t rebuilds=%llu incAdd=%llu incRem=%llu | ebDormantSkip=%.1f/t ebActiveCall=%.1f/t (water=%.1f keep=%.1f ttl=%.1f inst=%.1f play=%.1f) otherCall=%.1f/t distSkip=%.1f/t flag1Skip=%.1f/t",
+    logFn("sim_opt updateObjects: ticks=%llu avg=%.3fms/t rebuilds=%llu incAdd=%llu incRem=%llu | ebDormantSkip=%.1f/t ebConstSkip=%.1f/t ebActiveCall=%.1f/t (water=%.1f keep=%.1f ttl=%.1f inst=%.1f play=%.1f) otherCall=%.1f/t distSkip=%.1f/t flag1Skip=%.1f/t",
           static_cast<unsigned long long>(g_statUpdTicks), updMsPerTick,
           static_cast<unsigned long long>(g_statUpdRebuilds),
           static_cast<unsigned long long>(g_statUpdIncAdd),
           static_cast<unsigned long long>(g_statUpdIncRem),
           g_statUpdTicks ? (static_cast<double>(g_statUpdEbDormantSkip) / g_statUpdTicks) : 0.0,
+          g_statUpdTicks ? (static_cast<double>(g_statUpdEbConstSkip) / g_statUpdTicks) : 0.0,
           g_statUpdTicks ? (static_cast<double>(g_statUpdEbActiveCall) / g_statUpdTicks) : 0.0,
           g_statUpdTicks ? (static_cast<double>(g_statUpdEbActWater) / g_statUpdTicks) : 0.0,
           g_statUpdTicks ? (static_cast<double>(g_statUpdEbActKeep) / g_statUpdTicks) : 0.0,
@@ -1250,6 +1590,12 @@ void logSimPhysNodeStats(SimOptLogFn logFn, double toMs) {
           g_statUpdTicks ? (static_cast<double>(g_statUpdOtherCall) / g_statUpdTicks) : 0.0,
           g_statUpdTicks ? (static_cast<double>(g_statUpdDistSkip) / g_statUpdTicks) : 0.0,
           g_statUpdTicks ? (static_cast<double>(g_statUpdFlag1Skip) / g_statUpdTicks) : 0.0);
+
+    if (g_statPredRemoteTicks) {
+        logFn("sim_opt predictRemote: ticks=%llu predNullSkip=%.1f/t",
+              static_cast<unsigned long long>(g_statPredRemoteTicks),
+              static_cast<double>(g_statPredNullSkip) / g_statPredRemoteTicks);
+    }
 
     if (g_statSortByScoreFast || g_statSortByScoreFb || g_statSortByRankFast || g_statSortByRankFb) {
         logFn("sim_opt playerSort: sortByScoreFast=%llu sortByScoreFb=%llu sortByRankFast=%llu sortByRankFb=%llu",

@@ -80,6 +80,8 @@ void initSpriteOpt(uint8_t* rendBase);
 PR_HOOK_ALIGN void __attribute__((thiscall)) hookSpriteParticlePrep(
     void* rawSelf, void* view, VC71Vector<void*>* emitList, float frameDt, uint32_t flag1P);
 SpriteStats getSpriteStats();
+void resetSpriteOptCaches();
+void logSpriteOptStats(LogFn logFn);
 
 // ---------------------------------------------------------------------------
 // anim_lod_opt.cpp
