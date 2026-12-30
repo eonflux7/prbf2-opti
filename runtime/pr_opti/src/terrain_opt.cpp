@@ -1982,16 +1982,16 @@ bool g_optTerrainDetailLod = false;
 PR_HOOK_ALIGN void __attribute__((thiscall)) hookTerrainDrawMain(void* self) {
     if (g_optTerrainDetailLod && self) {
         // PR's TerrainShader_Hi.fxh hardcodes FullDetail->LowDetail fade Boundary = 300.0m,
-        // while retail TerrainCuller switches patches from lod 0 to lod 1 at ~75m (param18=100*0.75).
-        // Raising the floor to 320m (and zoomScale to 430) keeps patches in FullDetail until
-        // smoothstep(0, 300, dist) reaches 1.0, eliminating terrain texture LOD patch pops.
+        // while retail TerrainCuller::param18 (lodSwitchDistance) is 64/80/100 (48/60/75m at 1x zoom).
+        // Raising only param18 (+0x18) to 430 (~322m at 1x zoom) leaves param14 (baseCellSize=64)
+        // untouched and skips Low terrain quality (terr+0x35E != 0, which has no FullDetail pass).
         auto* terr = static_cast<uint8_t*>(self);
-        auto* culler = *reinterpret_cast<uint8_t**>(terr + 0x3BC);
-        if (culler) {
-            auto& floorDist = *reinterpret_cast<int32_t*>(culler + 0x14);
-            auto& zoomScale = *reinterpret_cast<int32_t*>(culler + 0x18);
-            if (floorDist < 320) floorDist = 320;
-            if (zoomScale < 430) zoomScale = 430;
+        if (terr[0x35E] == 0u) {
+            auto* culler = *reinterpret_cast<uint8_t**>(terr + 0x3BC);
+            if (culler) {
+                auto& lodSwitch = *reinterpret_cast<int32_t*>(culler + 0x18);
+                if (lodSwitch < 430) lodSwitch = 430;
+            }
         }
     }
     TerrainDirectScope scope(self, TerrainDrawMode::Main);
