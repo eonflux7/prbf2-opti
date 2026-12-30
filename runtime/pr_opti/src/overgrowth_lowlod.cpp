@@ -357,10 +357,6 @@ void packFastRebuildJob(OgFastRebuildJob& rj, const OgCachedLodGeom* lodGeoms, u
             }
 
             if (sm.idxCount > 0) {
-                if (baseV + static_cast<size_t>(sm.vertCount) > 65536u) {
-                    rj.overflowed = 1u;
-                    return;
-                }
                 uint16_t* dstI = iBase[b] + baseI;
                 const uint16_t* srcI = sm.indices;
                 const uint16_t vOff = static_cast<uint16_t>(baseV);
@@ -475,8 +471,13 @@ bool cellLowLodMatchesExact(const OverGrowthCellRaw* cell,
         const bool inClose = evalInstanceCloseDist(inst, tm, camPos, distSq, drawRadSq);
         if (matched && outMinMargin) {
             const float absDrawRad = std::fabs(tm.cullRadiusScale * inst->cullRadius + tm.extraDist);
-            const float margin = std::fabs(std::sqrt(distSq) - absDrawRad);
-            if (margin < minMargin) minMargin = margin;
+            const float band = minMargin + 1e-4f;
+            const float lo = (absDrawRad > band) ? (absDrawRad - band) : 0.0f;
+            const float hi = absDrawRad + band;
+            if (distSq >= lo * lo && distSq <= hi * hi) {
+                const float margin = std::fabs(std::sqrt(distSq) - absDrawRad);
+                if (margin < minMargin) minMargin = margin;
+            }
         }
 
         if (matched) {

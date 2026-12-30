@@ -1,7 +1,6 @@
 #include "ra_internal.h"
 
 #include <algorithm>
-#include <cctype>
 #include <cstdio>
 #include <cstring>
 
@@ -20,7 +19,7 @@ struct CtabConstant {
     uint16_t cols;
     uint16_t elements;
     uint16_t structMembers;
-    std::string memberDebug; // e.g. "dir(1x3),color(1x4)"
+    bool isLightStruct;  // true iff 5 members match {pos(1x3), dir(1x3), color(1x4), specularColor(1x4), attenuation(1x1)}
     bool exclusive;      // true iff no other CTAB constant overlaps [regIndex, regIndex + regCount)
     uint16_t memberKlass;
     uint16_t memberRows;
@@ -28,11 +27,11 @@ struct CtabConstant {
     uint32_t memberElements;
 };
 
-static std::string lowerAscii(const char* s) {
+static std::string toLowerAsciiStr(const char* s) {
     std::string out;
     if (!s) return out;
     while (*s) {
-        out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(*s))));
+        out.push_back(static_cast<char>(toLowerAscii(static_cast<unsigned char>(*s))));
         ++s;
     }
     return out;
@@ -84,7 +83,7 @@ static void parseShaderCtab(const DWORD* bytecode,
                             uint16_t memberKlass = 0, memberRows = 0, memberCols = 0;
                             uint32_t memberElements = 0;
                             uint32_t memberInfoOff = 0;
-                            std::string memberDebug;
+                            bool isLightStruct = false;
                             if (typeOff <= ctabLen && ctabLen - typeOff >= 16) {
                                 std::memcpy(&klass, ctab + typeOff, 2);
                                 std::memcpy(&rows, ctab + typeOff + 4, 2);
@@ -95,6 +94,20 @@ static void parseShaderCtab(const DWORD* bytecode,
                                 if (klass == 5 && structMembers > 0 && structMembers <= 16 &&
                                     memberInfoOff <= ctabLen &&
                                     ctabLen - memberInfoOff >= static_cast<size_t>(structMembers) * 8) {
+                                    struct ExpectedLightMember {
+                                        const char* name;
+                                        size_t nameLen;
+                                        uint16_t rows;
+                                        uint16_t cols;
+                                    };
+                                    static constexpr ExpectedLightMember kLightMembers[5] = {
+                                        {"pos", 3, 1, 3},
+                                        {"dir", 3, 1, 3},
+                                        {"color", 5, 1, 4},
+                                        {"specularColor", 13, 1, 4},
+                                        {"attenuation", 11, 1, 1},
+                                    };
+                                    bool lightMatch = (structMembers == 5);
                                     for (uint16_t mi = 0; mi < structMembers; ++mi) {
                                         uint32_t mNameOff = 0, mTypeOff = 0;
                                         std::memcpy(&mNameOff, ctab + memberInfoOff + mi * 8, 4);
@@ -114,24 +127,29 @@ static void parseShaderCtab(const DWORD* bytecode,
                                             memberCols = mc;
                                             memberElements = me;
                                         }
-                                        if (mNameOff < ctabLen) {
-                                            const char* mn = reinterpret_cast<const char*>(ctab + mNameOff);
-                                            const size_t mMax = ctabLen - mNameOff;
-                                            size_t mLen = 0;
-                                            while (mLen < mMax && mn[mLen] != '\0') ++mLen;
-                                            if (mLen == 0 || mLen == mMax) continue;
-                                            if (!memberDebug.empty()) memberDebug += ",";
-                                            char mbuf[64];
-                                            std::snprintf(mbuf, sizeof(mbuf), "%.*s(%ux%u)",
-                                                          static_cast<int>(mLen), mn, mr, mc);
-                                            memberDebug += mbuf;
+                                        if (lightMatch) {
+                                            if (mNameOff >= ctabLen) {
+                                                lightMatch = false;
+                                            } else {
+                                                const char* mn = reinterpret_cast<const char*>(ctab + mNameOff);
+                                                const size_t mMax = ctabLen - mNameOff;
+                                                size_t mLen = 0;
+                                                while (mLen < mMax && mn[mLen] != '\0') ++mLen;
+                                                const auto& exp = kLightMembers[mi];
+                                                if (mLen == mMax || mLen != exp.nameLen ||
+                                                    mr != exp.rows || mc != exp.cols ||
+                                                    std::memcmp(mn, exp.name, exp.nameLen) != 0) {
+                                                    lightMatch = false;
+                                                }
+                                            }
                                         }
                                     }
+                                    isLightStruct = lightMatch;
                                 }
                             }
-                            std::string key = lowerAscii(namePtr);
+                            std::string key = toLowerAsciiStr(namePtr);
                             outMap[key] = CtabConstant{regSet, regIdx, regCnt, klass, rows, cols,
-                                                       elements, structMembers, std::move(memberDebug), true,
+                                                       elements, structMembers, isLightStruct, true,
                                                        memberKlass, memberRows, memberCols, memberElements};
                         }
                         // Mark register exclusivity across FLOAT4 registers (regSet == 2)
@@ -259,7 +277,7 @@ static bool compileParamSet(RaShaderRaw* self,
                             bool isRoadShader,
                             bool isInstanceSet,
                             std::vector<DirectOp>& outDirectOps,
-                            std::vector<DirectOpMeta>& outDirectMetas,
+                            std::vector<DirectOpMeta>* outDirectMetas,
                             std::vector<DirectOp>& outFallbackOps,
                             std::vector<DirectOpMeta>& outFallbackMetas,
                             uint32_t& directCount,
@@ -318,7 +336,7 @@ static bool compileParamSet(RaShaderRaw* self,
             bool resolved = false;
             bool resolvedPreDrawRs = false;
             if (kind != HolderKind::Unknown && rawName && rawName[0]) {
-                std::string lname = lowerAscii(rawName);
+                std::string lname = toLowerAsciiStr(rawName);
 
                 // 0. Technique pass render-state bindings (purely pass render state -> StateManager::SetRenderState)
                 if (isMeshShader &&
@@ -387,7 +405,7 @@ static bool compileParamSet(RaShaderRaw* self,
                     auto checkLightStruct = [](const CtabConstant& c) -> bool {
                         return c.regSet == 2 && c.exclusive && c.klass == 5 &&
                                c.elements <= 1 && c.regCount >= 1 && c.regCount <= 5 &&
-                               c.memberDebug == "pos(1x3),dir(1x3),color(1x4),specularColor(1x4),attenuation(1x1)";
+                               c.isLightStruct;
                     };
                     bool okL = true;
                     bool foundL = false;
@@ -551,19 +569,29 @@ static bool compileParamSet(RaShaderRaw* self,
                             }
                         }
                         if (okReg && foundAny) {
-                            if (kind == HolderKind::Vec4 || kind == HolderKind::Vec2 ||
+                            if (kind == HolderKind::Vec4 || kind == HolderKind::Vec3 || kind == HolderKind::Vec2 ||
                                 kind == HolderKind::Float || kind == HolderKind::FloatSplat) {
-                                if (lname == "lightmapoffset") op.u.dedupTag = 1;
-                                else if (lname == "transparency") op.u.dedupTag = 2;
-                                else if (lname == "overgrowthambient") op.u.dedupTag = 3;
-                                else if (lname == "posunpack") op.u.dedupTag = 4;
-                                else if (lname == "normalunpack") op.u.dedupTag = 5;
-                                else if (lname == "texunpack") op.u.dedupTag = 6;
-                                else if (lname == "windspeed") op.u.dedupTag = 7;
-                                else if (lname == "hemimapskycolor") op.u.dedupTag = 8;
-                                else if (lname == "heightoverterrain") op.u.dedupTag = 9;
-                                else if (lname == "invhemiheightscale") op.u.dedupTag = 10;
-                                else if (lname == "staticgloss") op.u.dedupTag = 11;
+                                if (lname == "lightmapoffset") op.u.val.dedupTag = 1;
+                                else if (lname == "transparency") op.u.val.dedupTag = (kind == HolderKind::Vec4) ? 22 : 2;
+                                else if (lname == "overgrowthambient") op.u.val.dedupTag = 3;
+                                else if (lname == "posunpack") op.u.val.dedupTag = 4;
+                                else if (lname == "normalunpack") op.u.val.dedupTag = 5;
+                                else if (lname == "texunpack") op.u.val.dedupTag = 6;
+                                else if (lname == "windspeed") op.u.val.dedupTag = 7;
+                                else if (lname == "hemimapskycolor") op.u.val.dedupTag = 8;
+                                else if (lname == "heightoverterrain") op.u.val.dedupTag = 9;
+                                else if (lname == "invhemiheightscale") op.u.val.dedupTag = 10;
+                                else if (lname == "staticgloss") op.u.val.dedupTag = (kind == HolderKind::Vec4) ? 23 : 11;
+                                else if (lname == "objectspacecampos") op.u.val.dedupTag = 12;
+                                else if (lname == "reflectivity") op.u.val.dedupTag = 13;
+                                else if (lname == "specularcolor") op.u.val.dedupTag = 14;
+                                else if (lname == "pointcolor") op.u.val.dedupTag = 15;
+                                else if (lname == "watercolor") op.u.val.dedupTag = 16;
+                                else if (lname == "waterscroll") op.u.val.dedupTag = 17;
+                                else if (lname == "worldspacecampos") op.u.val.dedupTag = 18;
+                                else if (lname == "specularpower") op.u.val.dedupTag = 19;
+                                else if (lname == "watercycletime") op.u.val.dedupTag = 20;
+                                else if (lname == "waterheight") op.u.val.dedupTag = 21;
                             }
                             resolved = true;
                         }
@@ -578,9 +606,11 @@ static bool compileParamSet(RaShaderRaw* self,
                 outFallbackMetas.push_back(meta);
             } else if (resolved) {
                 ++directCount;
-                op.metaIdx = static_cast<uint32_t>(outDirectMetas.size());
+                if (outDirectMetas) {
+                    op.metaIdx = static_cast<uint32_t>(outDirectMetas->size());
+                    outDirectMetas->push_back(meta);
+                }
                 outDirectOps.push_back(op);
-                outDirectMetas.push_back(meta);
             } else {
                 op.kind = HolderKind::EffectFallback;
                 ++fallbackCount;
@@ -610,7 +640,6 @@ static void buildInstancingPlan(PassPlan& plan,
     const bool isTrunk = (shaderName == "trunkstmdetail" || shaderName == "trunkstmbase");
     if (!isStmShader && !isLeaf && !isTrunk) return;
 
-    plan.instIsLeaf = isLeaf;
     plan.instVsSources.clear();
     plan.instBatchSharedOps.clear();
     plan.instStmPsFixup = InstStmWorldPsFixup{};
@@ -742,7 +771,12 @@ static void buildInstancingPlan(PassPlan& plan,
                     plan.instStmPsFixup.lightsPsReg = op.psReg;
                     plan.instStmPsFixup.lightsPsCount = op.psCount;
                 } else if (isLeaf) {
-                    plan.instBatchSharedOps.push_back(op);
+                    if (op.psCount > 0) {
+                        DirectOp sharedOp = op;
+                        sharedOp.vsReg = -1;
+                        sharedOp.vsCount = 0;
+                        plan.instBatchSharedOps.push_back(sharedOp);
+                    }
                 } else {
                     return;
                 }
@@ -852,8 +886,142 @@ static void buildInstancingPlan(PassPlan& plan,
         ++k;
     }
 
+    // Classify validated fast-pack layout for packInstancesToVbImpl.
+    plan->instFastPack = InstFastPackKind::Generic;
+    const auto& steps = plan->instPackSteps;
+    const uint32_t strideFloats = plan->instProg.strideBytes / 4u;
+    if (steps.size() == 2u && strideFloats == 28u &&
+        steps[0].kind == InstPackKind::Mat4T4 && steps[0].blockIdx == 1u && steps[0].dstFloats == 0u &&
+        steps[1].kind == InstPackKind::Mat4T3 && steps[1].blockIdx == 1u && steps[1].dstFloats == 16u) {
+        plan->instFastPack = InstFastPackKind::Stm28;
+    } else if (steps.size() == 3u && strideFloats == 32u &&
+               steps[0].kind == InstPackKind::Mat4T4 && steps[0].blockIdx == 1u && steps[0].dstFloats == 0u &&
+               steps[1].kind == InstPackKind::Mat4T3 && steps[1].blockIdx == 1u && steps[1].dstFloats == 16u &&
+               steps[2].kind == InstPackKind::Vec4   && steps[2].blockIdx == 1u && steps[2].dstFloats == 28u) {
+        plan->instFastPack = InstFastPackKind::Stm32;
+    } else if (steps.size() >= 4u && steps.size() <= 6u &&
+               steps[0].kind == InstPackKind::Mat4T4 && steps[0].blockIdx == 1u && steps[0].dstFloats == 0u &&
+               steps[1].kind == InstPackKind::Mat4T3 && steps[1].blockIdx == 1u && steps[1].dstFloats == 16u) {
+        bool ok = true;
+        bool hasLight = false;
+        uint8_t lightBlk = 0;
+        uint32_t lightOff = 0;
+        uint8_t lightKindMask = 0;
+        uint8_t windCnt = 0;
+        for (size_t si = 2; si < steps.size(); ++si) {
+            const InstPackStep& st = steps[si];
+            if (st.kind == InstPackKind::LightPos ||
+                st.kind == InstPackKind::LightDir ||
+                st.kind == InstPackKind::LightColor) {
+                if (st.blockIdx != 1u && st.blockIdx != 3u) { ok = false; break; }
+                const uint8_t bit = (st.kind == InstPackKind::LightPos) ? 1u
+                                  : (st.kind == InstPackKind::LightDir) ? 2u : 4u;
+                if (lightKindMask & bit) { ok = false; break; }
+                lightKindMask |= bit;
+                if (!hasLight) {
+                    hasLight = true;
+                    lightBlk = st.blockIdx;
+                    lightOff = st.byteOffset;
+                } else if (st.blockIdx != lightBlk || st.byteOffset != lightOff) {
+                    ok = false;
+                    break;
+                }
+            } else if (st.kind == InstPackKind::FloatSplat && st.blockIdx == 1u && windCnt == 0u) {
+                ++windCnt;
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if (ok && hasLight) {
+            plan->instFastPack = InstFastPackKind::Mat4PairLight;
+        }
+    }
+
     ++g_statInstShadersBuilt;
     return true;
+}
+
+static void fuseContiguousVsOps(std::vector<DirectOp>& ops) {
+    constexpr uint32_t kMaxBatchRegs = 32u;
+    const size_t n = ops.size();
+    if (n < 2u) return;
+
+    std::vector<size_t> cands;
+    cands.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        const DirectOp& op = ops[i];
+        if (isVsBatchEligibleKind(op.kind) &&
+            op.vsReg >= 0 && op.vsCount >= 1u && op.vsCount <= 4u &&
+            op.psReg < 0 &&
+            op.u.val.dedupTag == 0u &&
+            op.u.val.vsBatchLen == 0u) {
+            cands.push_back(i);
+        }
+    }
+    if (cands.size() < 2u) return;
+
+    std::sort(cands.begin(), cands.end(), [&](size_t a, size_t b) {
+        if (ops[a].vsReg != ops[b].vsReg) return ops[a].vsReg < ops[b].vsReg;
+        return a < b;
+    });
+
+    // Partition sorted candidates into maximal contiguous runs (totalRegs <= 32).
+    // batchIdOf[origIdx] = index into runs[] if part of a run of length >= 2, else -1.
+    struct Run {
+        size_t start;
+        size_t len;
+        uint32_t totalRegs;
+        bool emitted;
+    };
+    std::vector<Run> runs;
+    std::vector<int32_t> batchIdOf(n, -1);
+
+    size_t pos = 0;
+    while (pos < cands.size()) {
+        size_t runStart = pos;
+        int32_t curEnd = ops[cands[pos]].vsReg + static_cast<int32_t>(ops[cands[pos]].vsCount);
+        uint32_t totalRegs = static_cast<uint32_t>(ops[cands[pos]].vsCount);
+        ++pos;
+        while (pos < cands.size()) {
+            const DirectOp& nxt = ops[cands[pos]];
+            if (nxt.vsReg != curEnd || totalRegs + static_cast<uint32_t>(nxt.vsCount) > kMaxBatchRegs) {
+                break;
+            }
+            curEnd += static_cast<int32_t>(nxt.vsCount);
+            totalRegs += static_cast<uint32_t>(nxt.vsCount);
+            ++pos;
+        }
+        const size_t runLen = pos - runStart;
+        if (runLen >= 2u) {
+            const int32_t rid = static_cast<int32_t>(runs.size());
+            runs.push_back(Run{runStart, runLen, totalRegs, false});
+            for (size_t k = 0; k < runLen; ++k) {
+                batchIdOf[cands[runStart + k]] = rid;
+            }
+        }
+    }
+    if (runs.empty()) return;
+
+    std::vector<DirectOp> out;
+    out.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        const int32_t rid = batchIdOf[i];
+        if (rid < 0) {
+            out.push_back(ops[i]);
+            continue;
+        }
+        Run& r = runs[static_cast<size_t>(rid)];
+        if (r.emitted) continue;
+        r.emitted = true;
+        const size_t headPos = out.size();
+        for (size_t k = 0; k < r.len; ++k) {
+            out.push_back(ops[cands[r.start + k]]);
+        }
+        out[headPos].u.val.vsBatchLen = static_cast<uint8_t>(r.len);
+        out[headPos].u.val.vsBatchRegs = static_cast<uint8_t>(r.totalRegs);
+    }
+    ops.swap(out);
 }
 
 const PassPlan* getOrCompilePlan(RaShaderRaw* self, RenderQueueEntryRaw* entry) {
@@ -869,7 +1037,7 @@ const PassPlan* getOrCompilePlan(RaShaderRaw* self, RenderQueueEntryRaw* entry) 
     plan.canBypass = false;
     ++g_statPlansCompiled;
 
-    std::string shaderName = lowerAscii(self->name.c_str());
+    std::string shaderName = toLowerAsciiStr(self->name.c_str());
     const bool isStmShader = (shaderName.rfind("stm", 0) == 0);
     const bool isOgShader =
         (shaderName == "leaf" || shaderName == "leafog" || shaderName == "leafshadowed" ||
@@ -895,22 +1063,84 @@ const PassPlan* getOrCompilePlan(RaShaderRaw* self, RenderQueueEntryRaw* entry) 
     if ((!vsConsts.empty() || !psConsts.empty()) && !vsHasPres && !psHasPres) {
         bool okT = compileParamSet(self, entry, self->templateParams, vsConsts, psConsts,
                                    isStmShader, isOgShader, isBmShader, isSmShader, isWaterShader, isRoadShader, false,
-                                   plan.directTemplateOps, plan.directTemplateMetas,
+                                   plan.directTemplateOps, nullptr,
                                    plan.templateFallbackOps, plan.templateFallbackMetas,
                                    directCnt, fallbackCnt);
         bool okI = okT && compileParamSet(self, entry, self->instanceParams, vsConsts, psConsts,
                                           isStmShader, isOgShader, isBmShader, isSmShader, isWaterShader, isRoadShader, true,
-                                          plan.directConstOps, plan.directConstMetas,
+                                          plan.directConstOps, &plan.directConstMetas,
                                           plan.instanceFallbackOps, plan.instanceFallbackMetas,
                                           directCnt, fallbackCnt);
         if (okI && directCnt > 0) {
             plan.canBypass = true;
-            // Fuse contiguous VS Mat4 constant uploads (e.g., c0[4] + c4[3] -> c0[7]).
+            // Non-pointlight RaShaderSM: _USEPERPIXELHEMIMAP_ is undefined in PR, so PS_SkinnedMesh
+            // only uses (float3x3)World (psCount == 3) inside Ra_GetWorldLightDir(-Lights[0].dir).
+            // Upload PS World = Identity once per pass and transform Lights[0].dir to world-space
+            // so both World and Lights PS uploads deduplicate across soldiers with bit-exact visuals.
+            if (isSmShader && shaderName.find("pointlight") == std::string::npos) {
+                size_t worldIdx = ~static_cast<size_t>(0);
+                size_t lightsIdx = ~static_cast<size_t>(0);
+                uint32_t worldMatches = 0;
+                uint32_t lightsMatches = 0;
+                for (size_t i = 0; i < plan.directConstOps.size(); ++i) {
+                    const DirectOp& op = plan.directConstOps[i];
+                    if (op.metaIdx >= plan.directConstMetas.size()) continue;
+                    const std::string nm = toLowerAsciiStr(plan.directConstMetas[op.metaIdx].debugName);
+                    if (op.kind == HolderKind::Mat4 && op.psReg >= 0 && op.psCount == 3u && nm == "world") {
+                        worldIdx = i;
+                        ++worldMatches;
+                    } else if (op.kind == HolderKind::LightRecordPtr && op.vsReg < 0 &&
+                               op.psReg >= 0 && op.psCount >= 3u && op.psCount <= 5u && nm == "lights") {
+                        lightsIdx = i;
+                        ++lightsMatches;
+                    }
+                }
+                if (worldMatches == 1u && lightsMatches == 1u) {
+                    DirectOp& wOp = plan.directConstOps[worldIdx];
+                    const DirectOp& lOp = plan.directConstOps[lightsIdx];
+                    plan.smWorldPsFixup.active           = true;
+                    plan.smWorldPsFixup.worldBlockIdx    = wOp.blockIdx;
+                    plan.smWorldPsFixup.worldPsTranspose = wOp.psTranspose;
+                    plan.smWorldPsFixup.worldPsReg       = wOp.psReg;
+                    plan.smWorldPsFixup.worldPsCount     = wOp.psCount;
+                    plan.smWorldPsFixup.worldByteOffset  = wOp.byteOffset;
+                    plan.smWorldPsFixup.lightsBlockIdx   = lOp.blockIdx;
+                    plan.smWorldPsFixup.lightsPsReg      = lOp.psReg;
+                    plan.smWorldPsFixup.lightsPsCount    = lOp.psCount;
+                    plan.smWorldPsFixup.lightsByteOffset = lOp.byteOffset;
+                    wOp.psReg = -1;
+                    wOp.psCount = 0;
+                    plan.directConstOps.erase(plan.directConstOps.begin() + static_cast<ptrdiff_t>(lightsIdx));
+                }
+            }
+            // General contiguous VS-only non-dedup constant-range batching (up to 32 regs).
+            fuseContiguousVsOps(plan.directTemplateOps);
+            fuseContiguousVsOps(plan.directConstOps);
+            // Fuse remaining contiguous VS Mat4 pairs (e.g., world[VS+PS] + wvp[VS] -> c0[7]).
             if (plan.directConstOps.size() >= 2) {
                 std::vector<bool> merged(plan.directConstOps.size(), false);
+                for (size_t i = 0; i < plan.directConstOps.size(); ) {
+                    if (isVsBatchHead(plan.directConstOps[i])) {
+                        const uint32_t blen = plan.directConstOps[i].u.val.vsBatchLen;
+                        for (uint32_t k = 0; k < blen && i + k < plan.directConstOps.size(); ++k) {
+                            merged[i + k] = true;
+                        }
+                        i += blen;
+                    } else {
+                        ++i;
+                    }
+                }
                 std::vector<DirectOp> fused;
                 fused.reserve(plan.directConstOps.size());
                 for (size_t i = 0; i < plan.directConstOps.size(); ++i) {
+                    if (isVsBatchHead(plan.directConstOps[i])) {
+                        const uint32_t blen = plan.directConstOps[i].u.val.vsBatchLen;
+                        for (uint32_t k = 0; k < blen && i + k < plan.directConstOps.size(); ++k) {
+                            fused.push_back(plan.directConstOps[i + k]);
+                        }
+                        i += blen - 1u;
+                        continue;
+                    }
                     if (merged[i]) continue;
                     const DirectOp& a = plan.directConstOps[i];
                     if (a.kind == HolderKind::Mat4 && a.vsReg >= 0 &&
@@ -951,9 +1181,6 @@ const PassPlan* getOrCompilePlan(RaShaderRaw* self, RenderQueueEntryRaw* entry) 
                 }
                 plan.directConstOps.swap(fused);
             }
-            for (const auto& op : plan.directTemplateOps) {
-                if (op.kind == HolderKind::Bytes) { plan.hasTemplateBytesOp = true; break; }
-            }
             for (const auto& op : plan.directConstOps) {
                 if (op.kind == HolderKind::Bytes) { plan.hasConstBytesOp = true; break; }
             }
@@ -968,7 +1195,6 @@ const PassPlan* getOrCompilePlan(RaShaderRaw* self, RenderQueueEntryRaw* entry) 
             populatePlanProbeSummary(plan, shaderName, vsVer, psVer);
         } else {
             plan.directTemplateOps.clear();
-            plan.directTemplateMetas.clear();
             plan.directConstOps.clear();
             plan.directConstMetas.clear();
             plan.templateFallbackOps.clear();
@@ -990,7 +1216,18 @@ const PassPlan* getOrCompilePlan(RaShaderRaw* self, RenderQueueEntryRaw* entry) 
         if (!plan.directConstOps.empty()) {
             extra += ",Ivs=";
             bool firstR = true;
-            for (const auto& op : plan.directConstOps) {
+            for (size_t i = 0; i < plan.directConstOps.size(); ) {
+                const auto& op = plan.directConstOps[i];
+                if (isVsBatchHead(op)) {
+                    char rbuf[32];
+                    std::snprintf(rbuf, sizeof(rbuf), "%sc%d[%u]",
+                                  firstR ? "" : "+", op.vsReg,
+                                  static_cast<uint32_t>(op.u.val.vsBatchRegs));
+                    extra += rbuf;
+                    firstR = false;
+                    i += op.u.val.vsBatchLen;
+                    continue;
+                }
                 if (op.vsReg >= 0) {
                     const uint32_t cnt = (op.kind == HolderKind::FusedMat4Pair)
                         ? (static_cast<uint32_t>(op.vsCount) + op.u.fused.vsCount2)
@@ -1000,6 +1237,7 @@ const PassPlan* getOrCompilePlan(RaShaderRaw* self, RenderQueueEntryRaw* entry) 
                     extra += rbuf;
                     firstR = false;
                 }
+                ++i;
             }
         }
         if (isBmShader || isSmShader) {

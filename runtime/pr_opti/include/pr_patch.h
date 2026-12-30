@@ -5,6 +5,7 @@
 #endif
 #include <windows.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -34,6 +35,31 @@ inline bool isReadable(const void* ptr, size_t len) noexcept {
     const uintptr_t offset = p - base;
     return offset < mbi.RegionSize && len <= (mbi.RegionSize - offset);
 }
+
+struct ReadRangeCache {
+    uintptr_t base = 0u;
+    uintptr_t end  = 0u;
+
+    inline bool isReadable(const void* ptr, size_t len) noexcept {
+        if (!ptr) return false;
+        if (len == 0u) return true;
+        const uintptr_t p = reinterpret_cast<uintptr_t>(ptr);
+        if (p >= base && p < end && len <= (end - p)) return true;
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(ptr, &mbi, sizeof(mbi)) == 0) return false;
+        if (mbi.State != MEM_COMMIT) return false;
+        if (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) return false;
+        const uintptr_t rbase = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+        if (p < rbase) return false;
+        const uintptr_t offset = p - rbase;
+        if (offset >= mbi.RegionSize || len > (mbi.RegionSize - offset)) return false;
+        if (mbi.RegionSize <= UINTPTR_MAX - rbase) {
+            base = rbase;
+            end  = rbase + mbi.RegionSize;
+        }
+        return true;
+    }
+};
 
 class ScopedProtect {
 public:
@@ -290,6 +316,7 @@ inline bool patchDetourWithTrampoline(uint8_t* site, const uint8_t* expected, si
         return false;
     }
     if (outOrig) *outOrig = tramp;
+    std::atomic_thread_fence(std::memory_order_release);
     writeRel32Instr(site, 0xE9, len, newTarget);
     guard.flushCode();
     return true;

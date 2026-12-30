@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "pr_offsets.h"
+#include "pr_patch.h"
 #include "srw_lock.h"
 
 namespace propti::frame {
@@ -121,8 +122,18 @@ struct SkelTlsScratch {
     PreppedStage preppedStages[kSkelMaxPreppedStages];
 };
 
+// Verified retail RVAs (PRBF2.exe v1.9.0.1)
+constexpr uintptr_t kFn_Skel_Transform     = 0x3F5360; // 0x007F5360 Skeleton::transform
+constexpr uintptr_t kFn_Skel_ApplyIkSolver = 0x3F32A0; // 0x007F32A0 Skeleton::applyIkSolver
+constexpr size_t    kSkelIkHandleStride    = 84u;      // 0x54 bytes
+
 using FnSkelExecAnims = void (__attribute__((thiscall)) *)(SkeletonRaw*);
+using FnSkelApplyIk   = int  (__attribute__((thiscall)) *)(SkeletonRaw*, const void*);
 FnSkelExecAnims g_origSkelExecAnims = nullptr;
+FnSkelApplyIk   g_origSkelApplyIk   = nullptr;
+bool g_skelTransformHooked = false;
+// Serializes fallback calls into retail's non-thread-safe global g_boneStaging[256].
+SRWLOCK g_origSkelFallbackLock = SRWLOCK_INIT;
 
 std::atomic<DWORD> g_skelTlsIndex{TLS_OUT_OF_INDEXES};
 INIT_ONCE g_skelTlsOnce = INIT_ONCE_STATIC_INIT;
@@ -399,10 +410,7 @@ inline void sampleBoneAnimFast(const DecodedAnimFrame& df, int boneIndex,
     const bool tySame = decodeChannelPair(bd, 5, df.frameA, df.frameB, frameCount, df.posScale, ta.y, tb.y);
     const bool tzSame = decodeChannelPair(bd, 6, df.frameA, df.frameB, frameCount, df.posScale, ta.z, tb.z);
 
-    if ((txSame && tySame && tzSame) ||
-        (std::fabs(ta.x - tb.x) <= FLT_EPSILON &&
-         std::fabs(ta.y - tb.y) <= FLT_EPSILON &&
-         std::fabs(ta.z - tb.z) <= FLT_EPSILON)) {
+    if (txSame && tySame && tzSame) {
         outPos = ta;
     } else {
         const float f = df.frac;
@@ -502,16 +510,10 @@ void calculateTransformedFast(SkeletonRaw* skel, int boneIndex, const DecodedAni
 
     Quat inv{0.0f, 0.0f, 0.0f, 1.0f};
     quatFromMatFast(inv, hierarchy);
-    const float lenSq = inv.x * inv.x + inv.y * inv.y + inv.z * inv.z + inv.w * inv.w;
+    // quatFromMatFast always returns a unit quaternion, so inverse == conjugate.
     inv.x = -inv.x;
     inv.y = -inv.y;
     inv.z = -inv.z;
-    if (std::fabs(lenSq) <= FLT_EPSILON) {
-        inv = {0.0f, 0.0f, 0.0f, 0.0f};
-    } else {
-        const float s = 1.0f / lenSq;
-        inv.w *= s; inv.x *= s; inv.y *= s; inv.z *= s;
-    }
 
     const float ax = accum.x, ay = accum.y, az = accum.z, aw = accum.w;
     outRot.w = inv.w * aw - (ay * inv.y + ax * inv.x + az * inv.z);
@@ -520,12 +522,171 @@ void calculateTransformedFast(SkeletonRaw* skel, int boneIndex, const DecodedAni
     outRot.z = inv.z * aw + (ax * inv.y - ay * inv.x) + inv.w * az;
 }
 
+// ---------------------------------------------------------------------------
+// 5. SSE2 Skeleton::transform (PRBF2.exe 0x007F5360)
+// ---------------------------------------------------------------------------
+// Matches retail Mat4::mult (0x006D9840): row-vector affine product (out = a * b).
+// Safe for in-place aliasing (&out == &a or &out == &b) and 100% thread-safe.
+inline void mat4AffineMultSSE(Mat4& out, const Mat4& a, const Mat4& b) noexcept {
+    const __m128 b0 = _mm_loadu_ps(b.m + 0);
+    const __m128 b1 = _mm_loadu_ps(b.m + 4);
+    const __m128 b2 = _mm_loadu_ps(b.m + 8);
+    const __m128 b3 = _mm_loadu_ps(b.m + 12);
+
+    const __m128 a0 = _mm_loadu_ps(a.m + 0);
+    const __m128 r0 = _mm_add_ps(
+        _mm_add_ps(_mm_mul_ps(_mm_shuffle_ps(a0, a0, _MM_SHUFFLE(0, 0, 0, 0)), b0),
+                   _mm_mul_ps(_mm_shuffle_ps(a0, a0, _MM_SHUFFLE(1, 1, 1, 1)), b1)),
+        _mm_mul_ps(_mm_shuffle_ps(a0, a0, _MM_SHUFFLE(2, 2, 2, 2)), b2));
+
+    const __m128 a1 = _mm_loadu_ps(a.m + 4);
+    const __m128 r1 = _mm_add_ps(
+        _mm_add_ps(_mm_mul_ps(_mm_shuffle_ps(a1, a1, _MM_SHUFFLE(0, 0, 0, 0)), b0),
+                   _mm_mul_ps(_mm_shuffle_ps(a1, a1, _MM_SHUFFLE(1, 1, 1, 1)), b1)),
+        _mm_mul_ps(_mm_shuffle_ps(a1, a1, _MM_SHUFFLE(2, 2, 2, 2)), b2));
+
+    const __m128 a2 = _mm_loadu_ps(a.m + 8);
+    const __m128 r2 = _mm_add_ps(
+        _mm_add_ps(_mm_mul_ps(_mm_shuffle_ps(a2, a2, _MM_SHUFFLE(0, 0, 0, 0)), b0),
+                   _mm_mul_ps(_mm_shuffle_ps(a2, a2, _MM_SHUFFLE(1, 1, 1, 1)), b1)),
+        _mm_mul_ps(_mm_shuffle_ps(a2, a2, _MM_SHUFFLE(2, 2, 2, 2)), b2));
+
+    const __m128 a3 = _mm_loadu_ps(a.m + 12);
+    const __m128 r3 = _mm_add_ps(
+        _mm_add_ps(
+            _mm_add_ps(_mm_mul_ps(_mm_shuffle_ps(a3, a3, _MM_SHUFFLE(0, 0, 0, 0)), b0),
+                       _mm_mul_ps(_mm_shuffle_ps(a3, a3, _MM_SHUFFLE(1, 1, 1, 1)), b1)),
+            _mm_mul_ps(_mm_shuffle_ps(a3, a3, _MM_SHUFFLE(2, 2, 2, 2)), b2)),
+        b3);
+
+    _mm_storeu_ps(out.m + 0, r0);
+    _mm_storeu_ps(out.m + 4, r1);
+    _mm_storeu_ps(out.m + 8, r2);
+    _mm_storeu_ps(out.m + 12, r3);
+    out.m[3] = 0.0f;
+    out.m[7] = 0.0f;
+    out.m[11] = 0.0f;
+    out.m[15] = 1.0f;
+}
+
+// Matches retail Mat4::rotMult (0x006D9CC0) with explicit translation copy & affine col 3.
+inline void mat4RotMultCopyTransSSE(Mat4& out, const Mat4& a, const Mat4& b) noexcept {
+    const __m128 b0 = _mm_loadu_ps(b.m + 0);
+    const __m128 b1 = _mm_loadu_ps(b.m + 4);
+    const __m128 b2 = _mm_loadu_ps(b.m + 8);
+
+    const __m128 a0 = _mm_loadu_ps(a.m + 0);
+    const __m128 r0 = _mm_add_ps(
+        _mm_add_ps(_mm_mul_ps(_mm_shuffle_ps(a0, a0, _MM_SHUFFLE(0, 0, 0, 0)), b0),
+                   _mm_mul_ps(_mm_shuffle_ps(a0, a0, _MM_SHUFFLE(1, 1, 1, 1)), b1)),
+        _mm_mul_ps(_mm_shuffle_ps(a0, a0, _MM_SHUFFLE(2, 2, 2, 2)), b2));
+
+    const __m128 a1 = _mm_loadu_ps(a.m + 4);
+    const __m128 r1 = _mm_add_ps(
+        _mm_add_ps(_mm_mul_ps(_mm_shuffle_ps(a1, a1, _MM_SHUFFLE(0, 0, 0, 0)), b0),
+                   _mm_mul_ps(_mm_shuffle_ps(a1, a1, _MM_SHUFFLE(1, 1, 1, 1)), b1)),
+        _mm_mul_ps(_mm_shuffle_ps(a1, a1, _MM_SHUFFLE(2, 2, 2, 2)), b2));
+
+    const __m128 a2 = _mm_loadu_ps(a.m + 8);
+    const __m128 r2 = _mm_add_ps(
+        _mm_add_ps(_mm_mul_ps(_mm_shuffle_ps(a2, a2, _MM_SHUFFLE(0, 0, 0, 0)), b0),
+                   _mm_mul_ps(_mm_shuffle_ps(a2, a2, _MM_SHUFFLE(1, 1, 1, 1)), b1)),
+        _mm_mul_ps(_mm_shuffle_ps(a2, a2, _MM_SHUFFLE(2, 2, 2, 2)), b2));
+
+    const __m128 t = _mm_loadu_ps(a.m + 12);
+    _mm_storeu_ps(out.m + 0, r0);
+    _mm_storeu_ps(out.m + 4, r1);
+    _mm_storeu_ps(out.m + 8, r2);
+    _mm_storeu_ps(out.m + 12, t);
+    out.m[3] = 0.0f;
+    out.m[7] = 0.0f;
+    out.m[11] = 0.0f;
+    out.m[15] = 1.0f;
+}
+
+// Replaces retail Skeleton::transform (0x007F5360):
+//   - calls TLS-safe hookSkeletonExecuteAnimations directly
+//   - drops dead accum.rotMult chain on override bones (verified unused in 0x007F5360..0x007F55C4)
+//   - uses SSE2 affine 4x4 multiplies (zero shared global scratch, 100% thread-safe)
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookSkeletonTransform(SkeletonRaw* skel, const Mat4* parent, int maxDepth) {
+    if (!skel) return;
+    hookSkeletonExecuteAnimations(skel);
+
+    const int boneCount = skel->boneCount;
+    SkeletonBoneRaw* const bones = skel->bones;
+    const SkeletonBoneTmplRaw* const boneTemplates = skel->boneTemplates;
+    Mat4* const transforms = skel->transforms;
+    if (boneCount <= 0 || !bones || !boneTemplates || !transforms) return;
+
+    for (int i = 0; i < boneCount; ++i) {
+        const SkeletonBoneRaw& bone = bones[i];
+        const SkeletonBoneTmplRaw& tmpl = boneTemplates[i];
+        Mat4& out = transforms[i];
+        const int parentIndex = static_cast<int>(tmpl.parentIndex);
+
+        if (!bone.transformEnabled || (maxDepth >= 0 && tmpl.depth > maxDepth)) {
+            if (parentIndex >= 0 && parentIndex < boneCount) {
+                const Mat4& p = transforms[parentIndex];
+                out.m[12] = p.m[12];
+                out.m[13] = p.m[13];
+                out.m[14] = p.m[14];
+            }
+            continue;
+        }
+
+        if (bone.ikHandleIndex != -1) {
+            const uint8_t* const ikBase = skel->ikHandles.first;
+            if (g_origSkelApplyIk && ikBase && bone.ikHandleIndex >= 0) {
+                const int nextIdx = g_origSkelApplyIk(
+                    skel, ikBase + static_cast<size_t>(bone.ikHandleIndex) * kSkelIkHandleStride);
+                if (nextIdx >= i) {
+                    i = nextIdx;
+                }
+            }
+            continue;
+        }
+
+        if (parentIndex < 0) {
+            if (parent) {
+                mat4AffineMultSSE(out, bone.transform, *parent);
+            } else {
+                out = bone.transform;
+            }
+            if (bone.overrideMat) {
+                mat4AffineMultSSE(out, out, *bone.overrideMat);
+            }
+        } else if (parentIndex < boneCount) {
+            const Mat4& p = transforms[parentIndex];
+            if (!bone.overrideMat) {
+                mat4AffineMultSSE(out, bone.transform, p);
+            } else {
+                Mat4 tmp;
+                mat4AffineMultSSE(tmp, bone.transform, p);
+                mat4RotMultCopyTransSSE(out, tmp, *bone.overrideMat);
+            }
+        }
+    }
+}
+
 } // namespace
 
 void initInterpSkel(uint8_t* exeBase) {
     initFrameInterpOpt(exeBase);
     g_iatRandPtr        = reinterpret_cast<FnCrtRand*>(exeBase + proffsets::exe::kIat_Msvcr71_Rand);
     g_origSkelExecAnims = reinterpret_cast<FnSkelExecAnims>(exeBase + proffsets::exe::kFn_Skel_ExecuteAnimations);
+    g_origSkelApplyIk   = reinterpret_cast<FnSkelApplyIk>(exeBase + kFn_Skel_ApplyIkSolver);
+    if (!g_skelTransformHooked) {
+        // Leaves 0x007F5370 intact so frame_opt.cpp's call-site patch still verifies cleanly.
+        static const uint8_t kSkelTransformExpected[9] = {
+            0x55, 0x8B, 0xEC, 0x81, 0xEC, 0x08, 0x01, 0x00, 0x00
+        };
+        g_skelTransformHooked = patchRel32Jump(
+            exeBase + kFn_Skel_Transform,
+            kSkelTransformExpected, sizeof(kSkelTransformExpected),
+            reinterpret_cast<const void*>(&hookSkeletonTransform),
+            nullptr,
+            "Skeleton::transform");
+    }
 }
 
 PR_HOOK_ALIGN void __attribute__((thiscall)) hookSkeletonExecuteAnimations(SkeletonRaw* skel) {
@@ -537,19 +698,26 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookSkeletonExecuteAnimations(Skele
         ? static_cast<size_t>(skel->pending.last - skel->pending.first)
         : 0u;
 
-    if (boneCount <= 0 || pendingCount == 0u) {
+    SkeletonBoneRaw* const bones = skel->bones;
+    if (boneCount <= 0 || pendingCount == 0u || !bones) {
         if (skel->pending.first) skel->pending.last = skel->pending.first;
         return;
     }
 
     if (pendingCount > kSkelMaxPreppedStages) {
-        if (g_origSkelExecAnims) g_origSkelExecAnims(skel);
+        if (g_origSkelExecAnims) {
+            SrwExclusiveGuard lk(g_origSkelFallbackLock);
+            g_origSkelExecAnims(skel);
+        }
         return;
     }
 
     SkelTlsScratch* const scratch = acquireSkelTlsScratch();
     if (!scratch) {
-        if (g_origSkelExecAnims) g_origSkelExecAnims(skel);
+        if (g_origSkelExecAnims) {
+            SrwExclusiveGuard lk(g_origSkelFallbackLock);
+            g_origSkelExecAnims(skel);
+        }
         return;
     }
     BoneStagingSlot* const stagingBase = scratch->boneStaging;
@@ -590,8 +758,6 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookSkeletonExecuteAnimations(Skele
     // Keep m_pendingStages capacity warm (like ELF) instead of freeing/reallocating every frame!
     skel->pending.last = skel->pending.first;
 
-    SkeletonBoneRaw* bones = skel->bones;
-    if (!bones) return;
     const float baseWeight = skel->baseWeight;
 
     const bool logStats = g_logEnabled;

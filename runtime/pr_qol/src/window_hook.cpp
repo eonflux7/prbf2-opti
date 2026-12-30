@@ -22,6 +22,7 @@ static_assert(sizeof(RawInputHeader64) == 24, "RawInputHeader64 must be 24 bytes
 
 using FnWndProc = LRESULT(CALLBACK*)(HWND, UINT, WPARAM, LPARAM);
 FnWndProc g_origWndProc = nullptr;
+uintptr_t g_exeBase = 0;
 LogFn g_logFn = nullptr;
 
 std::atomic<HWND> g_gameHwnd{nullptr};
@@ -41,13 +42,14 @@ std::atomic<uint64_t> g_hwSetCursorGuards{0};
 
 std::atomic<bool> g_borderlessEnabled{false};
 std::atomic<bool> g_borderlessLogged{false};
+std::atomic<bool> g_clearedEngineFullscreen{false};
 std::atomic<uint64_t> g_borderlessApplies{0};
 std::atomic<uint64_t> g_borderlessPosClamps{0};
 std::atomic<uint64_t> g_borderlessStyleStrips{0};
 thread_local bool t_inBorderlessPos = false;
 
 constexpr DWORD kBorderlessStripStyle =
-    WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU;
+    WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU | WS_MAXIMIZE;
 constexpr DWORD kBorderlessStripExStyle =
     WS_EX_TOPMOST | WS_EX_DLGMODALFRAME | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE | WS_EX_WINDOWEDGE;
 
@@ -64,13 +66,52 @@ bool getMonitorRectForWindow(HWND hwnd, RECT& outRc) {
     return true;
 }
 
+void clearEngineFullscreenFlag(HWND hwnd) {
+    if (!g_exeBase || !hwnd) return;
+    auto** pMainWin = reinterpret_cast<uint8_t**>(g_exeBase + proffsets::exe::kGlobal_MainWindow);
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!VirtualQuery(pMainWin, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT) return;
+    uint8_t* winObj = *pMainWin;
+    if (!winObj) return;
+    if (!VirtualQuery(winObj, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT) return;
+    // Verify Window::m_hwnd (+0x10) matches hwnd before clearing Window::m_fullscreen (+0x38).
+    // Clearing m_fullscreen stops Window::wndProc from posting ECCore event 15 (CEActivateApp)
+    // on Alt-Tab, which otherwise freezes BF2Engine::byte52 / RendDX9Base::appActive and causes
+    // DWM Independent-Flip black-screen flicker on Windows.
+    HWND objHwnd = *reinterpret_cast<HWND*>(winObj + 0x10);
+    if (objHwnd != hwnd) return;
+    if (winObj[0x38] != 0) {
+        winObj[0x38] = 0;
+        if (g_logFn && !g_clearedEngineFullscreen.exchange(true, std::memory_order_acq_rel)) {
+            g_logFn("borderless: cleared Window::m_fullscreen on mainWindow=%p (hwnd=%p) for flicker-free Alt-Tab",
+                    winObj, hwnd);
+        }
+    }
+}
+
+std::atomic<uint32_t> g_borderlessRectRetries{0};
+
 void enforceBorderlessIfDecorated(HWND hwnd) {
     if (!g_borderlessEnabled.load(std::memory_order_relaxed) || t_inBorderlessPos) return;
     if (!hwnd || !IsWindow(hwnd) || IsIconic(hwnd)) return;
     const DWORD style = static_cast<DWORD>(GetWindowLongA(hwnd, GWL_STYLE));
     const DWORD exStyle = static_cast<DWORD>(GetWindowLongA(hwnd, GWL_EXSTYLE));
-    if ((style & (WS_CAPTION | WS_THICKFRAME)) != 0 || (exStyle & WS_EX_TOPMOST) != 0) {
+    const bool styleBad = ((style & (WS_CAPTION | WS_THICKFRAME | WS_MAXIMIZE)) != 0) ||
+                          ((exStyle & WS_EX_TOPMOST) != 0);
+    if (styleBad) {
         applyBorderlessWindow(hwnd);
+        return;
+    }
+    RECT monRc{}, curRc{};
+    if (getMonitorRectForWindow(hwnd, monRc) && GetWindowRect(hwnd, &curRc)) {
+        if (curRc.left != monRc.left || curRc.top != monRc.top ||
+            curRc.right != monRc.right || curRc.bottom != monRc.bottom) {
+            if (g_borderlessRectRetries.fetch_add(1, std::memory_order_relaxed) < 4u) {
+                applyBorderlessWindow(hwnd);
+            }
+        } else {
+            g_borderlessRectRetries.store(0, std::memory_order_relaxed);
+        }
     }
 }
 
@@ -201,12 +242,18 @@ LRESULT CALLBACK hookWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         return DefWindowProcA(hwnd, msg, wParam, lParam);
     }
 
-    if (msg == WM_SYSCOMMAND && ((wParam & 0xFFF0u) == SC_KEYMENU) &&
-        g_appFocused.load(std::memory_order_relaxed)) {
-        // Prevent tapping Alt (freelook / Mumble PTT / squad radio) in borderless windowed mode
-        // from activating Win32's modal window-menu loop and stalling rendering/input.
-        g_suppressedSysMenu.fetch_add(1, std::memory_order_relaxed);
-        return 0;
+    if (msg == WM_SYSCOMMAND) {
+        const WPARAM cmd = (wParam & 0xFFF0u);
+        if (cmd == SC_KEYMENU && g_appFocused.load(std::memory_order_relaxed)) {
+            // Prevent tapping Alt (freelook / Mumble PTT / squad radio) in borderless windowed mode
+            // from activating Win32's modal window-menu loop and stalling rendering/input.
+            g_suppressedSysMenu.fetch_add(1, std::memory_order_relaxed);
+            return 0;
+        }
+        if (g_borderlessEnabled.load(std::memory_order_relaxed) &&
+            (cmd == SC_MOVE || cmd == SC_SIZE || cmd == SC_MAXIMIZE)) {
+            return 0;
+        }
     }
 
     if ((msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) &&
@@ -423,6 +470,7 @@ int drainViaGetRawInputBuffer(RawMouseDataCallback cb) {
 } // namespace
 
 bool installWindowHook(uintptr_t exeBase, LogFn logFn) {
+    g_exeBase = exeBase;
     g_logFn = logFn;
     if (g_origWndProc) return true;
 
@@ -579,6 +627,8 @@ void applyBorderlessWindow(HWND hwnd) {
     if (!hwnd || !IsWindow(hwnd) || IsIconic(hwnd)) return;
     if (t_inBorderlessPos) return;
 
+    clearEngineFullscreenFlag(hwnd);
+
     RECT rc{};
     if (!getMonitorRectForWindow(hwnd, rc)) return;
 
@@ -607,6 +657,9 @@ void applyBorderlessWindow(HWND hwnd) {
         ~ReentrancyGuard() { flag = false; }
     } guard(t_inBorderlessPos);
 
+    if (IsZoomed(hwnd)) {
+        ShowWindow(hwnd, SW_RESTORE);
+    }
     if (styleDiff) {
         SetWindowLongA(hwnd, GWL_STYLE, static_cast<LONG>(targetStyle));
     }
@@ -614,17 +667,20 @@ void applyBorderlessWindow(HWND hwnd) {
         SetWindowLongA(hwnd, GWL_EXSTYLE, static_cast<LONG>(targetExStyle));
     }
     const bool wasTopmost = ((curExStyle & WS_EX_TOPMOST) != 0);
-    if (wasTopmost) {
-        SetWindowPos(hwnd, HWND_NOTOPMOST, monX, monY, monW, monH,
-                     SWP_FRAMECHANGED | SWP_NOOWNERZORDER | SWP_NOACTIVATE);
-    } else {
-        SetWindowPos(hwnd, nullptr, monX, monY, monW, monH,
-                     SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE);
-    }
+    const HWND insertAfter = wasTopmost ? HWND_NOTOPMOST : HWND_TOP;
+    SetWindowPos(hwnd, insertAfter, monX, monY, monW, monH,
+                 SWP_FRAMECHANGED | SWP_NOOWNERZORDER);
     g_borderlessApplies.fetch_add(1, std::memory_order_relaxed);
     if (g_logFn && !g_borderlessLogged.exchange(true, std::memory_order_acq_rel)) {
-        g_logFn("borderless: applied to hwnd=%p monitor=(%d,%d %dx%d)",
-                hwnd, monX, monY, monW, monH);
+        RECT afterWin{}, afterCli{};
+        GetWindowRect(hwnd, &afterWin);
+        GetClientRect(hwnd, &afterCli);
+        g_logFn("borderless: applied to hwnd=%p monitor=(%d,%d %dx%d) style=0x%08lX->0x%08lX ex=0x%08lX->0x%08lX win=(%ld,%ld %ldx%ld) cli=(%ldx%ld)",
+                hwnd, monX, monY, monW, monH,
+                static_cast<unsigned long>(curStyle), static_cast<unsigned long>(targetStyle),
+                static_cast<unsigned long>(curExStyle), static_cast<unsigned long>(targetExStyle),
+                afterWin.left, afterWin.top, afterWin.right - afterWin.left, afterWin.bottom - afterWin.top,
+                afterCli.right - afterCli.left, afterCli.bottom - afterCli.top);
     }
 }
 

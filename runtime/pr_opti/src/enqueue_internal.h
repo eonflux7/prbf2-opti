@@ -121,7 +121,6 @@ extern void**                g_bmStateMgrPtr;
 extern const VC71Vector<uint32_t>* g_bmQualityMasks;
 extern uint8_t**             g_bmEnvTexOwnerPtr;
 extern const Mat4*           g_bmZeroMatCached;
-extern SRWLOCK               g_shaderLookupLock;
 
 extern void* g_vtableStaticMesh;
 extern void* g_vtableBundledMesh;
@@ -162,84 +161,89 @@ constexpr uint32_t kMaxWindAffectors = 128u;
 constexpr uint32_t kMaxDynamicLights = 128u;
 
 struct FrameSnapshot {
-    bool valid = false;
-    void* mainView = nullptr;
-    void* viewDup = nullptr;
+    // --- Worker-hot fields (packed into the first ~320 bytes) ---
+    alignas(16) float camRelViewProjF[16] = {};
+    FrustumPlanesRaw frustum;
     Mat4 camMat;
     Mat4 dupCamMat;
     Mat4 viewProj;
     double dupCamPosD[3] = {0.0, 0.0, 0.0};
-    alignas(16) float camRelViewProjF[16] = {};
-    bool hasCamRelViewProjD = false;
-    FrustumPlanesRaw frustum;
-    float invZoom = 1.0f;
-    uint32_t frameOrdinal = 0;
 
-    float lodScale = 1.0f;
-    bool shaderLodEnabled = false;
-    float shaderLodThresholds[4] = {};
-
-    uint32_t raPath = 0;
-    bool useLodAsQuality = false;
+    uint8_t** poolEntries = nullptr;
+    void* transparencyQueue = nullptr;
     const uint32_t* qualityMasksFirst = nullptr;
     uint32_t qualityMasksCount = 0;
 
-    bool smrEnabled = true;
-    bool smrCullMaterials = true;
-    bool smrForceLod0 = false;
+    float invZoom = 1.0f;
+    float lodScale = 1.0f;
+    uint32_t frameOrdinal = 0;
+    uint32_t raPath = 0;
     int32_t smrMaxLightmapLod = 9;
-    bool allowOvergrowth = true;
-    bool qualityUsesLightmaps = true;
+    float shaderLodThresholds[4] = {};
 
     Vec3 staticSunColor{1.0f, 1.0f, 1.0f};
     Vec3 skyLightDir{0.0f, -1.0f, 0.0f};
     Vec3 skyLightColor{1.0f, 1.0f, 1.0f};
-    bool hasSkyLight = false;
     Vec3 treeSunColor{1.0f, 1.0f, 1.0f};
     Vec3 treeAmbientColor{0.5f, 0.5f, 0.5f};
     Vec3 staticSkyColor{0.5f, 0.5f, 0.5f};
+    float globalWindSpeed = 0.0f;
+
+    bool valid = false;
+    bool hasCamRelViewProjD = false;
+    bool shaderLodEnabled = false;
+    bool useLodAsQuality = false;
+    bool smrEnabled = true;
+    bool smrCullMaterials = true;
+    bool smrForceLod0 = false;
+    bool allowOvergrowth = true;
+    bool qualityUsesLightmaps = true;
+    bool hasSkyLight = false;
 
     // SkinnedMesh full-parallel snapshot fields
-    bool skmEnabled = true;
-    bool skmLitPath = true;
-    bool skmFlag69C = false;
-    bool skmExpansionPack = false;
-    int skmMode = 0;
-    uint32_t skmVideoQuality = 0;
-    float skmShaderLodDist = 100.0f;
-    float skmShadowSunScalePower = 1.0f;
-    Vec2 skmShadowSunHeightFade{0.0f, 1.0f};
-    double skmPostTime = 0.0;
-    double skmFadeSeconds = 1.0;
-    Vec3 skmSunColor{1.0f, 1.0f, 1.0f};
-    Vec3 skmSunSpecColor{1.0f, 1.0f, 1.0f};
-    Vec3 skmSkyColor{0.5f, 0.5f, 0.5f};
     const uint32_t* skmQualityMasksFirst = nullptr;
     uint32_t skmQualityMasksCount = 0;
     uint8_t* lightMgr = nullptr;
     FnSampleShadowMap fnSampleShadow = nullptr;
     FnSampleShadowMap fnSampleShadowIO = nullptr;
     void* localPlayer1PRoot = nullptr;
+    double skmPostTime = 0.0;
+    double skmFadeSeconds = 1.0;
+    int skmMode = 0;
+    uint32_t skmVideoQuality = 0;
+    float skmShaderLodDist = 100.0f;
+    float skmShadowSunScalePower = 1.0f;
+    Vec2 skmShadowSunHeightFade{0.0f, 1.0f};
+    Vec3 skmSunColor{1.0f, 1.0f, 1.0f};
+    Vec3 skmSunSpecColor{1.0f, 1.0f, 1.0f};
+    Vec3 skmSkyColor{0.5f, 0.5f, 0.5f};
+    bool skmEnabled = true;
+    bool skmLitPath = true;
+    bool skmFlag69C = false;
+    bool skmExpansionPack = false;
 
-    // BundledMesh snapshot fields (Wave 4D)
-    bool bmEnabled = false;
-    bool bmUseShaderLod = false;
+    // BundledMesh & view snapshot fields
+    void* mainView = nullptr;
+    void* viewDup = nullptr;
     const uint32_t* bmQualityMasksFirst = nullptr;
     uint32_t bmQualityMasksCount = 0;
     EngineTextureRaw* bmEnvTex = nullptr;
+    bool bmEnabled = false;
+    bool bmUseShaderLod = false;
 
-    float globalWindSpeed = 0.0f;
+    // Wind & dynamic light counts/flags (header end)
     uint32_t activeWindAffectorCount = 0;
-    bool tooManyWindAffectors = false;
-    WindAffectorSphere windAffectors[kMaxWindAffectors]{};
-
     uint32_t dynLightCount = 0;
+    bool tooManyWindAffectors = false;
     bool forceAllDynamicLights = false;
-    DynamicLightSphere dynLights[kMaxDynamicLights]{};
 
-    void* transparencyQueue = nullptr;
-    uint8_t** poolEntries = nullptr;
+    // --- Cold 2 KB arrays at the very end (skipped by captureFrameSnapshot header memset) ---
+    WindAffectorSphere windAffectors[kMaxWindAffectors]{};
+    DynamicLightSphere dynLights[kMaxDynamicLights]{};
 };
+static_assert(std::is_trivially_copyable<FrameSnapshot>::value &&
+              std::is_standard_layout<FrameSnapshot>::value,
+              "FrameSnapshot must remain trivially copyable & standard-layout for partial header memset");
 
 struct PendingQueueItem {
     void* queue;
@@ -248,7 +252,8 @@ struct PendingQueueItem {
 };
 
 constexpr uint32_t kPoolChunkSize = 32u;
-constexpr uint32_t kShaderCacheMask = 255u;
+constexpr uint32_t kStaticShaderCacheMask  = 63u; // 64 sets x 2 ways (1 KB)
+constexpr uint32_t kSkinnedShaderCacheMask = 31u; // 32 sets x 2 ways (512 B)
 
 struct ShaderLookupEntry {
     uint32_t key = 0xFFFFFFFFu;
@@ -321,25 +326,17 @@ struct alignas(64) WorkerScratch {
     std::vector<uint32_t> missingStaticKeys;
     std::vector<uint32_t> missingSkinnedKeys;
     uint32_t culledMaterials = 0;
-    uint32_t poolCur = 0;
-    uint32_t poolEnd = 0;
+    uint32_t dynLightKeptFast = 0;
+    uint32_t dynLightHitFb = 0;
     uint32_t poolChunkSize = kPoolChunkSize;
-    ShaderLookupEntry staticShaderCache[kShaderCacheMask + 1u][2];
-    ShaderLookupEntry skinnedShaderCache[kShaderCacheMask + 1u][2];
-
-    inline uint32_t claimPoolSlot(std::atomic<uint32_t>& nextPoolSlot) {
-        if (poolCur == poolEnd) {
-            poolCur = nextPoolSlot.fetch_add(poolChunkSize, std::memory_order_relaxed);
-            poolEnd = poolCur + poolChunkSize;
-        }
-        return poolCur++;
-    }
+    ShaderLookupEntry staticShaderCache[kStaticShaderCacheMask + 1u][2];
+    ShaderLookupEntry skinnedShaderCache[kSkinnedShaderCacheMask + 1u][2];
 
     // Never invokes g_findShaderBits on a worker thread (avoids off-main-thread D3DXCreateEffect / D3D9).
     // On a cache miss during parallel execution, records the missing key and returns false so the mesh
     // falls back to main-thread draw while main thread populates g_knownStaticShaders for all future frames.
     inline bool tryLookupStaticShader(uint32_t key, bool allowDirect, void*& outShader) {
-        ShaderLookupEntry* set = staticShaderCache[((key ^ (key >> 16) ^ (key >> 7)) * 2654435761u >> 24) & kShaderCacheMask];
+        ShaderLookupEntry* set = staticShaderCache[((key ^ (key >> 16) ^ (key >> 7)) * 2654435761u >> 24) & kStaticShaderCacheMask];
         if (set[0].key == key) { outShader = set[0].shader; return true; }
         if (set[1].key == key) {
             std::swap(set[0], set[1]);
@@ -366,7 +363,7 @@ struct alignas(64) WorkerScratch {
     }
 
     inline bool tryLookupSkinnedShader(uint32_t key, bool allowDirect, void*& outShader) {
-        ShaderLookupEntry* set = skinnedShaderCache[(key * 2654435761u >> 24) & kShaderCacheMask];
+        ShaderLookupEntry* set = skinnedShaderCache[(key * 2654435761u >> 24) & kSkinnedShaderCacheMask];
         if (set[0].key == key) { outShader = set[0].shader; return true; }
         if (set[1].key == key) {
             std::swap(set[0], set[1]);
@@ -567,6 +564,73 @@ inline bool geometryIntersectsDynamicLight(const FrameSnapshot& snap, void* geom
     return sphereIntersectsAnyDynamicLight(snap, pos, rad);
 }
 
+inline bool isStaticMeshEligibleForFastPath(uint8_t* sm,
+                                            const FrameSnapshot& snap,
+                                            bool allowVirtualOwnerCheck,
+                                            uint32_t* outDynKept = nullptr,
+                                            uint32_t* outDynFb = nullptr,
+                                            bool* outWindOk = nullptr,
+                                            bool* outLmOk = nullptr) {
+    using FnGetBool = uint8_t (__attribute__((thiscall)) *)(void*);
+
+    const uint8_t* tmpl = cfieldAt<const uint8_t*>(sm, 0x280);
+    const auto* matVec = cfieldAt<const VC71Vector<uint8_t>*>(sm, 0x310);
+    const Mat4* smTransform = cfieldAt<const Mat4*>(sm, 0x284);
+    const bool isVeg = (tmpl != nullptr && cfieldAt<uint8_t>(tmpl, 0x29E) != 0);
+    const bool lmOk = (cfieldAt<uintptr_t>(sm, 0x26C) != 0 || cfieldAt<uint8_t>(sm, 0x35A) != 0 || isVeg);
+    const bool windOk = (!isVeg || !pointInsideActiveWindAffector(snap, smTransform));
+    if (outWindOk) *outWindOk = windOk;
+    if (outLmOk) *outLmOk = lmOk;
+
+    bool canFast = snap.smrEnabled && tmpl != nullptr &&
+                   cfieldAt<void*>(tmpl, 0x154) != nullptr &&
+                   cfieldAt<uint8_t>(tmpl, 0x29C) == 0 && // !isRoad
+                   cfieldAt<uint8_t>(tmpl, 0x2A4) == 0 && // !isWater
+                   windOk &&
+                   cfieldAt<uint32_t>(sm, 0x308) == 0xBF800000u && // fov == -1.0f
+                   cfieldAt<uint8_t>(sm, 0x356) == 0 && // !materialOverride
+                   lmOk &&
+                   smTransform != nullptr &&
+                   matVec != nullptr && !matVec->empty() &&
+                   snap.qualityMasksFirst != nullptr;
+
+    if (canFast && !snap.allowOvergrowth) {
+        void* owner = cfieldAt<void*>(sm, 0x330);
+        if (owner) {
+            if (!allowVirtualOwnerCheck) {
+                canFast = false;
+            } else if (reinterpret_cast<FnGetBool>(vtblOf(owner)[0x12C / 4])(owner)) {
+                canFast = false;
+            }
+        }
+    }
+
+    if (canFast && (snap.forceAllDynamicLights || snap.dynLightCount > 0u)) {
+        // Read StaticMeshLod bounds directly without calling virtual getBoundingRadius (+0x44),
+        // which lazily calls LocalBoundingBox::finalize() on shared lod records when +0x24 != 0
+        // (unsafe from parallel worker threads). Verified against RendDX9+0x0FC4E0.
+        bool hitsDynLight = snap.forceAllDynamicLights;
+        if (!hitsDynLight) {
+            const uint8_t* lod = cfieldAt<const uint8_t*>(sm, 0x30C);
+            if (lod && cfieldAt<uint8_t>(lod, 0x24) != 0u) {
+                hitsDynLight = true; // defer unfinalized LOD to main thread
+            } else {
+                const float rad = lod ? cfieldAt<float>(lod, 0x20) : 0.0f;
+                const Vec3 pos{smTransform->m[12], smTransform->m[13], smTransform->m[14]};
+                hitsDynLight = sphereIntersectsAnyDynamicLight(snap, pos, rad);
+            }
+        }
+        if (hitsDynLight) {
+            if (outDynFb) ++(*outDynFb);
+            canFast = false;
+        } else if (outDynKept) {
+            ++(*outDynKept);
+        }
+    }
+
+    return canFast;
+}
+
 // ---------------------------------------------------------------------------
 // Cross-TU declarations
 // ---------------------------------------------------------------------------
@@ -585,7 +649,7 @@ bool captureFrameSnapshot(FrameSnapshot& snap,
 bool dispatchStaticAndSkinnedBatch(FrameSnapshot& snap,
                                    RenderEntryPoolRaw* pool,
                                    uint8_t* smr,
-                                   uint32_t maxPooledEntries,
+                                   uint32_t staticSlotsPerMesh,
                                    uint32_t staticCount,
                                    uint32_t skinnedCount,
                                    uint32_t numSlots,
@@ -593,7 +657,6 @@ bool dispatchStaticAndSkinnedBatch(FrameSnapshot& snap,
                                    uint32_t staticGrain,
                                    uint32_t staticGrainDiv,
                                    bool capSkinnedGrain,
-                                   bool& outPoolReady,
                                    uint64_t* outMergedEntries,
                                    int64_t* outAfterParallelQpc,
                                    int64_t* outAfterMergeQpc);

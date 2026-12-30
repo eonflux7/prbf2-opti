@@ -41,7 +41,7 @@ struct Config {
     bool optFastCpuProbe = true;          // L9: shorten RendDX9 CPU MHz probe Sleep(1000) -> 20ms
     bool optShaderFxCache = true;         // L10: persistent binary FX cache for ShaderManager/DiceEffect .fx compiles
     bool optFastUiTexLoad = true;         // L11: fast Swiff/UI D3DXCreateTextureFromFileInMemoryEx (skip CPU mipgen/dither)
-    bool optThrottleShaderLoadUi = true;  // L12: throttle unthrottled shaderLoadingEvent() UI redraws + DONOTWAIT on load
+    bool optThrottleShaderLoadUi = true;  // L12: throttle unthrottled shaderLoadingEvent() UI redraws (~30 Hz)
 
     // Disconnect, frame-tail & 32-bit VA optimizations (100% client-side)
     bool optFastDisconnect = true;        // D1/D2/D4: O(N) ObjectTemplateManager::deleteAll(true), 20ms select wakeup, no-op unmount skip

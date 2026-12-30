@@ -329,19 +329,37 @@ bool buildInstancedVs(IDirect3DDevice9* dev,
             const bool isDst = (!noDst && p == 0);
             const bool isRel = (pt & D3DVS_ADDRMODE_RELATIVE) != 0;
 
-            if (rt == D3DSPR_CONST && !isDst && rn < 256u && cToR[rn] >= 0) {
+            if (rt == D3DSPR_CONST && !isDst && rn < 256u) {
                 if (matRows > 1u && srcOrdinal == 1u) {
-                    for (uint32_t s = 1; s < matRows; ++s) {
-                        if (rn + s >= 256u || cToR[rn + s] != cToR[rn] + static_cast<int16_t>(s)) {
+                    bool anyMapped = false;
+                    for (uint32_t s = 0; s < matRows; ++s) {
+                        if (rn + s < 256u && cToR[rn + s] >= 0) {
+                            anyMapped = true;
+                            break;
+                        }
+                    }
+                    if (anyMapped) {
+                        if (cToR[rn] < 0) {
                             out.release();
                             out.attempted = true;
                             return false;
                         }
+                        for (uint32_t s = 1; s < matRows; ++s) {
+                            if (rn + s >= 256u || cToR[rn + s] != cToR[rn] + static_cast<int16_t>(s)) {
+                                out.release();
+                                out.attempted = true;
+                                return false;
+                            }
+                        }
+                        pt = (pt & ~(D3DSP_REGTYPE_MASK | D3DSP_REGTYPE_MASK2 | D3DSP_REGNUM_MASK)) |
+                             (static_cast<DWORD>(D3DSPR_TEMP) << D3DSP_REGTYPE_SHIFT) |
+                             static_cast<DWORD>(cToR[rn]);
                     }
+                } else if (cToR[rn] >= 0) {
+                    pt = (pt & ~(D3DSP_REGTYPE_MASK | D3DSP_REGTYPE_MASK2 | D3DSP_REGNUM_MASK)) |
+                         (static_cast<DWORD>(D3DSPR_TEMP) << D3DSP_REGTYPE_SHIFT) |
+                         static_cast<DWORD>(cToR[rn]);
                 }
-                pt = (pt & ~(D3DSP_REGTYPE_MASK | D3DSP_REGTYPE_MASK2 | D3DSP_REGNUM_MASK)) |
-                     (static_cast<DWORD>(D3DSPR_TEMP) << D3DSP_REGTYPE_SHIFT) |
-                     static_cast<DWORD>(cToR[rn]);
             }
             dst.push_back(pt);
 
@@ -400,6 +418,7 @@ void InstDeclCache::invalidateForVs(IDirect3DVertexShader9* deadVs) {
     for (size_t i = 0; i < entries.size(); ++i) {
         if (entries[i].instVs == deadVs) {
             if (entries[i].instDecl) entries[i].instDecl->Release();
+            if (entries[i].origDecl) entries[i].origDecl->Release();
             removedAny = true;
         } else {
             if (writeIdx != i) entries[writeIdx] = entries[i];
@@ -504,6 +523,7 @@ IDirect3DVertexDeclaration9* InstDeclCache::getOrCreate(IDirect3DDevice9* dev,
         return nullptr;
     }
 
+    origDecl->AddRef();
     entries.push_back(Entry{origDecl, prog.instVs, created, instStream});
     if (hashIdx.empty() || (entries.size() * 10u) >= (hashIdx.size() * 6u)) {
         rebuildHash(hashIdx.empty() ? 512u : hashIdx.size() * 2u);
@@ -527,6 +547,7 @@ IDirect3DVertexDeclaration9* InstDeclCache::getOrCreate(IDirect3DDevice9* dev,
 void InstDeclCache::releaseAll() {
     for (auto& e : entries) {
         if (e.instDecl) e.instDecl->Release();
+        if (e.origDecl) e.origDecl->Release();
     }
     entries.clear();
     hashIdx.clear();
@@ -619,6 +640,8 @@ static inline uint64_t fastMixU64(uint64_t h, uint64_t v) noexcept {
     return h ^ (h >> 33);
 }
 
+// Non-pointlight PS_Leaf (rashaderleaf.fx) reads only Lights[0].color (f[6..9]);
+// Lights[0].dir is consumed solely in VS_Leaf (promoted to Stream N per instance).
 static inline uint64_t mixLightPsFields(uint64_t h, const float* f, uint16_t psCount) noexcept {
     if (!f) return fastMixU64(h, 0ULL);
     uint64_t lo, hi;
@@ -804,18 +827,15 @@ template <bool AlignedDst>
 static void packInstancesToVbImpl(float* dstBase,
                                   uint32_t strideFloats,
                                   const std::vector<InstPackStep>& steps,
+                                  InstFastPackKind fastPack,
                                   const InstSortEntry* entries,
                                   uint32_t count,
                                   uint8_t* globalConstBlk) noexcept {
     const InstPackStep* stepArr = steps.data();
     const size_t nSteps = steps.size();
 
-    // Fast path for the 2 dominant opaque StaticMesh layouts:
-    //   2-step (stride 28): Mat4T4 (block 1) + Mat4T3 (block 1)
-    //   3-step (stride 32): Mat4T4 (block 1) + Mat4T3 (block 1) + Vec4 (block 1)
-    if (nSteps == 2u && strideFloats == 28u &&
-        stepArr[0].kind == InstPackKind::Mat4T4 && stepArr[0].blockIdx == 1u && stepArr[0].dstFloats == 0u &&
-        stepArr[1].kind == InstPackKind::Mat4T3 && stepArr[1].blockIdx == 1u && stepArr[1].dstFloats == 16u) {
+    // Pre-validated fast paths for the dominant StaticMesh, Trunk, and Leaf layouts.
+    if (fastPack == InstFastPackKind::Stm28) {
         const uint32_t off0 = stepArr[0].byteOffset + 4u;
         const uint32_t off1 = stepArr[1].byteOffset + 4u;
         for (uint32_t i = 0; i < count; ++i) {
@@ -840,10 +860,7 @@ static void packInstancesToVbImpl(float* dstBase,
         }
         return;
     }
-    if (nSteps == 3u && strideFloats == 32u &&
-        stepArr[0].kind == InstPackKind::Mat4T4 && stepArr[0].blockIdx == 1u && stepArr[0].dstFloats == 0u &&
-        stepArr[1].kind == InstPackKind::Mat4T3 && stepArr[1].blockIdx == 1u && stepArr[1].dstFloats == 16u &&
-        stepArr[2].kind == InstPackKind::Vec4   && stepArr[2].blockIdx == 1u && stepArr[2].dstFloats == 28u) {
+    if (fastPack == InstFastPackKind::Stm32) {
         const uint32_t off0 = stepArr[0].byteOffset + 4u;
         const uint32_t off1 = stepArr[1].byteOffset + 4u;
         const uint32_t off2 = stepArr[2].byteOffset + 4u;
@@ -867,6 +884,86 @@ static void packInstancesToVbImpl(float* dstBase,
                 transpose4x3(reinterpret_cast<const float*>(blk + off1), out + 16);
             }
             storeFloat4<AlignedDst>(out + 28, _mm_loadu_ps(reinterpret_cast<const float*>(blk + off2)));
+        }
+        return;
+    }
+    if (fastPack == InstFastPackKind::Mat4PairLight) {
+        const uint32_t off0 = stepArr[0].byteOffset + 4u;
+        const uint32_t off1 = stepArr[1].byteOffset + 4u;
+        bool hasWind = false;
+        uint32_t windOff = 0;
+        uint16_t windDst = 0;
+        uint8_t lightBlkIdx = 0;
+        uint32_t lightOff = 0;
+        int32_t posDst = -1, dirDst = -1, colDst = -1;
+        for (size_t s = 2; s < nSteps; ++s) {
+            const InstPackStep& st = stepArr[s];
+            switch (st.kind) {
+            case InstPackKind::FloatSplat:
+                hasWind = true;
+                windOff = st.byteOffset + 4u;
+                windDst = st.dstFloats;
+                break;
+            case InstPackKind::LightPos:
+                lightBlkIdx = st.blockIdx;
+                lightOff = st.byteOffset + 4u;
+                posDst = static_cast<int32_t>(st.dstFloats);
+                break;
+            case InstPackKind::LightDir:
+                lightBlkIdx = st.blockIdx;
+                lightOff = st.byteOffset + 4u;
+                dirDst = static_cast<int32_t>(st.dstFloats);
+                break;
+            case InstPackKind::LightColor:
+                lightBlkIdx = st.blockIdx;
+                lightOff = st.byteOffset + 4u;
+                colDst = static_cast<int32_t>(st.dstFloats);
+                break;
+            default:
+                break;
+            }
+        }
+        const bool lightFromLighting = (lightBlkIdx == 3u);
+        for (uint32_t i = 0; i < count; ++i) {
+            if (i + 2u < count) {
+                RenderQueueEntryRaw* ne = entries[i + 2u].e;
+                __builtin_prefetch(ne, 0, 1);
+                if (ne->objectParameters) __builtin_prefetch(ne->objectParameters, 0, 1);
+                if (lightFromLighting) __builtin_prefetch(ne->lighting, 0, 1);
+            }
+            RenderQueueEntryRaw* e = entries[i].e;
+            const auto* objBlk = static_cast<const uint8_t*>(e->objectParameters);
+            float* const out = dstBase + static_cast<size_t>(i) * strideFloats;
+            if (objBlk) {
+                if constexpr (AlignedDst) {
+                    transpose4x4Aligned(reinterpret_cast<const float*>(objBlk + off0), out);
+                    transpose4x3Aligned(reinterpret_cast<const float*>(objBlk + off1), out + 16);
+                } else {
+                    transpose4x4(reinterpret_cast<const float*>(objBlk + off0), out);
+                    transpose4x3(reinterpret_cast<const float*>(objBlk + off1), out + 16);
+                }
+                if (hasWind) {
+                    const float w = *reinterpret_cast<const float*>(objBlk + windOff);
+                    storeFloat4<AlignedDst>(out + windDst, _mm_set1_ps(w));
+                }
+            } else {
+                std::memset(out, 0, 28u * sizeof(float));
+                if (hasWind) storeFloat4<AlignedDst>(out + windDst, _mm_setzero_ps());
+            }
+            const uint8_t* lightBlk = lightFromLighting ? e->lighting : objBlk;
+            const float* f = lightBlk
+                ? *reinterpret_cast<const float* const*>(lightBlk + lightOff)
+                : nullptr;
+            if (f) {
+                if (posDst >= 0) storeFloat4<AlignedDst>(out + posDst, _mm_set_ps(0.0f, f[2], f[1], f[0]));
+                if (dirDst >= 0) storeFloat4<AlignedDst>(out + dirDst, _mm_set_ps(0.0f, f[5], f[4], f[3]));
+                if (colDst >= 0) storeFloat4<AlignedDst>(out + colDst, _mm_loadu_ps(f + 6));
+            } else {
+                const __m128 z = _mm_setzero_ps();
+                if (posDst >= 0) storeFloat4<AlignedDst>(out + posDst, z);
+                if (dirDst >= 0) storeFloat4<AlignedDst>(out + dirDst, z);
+                if (colDst >= 0) storeFloat4<AlignedDst>(out + colDst, z);
+            }
         }
         return;
     }
@@ -974,14 +1071,15 @@ static void packInstancesToVbImpl(float* dstBase,
 static inline void packInstancesToVb(float* dstBase,
                                      uint32_t strideFloats,
                                      const std::vector<InstPackStep>& steps,
+                                     InstFastPackKind fastPack,
                                      const InstSortEntry* entries,
                                      uint32_t count,
                                      uint8_t* globalConstBlk) noexcept {
     // strideFloats and step.dstFloats are always multiples of 4 floats (16B).
     if (__builtin_expect((reinterpret_cast<uintptr_t>(dstBase) & 15u) == 0u, 1)) {
-        packInstancesToVbImpl<true>(dstBase, strideFloats, steps, entries, count, globalConstBlk);
+        packInstancesToVbImpl<true>(dstBase, strideFloats, steps, fastPack, entries, count, globalConstBlk);
     } else {
-        packInstancesToVbImpl<false>(dstBase, strideFloats, steps, entries, count, globalConstBlk);
+        packInstancesToVbImpl<false>(dstBase, strideFloats, steps, fastPack, entries, count, globalConstBlk);
     }
 }
 
@@ -993,12 +1091,16 @@ bool tryPrepareInstancedWalkNear(RaShaderRaw* shader,
                                  uint8_t* globalConstBlk,
                                  bool& outBucket0PreApplied,
                                  bool& outBucket0Failed,
+                                 MaterialDipParams& outBucket0Dip,
+                                 bool& outBucket0HasDip,
                                  const PassPlan*& outCallPlan,
                                  IDirect3DVertexShader9*& outCallOrigVs,
                                  uint32_t& outCallVbBaseOffset) {
     using namespace proffsets::renddx9;
     outBucket0PreApplied = false;
     outBucket0Failed = false;
+    outBucket0Dip = MaterialDipParams{};
+    outBucket0HasDip = false;
     outCallPlan = nullptr;
     outCallOrigVs = nullptr;
     outCallVbBaseOffset = 0;
@@ -1008,7 +1110,7 @@ bool tryPrepareInstancedWalkNear(RaShaderRaw* shader,
     const MatBucket& b0 = g_walkNearBuckets[0];
     void* mat0 = b0.material;
     void** mat0Vtbl = *reinterpret_cast<void***>(mat0);
-    if (reinterpret_cast<FnApplyStreams>(mat0Vtbl[kSlot_Mat_ApplyStreams])(mat0, shader) == 0) {
+    if (!applyMaterialStreamsCached(mat0, mat0Vtbl, shader, outBucket0Dip, outBucket0HasDip)) {
         outBucket0Failed = true;
         return false;
     }
@@ -1034,6 +1136,7 @@ bool tryPrepareInstancedWalkNear(RaShaderRaw* shader,
     }
 
     g_instBucketBuf.clear();
+    if (g_instBucketBuf.capacity() < count) g_instBucketBuf.reserve(count);
     g_instBucketRanges.resize(numBuckets);
     uint32_t multiInstBuckets = 0;
     const bool hasBatchKey =
@@ -1116,7 +1219,8 @@ bool tryPrepareInstancedWalkNear(RaShaderRaw* shader,
     }
 
     packInstancesToVb(static_cast<float*>(mapped), strideBytes / 4u,
-                      plan0->instPackSteps, g_instBucketBuf.data(), totalPacked, globalConstBlk);
+                      plan0->instPackSteps, plan0->instFastPack,
+                      g_instBucketBuf.data(), totalPacked, globalConstBlk);
     g_instVbRing.unmap();
     outCallPlan = plan0;
     outCallOrigVs = origVs;
@@ -1127,6 +1231,8 @@ uint32_t executeInstancedWalkNear(RaShaderRaw* shader,
                                   RenderQueueEntryRaw** items,
                                   const uint32_t* nextArr,
                                   uint32_t numBuckets,
+                                  const MaterialDipParams& bucket0Dip,
+                                  bool bucket0HasDip,
                                   const PassPlan* callPlan,
                                   IDirect3DVertexShader9* callOrigVs,
                                   uint32_t callVbBaseOffset,
@@ -1206,8 +1312,10 @@ uint32_t executeInstancedWalkNear(RaShaderRaw* shader,
         void** matVtbl = *reinterpret_cast<void***>(mat);
         RenderQueueEntryRaw* firstEntry = items[bucket.head];
 
+        MaterialDipParams dip{};
+        bool hasDip = false;
         if (b > 0) {
-            if (reinterpret_cast<FnApplyStreams>(matVtbl[kSlot_Mat_ApplyStreams])(mat, shader) == 0) {
+            if (!applyMaterialStreamsCached(mat, matVtbl, shader, dip, hasDip)) {
                 restoreInstState();
                 failedBucket = b;
                 break;
@@ -1216,11 +1324,13 @@ uint32_t executeInstancedWalkNear(RaShaderRaw* shader,
             g_cachedMat.material = nullptr;
             shVtbl = *reinterpret_cast<void***>(shader);
             reinterpret_cast<FnApplyTemplate>(shVtbl[kSlot_RaShader_ApplyTemplate])(shader, firstEntry);
+        } else {
+            dip = bucket0Dip;
+            hasDip = bucket0HasDip;
         }
 
         const InstBucketRange& range = g_instBucketRanges[b];
-        MaterialDipParams dip{};
-        if (!fetchMaterialDip(mat, matVtbl, dip)) continue;
+        if (!hasDip) continue;
 
         if (range.eligible && g_activePlan == callPlan) {
             IDirect3DVertexDeclaration9* origDecl =
@@ -1229,8 +1339,9 @@ uint32_t executeInstancedWalkNear(RaShaderRaw* shader,
             IDirect3DVertexDeclaration9* instDecl = origDecl
                 ? g_instDeclCache.getOrCreate(dev, origDecl, callPlan->instProg, instStream)
                 : nullptr;
+            IDirect3DVertexBuffer9* const instVb = g_instVbRing.vb;
 
-            if (instDecl) {
+            if (instDecl && instVb && dip.numVertices > 0 && dip.primitiveCount > 0) {
                 if (activeInstStream != 0xFF && activeInstStream != instStream) {
                     releaseInstStream(activeInstStream);
                     activeInstStream = 0xFF;
@@ -1323,10 +1434,9 @@ uint32_t executeInstancedWalkNear(RaShaderRaw* shader,
                                                stmWorldPsUploaded, stmLightsPsUploaded, lastLightKey);
 
                     const uint32_t instOffsetBytes = callVbBaseOffset + runStart * strideBytes;
-                    if (g_instVbRing.vb && runLen > 0u &&
-                        dip.numVertices > 0 && dip.primitiveCount > 0 &&
+                    if (runLen > 0u &&
                         instOffsetBytes + runLen * strideBytes <= InstanceBufferRing::kCapacityBytes) {
-                        dev->SetStreamSource(instStream, g_instVbRing.vb, instOffsetBytes, strideBytes);
+                        dev->SetStreamSource(instStream, instVb, instOffsetBytes, strideBytes);
                         if (runLen != lastFreq0) {
                             dev->SetStreamSourceFreq(0, D3DSTREAMSOURCE_INDEXEDDATA | runLen);
                             lastFreq0 = runLen;
@@ -1371,6 +1481,19 @@ uint32_t executeInstancedWalkNear(RaShaderRaw* shader,
 
     restoreInstState();
     return failedBucket;
+}
+
+void shrinkInstancingScratch() noexcept {
+    if (g_instBucketBuf.capacity() > 16384u) {
+        std::vector<InstSortEntry>().swap(g_instBucketBuf);
+    } else {
+        g_instBucketBuf.clear();
+    }
+    if (g_instBucketRanges.capacity() > 4096u) {
+        std::vector<InstBucketRange>().swap(g_instBucketRanges);
+    } else {
+        g_instBucketRanges.clear();
+    }
 }
 
 } // namespace ra
