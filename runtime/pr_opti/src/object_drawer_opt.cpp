@@ -18,9 +18,6 @@ void* g_vtableExeFlagPredicator = nullptr;
 void* g_fnObjGetAbsPos = nullptr;
 void* g_fnObjGetVisRad = nullptr;
 void* g_fnObjGetChild = nullptr;
-void* g_fnObjUpdateGeom = nullptr;
-void* g_fnObjGetDecal = nullptr;
-void* g_fnObjGetDecalNull = nullptr;
 void* g_fnTmplGetCullScale = nullptr;
 uint32_t g_cidPcoTemplate = 0;
 uint32_t g_cidSoldierTemplate = 0;
@@ -42,67 +39,14 @@ bool g_visDistCandValid = false;
 
 namespace {
 
-// Verified retail RVAs (PRBF2.exe v1.9.0.1 & RendDX9.dll):
-constexpr uintptr_t kRva_Exe_ObjUpdateGeometry = 0x31D600; // 0x0071D600 Object::updateGeometry (slot +0xB4)
-constexpr uintptr_t kRva_Exe_ObjGetDecalObject = 0x104C60; // 0x00504C60 SimpleObject::getDecalObject (slot +0xD8 -> [this+0x148])
-constexpr uintptr_t kRva_Exe_ObjGetDecalNull   = 0x40D430; // 0x0080D430 IObject::getDecalObject (slot +0xD8 -> 0)
-constexpr uintptr_t kRva_Rend_ObjectManager     = 0x244AD8; // 0x10244AD8 g_objectManager in RendDX9.dll
-constexpr uintptr_t kRva_Rend_VtableDecalObject = 0x221860; // 0x10221860 DecalObject vtable in RendDX9.dll
-constexpr uintptr_t kRva_Rend_DecalSetVisible   = 0x1ACB60; // 0x101ACB60 DecalObject::setVisible (slot +0x0C)
-constexpr uintptr_t kOff_Soldier_Kit            = 0x1F0;    // Soldier::m_kit (verified PRBF2.exe 0x0061F542)
-constexpr uintptr_t kOff_Soldier_VehWeak2       = 0x20C;    // Soldier::m_refBlock1D8 (verified PRBF2.exe 0x0061F758)
-
 using FnODFloat = void (__attribute__((thiscall)) *)(ObjectDrawerRaw*, float);
-using FnObjVoid = void (__attribute__((thiscall)) *)(void*);
 
 FnODFloat g_origUpdateVisible = nullptr;
 FnODFloat g_origDraw = nullptr;
-void** g_rendObjMgrPtr = nullptr;
-void* g_vtableDecalObject = nullptr;
-
-struct FlagPredicatorRaw {
-    void* vptr;
-    uint32_t mask;
-};
 
 std::vector<KeyPtrEntry<void>> g_sortScratch;
 std::vector<KeyPtrEntry<void>> g_sortTmp;
 std::vector<void*> g_visDistCandidates;
-
-struct ParSoldierItem {
-    void* obj;
-    float dt;
-    float dist;
-};
-std::vector<ParSoldierItem> g_parSoldiers;
-
-// Serializes ObjectManager::addObjectToUpdateInGrid (0x00727D80, slot +0xA0) ONLY while
-// visDistSoldierWorkerSlice is active on worker threads (zero overhead on main thread).
-constexpr uintptr_t kRva_Exe_ObjMgr_AddToGridUpdate = 0x327D80; // 0x00727D80
-using FnObjMgrAddToGrid = void (__attribute__((thiscall)) *)(void* mgr, void* obj);
-FnObjMgrAddToGrid g_origAddToGridUpdate = nullptr;
-bool g_addToGridHooked = false;
-std::atomic<bool> g_inParVisDist{false};
-SRWLOCK g_addToGridLock = SRWLOCK_INIT;
-
-PR_HOOK_ALIGN void __attribute__((thiscall)) hookObjMgrAddToGridUpdate(void* mgr, void* obj) {
-    if (__builtin_expect(g_inParVisDist.load(std::memory_order_acquire), 0)) {
-        if (!obj || static_cast<const uint8_t*>(obj)[0x79] != 0u) return;
-        AcquireSRWLockExclusive(&g_addToGridLock);
-        g_origAddToGridUpdate(mgr, obj);
-        ReleaseSRWLockExclusive(&g_addToGridLock);
-        return;
-    }
-    g_origAddToGridUpdate(mgr, obj);
-}
-
-void visDistSoldierWorkerSlice(uint32_t begin, uint32_t end, uint32_t /*workerIdx*/, void* rawCtx) {
-    const auto* items = static_cast<const ParSoldierItem*>(rawCtx);
-    for (uint32_t i = begin; i < end; ++i) {
-        const ParSoldierItem& it = items[i];
-        objectHandleVisualUpdate(it.obj, it.dt, it.dist);
-    }
-}
 
 struct SoldierAnimCacheSlot {
     void* ptr = nullptr;
@@ -135,169 +79,6 @@ inline SoldierAnimCacheSlot& lookupSoldierAnimSlot(void* obj, uint32_t frame) {
     return base[victim];
 }
 
-template <typename Slot, typename KeyPtr, KeyPtr Slot::*KeyMember, size_t Cap = 512u, uint32_t MaxProbe = 16u>
-struct OpenAddrCache {
-    static_assert((Cap & (Cap - 1u)) == 0u && Cap > 0u, "Cap must be a power of 2");
-    static constexpr uint32_t kMask = static_cast<uint32_t>(Cap - 1u);
-    static constexpr uint32_t kMaxLoad = static_cast<uint32_t>((Cap * 3u) / 4u);
-
-    struct LookupResult {
-        Slot* slot;
-        bool hit;
-    };
-
-    Slot slots[Cap]{};
-    uint32_t count = 0u;
-    uint32_t lastFrameSeen = 0u;
-
-    static inline uint32_t hashIdx(KeyPtr key) noexcept {
-        // Shift out 64B alignment zeros and avalanche so 0x400-aligned pointers spread evenly.
-        uint32_t x = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(key) >> 6);
-        x = (x ^ (x >> 16)) * 0x45D9F3Bu;
-        x = (x ^ (x >> 16)) * 0x45D9F3Bu;
-        x = x ^ (x >> 16);
-        return x & kMask;
-    }
-
-    inline const Slot* find(KeyPtr key) const noexcept {
-        if (!key) return nullptr;
-        const uint32_t start = hashIdx(key);
-        for (uint32_t p = 0u; p < MaxProbe; ++p) {
-            const Slot& s = slots[(start + p) & kMask];
-            if (s.*KeyMember == key) return &s;
-            if (s.*KeyMember == nullptr) return nullptr;
-        }
-        return nullptr;
-    }
-
-    void reinsertKept(const Slot* kept, uint32_t keptCount) noexcept {
-        std::fill(std::begin(slots), std::end(slots), Slot{});
-        count = 0u;
-        for (uint32_t i = 0u; i < keptCount; ++i) {
-            const KeyPtr key = kept[i].*KeyMember;
-            const uint32_t start = hashIdx(key);
-            for (uint32_t p = 0u; p < MaxProbe; ++p) {
-                Slot& dst = slots[(start + p) & kMask];
-                if (dst.*KeyMember == nullptr) {
-                    dst = kept[i];
-                    ++count;
-                    break;
-                }
-            }
-        }
-    }
-
-    [[gnu::noinline]] void prune(uint32_t frame) noexcept {
-        if (frame < lastFrameSeen) {
-            reset();
-            lastFrameSeen = frame;
-            return;
-        }
-        static Slot kept[Cap];
-        uint32_t keptCount = 0u;
-        for (size_t i = 0u; i < Cap; ++i) {
-            if (slots[i].*KeyMember != nullptr && (frame - slots[i].seenFrame) <= 120u) {
-                kept[keptCount++] = slots[i];
-            }
-        }
-        if (keptCount >= kMaxLoad) {
-            keptCount = 0u;
-            for (size_t i = 0u; i < Cap; ++i) {
-                if (slots[i].*KeyMember != nullptr && (frame - slots[i].seenFrame) <= 8u) {
-                    kept[keptCount++] = slots[i];
-                }
-            }
-        }
-        if (keptCount >= kMaxLoad) {
-            reset();
-            lastFrameSeen = frame;
-            return;
-        }
-        reinsertKept(kept, keptCount);
-        lastFrameSeen = frame;
-    }
-
-    inline LookupResult lookup(KeyPtr key, uint32_t frame) noexcept {
-        if (!key) return LookupResult{nullptr, false};
-        const uint32_t start = hashIdx(key);
-        uint32_t victim = start;
-        uint32_t oldestAge = 0u;
-        bool hasEmpty = false;
-        uint32_t emptyIdx = start;
-
-        for (uint32_t p = 0u; p < MaxProbe; ++p) {
-            const uint32_t idx = (start + p) & kMask;
-            Slot& s = slots[idx];
-            if (s.*KeyMember == key) {
-                lastFrameSeen = frame;
-                return LookupResult{&s, true};
-            }
-            if (s.*KeyMember == nullptr) {
-                hasEmpty = true;
-                emptyIdx = idx;
-                break;
-            }
-            const uint32_t age = frame - s.seenFrame;
-            if (p == 0u || age >= oldestAge) {
-                oldestAge = age;
-                victim = idx;
-            }
-        }
-
-        if (hasEmpty) {
-            if (count >= kMaxLoad) {
-                prune(frame);
-                const uint32_t rStart = hashIdx(key);
-                uint32_t rVictim = rStart;
-                uint32_t rOldest = 0u;
-                for (uint32_t p = 0u; p < MaxProbe; ++p) {
-                    const uint32_t idx = (rStart + p) & kMask;
-                    Slot& s = slots[idx];
-                    if (s.*KeyMember == nullptr) {
-                        s = Slot{};
-                        s.*KeyMember = key;
-                        s.seenFrame = frame;
-                        ++count;
-                        lastFrameSeen = frame;
-                        return LookupResult{&s, false};
-                    }
-                    const uint32_t age = frame - s.seenFrame;
-                    if (p == 0u || age >= rOldest) {
-                        rOldest = age;
-                        rVictim = idx;
-                    }
-                }
-                Slot& v = slots[rVictim];
-                v = Slot{};
-                v.*KeyMember = key;
-                v.seenFrame = frame;
-                lastFrameSeen = frame;
-                return LookupResult{&v, false};
-            }
-            Slot& s = slots[emptyIdx];
-            s = Slot{};
-            s.*KeyMember = key;
-            s.seenFrame = frame;
-            ++count;
-            lastFrameSeen = frame;
-            return LookupResult{&s, false};
-        }
-
-        Slot& v = slots[victim];
-        v = Slot{};
-        v.*KeyMember = key;
-        v.seenFrame = frame;
-        lastFrameSeen = frame;
-        return LookupResult{&v, false};
-    }
-
-    inline void reset() noexcept {
-        std::fill(std::begin(slots), std::end(slots), Slot{});
-        count = 0u;
-        lastFrameSeen = 0u;
-    }
-};
-
 struct RagDollVisCacheSlot {
     void* soldier = nullptr;
     void* ragDoll = nullptr;
@@ -311,7 +92,19 @@ struct RagDollVisCacheSlot {
     float accumDt = 0.0f;
     uint8_t appliedAsleep = 0;
 };
-OpenAddrCache<RagDollVisCacheSlot, void*, &RagDollVisCacheSlot::soldier, 512u, 16u> g_ragDollVisCache;
+constexpr uint32_t kRagDollCacheSets = 128u;
+constexpr uint32_t kRagDollCacheWays = 2u;
+RagDollVisCacheSlot g_ragDollVisCache[kRagDollCacheSets * kRagDollCacheWays];
+
+inline RagDollVisCacheSlot& lookupRagDollVisSlot(void* obj, uint32_t frame) {
+    const uint32_t setIdx = (static_cast<uint32_t>(reinterpret_cast<uintptr_t>(obj) * 2654435761u) >> 25) & (kRagDollCacheSets - 1u);
+    RagDollVisCacheSlot* base = &g_ragDollVisCache[setIdx * kRagDollCacheWays];
+    if (base[0].soldier == obj) return base[0];
+    if (base[1].soldier == obj) return base[1];
+    if (base[0].soldier == nullptr) return base[0];
+    if (base[1].soldier == nullptr) return base[1];
+    return ((frame - base[0].seenFrame) >= (frame - base[1].seenFrame)) ? base[0] : base[1];
+}
 
 uint32_t g_visFrameCounter = 0;
 float g_lastCamX = 0.0f;
@@ -323,11 +116,22 @@ struct SoldierVisSeenSlot {
     void* soldier = nullptr;
     uint32_t seenFrame = 0;
 };
-OpenAddrCache<SoldierVisSeenSlot, void*, &SoldierVisSeenSlot::soldier, 512u, 16u> g_soldierVisSeen;
+constexpr uint32_t kSoldierVisSeenSets = 128u;
+constexpr uint32_t kSoldierVisSeenWays = 2u;
+SoldierVisSeenSlot g_soldierVisSeen[kSoldierVisSeenSets * kSoldierVisSeenWays];
 
 inline void markSoldierVisible(void* soldier, uint32_t frame) {
-    auto res = g_soldierVisSeen.lookup(soldier, frame);
-    res.slot->seenFrame = frame;
+    const uint32_t setIdx = (static_cast<uint32_t>(reinterpret_cast<uintptr_t>(soldier) * 2654435761u) >> 25) & (kSoldierVisSeenSets - 1u);
+    SoldierVisSeenSlot* base = &g_soldierVisSeen[setIdx * kSoldierVisSeenWays];
+    if (base[0].soldier == soldier) { base[0].seenFrame = frame; return; }
+    if (base[1].soldier == soldier) { base[1].seenFrame = frame; return; }
+    if (base[0].soldier == nullptr) { base[0] = {soldier, frame}; return; }
+    if (base[1].soldier == nullptr) { base[1] = {soldier, frame}; return; }
+    if ((frame - base[0].seenFrame) >= (frame - base[1].seenFrame)) {
+        base[0] = {soldier, frame};
+    } else {
+        base[1] = {soldier, frame};
+    }
 }
 
 uint64_t g_statVisSoldiersRun = 0;
@@ -339,111 +143,16 @@ uint64_t g_statVisSoldOthMode = 0;
 uint64_t g_statVisSoldOthRag = 0;
 uint64_t g_statVisSoldOthVeh = 0;
 uint64_t g_statVisNonSoldiers = 0;
-uint64_t g_statVisParDispatches = 0;
-uint64_t g_statVisParSoldiers = 0;
-uint64_t g_statVisParRejVeh2 = 0;
-uint64_t g_statVisParRejIkExt = 0;
-uint64_t g_statVisParRejBounds = 0;
-uint64_t g_statVisParRejSmall = 0;
-uint64_t g_statDecalInline = 0;
 
 uint64_t g_statUpdateVisCalls = 0;
 uint64_t g_statDrawCalls = 0;
 uint64_t g_statSortCalls = 0;
 uint64_t g_statSortObjects = 0;
-uint64_t g_statSort16Calls = 0;
-uint64_t g_statDrawObjFastSkips = 0;
 
 int64_t g_ticksUpdateVis = 0;
 int64_t g_ticksDraw = 0;
 int64_t g_ticksSort = 0;
 int64_t g_ticksVisDist = 0;
-
-PR_HOOK_ALIGN void __attribute__((thiscall)) hookObjectDrawerSort(int count, void** first, void** last, uint32_t comp);
-PR_HOOK_ALIGN void __attribute__((thiscall)) hookVisualDistanceUpdate(ObjectDrawerRaw* self, VC71Vector<void*>* set, float time);
-
-// Verified 1:1 against retail RendDX9+0x0F8070 (objectDrawerDrawObject):
-//   - ignores null, OFIsDisabled (bit 0), or !OFIsVisible (bit 1)
-//   - calls getDecalObject (+0xD8) and decal->setVisible(1) (+0x0C) if non-null
-//   - if m_geometry != nullptr: calls updateGeometry (+0xB4) (pure no-op for 0x0071D600 when (flags & 0x40000000) == 0)
-//   - else if getGeometryPart (+0xC4) > 0: calls getAbsoluteTransformation (+0x80) then updateGeometry (+0xB4)
-inline void fastDrawObject(void* obj) {
-    if (!obj) return;
-    const uint32_t flags = objectFlags(obj);
-    if ((flags & 1u) != 0u || (flags & 2u) == 0u) return;
-
-    void** const vt = vtblOf(obj);
-    void* const fnDecal = vt[0xD8 / 4];
-    void* decal = nullptr;
-    if (fnDecal == g_fnObjGetDecalNull) {
-        decal = nullptr;
-    } else if (fnDecal == g_fnObjGetDecal) {
-        decal = *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(obj) + 0x148);
-    } else {
-        using FnGetDecal = void* (__attribute__((thiscall)) *)(void*);
-        decal = reinterpret_cast<FnGetDecal>(fnDecal)(obj);
-    }
-    if (decal) {
-        if (g_vtableDecalObject && *reinterpret_cast<void**>(decal) == g_vtableDecalObject) {
-            auto* db = static_cast<uint8_t*>(decal);
-            if (db[0x19] != 1u || db[0x1A] != 1u) {
-                db[0x19] = 1u;
-                db[0x1A] = 1u;
-            }
-            ++g_statDecalInline;
-        } else {
-            using FnDecalSetVis = void (__attribute__((thiscall)) *)(void*, int);
-            reinterpret_cast<FnDecalSetVis>(vtblOf(decal)[0x0C / 4])(decal, 1);
-        }
-    }
-
-    if (objectGeometry(obj) != nullptr) {
-        void* const fnUpd = vt[0xB4 / 4];
-        if (fnUpd == g_fnObjUpdateGeom) {
-            if ((flags & 0x40000000u) != 0u) {
-                reinterpret_cast<FnObjVoid>(fnUpd)(obj);
-            }
-        } else {
-            reinterpret_cast<FnObjVoid>(fnUpd)(obj);
-        }
-    } else {
-        using FnGetGeomPart = int (__attribute__((thiscall)) *)(void*);
-        if (reinterpret_cast<FnGetGeomPart>(vt[0xC4 / 4])(obj) > 0) {
-            (void)objectAbsoluteTransformation(obj);
-            reinterpret_cast<FnObjVoid>(vt[0xB4 / 4])(obj);
-        }
-    }
-}
-
-inline void runDrawObjectLoop(VC71Vector<void*>& set, GridCullMeta& meta) {
-    const size_t setSize = set.size();
-    const bool useFastList = meta.valid &&
-                             meta.outVec == &set &&
-                             meta.outFirst == set.first &&
-                             meta.outSize == setSize;
-    meta.valid = false;
-    if (useFastList) {
-        const size_t needCount = meta.needsDrawObj.size();
-        if (setSize > needCount) g_statDrawObjFastSkips += (setSize - needCount);
-        void** cur = meta.needsDrawObj.data();
-        void** end = cur + needCount;
-        for (; cur != end; ++cur) {
-            if (cur + 4 < end && cur[4]) {
-                _mm_prefetch(static_cast<const char*>(cur[4]), _MM_HINT_T0);
-            }
-            fastDrawObject(*cur);
-        }
-        return;
-    }
-    void** cur = set.first;
-    void** end = set.last;
-    for (; cur != end; ++cur) {
-        if (cur + 4 < end && cur[4]) {
-            _mm_prefetch(static_cast<const char*>(cur[4]), _MM_HINT_T0);
-        }
-        fastDrawObject(*cur);
-    }
-}
 
 PR_HOOK_ALIGN void __attribute__((thiscall)) hookObjectDrawerUpdateVisible(ObjectDrawerRaw* self, float time) {
     ++g_visFrameCounter;
@@ -453,99 +162,16 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookObjectDrawerUpdateVisible(Objec
     ++g_statUpdateVisCalls;
 }
 
-// Verified 1:1 against retail RendDX9+0x0F9400 (ObjectDrawer::draw).
 PR_HOOK_ALIGN void __attribute__((thiscall)) hookObjectDrawerDraw(ObjectDrawerRaw* self, float time) {
     const int64_t t0 = g_logEnabled ? qpcNow() : 0;
-    if (!self || !self->updateVisibleHasRun || !self->renderView ||
-        !g_rendObjMgrPtr || !*g_rendObjMgrPtr || !g_vtableFlagPredicator ||
-        !g_fnObjUpdateGeom || !g_fnObjGetDecal || !g_fnObjGetDecalNull) {
-        g_origDraw(self, time);
-        if (g_logEnabled) g_ticksDraw += (qpcNow() - t0);
-        ++g_statDrawCalls;
-        return;
-    }
-
-    // 1. Update decals & dirty geometries on m_visibleSet (collision objects).
-    runDrawObjectLoop(self->visibleSet, g_gridMeta[0]);
-
-    // 2. Clear m_drawSet (retains capacity, matching VC71Vector::resize(0)).
-    self->drawSet.last = self->drawSet.first;
-
-    // 3. Query non-collision objects into m_drawSet.
-    FlagPredicatorRaw pred{g_vtableFlagPredicator, 2u};
-    using FnGetFrustum = const void* (__attribute__((thiscall)) *)(void*);
-    const void* frustum = reinterpret_cast<FnGetFrustum>(vtblOf(self->renderView)[0x74 / 4])(self->renderView);
-    void* objMgr = *g_rendObjMgrPtr;
-    reinterpret_cast<FnGetFromGrid>(vtblOf(objMgr)[0x4C / 4])(
-        reinterpret_cast<ObjectManagerRaw*>(objMgr), frustum, &self->drawSet, &pred, 1u, 0.0f, time);
-
-    // 4. Sort m_drawSet by geometry template.
-    hookObjectDrawerSort(static_cast<int>(self->drawSet.size()), self->drawSet.first, self->drawSet.last, 0u);
-
-    // 5. Occluder cull m_drawSet.
-    const uint32_t beforeCull = static_cast<uint32_t>(self->drawSet.size());
-    self->dword78 = beforeCull;
-    if (self->byte60 != 0u) {
-        hookCullObjects(self, &self->drawSet);
-    }
-    self->dword78 -= static_cast<uint32_t>(self->drawSet.size());
-
-    // 6. Visual distance update on m_drawSet.
-    hookVisualDistanceUpdate(self, &self->drawSet, time);
-
-    // 7. Update decals & dirty geometries on m_drawSet.
-    runDrawObjectLoop(self->drawSet, g_gridMeta[1]);
-
-    self->byte0E = 1u;
+    g_origDraw(self, time);
     if (g_logEnabled) g_ticksDraw += (qpcNow() - t0);
     ++g_statDrawCalls;
 }
 
 // ---------------------------------------------------------------------------
-// 1. Key-cached O(N) radix sort (2-pass 16-bit fast path + 4-pass 32-bit fallback)
+// 1. Key-cached O(N) radix sort (shared radixSortKeyPtr<void> in pr_math_sse.h)
 // ---------------------------------------------------------------------------
-
-[[nodiscard]] inline KeyPtrEntry<void>* radixSortKeyPtr16(KeyPtrEntry<void>* entries,
-                                                          KeyPtrEntry<void>* tmp,
-                                                          size_t n) {
-    if (n <= 1u) return entries;
-    if (n < 128u || !tmp) {
-        std::sort(entries, entries + n, [](const KeyPtrEntry<void>& a, const KeyPtrEntry<void>& b) {
-            return a.key < b.key;
-        });
-        return entries;
-    }
-
-    KeyPtrEntry<void>* src = entries;
-    KeyPtrEntry<void>* dst = tmp;
-
-    uint32_t hist[2][256] = {};
-    for (size_t i = 0; i < n; ++i) {
-        const uint32_t k = src[i].key;
-        ++hist[0][k & 0xFFu];
-        ++hist[1][(k >> 8) & 0xFFu];
-    }
-
-    for (int pass = 0; pass < 2; ++pass) {
-        uint32_t* h = hist[pass];
-        const uint32_t firstByte = (src[0].key >> (pass * 8)) & 0xFFu;
-        if (h[firstByte] == n) continue;
-
-        uint32_t sum = 0;
-        for (int b = 0; b < 256; ++b) {
-            const uint32_t c = h[b];
-            h[b] = sum;
-            sum += c;
-        }
-        const int shift = pass * 8;
-        for (size_t i = 0; i < n; ++i) {
-            const uint32_t b = (src[i].key >> shift) & 0xFFu;
-            dst[h[b]++] = src[i];
-        }
-        std::swap(src, dst);
-    }
-    return src;
-}
 
 inline uint32_t fastGeomSortKey(void* geom) {
     void* const vt = *reinterpret_cast<void**>(geom);
@@ -570,70 +196,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookObjectDrawerSort(int /*count*/,
     g_statSortObjects += n;
     if (n <= 1) return;
 
-    // Fast path: reuse cached 16-bit dense templateIds + visDistCandidates emitted by gridFused.
-    GridCullMeta* matchedMeta = nullptr;
-    for (uint32_t s = 0; s < 2u; ++s) {
-        if (g_gridMeta[s].valid && !g_gridMeta[s].sortConsumed &&
-            g_gridMeta[s].outFirst == first && g_gridMeta[s].outSize == n) {
-            matchedMeta = &g_gridMeta[s];
-            break;
-        }
-    }
-
-    if (matchedMeta) {
-        matchedMeta->sortConsumed = true;
-        g_visDistCandidates.assign(matchedMeta->visDistCands.begin(), matchedMeta->visDistCands.end());
-        g_visDistCandFirst = first;
-        g_visDistCandSize = n;
-        g_visDistCandValid = true;
-
-        KeyPtrEntry<void>* entries = matchedMeta->sortEntries.data();
-        bool all16Bit = true;
-        bool isSorted = true;
-        uint32_t prevKey = 0u;
-        for (size_t i = 0; i < n; ++i) {
-            uint32_t k = entries[i].key;
-            if (k == 0u) {
-                void* obj = entries[i].ptr;
-                void* geom = obj ? objectGeometry(obj) : nullptr;
-                if (!geom) {
-                    k = 0xFFFFu;
-                } else {
-                    const uint32_t rawKey = fastGeomSortKey(geom);
-                    const uint16_t tid = assignSortTemplateId(rawKey);
-                    if (tid != 0u) {
-                        k = tid;
-                    } else {
-                        all16Bit = false;
-                        break;
-                    }
-                }
-                entries[i].key = k;
-            }
-            if (k < prevKey) isSorted = false;
-            prevKey = k;
-        }
-
-        if (all16Bit) {
-            ++g_statSort16Calls;
-            if (!isSorted) {
-                KeyPtrEntry<void>* tmpPtr = nullptr;
-                if (n >= 128u) {
-                    g_sortTmp.resize(n);
-                    tmpPtr = g_sortTmp.data();
-                }
-                const KeyPtrEntry<void>* sorted = radixSortKeyPtr16(entries, tmpPtr, n);
-                for (size_t i = 0; i < n; ++i) {
-                    first[i] = sorted[i].ptr;
-                }
-            }
-            if (g_logEnabled) g_ticksSort += (qpcNow() - t0);
-            return;
-        }
-    }
-
     g_visDistCandidates.clear();
-    g_parSoldiers.clear();
     g_sortScratch.resize(n);
     KeyPtrEntry<void>* entries = g_sortScratch.data();
     bool isSorted = true;
@@ -647,9 +210,9 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookObjectDrawerSort(int /*count*/,
             if (pGeom) {
                 const auto* pBytes = static_cast<const char*>(pGeom);
                 _mm_prefetch(pBytes, _MM_HINT_T0);
-                // Unconditional prefetch avoids stalling on *pGeom before its cache line arrives.
-                // _mm_prefetch is architecturally non-faulting on x86.
-                _mm_prefetch(pBytes + 0x280, _MM_HINT_T0);
+                if (g_vtableStaticMesh && *reinterpret_cast<void* const*>(pGeom) == g_vtableStaticMesh) {
+                    _mm_prefetch(pBytes + 0x280, _MM_HINT_T0);
+                }
             }
         }
         void* obj = first[i];
@@ -694,77 +257,6 @@ inline bool hasActiveWeakTarget(const uint8_t* fieldPtr) {
     return *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(ctrl) + 0x04) != nullptr;
 }
 
-// Pre-finalizes shared SkinnedMeshTemplate lod0->bounds.dirty on the main thread
-// before dispatching SkinnedMesh::gatherUsedBones (+0x58) to worker threads.
-inline bool finalizeSkinnedMeshBounds(void* geom) {
-    if (!geom || *reinterpret_cast<void**>(geom) != g_vtableSkinnedMesh) return true;
-    if (!g_meshBoundsFinalize) return false;
-    const auto* skm = static_cast<const uint8_t*>(geom);
-    const auto* skTmpl = *reinterpret_cast<const uint8_t* const*>(skm + 0x58);
-    if (!skTmpl) return true;
-    const auto* geomsBase = *reinterpret_cast<const uint8_t* const*>(skTmpl + 0xE0);
-    const auto* geomsLast = *reinterpret_cast<const uint8_t* const*>(skTmpl + 0xE4);
-    if (!geomsBase || geomsLast <= geomsBase) return true;
-    const size_t byteSpan = static_cast<size_t>(geomsLast - geomsBase);
-    if ((byteSpan & 31u) != 0u) return false;
-    const size_t geomCount = byteSpan / 32u;
-    if (geomCount > 32u) return false;
-    for (size_t gIdx = 0u; gIdx < geomCount; ++gIdx) {
-        const uint8_t* gEntry = geomsBase + (gIdx << 5);
-        uint8_t* lod0 = *reinterpret_cast<uint8_t* const*>(gEntry + 0x04);
-        const uint8_t* lodsEnd = *reinterpret_cast<const uint8_t* const*>(gEntry + 0x08);
-        if (lod0 && lodsEnd > lod0 && lod0[0x20] != 0u) {
-            g_meshBoundsFinalize(reinterpret_cast<LocalBoundingBoxRaw*>(lod0));
-            if (lod0[0x20] != 0u) return false;
-        }
-    }
-    return true;
-}
-
-// Walks Object::m_parent (+0x28) to prove `target` belongs exclusively to `soldier`'s subtree.
-inline bool isObjectOwnedBySoldier(const void* target, const void* soldier) noexcept {
-    if (!target || !soldier) return false;
-    const void* cur = target;
-    for (uint32_t depth = 0u; depth < 8u && cur; ++depth) {
-        if (cur == soldier) return true;
-        cur = *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(cur) + 0x28);
-    }
-    return false;
-}
-
-// Parallel-safe 3P live soldiers:
-//   - rej == 1 (1P) kept on main thread
-//   - rej == 2 (ragdoll) kept on main thread (RagDoll::applyOnSkeleton mutates global 0x00A261E4)
-//   - rej == 3 (parent/vehicle) kept on main thread (passengers share vehicle animation system)
-//   - sb+0x20C verified PRBF2.exe 0x0061F758 / 0x0061E664: fallback WeakPtr<IObject> vehicle ref
-//   - sb+0x298/0x29C (weapon left/right-hand IK) verified PRBF2.exe 0x0061F2ED..0x0061F468 & 0x007F5360/0x007F32A0:
-//     reads only ikObj->getAbsoluteTransformation() and read-only IkComponentTemplate getters, and writes only
-//     this soldier's own Skeleton::ikHandles (+0x1C) / bone flags (+0x04) with zero global writes.
-//     Safe whenever ikObj belongs exclusively to this soldier's own parent subtree.
-inline bool isParallelSafeSoldier(void* obj, const uint8_t* sb, int rej) {
-    if (rej != 0) return false;
-    if (hasActiveWeakTarget(sb + kOff_Soldier_VehWeak2)) {
-        ++g_statVisParRejVeh2;
-        return false;
-    }
-    void* const ikObj = *reinterpret_cast<void* const*>(sb + proffsets::exe::kSoldier_IkObjectOff);
-    void* const ikTmpl = *reinterpret_cast<void* const*>(sb + proffsets::exe::kSoldier_IkTmplCompOff);
-    if (ikObj != nullptr && ikTmpl != nullptr && !isObjectOwnedBySoldier(ikObj, obj)) {
-        ++g_statVisParRejIkExt;
-        return false;
-    }
-    if (!finalizeSkinnedMeshBounds(objectGeometry(obj))) {
-        ++g_statVisParRejBounds;
-        return false;
-    }
-    void* const kit = *reinterpret_cast<void* const*>(sb + kOff_Soldier_Kit);
-    if (kit && !finalizeSkinnedMeshBounds(objectGeometry(kit))) {
-        ++g_statVisParRejBounds;
-        return false;
-    }
-    return true;
-}
-
 PR_HOOK_ALIGN void __attribute__((thiscall)) hookVisualDistanceUpdate(ObjectDrawerRaw* self, VC71Vector<void*>* set, float time) {
     const bool prevCandValid = g_visDistCandValid;
     g_visDistCandValid = false;
@@ -786,25 +278,6 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookVisualDistanceUpdate(ObjectDraw
         const bool useCandidates = prevCandValid &&
                                    set->first == g_visDistCandFirst &&
                                    set->size() == g_visDistCandSize;
-        const bool canParallel = g_mtCullPrep && g_addToGridHooked && g_pool && g_pool->active();
-        g_parSoldiers.clear();
-
-        auto dispatchOrRunSoldier = [&](void* obj, const uint8_t* sb, int rej, float effDt, float dist) {
-            if (canParallel && isParallelSafeSoldier(obj, sb, rej)) {
-                bool dup = false;
-                for (const ParSoldierItem& existing : g_parSoldiers) {
-                    if (existing.obj == obj) {
-                        dup = true;
-                        break;
-                    }
-                }
-                if (!dup) {
-                    g_parSoldiers.push_back(ParSoldierItem{obj, effDt, dist});
-                }
-            } else {
-                objectHandleVisualUpdate(obj, effDt, dist);
-            }
-        };
 
         auto processObj = [&](void* obj) {
             const Mat4& objMat = objectVisualAbsoluteTransformation(obj);
@@ -846,18 +319,13 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookVisualDistanceUpdate(ObjectDraw
                 rej = 3; // attached to parent / currently in vehicle
             }
 
-            bool hasActiveIk = false;
-            bool throttleSoldier = false;
-            if (rej == 0) {
-                throttleSoldier = (distSq >= (45.0f * 45.0f));
-            } else if (rej == 3 && distSq >= (60.0f * 60.0f)) {
-                hasActiveIk =
-                    (*reinterpret_cast<void* const*>(sb + proffsets::exe::kSoldier_IkObjectOff) != nullptr) &&
-                    (*reinterpret_cast<void* const*>(sb + proffsets::exe::kSoldier_IkTmplCompOff) != nullptr);
-                throttleSoldier = !hasActiveIk || (distSq >= (150.0f * 150.0f));
-            }
+            const bool hasActiveIk =
+                (*reinterpret_cast<void* const*>(sb + proffsets::exe::kSoldier_IkObjectOff) != nullptr) &&
+                (*reinterpret_cast<void* const*>(sb + proffsets::exe::kSoldier_IkTmplCompOff) != nullptr);
 
-            if (throttleSoldier) {
+            if ((rej == 0 && distSq >= (45.0f * 45.0f)) ||
+                (rej == 3 && !hasActiveIk && distSq >= (60.0f * 60.0f)) ||
+                (rej == 3 && hasActiveIk && distSq >= (150.0f * 150.0f))) {
                 const uint32_t stride = (rej == 0)
                     ? ((distSq >= (150.0f * 150.0f)) ? 4u
                      : (distSq >= (90.0f * 90.0f))   ? 3u
@@ -875,7 +343,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookVisualDistanceUpdate(ObjectDraw
                     slot.lastFrame = frame;
                     slot.accumDt = 0.0f;
                     ++g_statVisSoldiersRun;
-                    dispatchOrRunSoldier(obj, sb, rej, time, getDist());
+                    objectHandleVisualUpdate(obj, time, getDist());
                 } else {
                     const uint32_t age = frame - slot.lastFrame;
                     const uint32_t phase = static_cast<uint32_t>((reinterpret_cast<uintptr_t>(obj) >> 6) % stride);
@@ -884,7 +352,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookVisualDistanceUpdate(ObjectDraw
                         slot.lastFrame = frame;
                         slot.accumDt = 0.0f;
                         ++g_statVisSoldiersRun;
-                        dispatchOrRunSoldier(obj, sb, rej, effDt, getDist());
+                        objectHandleVisualUpdate(obj, effDt, getDist());
                     } else if (prevSeen != frame) {
                         slot.accumDt += time;
                         ++g_statVisSoldiersSkipped;
@@ -899,9 +367,8 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookVisualDistanceUpdate(ObjectDraw
                 const float ry = *reinterpret_cast<const float*>(ragDoll + 0x24);
                 const float rz = *reinterpret_cast<const float*>(ragDoll + 0x28);
                 void* const geom = objectGeometry(obj);
-                auto rRes = g_ragDollVisCache.lookup(obj, frame);
-                RagDollVisCacheSlot& rslot = *rRes.slot;
-                const uint32_t prevSeen = rRes.hit ? rslot.seenFrame : 0xFFFFFFFFu;
+                RagDollVisCacheSlot& rslot = lookupRagDollVisSlot(obj, frame);
+                const uint32_t prevSeen = rslot.seenFrame;
                 rslot.seenFrame = frame;
                 if (awake == 0 &&
                     rslot.appliedAsleep != 0 &&
@@ -946,12 +413,13 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookVisualDistanceUpdate(ObjectDraw
                 return;
             }
 
-            dispatchOrRunSoldier(obj, sb, rej, time, getDist());
+            objectHandleVisualUpdate(obj, time, getDist());
             if (rej == 0) {
                 ++g_statVisSoldiersClose;
             } else {
                 ++g_statVisSoldiersOther;
                 if (rej == 1) ++g_statVisSoldOthMode;
+                else if (rej == 2) ++g_statVisSoldOthRag;
                 else ++g_statVisSoldOthVeh;
             }
         };
@@ -977,22 +445,6 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookVisualDistanceUpdate(ObjectDraw
                 processObj(obj);
             }
         }
-
-        const size_t parCount = g_parSoldiers.size();
-        if (parCount >= 3u && canParallel) {
-            ++g_statVisParDispatches;
-            g_statVisParSoldiers += parCount;
-            g_inParVisDist.store(true, std::memory_order_release);
-            g_pool->parallelFor(static_cast<uint32_t>(parCount), 1u, &visDistSoldierWorkerSlice, g_parSoldiers.data());
-            g_inParVisDist.store(false, std::memory_order_release);
-        } else {
-            if (parCount > 0u && canParallel) ++g_statVisParRejSmall;
-            for (size_t i = 0u; i < parCount; ++i) {
-                const ParSoldierItem& it = g_parSoldiers[i];
-                objectHandleVisualUpdate(it.obj, it.dt, it.dist);
-            }
-        }
-        g_parSoldiers.clear();
     }
 
     *g_visualTickPtr = self->byte0C ? 0u : 1u;
@@ -1006,14 +458,6 @@ bool installObjectDrawerHooksImpl(HMODULE exeMod, HMODULE rendMod, const Config&
 
     uint8_t* base = reinterpret_cast<uint8_t*>(rendMod);
     g_visualTickPtr = base + proffsets::renddx9::kGlobal_ObjectDrawerVisualTick;
-    g_rendObjMgrPtr = reinterpret_cast<void**>(base + kRva_Rend_ObjectManager);
-    void** const decalVtbl = reinterpret_cast<void**>(base + kRva_Rend_VtableDecalObject);
-    if (isReadable(decalVtbl, 4u * sizeof(void*)) &&
-        decalVtbl[0x0C / 4] == base + kRva_Rend_DecalSetVisible) {
-        g_vtableDecalObject = decalVtbl;
-    } else {
-        g_vtableDecalObject = nullptr;
-    }
     g_vtableSoldier = exeMod ? (reinterpret_cast<uint8_t*>(exeMod) + proffsets::exe::kVtable_Soldier) : nullptr;
     g_vtableStaticMesh = base + proffsets::renddx9::kVtable_StaticMesh;
     g_vtableBundledMesh = base + proffsets::renddx9::kVtable_BundledMesh;
@@ -1027,9 +471,6 @@ bool installObjectDrawerHooksImpl(HMODULE exeMod, HMODULE rendMod, const Config&
         g_fnObjGetAbsPos = exeBase + proffsets::exe::kFn_Obj_GetAbsPos;
         g_fnObjGetVisRad = exeBase + proffsets::exe::kFn_Obj_GetVisRad;
         g_fnObjGetChild  = exeBase + proffsets::exe::kFn_Obj_GetChild;
-        g_fnObjUpdateGeom = exeBase + kRva_Exe_ObjUpdateGeometry;
-        g_fnObjGetDecal   = exeBase + kRva_Exe_ObjGetDecalObject;
-        g_fnObjGetDecalNull = exeBase + kRva_Exe_ObjGetDecalNull;
         g_fnTmplGetCullScale = exeBase + proffsets::exe::kFn_ObjTmpl_GetCullScale;
         g_cidPcoTemplate = *reinterpret_cast<const uint32_t*>(exeBase + proffsets::exe::kGlobal_CID_PcoTemplate);
         g_cidSoldierTemplate = *reinterpret_cast<const uint32_t*>(exeBase + proffsets::exe::kGlobal_CID_SoldierTemplate);
@@ -1042,7 +483,6 @@ bool installObjectDrawerHooksImpl(HMODULE exeMod, HMODULE rendMod, const Config&
     g_sortScratch.reserve(8192);
     g_sortTmp.reserve(8192);
     g_visDistCandidates.reserve(512);
-    g_parSoldiers.reserve(64);
     reserveSpatialCacheArenas();
     reserveGridCullArenas();
     reserveOccluderArenas();
@@ -1102,15 +542,6 @@ bool installObjectDrawerHooksImpl(HMODULE exeMod, HMODULE rendMod, const Config&
 
         okGrid = installGridCullHooks(exeBase, logFn);
         installSpatialCacheHooks(exeBase, logFn);
-
-        void* origAddGrid = nullptr;
-        if (patchVtableSlotRva(reinterpret_cast<void**>(exeBase + kVtable_ObjectManager),
-                               0xA0 / 4, exeBase, kRva_Exe_ObjMgr_AddToGridUpdate,
-                               reinterpret_cast<const void*>(&hookObjMgrAddToGridUpdate),
-                               &origAddGrid, logFn, "ObjMgr::addToGridUpdate")) {
-            g_origAddToGridUpdate = reinterpret_cast<FnObjMgrAddToGrid>(origAddGrid);
-            g_addToGridHooked = true;
-        }
     }
 
     logFn("ObjectDrawer Phase 1A/2A hooks installed: %d/9 patches, gridHooks=%d/2 (mt_cull=%d soldierVtbl=%p)",
@@ -1127,19 +558,20 @@ void getLastCameraImpl(float& x, float& y, float& z, uint32_t& visFrame) {
 
 bool wasSoldierVisibleRecentlyImpl(void* soldier) {
     if (!soldier || g_visFrameCounter == 0) return true;
-    const SoldierVisSeenSlot* slot = g_soldierVisSeen.find(soldier);
-    return slot != nullptr && (g_visFrameCounter - slot->seenFrame) <= 1u;
+    const uint32_t setIdx = (static_cast<uint32_t>(reinterpret_cast<uintptr_t>(soldier) * 2654435761u) >> 25) & (kSoldierVisSeenSets - 1u);
+    const SoldierVisSeenSlot* base = &g_soldierVisSeen[setIdx * kSoldierVisSeenWays];
+    if (base[0].soldier == soldier) return (g_visFrameCounter - base[0].seenFrame) <= 1u;
+    if (base[1].soldier == soldier) return (g_visFrameCounter - base[1].seenFrame) <= 1u;
+    return false;
 }
 
 void resetObjectDrawerCachesImpl() {
     resetOdOccluders();
     markFlatBinCachesDirty();
-    resetGridCullMeta();
     std::fill(std::begin(g_soldierAnimCache), std::end(g_soldierAnimCache), SoldierAnimCacheSlot{});
-    g_ragDollVisCache.reset();
-    g_soldierVisSeen.reset();
+    std::fill(std::begin(g_ragDollVisCache), std::end(g_ragDollVisCache), RagDollVisCacheSlot{});
+    std::fill(std::begin(g_soldierVisSeen), std::end(g_soldierVisSeen), SoldierVisSeenSlot{});
     g_visDistCandidates.clear();
-    g_parSoldiers.clear();
     g_visDistCandValid = false;
     g_visDistCandFirst = nullptr;
     g_visDistCandSize = 0;
@@ -1151,26 +583,16 @@ void resetObjectDrawerCachesImpl() {
 
 void logObjectDrawerStatsImpl(LogFn logFn) {
     if (!logFn || g_statCullCalls == 0) return;
-    logFn("ObjectDrawer stats: sortCalls=%llu sort16=%llu sortObjs=%llu drawObjSkips=%llu decalInl=%llu buildCalls=%llu occluders=%llu "
-          "cullCalls=%llu tested=%llu hidden=%llu mtDispatches=%llu visPar=%llu/%llu visParRej=[v2=%llu,ik=%llu,bd=%llu,sm=%llu] preSkip=%llu",
+    logFn("ObjectDrawer stats: sortCalls=%llu sortObjs=%llu buildCalls=%llu occluders=%llu "
+          "cullCalls=%llu tested=%llu hidden=%llu mtDispatches=%llu",
           static_cast<unsigned long long>(g_statSortCalls),
-          static_cast<unsigned long long>(g_statSort16Calls),
           static_cast<unsigned long long>(g_statSortObjects),
-          static_cast<unsigned long long>(g_statDrawObjFastSkips),
-          static_cast<unsigned long long>(g_statDecalInline),
           static_cast<unsigned long long>(g_statBuildCalls),
           static_cast<unsigned long long>(g_statOccludersBuilt),
           static_cast<unsigned long long>(g_statCullCalls),
           static_cast<unsigned long long>(g_statCullTested),
           static_cast<unsigned long long>(g_statCullHidden),
-          static_cast<unsigned long long>(g_statMtCullDispatches),
-          static_cast<unsigned long long>(g_statVisParDispatches),
-          static_cast<unsigned long long>(g_statVisParSoldiers),
-          static_cast<unsigned long long>(g_statVisParRejVeh2),
-          static_cast<unsigned long long>(g_statVisParRejIkExt),
-          static_cast<unsigned long long>(g_statVisParRejBounds),
-          static_cast<unsigned long long>(g_statVisParRejSmall),
-          static_cast<unsigned long long>(g_statGridPreCullSkipped));
+          static_cast<unsigned long long>(g_statMtCullDispatches));
     if (g_statUpdateVisCalls > 0) {
         const double toMs = 1000.0 / static_cast<double>(qpcFreq());
         const double inv = 1.0 / static_cast<double>(g_statUpdateVisCalls);

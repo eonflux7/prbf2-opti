@@ -34,6 +34,7 @@ void**                g_bmStateMgrPtr = nullptr;
 const VC71Vector<uint32_t>* g_bmQualityMasks = nullptr;
 uint8_t**             g_bmEnvTexOwnerPtr = nullptr;
 const Mat4*           g_bmZeroMatCached = nullptr;
+SRWLOCK               g_shaderLookupLock = SRWLOCK_INIT;
 
 void* g_vtableStaticMesh = nullptr;
 void* g_vtableBundledMesh = nullptr;
@@ -114,48 +115,54 @@ constexpr uint32_t kHeightSetMask = 1023u; // 1024 sets x 4 ways = 4096 slots (~
 constexpr uint32_t kHeightWays = 4u;
 HeightProbeSlot g_heightCache[(kHeightSetMask + 1u) * kHeightWays];
 
-namespace {
+inline bool isStaticMeshEligibleForFastPath(uint8_t* sm,
+                                            const FrameSnapshot& snap,
+                                            uint32_t& outMatCount,
+                                            bool* outWindOk = nullptr,
+                                            bool* outLmOk = nullptr) {
+    using FnGetBool = uint8_t (__attribute__((thiscall)) *)(void*);
 
-// Generation-stamped pointer set prevents the same StaticMesh*/SkinnedMesh* from being
-// pushed twice across visibleSet + drawSet or external batches (which would let two
-// workers mutate the same geometry concurrently).
-struct SeenBatchSlot {
-    void* ptr = nullptr;
-    uint32_t gen = 0;
-};
-std::vector<SeenBatchSlot> g_seenBatch;
-uint32_t g_seenBatchGen = 0u;
+    const uint8_t* tmpl = cfieldAt<const uint8_t*>(sm, 0x280);
+    const auto* matVec = cfieldAt<const VC71Vector<uint8_t>*>(sm, 0x310);
+    const Mat4* smTransform = cfieldAt<const Mat4*>(sm, 0x284);
+    const bool isVeg = (tmpl != nullptr && cfieldAt<uint8_t>(tmpl, 0x29E) != 0);
+    const bool lmOk = (cfieldAt<uintptr_t>(sm, 0x26C) != 0 || cfieldAt<uint8_t>(sm, 0x35A) != 0 || isVeg);
+    const bool windOk = (!isVeg || !pointInsideActiveWindAffector(snap, smTransform));
+    if (outWindOk) *outWindOk = windOk;
+    if (outLmOk) *outLmOk = lmOk;
 
-uint32_t beginSeenBatch() {
-    if (g_seenBatch.empty()) {
-        g_seenBatch.resize(16384u);
-    }
-    if (++g_seenBatchGen == 0u) {
-        std::fill(g_seenBatch.begin(), g_seenBatch.end(), SeenBatchSlot{});
-        g_seenBatchGen = 1u;
-    }
-    return g_seenBatchGen;
-}
+    bool canFast = snap.smrEnabled && tmpl != nullptr &&
+                   cfieldAt<void*>(tmpl, 0x154) != nullptr &&
+                   cfieldAt<uint8_t>(tmpl, 0x29C) == 0 && // !isRoad
+                   cfieldAt<uint8_t>(tmpl, 0x2A4) == 0 && // !isWater
+                   windOk &&
+                   cfieldAt<uint32_t>(sm, 0x308) == 0xBF800000u && // fov == -1.0f
+                   cfieldAt<uint8_t>(sm, 0x356) == 0 && // !materialOverride
+                   lmOk &&
+                   smTransform != nullptr &&
+                   matVec != nullptr && !matVec->empty() &&
+                   snap.qualityMasksFirst != nullptr;
 
-inline bool markBatchGeomUnique(void* g, uint32_t seenGen, size_t activeCount) {
-    if (activeCount + 1u >= (g_seenBatch.size() >> 1)) {
-        return false; // table nearly full -> send to main-thread fallback safely
-    }
-    const size_t mask = g_seenBatch.size() - 1u;
-    size_t h = (reinterpret_cast<uintptr_t>(g) * 2654435761u >> 4) & mask;
-    for (;;) {
-        SeenBatchSlot& sl = g_seenBatch[h];
-        if (sl.gen != seenGen) {
-            sl.ptr = g;
-            sl.gen = seenGen;
-            return true;
+    if (canFast && !snap.allowOvergrowth) {
+        void* owner = cfieldAt<void*>(sm, 0x330);
+        if (owner && reinterpret_cast<FnGetBool>(vtblOf(owner)[0x12C / 4])(owner)) {
+            canFast = false;
         }
-        if (sl.ptr == g) return false;
-        h = (h + 1u) & mask;
     }
-}
 
-} // namespace
+    if (canFast && (snap.forceAllDynamicLights || snap.dynLightCount > 0u)) {
+        if (geometryIntersectsDynamicLight(snap, sm, smTransform)) {
+            ++g_statDynLightHitFb;
+            canFast = false;
+        } else {
+            ++g_statDynLightKeptFast;
+        }
+    }
+
+    if (!canFast) return false;
+    outMatCount = fastStaticMatCount(static_cast<size_t>(matVec->last - matVec->first));
+    return true;
+}
 
 PR_HOOK_ALIGN void __attribute__((thiscall)) hookObjectDrawerEnqueue(ObjectDrawerRaw* self, float time) {
     onEnqueueBeginOverlapHook();
@@ -220,8 +227,38 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookObjectDrawerEnqueue(ObjectDrawe
     g_skinnedBatch.clear();
     g_mainFallback.clear();
 
-    const uint32_t seenGen = beginSeenBatch();
+    // Generation-stamped pointer set prevents the same StaticMesh*/SkinnedMesh* from being
+    // pushed twice across visibleSet + drawSet (which would let two workers mutate it concurrently).
+    struct SeenBatchSlot {
+        void* ptr = nullptr;
+        uint32_t gen = 0;
+    };
+    static std::vector<SeenBatchSlot> s_seenBatch(16384u);
+    static uint32_t s_seenBatchGen = 0u;
+    if (++s_seenBatchGen == 0u) {
+        std::fill(s_seenBatch.begin(), s_seenBatch.end(), SeenBatchSlot{});
+        s_seenBatchGen = 1u;
+    }
+    const uint32_t seenGen = s_seenBatchGen;
+    auto markBatchGeomUnique = [&](void* g) -> bool {
+        if (g_staticBatch.size() + g_skinnedBatch.size() + 1u >= (s_seenBatch.size() >> 1)) {
+            return false; // table nearly full -> send to main-thread fallback safely
+        }
+        const size_t mask = s_seenBatch.size() - 1u;
+        size_t h = (reinterpret_cast<uintptr_t>(g) * 2654435761u >> 4) & mask;
+        for (;;) {
+            SeenBatchSlot& sl = s_seenBatch[h];
+            if (sl.gen != seenGen) {
+                sl.ptr = g;
+                sl.gen = seenGen;
+                return true;
+            }
+            if (sl.ptr == g) return false;
+            h = (h + 1u) & mask;
+        }
+    };
 
+    uint32_t maxPooledEntries = 0;
     uint32_t probesThisFrame = 0;
 
     auto classifySet = [&](const VC71Vector<void*>& set) {
@@ -236,6 +273,8 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookObjectDrawerEnqueue(ObjectDrawe
                 void* pgeom = cfieldAt<void*>(cur[4], 0x38);
                 if (pgeom) {
                     _mm_prefetch(static_cast<const char*>(pgeom), _MM_HINT_T0);
+                    _mm_prefetch(static_cast<const char*>(pgeom) + 0x280, _MM_HINT_T0);
+                    _mm_prefetch(static_cast<const char*>(pgeom) + 0x308, _MM_HINT_T0);
                 }
             }
             void* obj = *cur;
@@ -250,7 +289,9 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookObjectDrawerEnqueue(ObjectDrawe
 
                 if (vptr == g_vtableStaticMesh) {
                     uint8_t* sm = static_cast<uint8_t*>(geom);
-                    if (markBatchGeomUnique(sm, seenGen, g_staticBatch.size() + g_skinnedBatch.size())) {
+                    uint32_t matCount = 0;
+                    if (isStaticMeshEligibleForFastPath(sm, snap, matCount) && markBatchGeomUnique(sm)) {
+                        maxPooledEntries += matCount;
                         g_staticBatch.push_back(sm);
                     } else {
                         g_mainFallback.push_back(FallbackItem{geom, 1});
@@ -258,8 +299,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookObjectDrawerEnqueue(ObjectDrawe
                 } else if (vptr == g_vtableSkinnedMesh) {
                     uint8_t* skm = static_cast<uint8_t*>(geom);
                     bool queuedFastSkinned = false;
-                    if (allowSkinnedFast &&
-                        markBatchGeomUnique(skm, seenGen, g_staticBatch.size() + g_skinnedBatch.size())) {
+                    if (allowSkinnedFast && markBatchGeomUnique(skm)) {
                         const Mat4* xform = cfieldAt<const Mat4*>(skm, 0x5C);
                         const auto* skMatVec = cfieldAt<const VC71Vector<uint8_t>*>(skm, 0x38);
                         if (cfieldAt<float>(skm, 0x510) >= 0.0000099999997f &&
@@ -315,6 +355,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookObjectDrawerEnqueue(ObjectDrawe
                                             isCaster = 1;
                                         }
                                     }
+                                    maxPooledEntries += 4u;
                                     g_skinnedBatch.push_back(SkinnedWorkItem{skm, isCaster});
                                     queuedFastSkinned = true;
                                 }
@@ -346,15 +387,16 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookObjectDrawerEnqueue(ObjectDrawe
     const uint32_t numSlots = std::min<uint32_t>(kMaxWorkers, (g_pool ? g_pool->workerCount() : 0) + 1u);
     uint32_t staticCount = static_cast<uint32_t>(g_staticBatch.size());
     uint32_t skinnedCount = static_cast<uint32_t>(g_skinnedBatch.size());
+    bool poolReady = true;
     uint64_t mergedEntries = 0;
     int64_t tParallel = tClassify;
     int64_t tMerge = tClassify;
 
-    if (!dispatchStaticAndSkinnedBatch(snap, pool, smr, /*staticSlotsPerMesh=*/2u,
+    if (!dispatchStaticAndSkinnedBatch(snap, pool, smr, maxPooledEntries,
                                        staticCount, skinnedCount, numSlots,
                                        /*minParallelJobs=*/64u, /*staticGrain=*/16u, /*staticGrainDiv=*/6u,
                                        /*capSkinnedGrain=*/true,
-                                       &mergedEntries, &tParallel, &tMerge)) {
+                                       poolReady, &mergedEntries, &tParallel, &tMerge)) {
         for (uint8_t* sm : g_staticBatch) {
             g_mainFallback.push_back(FallbackItem{sm, 1});
         }
@@ -562,26 +604,31 @@ bool enqueueStaticMeshBatchImpl(void* const* geometries, uint32_t count, void* r
         }
     }
 
-    if (!renderView || (renderView != snap.mainView && renderView != snap.viewDup)) {
-        return false;
-    }
-
     g_staticBatch.clear();
     g_mainFallback.clear();
-    const uint32_t seenGen = beginSeenBatch();
+    uint32_t maxStaticEntries = 0;
 
     for (uint32_t i = 0; i < count; ++i) {
         if (i + 4u < count && geometries[i + 4u]) {
-            _mm_prefetch(static_cast<const char*>(geometries[i + 4u]), _MM_HINT_T0);
+            const char* pgeom = static_cast<const char*>(geometries[i + 4u]);
+            _mm_prefetch(pgeom, _MM_HINT_T0);
+            _mm_prefetch(pgeom + 0x280, _MM_HINT_T0);
+            _mm_prefetch(pgeom + 0x308, _MM_HINT_T0);
         }
         void* geom = geometries[i];
         if (!geom) continue;
         void* vptr = *reinterpret_cast<void**>(geom);
         if (vptr == g_vtableStaticMesh) {
             uint8_t* sm = static_cast<uint8_t*>(geom);
-            if (markBatchGeomUnique(sm, seenGen, g_staticBatch.size())) {
+            uint32_t matCount = 0;
+            bool windOk = true;
+            bool lmOk = true;
+            if (isStaticMeshEligibleForFastPath(sm, snap, matCount, &windOk, &lmOk)) {
+                maxStaticEntries += matCount;
                 g_staticBatch.push_back(sm);
             } else {
+                if (!windOk) ++g_statExtFbWind;
+                else if (!lmOk) ++g_statExtFbLm;
                 g_mainFallback.push_back(FallbackItem{geom, 0});
             }
         } else {
@@ -592,11 +639,12 @@ bool enqueueStaticMeshBatchImpl(void* const* geometries, uint32_t count, void* r
     const uint32_t staticCount = static_cast<uint32_t>(g_staticBatch.size());
     if (staticCount > 0) {
         const uint32_t numSlots = std::min<uint32_t>(kMaxWorkers, (g_pool ? g_pool->workerCount() : 0) + 1u);
-        if (!dispatchStaticAndSkinnedBatch(snap, pool, smr, /*staticSlotsPerMesh=*/2u,
+        bool poolReady = true;
+        if (!dispatchStaticAndSkinnedBatch(snap, pool, smr, maxStaticEntries,
                                            staticCount, /*skinnedCount=*/0u, numSlots,
                                            /*minParallelJobs=*/64u, /*staticGrain=*/32u, /*staticGrainDiv=*/4u,
                                            /*capSkinnedGrain=*/false,
-                                           nullptr, nullptr, nullptr)) {
+                                           poolReady, nullptr, nullptr, nullptr)) {
             return false;
         }
 
@@ -743,21 +791,13 @@ bool shouldRunHeightProbe(void* mesh, uint32_t frame, double nowSec, float x, fl
     const float distSq = dx * dx + dy * dy + dz * dz;
     const double stagger = static_cast<double>((reinterpret_cast<uintptr_t>(mesh) >> 6) & 7u) * 0.02;
 
-    const float cdx = x - g_cachedSnap.dupCamMat.m[12];
-    const float cdy = y - g_cachedSnap.dupCamMat.m[13];
-    const float cdz = z - g_cachedSnap.dupCamMat.m[14];
-    const float camDistSq = cdx * cdx + cdy * cdy + cdz * cdz;
-    const bool farAway = (camDistSq > 6400.0f); // > 80m
-
     const bool teleport = (distSq >= 100.0f);
-    const bool urgent = teleport || ((probesThisFrame < 2u) &&
-                        ((distSq >= 25.0f) || (!farAway && distSq >= 9.0f && ageSec >= 0.15)));
+    const bool urgent = teleport || ((probesThisFrame < 4u) &&
+                        ((distSq >= 25.0f) || (distSq >= 4.0f && ageSec >= 0.08)));
     bool need = urgent;
     if (!need) {
-        if (probesThisFrame < 1u) {
-            if (farAway) {
-                need = (ageSec >= 1.00 + stagger);
-            } else if (distSq >= 0.09f) {
+        if (probesThisFrame < 2u) {
+            if (distSq >= 0.09f) {
                 need = (ageSec >= 0.16 + stagger);
             } else {
                 need = (ageSec >= 1.50 + stagger * 2.0);

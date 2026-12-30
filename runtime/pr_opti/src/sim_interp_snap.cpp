@@ -9,6 +9,8 @@
 
 namespace propti::sim {
 
+uint8_t* g_exeBase = nullptr;
+uint8_t* g_rendBase = nullptr;
 bool g_logEnabled = false;
 FnVecResize g_fnPtrVecResize = nullptr;
 void** g_gameLogicPtr = nullptr;
@@ -236,28 +238,28 @@ bool installSimOptHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, SimO
     using namespace proffsets::exe;
 
     g_logEnabled = cfg.logEnabled;
-    uint8_t* exeBase = reinterpret_cast<uint8_t*>(exeMod);
-    uint8_t* rendBase = reinterpret_cast<uint8_t*>(rendMod);
+    g_exeBase = reinterpret_cast<uint8_t*>(exeMod);
+    g_rendBase = reinterpret_cast<uint8_t*>(rendMod);
 
-    g_fnPtrVecResize  = reinterpret_cast<FnVecResize>(exeBase + kFn_PtrVec_Resize);
-    g_fnExeOpNew      = reinterpret_cast<FnExeOpNew>(exeBase + kFn_Exe_OpNew);
-    g_gameLogicPtr    = reinterpret_cast<void**>(exeBase + kGlobal_GameLogic);
-    g_cidSoldierPtr   = reinterpret_cast<uint32_t*>(exeBase + kGlobal_CID_SoldierTemplate);
+    g_fnPtrVecResize  = reinterpret_cast<FnVecResize>(g_exeBase + kFn_PtrVec_Resize);
+    g_fnExeOpNew      = reinterpret_cast<FnExeOpNew>(g_exeBase + kFn_Exe_OpNew);
+    g_gameLogicPtr    = reinterpret_cast<void**>(g_exeBase + kGlobal_GameLogic);
+    g_cidSoldierPtr   = reinterpret_cast<uint32_t*>(g_exeBase + kGlobal_CID_SoldierTemplate);
 
-    g_playerMgrPtr    = reinterpret_cast<void**>(exeBase + kGlobal_PlayerManager);
-    g_objectMgrPtr    = reinterpret_cast<void**>(exeBase + kGlobal_ObjectManager);
-    g_rendererPtr     = reinterpret_cast<void**>(rendBase + proffsets::renddx9::kGlobal_RendererBase);
-    g_exeFlagPredVtbl = exeBase + kVtable_ExeFlagPredicator;
-    g_cidCamPtr       = reinterpret_cast<uint32_t*>(exeBase + kGlobal_CID_CameraTemplate);
-    g_cidFreeCamPtr   = reinterpret_cast<uint32_t*>(exeBase + kGlobal_CID_FreeCamTemplate);
-    g_cidRotBundlePtr = reinterpret_cast<uint32_t*>(exeBase + kGlobal_CID_RotBundleTmpl);
-    g_iidIObjectPtr   = reinterpret_cast<uint32_t*>(exeBase + kGlobal_IID_IObject);
+    g_playerMgrPtr    = reinterpret_cast<void**>(g_exeBase + kGlobal_PlayerManager);
+    g_objectMgrPtr    = reinterpret_cast<void**>(g_exeBase + kGlobal_ObjectManager);
+    g_rendererPtr     = reinterpret_cast<void**>(g_rendBase + proffsets::renddx9::kGlobal_RendererBase);
+    g_exeFlagPredVtbl = g_exeBase + kVtable_ExeFlagPredicator;
+    g_cidCamPtr       = reinterpret_cast<uint32_t*>(g_exeBase + kGlobal_CID_CameraTemplate);
+    g_cidFreeCamPtr   = reinterpret_cast<uint32_t*>(g_exeBase + kGlobal_CID_FreeCamTemplate);
+    g_cidRotBundlePtr = reinterpret_cast<uint32_t*>(g_exeBase + kGlobal_CID_RotBundleTmpl);
+    g_iidIObjectPtr   = reinterpret_cast<uint32_t*>(g_exeBase + kGlobal_IID_IObject);
 
-    initSimPhysNodes(exeBase);
+    initSimPhysNodes(g_exeBase);
 
-    const int omOk = installObjMgrUpdateHooks(exeBase, logFn);
-    const int pnOk = installPhysNodeMgrHooks(exeBase, logFn);
-    const int fiOk = installFrameInterpUpdateDetour(exeBase, logFn) ? 1 : 0;
+    const int omOk = installObjMgrUpdateHooks(g_exeBase, logFn);
+    const int pnOk = installPhysNodeMgrHooks(g_exeBase, logFn);
+    const int fiOk = installFrameInterpUpdateDetour(g_exeBase, logFn) ? 1 : 0;
 
     if (logFn) {
         logFn("sim_opt Wave 5 hooks installed: objMgr=%d/5 physNode=%d/3 frameInterpUpd=%d/1",

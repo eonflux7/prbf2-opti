@@ -127,9 +127,7 @@ bool captureFrameSnapshot(FrameSnapshot& snap,
     using FnGetVec3Out = Vec3* (__attribute__((thiscall)) *)(void*, Vec3*);
     using FnGetQual    = int (__attribute__((thiscall)) *)(void*, int);
 
-    // Zero only the fixed header up to windAffectors (avoids zeroing & copying 4 KB of cold arrays every frame).
-    // FrameSnapshot is static_assert'd trivially copyable & standard-layout in enqueue_internal.h.
-    std::memset(static_cast<void*>(&snap), 0, offsetof(FrameSnapshot, windAffectors));
+    snap = FrameSnapshot{};
 
     if (reinterpret_cast<FnGetBool>(vtblOf(rendererBase)[0xAC / 4])(rendererBase)) {
         return false; // Expansion pack mode
@@ -194,9 +192,6 @@ bool captureFrameSnapshot(FrameSnapshot& snap,
         snap.hasSkyLight = true;
         snap.skyLightDir = reinterpret_cast<FnGetVec3>(vtblOf(skyLight)[0x17C / 4])(skyLight);
         snap.skyLightColor = reinterpret_cast<FnGetVec3>(vtblOf(skyLight)[0x198 / 4])(skyLight);
-    } else {
-        snap.skyLightDir = Vec3{0.0f, -1.0f, 0.0f};
-        snap.skyLightColor = Vec3{1.0f, 1.0f, 1.0f};
     }
 
     // SkinnedMesh snapshot fields

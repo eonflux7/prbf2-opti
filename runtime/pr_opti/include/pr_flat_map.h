@@ -35,9 +35,9 @@ public:
     }
 
     uint32_t* find(void* key) noexcept {
-        if (!key || mask_ == 0u) return nullptr;
-        const size_t mask = mask_;
-        size_t idx = hashPtr(key);
+        if (!key || slots_.empty()) return nullptr;
+        const size_t mask = slots_.size() - 1u;
+        size_t idx = hashPtr(key) & mask;
         for (;;) {
             void* k = slots_[idx].key;
             if (k == key) return &slots_[idx].value;
@@ -47,9 +47,9 @@ public:
     }
 
     const uint32_t* find(void* key) const noexcept {
-        if (!key || mask_ == 0u) return nullptr;
-        const size_t mask = mask_;
-        size_t idx = hashPtr(key);
+        if (!key || slots_.empty()) return nullptr;
+        const size_t mask = slots_.size() - 1u;
+        size_t idx = hashPtr(key) & mask;
         for (;;) {
             void* k = slots_[idx].key;
             if (k == key) return &slots_[idx].value;
@@ -60,13 +60,13 @@ public:
 
     void insertOrAssign(void* key, uint32_t value) {
         if (!key) return;
-        if (mask_ == 0u) {
+        if (slots_.empty()) {
             rehash(16u);
-        } else if ((size_ + 1u) * 10u >= (mask_ + 1u) * 7u) {
-            rehash((mask_ + 1u) << 1u);
+        } else if ((size_ + 1u) * 10u >= slots_.size() * 7u) {
+            rehash(slots_.size() << 1u);
         }
-        const size_t mask = mask_;
-        size_t idx = hashPtr(key);
+        const size_t mask = slots_.size() - 1u;
+        size_t idx = hashPtr(key) & mask;
         for (;;) {
             void* k = slots_[idx].key;
             if (k == key) {
@@ -84,9 +84,9 @@ public:
     }
 
     bool erase(void* key, uint32_t* outValue = nullptr) noexcept {
-        if (!key || mask_ == 0u) return false;
-        const size_t mask = mask_;
-        size_t gap = hashPtr(key);
+        if (!key || slots_.empty()) return false;
+        const size_t mask = slots_.size() - 1u;
+        size_t gap = hashPtr(key) & mask;
         for (;;) {
             void* k = slots_[gap].key;
             if (k == key) break;
@@ -97,7 +97,7 @@ public:
 
         size_t cur = (gap + 1u) & mask;
         while (slots_[cur].key != nullptr) {
-            const size_t ideal = hashPtr(slots_[cur].key);
+            const size_t ideal = hashPtr(slots_[cur].key) & mask;
             if (((cur - ideal) & mask) >= ((cur - gap) & mask)) {
                 slots_[gap] = slots_[cur];
                 gap = cur;
@@ -111,9 +111,14 @@ public:
     }
 
 private:
-    inline size_t hashPtr(void* p) const noexcept {
-        const uint32_t h = (static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p)) >> 3u) * 0x9E3779B1u;
-        return static_cast<size_t>(h ^ (h >> 16u)) & mask_;
+    static inline size_t hashPtr(void* p) noexcept {
+        uint32_t x = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p));
+        x ^= x >> 16;
+        x *= 0x7FEB352Du;
+        x ^= x >> 15;
+        x *= 0x846CA68Bu;
+        x ^= x >> 16;
+        return static_cast<size_t>(x);
     }
 
     void rehash(size_t newCap) {
@@ -121,11 +126,10 @@ private:
         old.swap(slots_);
         slots_.assign(newCap, Entry{});
         const size_t mask = newCap - 1u;
-        mask_ = mask;
         size_ = 0u;
         for (const Entry& e : old) {
             if (!e.key) continue;
-            size_t idx = hashPtr(e.key);
+            size_t idx = hashPtr(e.key) & mask;
             while (slots_[idx].key != nullptr) idx = (idx + 1u) & mask;
             slots_[idx] = e;
             ++size_;
@@ -134,7 +138,6 @@ private:
 
     std::vector<Entry> slots_;
     size_t size_ = 0u;
-    size_t mask_ = 0u;
 };
 
 } // namespace propti

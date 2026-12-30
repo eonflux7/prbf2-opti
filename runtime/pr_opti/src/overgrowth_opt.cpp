@@ -25,6 +25,7 @@ namespace {
 
 uint8_t* g_rendBase = nullptr;
 ThreadPool* g_pool = nullptr;
+bool g_mtOverGrowth = false;
 bool g_logEnabled = false;
 
 FnOgUpdate         g_ogUpdate = nullptr;
@@ -34,41 +35,6 @@ FnOgAcquireGeom    g_ogAcquireGeom = nullptr;
 FnOgSetDistFade    g_ogSetDistFade = nullptr;
 FnAttachShadowRecv g_attachShadowRecv = nullptr;
 FnIsMultisample    g_isMultisample = nullptr;
-
-// Verified retail RendDX9.dll RVAs used to hoist frame-invariant shifted shadow frustums
-// matching LightManager::attachShadowReceiver (RendDX9+0x161800).
-constexpr uintptr_t kFn_Frustum_Copy       = 0x0F5FC0;
-constexpr uintptr_t kFn_Frustum_SetViewMat = 0x07B1C0;
-using FnFrustumCopy       = void (__attribute__((thiscall)) *)(void* dst, const void* src);
-using FnFrustumSetViewMat = void (__attribute__((thiscall)) *)(void* frustum, const Mat4* viewMat);
-FnFrustumCopy       g_frustumCopy = nullptr;
-FnFrustumSetViewMat g_frustumSetViewMat = nullptr;
-void*               g_vtableStaticMesh = nullptr;
-
-struct alignas(16) ShiftedShadowFrustum {
-    FrustumSphereSSE sse;
-    uint8_t* record;
-};
-constexpr uint32_t kMaxHoistedShadowFrustums = 64u;
-alignas(16) FrustumSphereSSE g_globalShadowFrustumSse{};
-alignas(16) ShiftedShadowFrustum g_recordShadowFrustums[kMaxHoistedShadowFrustums]{};
-uint32_t g_recordShadowFrustumCount = 0u;
-
-inline void buildShiftedShadowFrustumSSE(const uint8_t* srcFrustum, float bias, FrustumSphereSSE& outSse) {
-    alignas(16) uint8_t copyBuf[0x200];
-    g_frustumCopy(copyBuf, srcFrustum);
-    Mat4 T;
-    std::memcpy(&T, copyBuf + 0x174, sizeof(Mat4));
-    const float nx = *reinterpret_cast<const float*>(copyBuf + 0x40);
-    const float ny = *reinterpret_cast<const float*>(copyBuf + 0x44);
-    const float nz = *reinterpret_cast<const float*>(copyBuf + 0x48);
-    T.m[12] += nx * bias;
-    T.m[13] += ny * bias;
-    T.m[14] += nz * bias;
-    *reinterpret_cast<float*>(copyBuf + 0x1E0) += bias;
-    g_frustumSetViewMat(copyBuf, &T);
-    outSse = buildFrustumSphereSSE(reinterpret_cast<const Plane3*>(copyBuf));
-}
 
 void** g_rendererBasePtr = nullptr;
 void** g_lightManagerPtr = nullptr;
@@ -352,7 +318,6 @@ uint32_t g_geomStampGen = 0;
 std::vector<LowLodJob> g_lowLodJobs;
 std::vector<LowLodCellMargin> g_lowLodMargins;
 std::vector<OgFastRebuildJob> g_fastRebJobs;
-std::vector<uint32_t> g_fastRebOrder;
 std::vector<uint32_t> g_fastPackIndices;
 std::vector<CellCand> g_visCandCells;
 std::vector<OverGrowthCellRaw*> g_visCells;
@@ -406,67 +371,6 @@ void populateTypeCullMeta(const OverGrowthRaw* self, bool scaleAndDistReady, boo
             }
         }
     }
-}
-
-inline uint32_t beginPatchSliceCollection(int32_t patchesX, int32_t patchesZ) {
-    g_patchSlices.clear();
-    const size_t totalPatches = (patchesX > 0 && patchesZ > 0)
-        ? static_cast<size_t>(patchesX) * static_cast<size_t>(patchesZ)
-        : 0u;
-    if (g_patchStamp.size() < totalPatches) {
-        g_patchStamp.assign(totalPatches, 0u);
-        g_patchStampGen = 0u;
-    }
-    if (++g_patchStampGen == 0u) {
-        std::fill(g_patchStamp.begin(), g_patchStamp.end(), 0u);
-        g_patchStampGen = 1u;
-    }
-    return g_patchStampGen;
-}
-
-inline void tryAppendPatchSlice(const OverGrowthPatchRaw* patch,
-                                size_t pIdx,
-                                uint32_t stampGen,
-                                uint32_t& ioTotalInsts) {
-    if (g_patchStamp[pIdx] == stampGen) return;
-    const uint32_t cnt = static_cast<uint32_t>(patch->instances.size());
-    if (cnt == 0u) return;
-    g_patchStamp[pIdx] = stampGen;
-    g_patchSlices.push_back(PatchSlice{patch->instances.first, cnt, ioTotalInsts});
-    ioTotalInsts += cnt;
-}
-
-uint32_t collectInRangePatchSlices(OverGrowthRaw* self, const Vec3& camPos) {
-    const int32_t gridSize = self->gridSize;
-    const int32_t patchesX = self->patchCountX;
-    const int32_t patchesZ = self->patchCountZ;
-    const int32_t halfX = patchesX / 2;
-    const int32_t halfZ = patchesZ / 2;
-    const float reach = (self->closeDistFade + 1.0f) * self->closeDistance;
-
-    const uint32_t stampGen = beginPatchSliceCollection(patchesX, patchesZ);
-    uint32_t totalInsts = 0u;
-
-    if (self->cells) {
-        for (int32_t row = 0; row < gridSize; ++row) {
-            const int32_t rowBase = row * gridSize;
-            for (int32_t col = 0; col < gridSize; ++col) {
-                const OverGrowthCellRaw* cell = self->cells[col + rowBase];
-                if (!cell) continue;
-                const int32_t x = halfX + cell->cellX;
-                const int32_t z = halfZ + cell->cellZ;
-                if (x < 0 || z < 0 || x >= patchesX || z >= patchesZ) continue;
-
-                const size_t pIdx = static_cast<size_t>(x + z * patchesX);
-                if (g_patchStamp[pIdx] == stampGen) continue;
-                OverGrowthPatchRaw* patch = self->patches + pIdx;
-                if (!boxIntersectsSphere(patch->bounds, camPos, reach)) continue;
-
-                tryAppendPatchSlice(patch, pIdx, stampGen, totalInsts);
-            }
-        }
-    }
-    return totalInsts;
 }
 
 // Fast replacement for retail OverGrowth::update (0x1015F5E0) + OverGrowth::updateCells (0x100C9C30)
@@ -533,8 +437,23 @@ void updateOverGrowthFast(OverGrowthRaw* self, void* view,
     const bool hasCachedMinD2 = g_cellMinD2Valid && (g_cellMinD2.size() == cellCount);
 
     const bool collectPatchSlices = (self->drawNear != 0);
-    const uint32_t stampGen = collectPatchSlices ? beginPatchSliceCollection(patchesX, patchesZ) : 0u;
+    uint32_t stampGen = 0u;
     uint32_t patchTotalInsts = 0u;
+    if (collectPatchSlices) {
+        g_patchSlices.clear();
+        const size_t totalPatches = (patchesX > 0 && patchesZ > 0)
+            ? static_cast<size_t>(patchesX) * static_cast<size_t>(patchesZ)
+            : 0u;
+        if (g_patchStamp.size() < totalPatches) {
+            g_patchStamp.assign(totalPatches, 0u);
+            g_patchStampGen = 0u;
+        }
+        if (++g_patchStampGen == 0u) {
+            std::fill(g_patchStamp.begin(), g_patchStamp.end(), 0u);
+            g_patchStampGen = 1u;
+        }
+        stampGen = g_patchStampGen;
+    }
 
     const uint32_t closeDistBits = floatBits(self->closeDistance);
     const uint32_t viewDistScaleBits = floatBits(self->viewDistanceScale);
@@ -567,8 +486,13 @@ void updateOverGrowthFast(OverGrowthRaw* self, void* view,
             const size_t pIdx = static_cast<size_t>(x + z * patchesX);
             OverGrowthPatchRaw* patch = self->patches + pIdx;
             const bool inReach = boxIntersectsSphere(patch->bounds, camPos, reach);
-            if (collectPatchSlices && inReach) {
-                tryAppendPatchSlice(patch, pIdx, stampGen, patchTotalInsts);
+            if (collectPatchSlices && inReach && g_patchStamp[pIdx] != stampGen) {
+                const uint32_t cnt = static_cast<uint32_t>(patch->instances.size());
+                if (cnt > 0u) {
+                    g_patchStamp[pIdx] = stampGen;
+                    g_patchSlices.push_back(PatchSlice{patch->instances.first, cnt, patchTotalInsts});
+                    patchTotalInsts += cnt;
+                }
             }
             if (!inReach && !cell->hasCloseOverride) continue;
 
@@ -610,9 +534,9 @@ void updateOverGrowthFast(OverGrowthRaw* self, void* view,
     }
 
     LowLodCtx lodCtx{g_lowLodJobs.data(), camPos, &g_typeMeta};
-    if (g_pool && g_pool->workerCount() > 0 && totalInsts >= 1024u && jobCount >= 4u) {
+    if (g_mtOverGrowth && g_pool && g_pool->workerCount() > 0 && totalInsts >= 1024u && jobCount >= 4u) {
         const uint32_t numSlots = g_pool->workerCount() + 1u;
-        const uint32_t grain = std::max<uint32_t>(4u, jobCount / (numSlots * 2u));
+        const uint32_t grain = std::max<uint32_t>(1u, jobCount / (numSlots * 2u));
         g_pool->parallelFor(jobCount, grain, &lowLodEvalWorkerSlice, &lodCtx);
     } else if (jobCount > 0u) {
         lowLodEvalWorkerSlice(0u, jobCount, 0u, &lodCtx);
@@ -662,46 +586,21 @@ void updateOverGrowthFast(OverGrowthRaw* self, void* view,
                 ensureCachedLodGeom(self, static_cast<int32_t>(gi));
             }
         }
-        // Budget dirty-cell rebuilds: prioritize zoom-out cells (growing low-LOD sets) nearest-first
-        // and allow up to 12/frame when zoom-out cells are pending (fast-pack only beyond 4/frame)
-        // so sniper/TOW scope unzoom doesn't pop trees out for 2-4 frames.
+        // Budget dirty-cell rebuilds nearest-first (max 4 cells/frame; keep old low-LOD buffer on deferred far cells).
         constexpr uint32_t kMaxDirtyRebuildsPerFrame = 4u;
-        constexpr uint32_t kMaxDirtyRebuildsZoomOut = 12u;
-        uint32_t zoomOutCount = 0u;
-        for (uint32_t di = 0; di < dirtyCount; ++di) {
-            const LowLodJob& job = *g_fastRebJobs[di].job;
-            if (job.newInsts.size() > job.cell->lowLodInsts.size()) {
-                ++zoomOutCount;
-            }
-        }
-        const uint32_t cap = (zoomOutCount > 0u)
-            ? std::min<uint32_t>(kMaxDirtyRebuildsZoomOut,
-                                 std::max<uint32_t>(kMaxDirtyRebuildsPerFrame, zoomOutCount))
-            : kMaxDirtyRebuildsPerFrame;
-        g_fastRebOrder.resize(dirtyCount);
-        for (uint32_t di = 0; di < dirtyCount; ++di) {
-            g_fastRebOrder[di] = di;
-        }
-        const uint32_t selCount = (dirtyCount > cap) ? cap : dirtyCount;
         if (dirtyCount > kMaxDirtyRebuildsPerFrame) {
-            std::partial_sort(
-                g_fastRebOrder.begin(), g_fastRebOrder.begin() + selCount, g_fastRebOrder.end(),
-                [&camPos](uint32_t ia, uint32_t ib) {
-                    const OgFastRebuildJob& a = g_fastRebJobs[ia];
-                    const OgFastRebuildJob& b = g_fastRebJobs[ib];
-                    const bool aZoomOut = a.job->newInsts.size() > a.job->cell->lowLodInsts.size();
-                    const bool bZoomOut = b.job->newInsts.size() > b.job->cell->lowLodInsts.size();
-                    if (aZoomOut != bZoomOut) return aZoomOut;
-                    const float ha = a.job->cell->size * 0.5f;
-                    const float hb = b.job->cell->size * 0.5f;
-                    const float dax = a.job->cell->pos.x + ha - camPos.x;
-                    const float daz = a.job->cell->pos.z + ha - camPos.z;
-                    const float dbx = b.job->cell->pos.x + hb - camPos.x;
-                    const float dbz = b.job->cell->pos.z + hb - camPos.z;
-                    return (dax * dax + daz * daz) < (dbx * dbx + dbz * dbz);
-                });
+            std::sort(g_fastRebJobs.begin(), g_fastRebJobs.begin() + dirtyCount,
+                      [&camPos](const OgFastRebuildJob& a, const OgFastRebuildJob& b) {
+                          const float ha = a.job->cell->size * 0.5f;
+                          const float hb = b.job->cell->size * 0.5f;
+                          const float dax = a.job->cell->pos.x + ha - camPos.x;
+                          const float daz = a.job->cell->pos.z + ha - camPos.z;
+                          const float dbx = b.job->cell->pos.x + hb - camPos.x;
+                          const float dbz = b.job->cell->pos.z + hb - camPos.z;
+                          return (dax * dax + daz * daz) < (dbx * dbx + dbz * dbz);
+                      });
+            dirtyCount = kMaxDirtyRebuildsPerFrame;
         }
-        dirtyCount = selCount;
         if (g_geomStamp.size() < typeCount) {
             g_geomStamp.assign(typeCount, 0u);
             g_geomStampGen = 0u;
@@ -712,36 +611,28 @@ void updateOverGrowthFast(OverGrowthRaw* self, void* view,
         }
         const uint32_t geomGen = g_geomStampGen;
 
-        uint32_t retailPlanned = 0u;
         g_fastPackIndices.clear();
-        for (uint32_t si = 0; si < dirtyCount; ++si) {
-            const uint32_t di = g_fastRebOrder[si];
+        for (uint32_t di = 0; di < dirtyCount; ++di) {
             OgFastRebuildJob& rj = g_fastRebJobs[di];
             LowLodJob& job = *rj.job;
             OverGrowthCellRaw* cell = job.cell;
             const size_t cellCap = cell->lowLodInsts.first
                 ? static_cast<size_t>(cell->lowLodInsts.end - cell->lowLodInsts.first)
                 : 0u;
-            const auto& newInsts = job.newInsts;
             if (!cell->batches[0] || !cell->batches[1]) {
-                if (retailPlanned >= kMaxDirtyRebuildsPerFrame) { rj.useRetail = 2u; continue; }
                 rj.useRetail = 1u;
-                ++retailPlanned;
                 ++g_statFbBatchNull;
                 continue;
             }
             if (job.invalidGeom) {
-                if (retailPlanned >= kMaxDirtyRebuildsPerFrame) { rj.useRetail = 2u; continue; }
                 rj.useRetail = 1u;
-                ++retailPlanned;
                 ++g_statFbOther;
                 continue;
             }
+            const auto& newInsts = job.newInsts;
             if (newInsts.size() > cellCap) {
                 // Never reallocate VC7.1 vectors with MinGW's heap; let retail grow capacity.
-                if (retailPlanned >= kMaxDirtyRebuildsPerFrame) { rj.useRetail = 2u; continue; }
                 rj.useRetail = 1u;
-                ++retailPlanned;
                 ++g_statFbCap;
                 continue;
             }
@@ -755,13 +646,8 @@ void updateOverGrowthFast(OverGrowthRaw* self, void* view,
                 const uint32_t ug = static_cast<uint32_t>(gIdx);
                 if (ug < typeCount && g_geomStamp[ug] == geomGen) continue;
                 if (!ensureCachedLodGeom(self, gIdx)) {
-                    if (retailPlanned >= kMaxDirtyRebuildsPerFrame) {
-                        rj.useRetail = 2u;
-                    } else {
-                        rj.useRetail = 1u;
-                        ++retailPlanned;
-                        ++g_statFbGeom;
-                    }
+                    rj.useRetail = 1u;
+                    ++g_statFbGeom;
                     break;
                 }
                 if (ug < typeCount) g_geomStamp[ug] = geomGen;
@@ -776,7 +662,7 @@ void updateOverGrowthFast(OverGrowthRaw* self, void* view,
         }
 
         const uint32_t packCount = static_cast<uint32_t>(g_fastPackIndices.size());
-        if (packCount >= 2u && g_pool && g_pool->active()) {
+        if (packCount >= 2u && g_mtOverGrowth && g_pool && g_pool->active()) {
             OgPackCtx pCtx{g_fastRebJobs.data(), g_fastPackIndices.data(), g_cachedLodGeoms.data(), typeCount};
             g_pool->parallelFor(packCount, 1u, &ogPackCellWorkerSlice, &pCtx);
         } else {
@@ -785,10 +671,8 @@ void updateOverGrowthFast(OverGrowthRaw* self, void* view,
             }
         }
 
-        uint32_t retailExecuted = 0u;
-        for (uint32_t si = 0; si < dirtyCount; ++si) {
-            OgFastRebuildJob& rj = g_fastRebJobs[g_fastRebOrder[si]];
-            if (rj.useRetail == 2u) continue;
+        for (uint32_t di = 0; di < dirtyCount; ++di) {
+            OgFastRebuildJob& rj = g_fastRebJobs[di];
             LowLodJob& job = *rj.job;
             OverGrowthCellRaw* cell = job.cell;
             OverGrowthPatchRaw* patch = job.patch;
@@ -828,8 +712,6 @@ void updateOverGrowthFast(OverGrowthRaw* self, void* view,
                 ++g_statFbOverflow;
             }
             if (!okFast) {
-                if (retailExecuted >= kMaxDirtyRebuildsPerFrame) continue;
-                ++retailExecuted;
                 reinterpret_cast<FnUpdateCellLowLod>(vtblOf(self)[0x3C / 4])(
                     self, cell, &patch->instances, job.patchChanged);
                 cell->lastPatch = patch;
@@ -863,7 +745,7 @@ void updateOverGrowthFast(OverGrowthRaw* self, void* view,
         ? static_cast<const FrustumRaw*>(reinterpret_cast<FnGetPtr>(vtblOf(view)[0x74 / 4])(view))
         : nullptr;
     const bool checkFrust = (frustum != nullptr);
-    const bool hasOccluders = objectDrawerHasOccluders(view);
+    const bool hasOccluders = objectDrawerHasOccluders();
     const bool hasNearFade = (self->nearFadeDistance != 0.0f);
     const float invNearFade = hasNearFade ? (1.0f / self->nearFadeDistance) : 0.0f;
 
@@ -1083,7 +965,51 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookOverGrowthRender(OverGrowthRaw*
     // 2. Collect in-range patches (reuses Step C's fused scan when updateBeforeRender != 0)
     const Vec3 camPos = self->cameraPosition;
     if (!patchSlicesReady) {
-        totalInsts = collectInRangePatchSlices(self, camPos);
+        const int gridSize = self->gridSize;
+        const int patchesX = self->patchCountX;
+        const int patchesZ = self->patchCountZ;
+        const int halfX = patchesX / 2;
+        const int halfZ = patchesZ / 2;
+        const float reach = (self->closeDistFade + 1.0f) * self->closeDistance;
+
+        g_patchSlices.clear();
+        const size_t totalPatches = (patchesX > 0 && patchesZ > 0)
+            ? static_cast<size_t>(patchesX) * static_cast<size_t>(patchesZ)
+            : 0u;
+        if (g_patchStamp.size() < totalPatches) {
+            g_patchStamp.assign(totalPatches, 0u);
+            g_patchStampGen = 0u;
+        }
+        if (++g_patchStampGen == 0u) {
+            std::fill(g_patchStamp.begin(), g_patchStamp.end(), 0u);
+            g_patchStampGen = 1u;
+        }
+        const uint32_t stampGen = g_patchStampGen;
+        totalInsts = 0u;
+
+        if (self->cells) {
+            for (int row = 0; row < gridSize; ++row) {
+                const int rowBase = row * gridSize;
+                for (int col = 0; col < gridSize; ++col) {
+                    const OverGrowthCellRaw* cell = self->cells[col + rowBase];
+                    if (!cell) continue;
+                    const int x = halfX + cell->cellX;
+                    const int z = halfZ + cell->cellZ;
+                    if (x < 0 || z < 0 || x >= patchesX || z >= patchesZ) continue;
+
+                    const size_t pIdx = static_cast<size_t>(x + z * patchesX);
+                    if (g_patchStamp[pIdx] == stampGen) continue;
+                    OverGrowthPatchRaw* patch = self->patches + pIdx;
+                    if (!boxIntersectsSphere(patch->bounds, camPos, reach)) continue;
+
+                    const uint32_t cnt = static_cast<uint32_t>(patch->instances.size());
+                    if (cnt == 0) continue;
+                    g_patchStamp[pIdx] = stampGen;
+                    g_patchSlices.push_back(PatchSlice{patch->instances.first, cnt, totalInsts});
+                    totalInsts += cnt;
+                }
+            }
+        }
     }
 
     g_statPatchesVisited += g_patchSlices.size();
@@ -1121,13 +1047,13 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookOverGrowthRender(OverGrowthRaw*
     cullCtx.camPos = camPos;
     std::memcpy(cullCtx.frustumPlanes.planes, frustum->planes, sizeof(cullCtx.frustumPlanes.planes));
     cullCtx.drawObjInsts = g_drawObjInstsPtr ? (*g_drawObjInstsPtr != 0) : true;
-    cullCtx.hasOccluders = objectDrawerHasOccluders(view);
+    cullCtx.hasOccluders = objectDrawerHasOccluders();
     cullCtx.instantCloseSwitch = instantCloseSwitch;
     cullCtx.useLodTimer = useLodTimer;
     cullCtx.invCloseDistFade = invCloseDistFade;
     cullCtx.lodRateDt = lodRateDt;
 
-    if (g_pool && g_pool->active() && totalInsts >= 2048) {
+    if (g_mtOverGrowth && g_pool && g_pool->active() && totalInsts >= 2048) {
         const uint32_t grain = std::max<uint32_t>(64u, totalInsts / (numSlots * 4u));
         g_pool->parallelFor(totalInsts, grain, &ogCullWorkerSlice, &cullCtx);
     } else {
@@ -1137,40 +1063,19 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookOverGrowthRender(OverGrowthRaw*
     const int64_t tCull = g_logEnabled ? qpcNow() : 0;
     if (g_logEnabled) g_ticksCull += (tCull - tUpd);
 
-    // 5. Hoist per-frame shifted shadow frustums (matching LightManager::attachShadowReceiver 0x10161800)
-    //    and alpha-to-coverage flags ONCE — eliminates per-tree 488-byte frustum copies, fsincos & fdiv!
+    // 5. Hoist per-frame shadow & alpha-to-coverage flags ONCE
     void* lightMgr = g_lightManagerPtr ? *g_lightManagerPtr : nullptr;
     bool hasShadowRecords = false;
-    bool hoistedShadowFrustums = false;
-    uint32_t frameOrdinal = 0u;
-    g_recordShadowFrustumCount = 0u;
-    void* rendererBase = g_rendererBasePtr ? *g_rendererBasePtr : nullptr;
     if (lightMgr) {
-        // LightManager::shadowRecords VC7.1 std::vector at +0x79C (_First=+0x7A0, _Last=+0x7A4, stride 0x498)
-        const auto* lm = static_cast<const uint8_t*>(lightMgr);
-        const uint8_t* first = *reinterpret_cast<const uint8_t* const*>(lm + 0x7A0);
-        const uint8_t* last  = *reinterpret_cast<const uint8_t* const*>(lm + 0x7A4);
+        // LightManager::shadowRecords VC7.1 std::vector at +0x79C (_First=+0x7A0, _Last=+0x7A4)
+        auto* lm = static_cast<const uint8_t*>(lightMgr);
+        const void* first = *reinterpret_cast<void* const*>(lm + 0x7A0);
+        const void* last  = *reinterpret_cast<void* const*>(lm + 0x7A4);
         hasShadowRecords = (first != last);
-        if (hasShadowRecords && g_frustumCopy && g_frustumSetViewMat && rendererBase) {
-            using FnGetUint = uint32_t (__attribute__((thiscall)) *)(void*);
-            frameOrdinal = reinterpret_cast<FnGetUint>(vtblOf(rendererBase)[0x54 / 4])(rendererBase);
-            const float bias = *reinterpret_cast<const float*>(lm + 0x16C);
-            buildShiftedShadowFrustumSSE(lm + 0x278, bias, g_globalShadowFrustumSse);
-            bool overflowed = false;
-            for (const uint8_t* rec = first; rec < last; rec += 0x498u) {
-                if (g_recordShadowFrustumCount >= kMaxHoistedShadowFrustums) {
-                    overflowed = true;
-                    break;
-                }
-                ShiftedShadowFrustum& sf = g_recordShadowFrustums[g_recordShadowFrustumCount++];
-                buildShiftedShadowFrustumSSE(rec + 0x10, bias, sf.sse);
-                sf.record = const_cast<uint8_t*>(rec);
-            }
-            hoistedShadowFrustums = (!overflowed && g_recordShadowFrustumCount > 0u);
-        }
     }
 
     bool doubleAlphaA2C = false;
+    void* rendererBase = g_rendererBasePtr ? *g_rendererBasePtr : nullptr;
     if (rendererBase && g_isMultisample) {
         if (g_isMultisample(rendererBase) != 0 &&
             static_cast<const uint8_t*>(rendererBase)[0x516] != 0) {
@@ -1187,39 +1092,15 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookOverGrowthRender(OverGrowthRaw*
         visCount += vec.size();
         for (const VisibleInst& vi : vec) {
             OverGrowthInstanceRaw* inst = vi.inst;
-            const uint32_t gIdx = static_cast<uint32_t>(inst->geometryIndex);
-            OverGrowthGeometryPairRaw* pair = types + gIdx;
+            OverGrowthGeometryPairRaw* pair = types + inst->geometryIndex;
             const float fade = vi.fade;
 
             void* fullGeom = nullptr;
             if (fade > 0.0f) {
                 fullGeom = g_ogAcquireGeom(&pair->full, inst);
                 if (fullGeom && hasShadowRecords) {
-                    if (hoistedShadowFrustums && gIdx < typeCount && g_typeMeta[gIdx].valid &&
-                        *reinterpret_cast<void**>(fullGeom) == g_vtableStaticMesh) {
-                        const float px = inst->transform.m[12];
-                        const float py = inst->transform.m[13];
-                        const float pz = inst->transform.m[14];
-                        const float rad = g_typeMeta[gIdx].radius;
-                        bool matched = false;
-                        if (frustumTestSphereSSE<false>(g_globalShadowFrustumSse, px, py, pz, rad)) {
-                            for (uint32_t sfi = 0u; sfi < g_recordShadowFrustumCount; ++sfi) {
-                                const ShiftedShadowFrustum& sf = g_recordShadowFrustums[sfi];
-                                if (frustumTestSphereSSE<false>(sf.sse, px, py, pz, rad)) {
-                                    auto* sm = static_cast<uint8_t*>(fullGeom);
-                                    *reinterpret_cast<uint8_t**>(sm + 0x34C) = sf.record;
-                                    *reinterpret_cast<uint32_t*>(sm + 0x350) = frameOrdinal;
-                                    matched = true;
-                                    break;
-                                }
-                            }
-                        }
-                        if (matched) ++g_statShadowCalls;
-                        else ++g_statShadowSkips;
-                    } else {
-                        g_attachShadowRecv(lightMgr, fullGeom);
-                        ++g_statShadowCalls;
-                    }
+                    g_attachShadowRecv(lightMgr, fullGeom);
+                    ++g_statShadowCalls;
                 } else {
                     ++g_statShadowSkips;
                 }
@@ -1285,6 +1166,7 @@ bool installOverGrowthHooks(HMODULE rendMod, const Config& cfg, ThreadPool* pool
     g_logEnabled = cfg.logEnabled;
     g_rendBase = reinterpret_cast<uint8_t*>(rendMod);
     g_pool = pool;
+    g_mtOverGrowth = cfg.mtOverGrowth;
 
     using namespace proffsets::renddx9;
     g_ogUpdate          = reinterpret_cast<FnOgUpdate>(g_rendBase + kFn_OverGrowth_Update);
@@ -1293,9 +1175,6 @@ bool installOverGrowthHooks(HMODULE rendMod, const Config& cfg, ThreadPool* pool
     g_ogAcquireGeom     = reinterpret_cast<FnOgAcquireGeom>(g_rendBase + kFn_OverGrowth_AcquireGeometry);
     g_ogSetDistFade     = reinterpret_cast<FnOgSetDistFade>(g_rendBase + kFn_OverGrowth_SetDistanceFade);
     g_attachShadowRecv  = reinterpret_cast<FnAttachShadowRecv>(g_rendBase + kFn_LightMgr_AttachShadowReceiver);
-    g_frustumCopy       = reinterpret_cast<FnFrustumCopy>(g_rendBase + kFn_Frustum_Copy);
-    g_frustumSetViewMat = reinterpret_cast<FnFrustumSetViewMat>(g_rendBase + kFn_Frustum_SetViewMat);
-    g_vtableStaticMesh  = g_rendBase + kVtable_StaticMesh;
     g_isMultisample     = reinterpret_cast<FnIsMultisample>(g_rendBase + kFn_RendBase_IsMultisampleActive);
     // Verified RendDX9.dll RVAs for one-time low-LOD atlas lookup & MSVCP71 string IAT
     g_atlasLookup       = reinterpret_cast<FnAtlasLookup>(g_rendBase + kFn_OverGrowth_AtlasLookup);
@@ -1325,8 +1204,8 @@ bool installOverGrowthHooks(HMODULE rendMod, const Config& cfg, ThreadPool* pool
                                  reinterpret_cast<const void*>(&hookOverGrowthRender),
                                  nullptr, logFn, "OverGrowth::render");
     if (ok && logFn) {
-        logFn("OverGrowth Phase 2D hook installed (mt=1 workers=%u)",
-              g_pool ? g_pool->workerCount() : 0u);
+        logFn("OverGrowth Phase 2D hook installed (mt=%d workers=%u)",
+              g_mtOverGrowth ? 1 : 0, g_pool ? g_pool->workerCount() : 0u);
     }
     return ok;
 }

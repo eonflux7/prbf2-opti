@@ -83,7 +83,7 @@ void fxCacheSetSessionIncHash(int32_t includeType, std::string_view name, bool o
 bool fxCacheGetSessionIncHash(int32_t includeType, std::string_view name, bool& outOk, uint64_t& outHash);
 void fxCacheResetSession();
 
-// Flush dirty FX cache entries to disk atomically (streaming buffered write + full-payload CRC32 + MoveFileExW).
+// Flush dirty FX cache entries to disk atomically (single-buffer WriteFile + FlushFileBuffers + MoveFileExA).
 void fxCacheFlush();
 
 // Snapshot current L10 FX cache counters and metadata for diagnostics/logging.

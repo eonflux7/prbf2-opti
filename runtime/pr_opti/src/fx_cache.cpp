@@ -42,15 +42,14 @@ PR_HOOK_ALIGN BOOL CALLBACK initCrc32Table(PINIT_ONCE, PVOID, PVOID*) {
     return TRUE;
 }
 
-inline void ensureCrc32Table() noexcept {
+uint32_t computeCrc32(const uint8_t* data, size_t len) noexcept {
     InitOnceExecuteOnce(&g_crc32Once, &initCrc32Table, nullptr, nullptr);
-}
 
-inline uint32_t crc32Update(uint32_t crc, const uint8_t* data, size_t len) noexcept {
+    uint32_t crc = 0xFFFFFFFFu;
     for (size_t i = 0u; i < len; ++i) {
         crc = g_crc32Table[(crc ^ data[i]) & 0xFFu] ^ (crc >> 8);
     }
-    return crc;
+    return crc ^ 0xFFFFFFFFu;
 }
 
 inline uint64_t hashIncludeKey(int32_t includeType, std::string_view name) noexcept {
@@ -74,109 +73,49 @@ constexpr uint32_t kFxCacheVersion = 2u;
 constexpr uint32_t kFxCacheMaxEntries = 4096u;
 constexpr size_t   kFxCacheMaxTotalBytes = 64u * 1024u * 1024u;
 constexpr size_t   kFxCacheMaxFilePayload = kFxCacheMaxTotalBytes + 16u * 1024u * 1024u;
-constexpr size_t   kFxCacheEvictThresholdBytes = 8u * 1024u * 1024u;
-constexpr size_t   kIoChunkSize = 64u * 1024u;
-constexpr size_t   kHdrSize = sizeof(uint32_t) * 6u;
 constexpr const char* kFxCacheFileName = "pr_opti_fx_cache_v2.bin";
 
-struct FxCacheRecord {
-    std::shared_ptr<const FxCacheEntry> mem; // non-null while blob is resident in memory
-    std::vector<IncludeDep> deps;            // retained metadata when blob is evicted to disk
-    uint64_t diskBlobOff = 0;                // absolute file offset of blob in g_fxCachePathW
-    uint32_t diskBlobSize = 0;               // byte size of blob payload
-    uint32_t diskGen = 0;                    // matches g_fxCacheDiskGen when diskBlobOff is valid
-    uint64_t entryVersion = 0;               // monotonic per-write version
-    bool hasDiskLoc = false;
-};
-
-// Lock order: g_fxCacheFlushCs (outer: file I/O + atomic replace) -> g_fxCacheCs (inner: map/stats).
-CRITICAL_SECTION g_fxCacheFlushCs;
 CRITICAL_SECTION g_fxCacheCs;
 bool g_fxCacheCsInit = false;
 std::string g_fxCachePath;
-std::wstring g_fxCachePathW;
 uint32_t g_d3dxTimestamp = 0;
 uint32_t g_d3dxSizeOfImage = 0;
 // Entries are immutable shared_ptr<const FxCacheEntry> so concurrent readers stay UAF-free
-// even when a stale entry is overwritten after #include invalidation or evicted after flush.
-std::unordered_map<Hash128, FxCacheRecord, Hash128Hasher> g_fxCache;
+// even when a stale entry is overwritten after #include invalidation.
+std::unordered_map<Hash128, std::shared_ptr<const FxCacheEntry>, Hash128Hasher> g_fxCache;
 std::unordered_map<uint64_t, std::vector<SessionIncEntry>> g_sessionIncHashes;
-size_t g_fxCacheLogicalBytes = 0;
-size_t g_fxCacheResidentBytes = 0;
-uint64_t g_fxCacheDiskFileSize = 0;
-uint32_t g_fxCacheDiskGen = 0;
-uint64_t g_fxCacheWriteSeq = 0;
+size_t g_fxCacheTotalBlobBytes = 0;
 bool g_fxCacheDirty = false;
 std::atomic<uint32_t> g_l10LoadedEntries{0};
 
-void evictRecordLocked(FxCacheRecord& rec) {
-    if (!rec.mem || !rec.hasDiskLoc || rec.diskGen != g_fxCacheDiskGen) return;
-    rec.deps = rec.mem->deps;
-    const size_t sz = rec.mem->blob.size();
-    g_fxCacheResidentBytes = (g_fxCacheResidentBytes >= sz) ? (g_fxCacheResidentBytes - sz) : 0u;
-    rec.mem.reset();
-}
-
-void evictAllDiskBackedLocked() {
-    for (auto& kv : g_fxCache) {
-        evictRecordLocked(kv.second);
-    }
-}
-
 void storeFxCacheEntryLocked(const Hash128& key, std::vector<IncludeDep>&& deps,
                              const void* blobPtr, DWORD blobSize, bool allowOverwrite) {
-    if (!blobPtr || blobSize < 8u || blobSize > 16u * 1024u * 1024u || deps.size() > 64u) {
-        return;
-    }
-    for (const auto& dep : deps) {
-        if (dep.name.empty() || dep.name.size() > 512u) {
-            return;
-        }
-    }
     auto existing = g_fxCache.find(key);
     if (existing != g_fxCache.end()) {
         if (!allowOverwrite) return;
-        FxCacheRecord& rec = existing->second;
-        const size_t oldLogical = rec.diskBlobSize;
-        const size_t baseLogical = (g_fxCacheLogicalBytes >= oldLogical) ? (g_fxCacheLogicalBytes - oldLogical) : 0u;
-        if (baseLogical + blobSize > kFxCacheMaxTotalBytes) return;
-        const size_t oldResident = rec.mem ? rec.mem->blob.size() : 0u;
-        const size_t baseResident = (g_fxCacheResidentBytes >= oldResident) ? (g_fxCacheResidentBytes - oldResident) : 0u;
+        const size_t oldSize = existing->second ? existing->second->blob.size() : 0u;
+        const size_t baseBytes = (g_fxCacheTotalBlobBytes >= oldSize) ? (g_fxCacheTotalBlobBytes - oldSize) : 0u;
+        if (baseBytes + blobSize > kFxCacheMaxTotalBytes) return;
         auto ent = std::make_shared<FxCacheEntry>();
         ent->deps = std::move(deps);
         ent->blob.assign(static_cast<const uint8_t*>(blobPtr),
                          static_cast<const uint8_t*>(blobPtr) + blobSize);
-        rec.mem = std::move(ent);
-        rec.deps.clear();
-        rec.hasDiskLoc = false;
-        rec.diskBlobOff = 0;
-        rec.diskBlobSize = static_cast<uint32_t>(blobSize);
-        rec.diskGen = 0;
-        rec.entryVersion = ++g_fxCacheWriteSeq;
-        g_fxCacheLogicalBytes = baseLogical + blobSize;
-        g_fxCacheResidentBytes = baseResident + blobSize;
+        existing->second = std::move(ent);
+        g_fxCacheTotalBlobBytes = baseBytes + blobSize;
         g_fxCacheDirty = true;
-    } else {
-        if (g_fxCache.size() >= kFxCacheMaxEntries ||
-            g_fxCacheLogicalBytes + blobSize > kFxCacheMaxTotalBytes) {
-            return;
-        }
-        auto ent = std::make_shared<FxCacheEntry>();
-        ent->deps = std::move(deps);
-        ent->blob.assign(static_cast<const uint8_t*>(blobPtr),
-                         static_cast<const uint8_t*>(blobPtr) + blobSize);
-        FxCacheRecord rec;
-        rec.mem = std::move(ent);
-        rec.diskBlobSize = static_cast<uint32_t>(blobSize);
-        rec.entryVersion = ++g_fxCacheWriteSeq;
-        g_fxCacheLogicalBytes += blobSize;
-        g_fxCacheResidentBytes += blobSize;
-        g_fxCache.emplace(key, std::move(rec));
-        g_fxCacheDirty = true;
+        return;
     }
-    if (g_fxCacheResidentBytes > kFxCacheEvictThresholdBytes) {
-        evictAllDiskBackedLocked();
+    if (g_fxCache.size() >= kFxCacheMaxEntries ||
+        g_fxCacheTotalBlobBytes + blobSize > kFxCacheMaxTotalBytes) {
+        return;
     }
+    auto ent = std::make_shared<FxCacheEntry>();
+    ent->deps = std::move(deps);
+    ent->blob.assign(static_cast<const uint8_t*>(blobPtr),
+                     static_cast<const uint8_t*>(blobPtr) + blobSize);
+    g_fxCacheTotalBlobBytes += blobSize;
+    g_fxCache.emplace(key, std::move(ent));
+    g_fxCacheDirty = true;
 }
 
 void setSessionIncHashLocked(int32_t includeType, std::string_view name, bool ok, uint64_t hash) {
@@ -298,147 +237,15 @@ bool writeAllHandle(HANDLE h, const uint8_t* src, size_t len) noexcept {
     return true;
 }
 
-bool seekAbsolute(HANDLE h, uint64_t absOff) noexcept {
-    LARGE_INTEGER li{};
-    li.QuadPart = static_cast<LONGLONG>(absOff);
-    return SetFilePointerEx(h, li, nullptr, FILE_BEGIN) != FALSE;
-}
-
-class BufferedFileReader {
-public:
-    BufferedFileReader(HANDLE h, uint8_t* buf, size_t cap, uint64_t fileSize) noexcept
-        : h_(h), buf_(buf), cap_(cap), fileSize_(fileSize) {}
-
-    bool resetTo(uint64_t absOff) noexcept {
-        if (absOff > fileSize_ || !seekAbsolute(h_, absOff)) return false;
-        bufBaseOff_ = absOff;
-        pos_ = 0u;
-        avail_ = 0u;
-        return true;
-    }
-
-    uint64_t tell() const noexcept { return bufBaseOff_ + pos_; }
-
-    uint64_t remaining() const noexcept {
-        const uint64_t cur = tell();
-        return (fileSize_ >= cur) ? (fileSize_ - cur) : 0u;
-    }
-
-    bool readBytes(void* dst, size_t len) noexcept {
-        auto* out = static_cast<uint8_t*>(dst);
-        size_t done = 0u;
-        while (done < len) {
-            if (pos_ == avail_) {
-                bufBaseOff_ += avail_;
-                pos_ = 0u;
-                avail_ = 0u;
-                const size_t need = len - done;
-                if (need >= cap_) {
-                    if (!readAllHandle(h_, out + done, need)) return false;
-                    bufBaseOff_ += need;
-                    return true;
-                }
-                DWORD got = 0u;
-                if (!ReadFile(h_, buf_, static_cast<DWORD>(cap_), &got, nullptr) || got == 0u) {
-                    return false;
-                }
-                avail_ = got;
-            }
-            const size_t take = ((avail_ - pos_) < (len - done)) ? (avail_ - pos_) : (len - done);
-            std::memcpy(out + done, buf_ + pos_, take);
-            pos_ += take;
-            done += take;
-        }
-        return true;
-    }
-
-    bool skipBytes(uint64_t len) noexcept {
-        const uint64_t buffered = static_cast<uint64_t>(avail_ - pos_);
-        if (len <= buffered) {
-            pos_ += static_cast<size_t>(len);
-            return true;
-        }
-        return resetTo(bufBaseOff_ + pos_ + len);
-    }
-
-private:
-    HANDLE h_;
-    uint8_t* buf_;
-    size_t cap_;
-    uint64_t fileSize_;
-    uint64_t bufBaseOff_ = 0u;
-    size_t pos_ = 0u;
-    size_t avail_ = 0u;
-};
-
-class BufferedFileWriter {
-public:
-    BufferedFileWriter(HANDLE h, uint8_t* buf, size_t cap) noexcept
-        : h_(h), buf_(buf), cap_(cap) {
-        ensureCrc32Table();
-    }
-
-    bool beginHeaderReservation() noexcept {
-        uint8_t zeros[kHdrSize] = {};
-        if (!writeAllHandle(h_, zeros, kHdrSize)) return false;
-        totalFlushed_ = kHdrSize;
-        pos_ = 0u;
-        crc_ = 0xFFFFFFFFu;
-        return true;
-    }
-
-    uint64_t tell() const noexcept { return totalFlushed_ + pos_; }
-
-    bool writePayload(const void* src, size_t len) noexcept {
-        const auto* p = static_cast<const uint8_t*>(src);
-        crc_ = crc32Update(crc_, p, len);
-        size_t done = 0u;
-        while (done < len) {
-            const size_t rem = len - done;
-            if (pos_ == 0u && rem >= cap_) {
-                if (!writeAllHandle(h_, p + done, rem)) return false;
-                totalFlushed_ += rem;
-                return true;
-            }
-            const size_t space = cap_ - pos_;
-            const size_t take = (rem < space) ? rem : space;
-            std::memcpy(buf_ + pos_, p + done, take);
-            pos_ += take;
-            done += take;
-            if (pos_ == cap_) {
-                if (!flush()) return false;
-            }
-        }
-        return true;
-    }
-
-    bool flush() noexcept {
-        if (pos_ == 0u) return true;
-        if (!writeAllHandle(h_, buf_, pos_)) return false;
-        totalFlushed_ += pos_;
-        pos_ = 0u;
-        return true;
-    }
-
-    uint32_t finishCrc() const noexcept { return crc_ ^ 0xFFFFFFFFu; }
-
-private:
-    HANDLE h_;
-    uint8_t* buf_;
-    size_t cap_;
-    uint64_t totalFlushed_ = 0u;
-    size_t pos_ = 0u;
-    uint32_t crc_ = 0xFFFFFFFFu;
-};
-
 void loadFxCacheFromDisk(LoadOptLogFn logFn) {
-    if (g_fxCachePathW.empty()) return;
-    HANDLE h = CreateFileW(g_fxCachePathW.c_str(), GENERIC_READ, FILE_SHARE_READ,
+    if (g_fxCachePath.empty()) return;
+    std::wstring wPath = prdiag::utf8ToWide(g_fxCachePath.c_str());
+    HANDLE h = CreateFileW(wPath.c_str(), GENERIC_READ, FILE_SHARE_READ,
                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return;
 
     LARGE_INTEGER fsize{};
-    if (!GetFileSizeEx(h, &fsize) || fsize.QuadPart < static_cast<LONGLONG>(kHdrSize)) {
+    if (!GetFileSizeEx(h, &fsize) || fsize.QuadPart < static_cast<LONGLONG>(sizeof(uint32_t) * 6u)) {
         CloseHandle(h);
         return;
     }
@@ -448,8 +255,7 @@ void loadFxCacheFromDisk(LoadOptLogFn logFn) {
         CloseHandle(h);
         return;
     }
-    const uint64_t fileSize = static_cast<uint64_t>(fsize.QuadPart);
-    const uint64_t payloadSize64 = fileSize - kHdrSize;
+    const uint64_t payloadSize64 = static_cast<uint64_t>(fsize.QuadPart) - sizeof(hdr);
     if (hdr[0] != kFxCacheMagic || hdr[1] != kFxCacheVersion ||
         hdr[2] != g_d3dxTimestamp || hdr[3] != g_d3dxSizeOfImage ||
         hdr[4] > kFxCacheMaxEntries || payloadSize64 > kFxCacheMaxFilePayload) {
@@ -460,30 +266,16 @@ void loadFxCacheFromDisk(LoadOptLogFn logFn) {
         return;
     }
 
-    // Pass 1: 64 KiB streaming CRC32 validation (avoids allocating up to 80 MiB of 32-bit VA).
-    ensureCrc32Table();
-    std::vector<uint8_t> ioBuf(kIoChunkSize);
-    uint32_t crc = 0xFFFFFFFFu;
-    uint64_t hashed = 0u;
-    bool crcReadOk = true;
-    while (hashed < payloadSize64) {
-        const uint64_t rem = payloadSize64 - hashed;
-        const DWORD want = (rem > kIoChunkSize) ? static_cast<DWORD>(kIoChunkSize) : static_cast<DWORD>(rem);
-        DWORD got = 0u;
-        if (!ReadFile(h, ioBuf.data(), want, &got, nullptr) || got == 0u) {
-            crcReadOk = false;
-            break;
-        }
-        crc = crc32Update(crc, ioBuf.data(), got);
-        hashed += got;
-    }
-    if (!crcReadOk) {
+    const size_t payloadSize = static_cast<size_t>(payloadSize64);
+    std::vector<uint8_t> payload(payloadSize);
+    if (payloadSize > 0u && !readAllHandle(h, payload.data(), payloadSize)) {
         CloseHandle(h);
         return;
     }
-    const uint32_t actualCrc = crc ^ 0xFFFFFFFFu;
+    CloseHandle(h);
+
+    const uint32_t actualCrc = computeCrc32(payload.data(), payloadSize);
     if (actualCrc != hdr[5]) {
-        CloseHandle(h);
         if (logFn) {
             logFn("L10 shader_fx_cache: CRC32 mismatch (%s: got=0x%08X exp=0x%08X), rebuilding",
                   g_fxCachePath.c_str(), static_cast<unsigned>(actualCrc), static_cast<unsigned>(hdr[5]));
@@ -491,345 +283,151 @@ void loadFxCacheFromDisk(LoadOptLogFn logFn) {
         return;
     }
 
-    // Pass 2: 64 KiB buffered parse, capping resident blobs at kFxCacheEvictThresholdBytes
-    // and recording disk offsets so all blobs can be evicted after flush and reloaded lazily.
-    BufferedFileReader reader(h, ioBuf.data(), ioBuf.size(), fileSize);
-    if (!reader.resetTo(kHdrSize)) {
-        CloseHandle(h);
-        return;
-    }
-
     const uint32_t count = hdr[4];
     g_fxCache.reserve(count * 2 + 64);
     uint32_t loaded = 0u;
+    size_t pos = 0u;
+    auto readFromBuf = [&](void* dst, size_t n) noexcept -> bool {
+        if (payloadSize - pos < n) return false;
+        std::memcpy(dst, payload.data() + pos, n);
+        pos += n;
+        return true;
+    };
 
     for (uint32_t i = 0; i < count; ++i) {
         Hash128 key{};
         uint32_t depCount = 0;
-        if (!reader.readBytes(&key.lo, sizeof(uint64_t)) ||
-            !reader.readBytes(&key.hi, sizeof(uint64_t)) ||
-            !reader.readBytes(&depCount, sizeof(uint32_t)) ||
+        if (!readFromBuf(&key.lo, sizeof(uint64_t)) ||
+            !readFromBuf(&key.hi, sizeof(uint64_t)) ||
+            !readFromBuf(&depCount, sizeof(uint32_t)) ||
             depCount > 64u) {
             break;
         }
-        std::vector<IncludeDep> deps;
-        deps.reserve(depCount);
+        auto ent = std::make_shared<FxCacheEntry>();
+        ent->deps.reserve(depCount);
         bool ok = true;
         for (uint32_t d = 0; d < depCount; ++d) {
             IncludeDep dep;
             uint32_t nameLen = 0;
-            if (!reader.readBytes(&dep.includeType, sizeof(int32_t)) ||
-                !reader.readBytes(&nameLen, sizeof(uint32_t)) ||
-                nameLen == 0u || nameLen > 512u || reader.remaining() < nameLen) {
+            if (!readFromBuf(&dep.includeType, sizeof(int32_t)) ||
+                !readFromBuf(&nameLen, sizeof(uint32_t)) ||
+                nameLen == 0u || nameLen > 512u || payloadSize - pos < nameLen) {
                 ok = false;
                 break;
             }
             dep.name.resize(nameLen);
-            if (!reader.readBytes(dep.name.data(), nameLen) ||
-                !reader.readBytes(&dep.contentHash, sizeof(uint64_t))) {
+            if (!readFromBuf(dep.name.data(), nameLen) ||
+                !readFromBuf(&dep.contentHash, sizeof(uint64_t))) {
                 ok = false;
                 break;
             }
-            deps.push_back(std::move(dep));
+            ent->deps.push_back(std::move(dep));
         }
         if (!ok) break;
 
         uint32_t blobSize = 0;
-        if (!reader.readBytes(&blobSize, sizeof(uint32_t)) ||
+        if (!readFromBuf(&blobSize, sizeof(uint32_t)) ||
             blobSize < 8u || blobSize > 16u * 1024u * 1024u ||
-            g_fxCacheLogicalBytes + blobSize > kFxCacheMaxTotalBytes ||
-            reader.remaining() < blobSize) {
+            g_fxCacheTotalBlobBytes + blobSize > kFxCacheMaxTotalBytes ||
+            payloadSize - pos < blobSize) {
             break;
         }
-        const uint64_t blobOff = reader.tell();
-        if (g_fxCache.find(key) != g_fxCache.end()) {
-            if (!reader.skipBytes(blobSize)) break;
-            continue;
+        ent->blob.resize(blobSize);
+        if (!readFromBuf(ent->blob.data(), blobSize)) {
+            break;
         }
-
-        FxCacheRecord rec;
-        rec.diskBlobOff = blobOff;
-        rec.diskBlobSize = blobSize;
-        rec.diskGen = 1u;
-        rec.hasDiskLoc = true;
-
-        if (g_fxCacheResidentBytes + blobSize <= kFxCacheEvictThresholdBytes) {
-            auto ent = std::make_shared<FxCacheEntry>();
-            ent->deps = std::move(deps);
-            ent->blob.resize(blobSize);
-            if (!reader.readBytes(ent->blob.data(), blobSize)) {
-                break;
-            }
-            rec.mem = std::move(ent);
-            g_fxCacheResidentBytes += blobSize;
-        } else {
-            if (!reader.skipBytes(blobSize)) {
-                break;
-            }
-            rec.deps = std::move(deps);
-        }
-
-        if (g_fxCache.emplace(key, std::move(rec)).second) {
-            g_fxCacheLogicalBytes += blobSize;
+        if (g_fxCache.emplace(key, std::move(ent)).second) {
+            g_fxCacheTotalBlobBytes += blobSize;
             ++loaded;
         }
     }
-    CloseHandle(h);
 
-    g_fxCacheDiskFileSize = fileSize;
-    g_fxCacheDiskGen = 1u;
     g_l10LoadedEntries.store(loaded, std::memory_order_relaxed);
     if (logFn) {
-        logFn("L10 shader_fx_cache: loaded %u entries (%.1f KB total, %.1f KB resident) from %s",
+        logFn("L10 shader_fx_cache: loaded %u entries (%.1f KB) from %s",
               static_cast<unsigned>(loaded),
-              static_cast<double>(g_fxCacheLogicalBytes) / 1024.0,
-              static_cast<double>(g_fxCacheResidentBytes) / 1024.0,
+              static_cast<double>(g_fxCacheTotalBlobBytes) / 1024.0,
               g_fxCachePath.c_str());
     }
 }
 
-// Called with g_fxCacheFlushCs HELD and g_fxCacheCs NOT held.
-void flushFxCacheToDiskUnderFlushLock() {
-    struct FlushItem {
-        Hash128 key;
-        uint64_t entryVersion = 0;
-        std::shared_ptr<const FxCacheEntry> mem;
-        std::vector<IncludeDep> deps; // populated only when !mem (evicted record)
-        uint64_t srcDiskOff = 0;
-        uint32_t srcDiskSize = 0;
-        uint64_t newDiskOff = 0;
-        uint32_t blobSize = 0;
-        bool fromDisk = false;
-        bool written = false;
-    };
-
-    std::vector<FlushItem> snapshot;
-    uint64_t snapWriteSeq = 0;
-    uint32_t snapDiskGen = 0;
-    uint64_t snapDiskFileSize = 0;
-    std::wstring wDstPath;
-    bool anyFromDisk = false;
-
-    EnterCriticalSection(&g_fxCacheCs);
-    if (!g_fxCacheDirty || g_fxCachePathW.empty() || g_fxCache.empty()) {
-        evictAllDiskBackedLocked();
-        LeaveCriticalSection(&g_fxCacheCs);
-        return;
-    }
-    snapWriteSeq = g_fxCacheWriteSeq;
-    snapDiskGen = g_fxCacheDiskGen;
-    snapDiskFileSize = g_fxCacheDiskFileSize;
-    wDstPath = g_fxCachePathW;
-    snapshot.reserve(g_fxCache.size());
-    for (const auto& kv : g_fxCache) {
-        const FxCacheRecord& rec = kv.second;
-        FlushItem item;
-        item.key = kv.first;
-        item.entryVersion = rec.entryVersion;
-        if (rec.mem && !rec.mem->blob.empty()) {
-            item.mem = rec.mem;
-            snapshot.push_back(std::move(item));
-        } else if (rec.hasDiskLoc && rec.diskGen == snapDiskGen && rec.diskBlobSize >= 8u) {
-            item.deps = rec.deps;
-            item.srcDiskOff = rec.diskBlobOff;
-            item.srcDiskSize = rec.diskBlobSize;
-            item.fromDisk = true;
-            anyFromDisk = true;
-            snapshot.push_back(std::move(item));
-        }
-    }
-    LeaveCriticalSection(&g_fxCacheCs);
-
-    if (snapshot.empty()) return;
-
-    HANDLE hOld = INVALID_HANDLE_VALUE;
-    if (anyFromDisk) {
-        hOld = CreateFileW(wDstPath.c_str(), GENERIC_READ, FILE_SHARE_READ,
-                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        LARGE_INTEGER oldFs{};
-        const bool oldValid = (hOld != INVALID_HANDLE_VALUE) &&
-                              GetFileSizeEx(hOld, &oldFs) &&
-                              oldFs.QuadPart >= 0 &&
-                              static_cast<uint64_t>(oldFs.QuadPart) == snapDiskFileSize;
-        if (!oldValid) {
-            if (hOld != INVALID_HANDLE_VALUE) {
-                CloseHandle(hOld);
-                hOld = INVALID_HANDLE_VALUE;
-            }
-            // Source file disappeared or changed size externally: drop stale evicted-only entries
-            // and continue flushing any still-resident entries instead of stalling future flushes.
-            EnterCriticalSection(&g_fxCacheCs);
-            ++g_fxCacheDiskGen;
-            g_fxCacheDiskFileSize = 0u;
-            for (auto it = g_fxCache.begin(); it != g_fxCache.end(); ) {
-                FxCacheRecord& rec = it->second;
-                if (!rec.mem || rec.mem->blob.empty()) {
-                    if (g_fxCacheLogicalBytes >= rec.diskBlobSize) {
-                        g_fxCacheLogicalBytes -= rec.diskBlobSize;
-                    } else {
-                        g_fxCacheLogicalBytes = 0u;
-                    }
-                    it = g_fxCache.erase(it);
-                } else {
-                    rec.hasDiskLoc = false;
-                    rec.diskBlobOff = 0u;
-                    rec.diskBlobSize = 0u;
-                    rec.diskGen = 0u;
-                    ++it;
-                }
-            }
-            if (g_fxCache.empty()) {
-                g_fxCacheDirty = false;
-            }
-            LeaveCriticalSection(&g_fxCacheCs);
-
-            size_t dst = 0u;
-            for (size_t i = 0u; i < snapshot.size(); ++i) {
-                if (!snapshot[i].fromDisk) {
-                    if (dst != i) snapshot[dst] = std::move(snapshot[i]);
-                    ++dst;
-                }
-            }
-            snapshot.resize(dst);
-            anyFromDisk = false;
-            if (snapshot.empty()) return;
-        }
-    }
+void saveFxCacheToDiskLocked() {
+    if (!g_fxCacheDirty || g_fxCachePath.empty() || g_fxCache.empty()) return;
 
     char tmpSuffix[32];
     std::snprintf(tmpSuffix, sizeof(tmpSuffix), ".tmp.%lu", static_cast<unsigned long>(GetCurrentProcessId()));
-    std::wstring wTmpPath = wDstPath + prdiag::utf8ToWide(tmpSuffix);
+    std::string tmpPath = g_fxCachePath + tmpSuffix;
 
-    HANDLE hTmp = CreateFileW(wTmpPath.c_str(), GENERIC_WRITE, 0u, nullptr,
-                              CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (hTmp == INVALID_HANDLE_VALUE) {
-        if (hOld != INVALID_HANDLE_VALUE) CloseHandle(hOld);
-        return;
-    }
+    constexpr size_t kHdrSize = sizeof(uint32_t) * 6u;
+    std::vector<uint8_t> buf;
+    buf.reserve(kHdrSize + g_fxCacheTotalBlobBytes + g_fxCache.size() * 64u);
+    buf.resize(kHdrSize, 0u);
 
-    std::vector<uint8_t> writeBuf(kIoChunkSize);
-    std::vector<uint8_t> copyBuf;
-    if (anyFromDisk) copyBuf.resize(kIoChunkSize);
+    auto appendBytes = [&](const void* src, size_t n) {
+        const auto* p = static_cast<const uint8_t*>(src);
+        buf.insert(buf.end(), p, p + n);
+    };
 
-    BufferedFileWriter writer(hTmp, writeBuf.data(), writeBuf.size());
-    bool ok = writer.beginHeaderReservation();
     uint32_t writtenCount = 0u;
-
-    for (auto& item : snapshot) {
-        if (!ok) break;
-        const std::vector<IncludeDep>& deps = item.mem ? item.mem->deps : item.deps;
-        const uint32_t blobSize = item.mem ? static_cast<uint32_t>(item.mem->blob.size()) : item.srcDiskSize;
-        if (blobSize < 8u || blobSize > 16u * 1024u * 1024u) continue;
-        if (item.fromDisk) {
-            if (item.srcDiskOff < kHdrSize || item.srcDiskOff + blobSize > snapDiskFileSize ||
-                !seekAbsolute(hOld, item.srcDiskOff)) {
-                ok = false;
-                break;
-            }
-        }
-
-        const uint32_t depCount = static_cast<uint32_t>(deps.size());
-        ok = writer.writePayload(&item.key.lo, sizeof(uint64_t)) &&
-             writer.writePayload(&item.key.hi, sizeof(uint64_t)) &&
-             writer.writePayload(&depCount, sizeof(uint32_t));
-        for (const auto& dep : deps) {
-            if (!ok) break;
+    for (const auto& kv : g_fxCache) {
+        if (!kv.second) continue;
+        const Hash128& key = kv.first;
+        const FxCacheEntry& ent = *kv.second;
+        const uint32_t depCount = static_cast<uint32_t>(ent.deps.size());
+        appendBytes(&key.lo, sizeof(uint64_t));
+        appendBytes(&key.hi, sizeof(uint64_t));
+        appendBytes(&depCount, sizeof(uint32_t));
+        for (const auto& dep : ent.deps) {
             const uint32_t nameLen = static_cast<uint32_t>(dep.name.size());
-            ok = writer.writePayload(&dep.includeType, sizeof(int32_t)) &&
-                 writer.writePayload(&nameLen, sizeof(uint32_t)) &&
-                 writer.writePayload(dep.name.data(), nameLen) &&
-                 writer.writePayload(&dep.contentHash, sizeof(uint64_t));
+            appendBytes(&dep.includeType, sizeof(int32_t));
+            appendBytes(&nameLen, sizeof(uint32_t));
+            appendBytes(dep.name.data(), nameLen);
+            appendBytes(&dep.contentHash, sizeof(uint64_t));
         }
-        if (!ok) break;
-
-        ok = writer.writePayload(&blobSize, sizeof(uint32_t));
-        if (!ok) break;
-
-        const uint64_t blobOff = writer.tell();
-        if (item.mem) {
-            ok = writer.writePayload(item.mem->blob.data(), blobSize);
-        } else {
-            uint32_t copied = 0u;
-            while (copied < blobSize) {
-                const uint32_t rem = blobSize - copied;
-                const DWORD want = (rem > kIoChunkSize) ? static_cast<DWORD>(kIoChunkSize) : static_cast<DWORD>(rem);
-                DWORD got = 0u;
-                if (!ReadFile(hOld, copyBuf.data(), want, &got, nullptr) || got == 0u ||
-                    !writer.writePayload(copyBuf.data(), got)) {
-                    ok = false;
-                    break;
-                }
-                copied += got;
-            }
-        }
-        if (!ok) break;
-
-        item.newDiskOff = blobOff;
-        item.blobSize = blobSize;
-        item.written = true;
+        const uint32_t blobSize = static_cast<uint32_t>(ent.blob.size());
+        appendBytes(&blobSize, sizeof(uint32_t));
+        appendBytes(ent.blob.data(), blobSize);
         ++writtenCount;
     }
 
-    uint64_t finalFileSize = 0u;
-    if (ok && writtenCount > 0u) {
-        ok = writer.flush();
-        if (ok) {
-            finalFileSize = writer.tell();
-            const uint32_t hdr[6] = {
-                kFxCacheMagic,
-                kFxCacheVersion,
-                g_d3dxTimestamp,
-                g_d3dxSizeOfImage,
-                writtenCount,
-                writer.finishCrc()
-            };
-            ok = seekAbsolute(hTmp, 0u) && writeAllHandle(hTmp, reinterpret_cast<const uint8_t*>(hdr), kHdrSize);
+    const uint32_t crc = computeCrc32(buf.data() + kHdrSize, buf.size() - kHdrSize);
+    const uint32_t hdr[6] = {
+        kFxCacheMagic,
+        kFxCacheVersion,
+        g_d3dxTimestamp,
+        g_d3dxSizeOfImage,
+        writtenCount,
+        crc
+    };
+    std::memcpy(buf.data(), hdr, kHdrSize);
+
+    std::wstring wTmpPath = prdiag::utf8ToWide(tmpPath.c_str());
+    std::wstring wDstPath = prdiag::utf8ToWide(g_fxCachePath.c_str());
+    HANDLE h = CreateFileW(wTmpPath.c_str(), GENERIC_WRITE, 0u, nullptr,
+                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+
+    bool ok = writeAllHandle(h, buf.data(), buf.size());
+    if (ok) {
+        ok = (FlushFileBuffers(h) != FALSE);
+    }
+    CloseHandle(h);
+
+    if (ok) {
+        if (MoveFileExW(wTmpPath.c_str(), wDstPath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+            g_fxCacheDirty = false;
+        } else {
+            DeleteFileW(wTmpPath.c_str());
         }
     } else {
-        ok = false;
-    }
-
-    // Close source read handle before MoveFileExW and skip FlushFileBuffers
-    // (full payload CRC32 ensures corruption detection & safe rebuild on next boot).
-    if (hOld != INVALID_HANDLE_VALUE) CloseHandle(hOld);
-    CloseHandle(hTmp);
-
-    if (!ok) {
         DeleteFileW(wTmpPath.c_str());
-        return;
     }
-
-    if (!MoveFileExW(wTmpPath.c_str(), wDstPath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-        DeleteFileW(wTmpPath.c_str());
-        return;
-    }
-
-    EnterCriticalSection(&g_fxCacheCs);
-    if (++g_fxCacheDiskGen == 0u) g_fxCacheDiskGen = 1u;
-    const uint32_t newGen = g_fxCacheDiskGen;
-    g_fxCacheDiskFileSize = finalFileSize;
-    for (const auto& item : snapshot) {
-        if (!item.written) continue;
-        auto it = g_fxCache.find(item.key);
-        if (it != g_fxCache.end() && it->second.entryVersion == item.entryVersion) {
-            it->second.diskBlobOff = item.newDiskOff;
-            it->second.diskBlobSize = item.blobSize;
-            it->second.diskGen = newGen;
-            it->second.hasDiskLoc = true;
-            evictRecordLocked(it->second);
-        }
-    }
-    if (g_fxCacheWriteSeq == snapWriteSeq) {
-        g_fxCacheDirty = false;
-    }
-    LeaveCriticalSection(&g_fxCacheCs);
 }
 
 } // namespace
 
 void fxCacheInit(const char* fallbackDir, LoadOptLogFn logFn) {
     if (!g_fxCacheCsInit) {
-        InitializeCriticalSection(&g_fxCacheFlushCs);
         InitializeCriticalSection(&g_fxCacheCs);
         g_fxCacheCsInit = true;
     }
@@ -837,7 +435,6 @@ void fxCacheInit(const char* fallbackDir, LoadOptLogFn logFn) {
     HMODULE d3dxMod = GetModuleHandleA("d3dx9_43.dll");
     readPeMeta(d3dxMod, g_d3dxTimestamp, g_d3dxSizeOfImage);
     g_fxCachePath = resolveFxCachePath(fallbackDir);
-    g_fxCachePathW = prdiag::utf8ToWide(g_fxCachePath.c_str());
 
     loadFxCacheFromDisk(logFn);
 }
@@ -845,70 +442,12 @@ void fxCacheInit(const char* fallbackDir, LoadOptLogFn logFn) {
 std::shared_ptr<const FxCacheEntry> fxCacheLookup(const Hash128& key) {
     if (!g_fxCacheCsInit) return {};
     std::shared_ptr<const FxCacheEntry> cachedEntry;
-    bool tryDisk = false;
     EnterCriticalSection(&g_fxCacheCs);
     auto it = g_fxCache.find(key);
-    if (it != g_fxCache.end()) {
-        if (it->second.mem && !it->second.mem->blob.empty()) {
-            cachedEntry = it->second.mem;
-        } else if (it->second.hasDiskLoc && it->second.diskGen == g_fxCacheDiskGen &&
-                   it->second.diskBlobSize >= 8u) {
-            tryDisk = true;
-        }
+    if (it != g_fxCache.end() && it->second && !it->second->blob.empty()) {
+        cachedEntry = it->second;
     }
     LeaveCriticalSection(&g_fxCacheCs);
-    if (cachedEntry || !tryDisk) return cachedEntry;
-
-    // Lazy single-blob reload from disk under flush lock (prevents MoveFileExW race).
-    EnterCriticalSection(&g_fxCacheFlushCs);
-    uint64_t off = 0u;
-    uint32_t sz = 0u;
-    uint64_t expectedFileSize = 0u;
-    std::vector<IncludeDep> deps;
-    std::wstring wPath;
-    bool valid = false;
-    EnterCriticalSection(&g_fxCacheCs);
-    it = g_fxCache.find(key);
-    if (it != g_fxCache.end()) {
-        if (it->second.mem && !it->second.mem->blob.empty()) {
-            cachedEntry = it->second.mem;
-        } else if (it->second.hasDiskLoc && it->second.diskGen == g_fxCacheDiskGen &&
-                   it->second.diskBlobSize >= 8u && it->second.diskBlobSize <= 16u * 1024u * 1024u &&
-                   !g_fxCachePathW.empty()) {
-            off = it->second.diskBlobOff;
-            sz = it->second.diskBlobSize;
-            expectedFileSize = g_fxCacheDiskFileSize;
-            deps = it->second.deps;
-            wPath = g_fxCachePathW;
-            valid = true;
-        }
-    }
-    LeaveCriticalSection(&g_fxCacheCs);
-
-    if (!cachedEntry && valid) {
-        HANDLE h = CreateFileW(wPath.c_str(), GENERIC_READ, FILE_SHARE_READ,
-                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (h != INVALID_HANDLE_VALUE) {
-            LARGE_INTEGER fs{};
-            MEMORYSTATUSEX ms{};
-            ms.dwLength = sizeof(ms);
-            const bool vaHeadroomOk = !GlobalMemoryStatusEx(&ms) ||
-                                      ms.ullAvailVirtual > static_cast<DWORDLONG>(sz) + (32ULL * 1024ULL * 1024ULL);
-            if (vaHeadroomOk && GetFileSizeEx(h, &fs) && fs.QuadPart > 0 &&
-                static_cast<uint64_t>(fs.QuadPart) == expectedFileSize &&
-                off >= kHdrSize && off + sz <= static_cast<uint64_t>(fs.QuadPart) &&
-                seekAbsolute(h, off)) {
-                auto ent = std::make_shared<FxCacheEntry>();
-                ent->deps = std::move(deps);
-                ent->blob.resize(sz);
-                if (readAllHandle(h, ent->blob.data(), sz)) {
-                    cachedEntry = std::move(ent);
-                }
-            }
-            CloseHandle(h);
-        }
-    }
-    LeaveCriticalSection(&g_fxCacheFlushCs);
     return cachedEntry;
 }
 
@@ -944,9 +483,9 @@ void fxCacheResetSession() {
 
 void fxCacheFlush() {
     if (!g_fxCacheCsInit) return;
-    EnterCriticalSection(&g_fxCacheFlushCs);
-    flushFxCacheToDiskUnderFlushLock();
-    LeaveCriticalSection(&g_fxCacheFlushCs);
+    EnterCriticalSection(&g_fxCacheCs);
+    saveFxCacheToDiskLocked();
+    LeaveCriticalSection(&g_fxCacheCs);
 }
 
 void fxCacheGetStats(size_t& outEntries, size_t& outTotalBytes, uint32_t& outLoadedEntries) {
@@ -955,7 +494,7 @@ void fxCacheGetStats(size_t& outEntries, size_t& outTotalBytes, uint32_t& outLoa
     if (g_fxCacheCsInit) {
         EnterCriticalSection(&g_fxCacheCs);
         outEntries = g_fxCache.size();
-        outTotalBytes = g_fxCacheLogicalBytes;
+        outTotalBytes = g_fxCacheTotalBlobBytes;
         LeaveCriticalSection(&g_fxCacheCs);
     }
     outLoadedEntries = g_l10LoadedEntries.load(std::memory_order_relaxed);

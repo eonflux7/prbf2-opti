@@ -3404,16 +3404,25 @@ impl ManagerApp {
                     self.ini_cfg.default_pool_textures,
                     self.ini_cfg.deferred_shaders,
                 ];
+                const PAUSED_IN_ROLLBACK: [bool; 13] = [
+                    false, false, false, false, false, false, false, false, false, false, true,
+                    true, false,
+                ];
                 let visible: Vec<usize> = (0..13)
                     .filter(|&i| matches_setting(&q, s.opti_load[i], EN.opti_load[i], KEYS[i]))
                     .collect();
                 if !visible.is_empty() {
                     any_shown = true;
-                    let on_count = vals.iter().filter(|&&v| v).count();
+                    let active_total = PAUSED_IN_ROLLBACK.iter().filter(|&&p| !p).count();
+                    let on_count = vals
+                        .iter()
+                        .enumerate()
+                        .filter(|&(i, &v)| !PAUSED_IN_ROLLBACK[i] && v)
+                        .count();
                     let sub = format!(
                         "{}/{} {} · {}",
                         on_count,
-                        vals.len(),
+                        active_total,
                         s.on_word,
                         s.opti_sec_load_sub
                     );
@@ -3423,6 +3432,19 @@ impl ManagerApp {
                                 row_spacer(ui);
                             }
                             let st = s.opti_load[idx];
+                            if PAUSED_IN_ROLLBACK[idx] {
+                                let mut locked_off = false;
+                                let desc = format!(
+                                    "{} ({})",
+                                    st.desc, s.opti_temporarily_disabled
+                                );
+                                ui.add_enabled_ui(false, |ui| {
+                                    setting_toggle(ui, &mut locked_off, st.title, &desc, KEYS[idx]);
+                                })
+                                .response
+                                .on_disabled_hover_text(s.opti_temporarily_disabled);
+                                continue;
+                            }
                             let val = match idx {
                                 0 => &mut self.ini_cfg.fast_gamespy_check,
                                 1 => &mut self.ini_cfg.skip_first_shader_reload,

@@ -131,11 +131,7 @@ struct DirectOp {
             uint8_t rsD3dState;  // D3DRS_* enum value (14, 15, 24, 27)
         } rs;
         int16_t  samplerStage;   // -1 if not a texture
-        struct {
-            uint8_t dedupTag;    // 0 or 1..31
-            uint8_t vsBatchLen;  // >= 2 on head of contiguous VS-only non-dedup batch; 0 otherwise
-            uint8_t vsBatchRegs; // total VS registers in batch (<= 32)
-        } val;
+        uint8_t  dedupTag;       // 1..11
         uint32_t raw[3];
     } u;
     uint32_t   metaIdx;      // +0x1C: index into parallel DirectOpMeta vector
@@ -143,22 +139,9 @@ struct DirectOp {
 static_assert(sizeof(DirectOp) == 32, "DirectOp must be 32 bytes");
 static_assert(alignof(DirectOp) == 4, "DirectOp alignment must be 4 bytes");
 
-inline bool isVsBatchEligibleKind(HolderKind k) noexcept {
-    return k == HolderKind::Mat4 || k == HolderKind::Vec4 || k == HolderKind::Vec3 ||
-           k == HolderKind::Vec2 || k == HolderKind::Float || k == HolderKind::FloatSplat;
-}
-
-inline bool isVsBatchHead(const DirectOp& op) noexcept {
-    return isVsBatchEligibleKind(op.kind) &&
-           op.psReg < 0 &&
-           op.u.val.dedupTag == 0 &&
-           op.u.val.vsBatchLen >= 2u;
-}
-
 struct DirectOpMeta {
     D3DXHANDLE fallbackHandle = nullptr; // used only when kind == EffectFallback
     char debugName[48]{};                // bounded copy of bp.desc.Name for telemetry / InstProbe
-    mutable uint64_t hitCount = 0;       // per-op fallback execution count (aggregated in logRaShaderStats)
 };
 
 // ---------------------------------------------------------------------------
@@ -177,13 +160,6 @@ enum class InstPackKind : uint8_t {
     LightPos,     // {f[0], f[1], f[2], 0} -> 1 float4
     LightDir,     // {f[3], f[4], f[5], 0} -> 1 float4
     LightColor    // {f[6], f[7], f[8], f[9]} -> 1 float4
-};
-
-enum class InstFastPackKind : uint8_t {
-    Generic = 0,
-    Stm28,          // Mat4T4(b1,dst0) + Mat4T3(b1,dst16), stride 28
-    Stm32,          // Mat4T4(b1,dst0) + Mat4T3(b1,dst16) + Vec4(b1,dst28), stride 32
-    Mat4PairLight,  // Mat4T4(b1,dst0) + Mat4T3(b1,dst16) + Light{Pos,Dir,Color}(same b/off) [+ optional FloatSplat(b1)]
 };
 
 struct InstPackStep {
@@ -239,19 +215,20 @@ struct PassPlan {
     std::vector<DirectOp> instanceFallbackOps;
     std::vector<DirectOpMeta> instanceFallbackMetas;
     std::vector<DirectOp> directTemplateOps;
+    std::vector<DirectOpMeta> directTemplateMetas;
     std::vector<DirectOp> directConstOps;
     std::vector<DirectOpMeta> directConstMetas;
+    bool hasTemplateBytesOp = false;
     bool hasConstBytesOp = false;
     bool instanceFallbackOnlyRs = false;
     // Hardware instancing plan (Phase 1F)
     bool instEligible = false;
+    bool instIsLeaf = false;
     std::vector<InstVsRegSource> instVsSources;
     std::vector<DirectOp> instBatchSharedOps;
     InstStmWorldPsFixup instStmPsFixup;
-    InstStmWorldPsFixup smWorldPsFixup;
     mutable InstancedVsProgram instProg;
     mutable std::vector<InstPackStep> instPackSteps;
-    mutable InstFastPackKind instFastPack = InstFastPackKind::Generic;
 #ifdef PR_OPTI_WITH_INST_PROBE
     std::string shaderName;
     uint32_t vsVersion = 0;
@@ -283,7 +260,6 @@ struct MatBucket {
     void* material;
     uint32_t head;
     uint32_t tail;
-    float minDist;
 };
 
 // ---------------------------------------------------------------------------
@@ -592,14 +568,10 @@ extern bool g_templateDirectDirty;
 extern bool g_inWalkNearBucket;
 extern CachedMaterialDip g_cachedMat;
 
-extern uint32_t g_dedupVal[32][4];
-extern uint32_t g_dedupValidMask;
+extern uint32_t g_dedupVal[12][4];
+extern uint16_t g_dedupValidMask;
 extern float g_lastDirectLights[15];
 extern uint8_t g_lastDirectLightsRegs;
-extern bool g_smWorldPsUploaded;
-extern bool g_smLightsPsUploaded;
-extern float g_smLastWorldDir[3];
-extern uint32_t g_smLastLightKey[9];
 
 extern DWORD g_lastRsVal[4];
 extern bool g_lastRsValid[4];
@@ -629,6 +601,7 @@ extern uint64_t g_statWalkDefEntries;
 extern uint64_t g_statWalkDefShaderSwitches;
 extern uint64_t g_statWalkDefTmplSkipped;
 extern int64_t  g_ticksWalkDef;
+extern std::unordered_map<std::string, uint64_t> g_fallbackNameCounts;
 extern std::vector<std::string> g_compiledPlanSummary;
 
 // Instancing state (defined in ra_instancing.cpp)
@@ -656,8 +629,6 @@ inline void resetDirectCachesAfterPreDraw() noexcept {
     g_lastTexValidMask = 0;
     g_dedupValidMask = 0;
     g_lastDirectLightsRegs = 0;
-    g_smWorldPsUploaded = false;
-    g_smLightsPsUploaded = false;
     g_lastRsValid[0] = g_lastRsValid[1] = g_lastRsValid[2] = g_lastRsValid[3] = false;
     g_templateDirectDirty = true;
 }
@@ -691,11 +662,6 @@ void executeDirectOps(IDirect3DDevice9* dev,
                       uint8_t* globalConstBlk,
                       bool hasBytesOp = false);
 
-void executeSmWorldPsFixup(IDirect3DDevice9* dev,
-                           RenderQueueEntryRaw* entry,
-                           const InstStmWorldPsFixup& fx,
-                           uint8_t* globalConstBlk);
-
 inline void fillEntryBlocks(uint8_t* (&blocks)[5],
                             RenderQueueEntryRaw* entry,
                             uint8_t* globalConstBlk) noexcept {
@@ -716,8 +682,8 @@ inline void flushTemplateDirectOps(IDirect3DDevice9* dev,
             executeDirectOps(dev, eff, entry,
                              plan->directTemplateOps.data(),
                              static_cast<uint32_t>(plan->directTemplateOps.size()),
-                             nullptr,
-                             globalConstBlk, /*hasBytesOp=*/false);
+                             plan->directTemplateMetas.data(),
+                             globalConstBlk, plan->hasTemplateBytesOp);
         }
         g_templateDirectDirty = false;
     }
@@ -732,12 +698,6 @@ const PassPlan* getOrCompilePlan(RaShaderRaw* self, RenderQueueEntryRaw* entry);
                                               IDirect3DVertexShader9* origVs);
 
 // ra_shader_opt.cpp helpers (used by ra_instancing.cpp on rare ineligible buckets)
-bool applyMaterialStreamsCached(void* mat,
-                                void** matVtbl,
-                                RaShaderRaw* shader,
-                                MaterialDipParams& outDip,
-                                bool& outHasDip);
-
 void emitNonInstancedDirectLoop(IDirect3DDevice9* dev,
                                 ID3DXEffect* eff,
                                 const PassPlan* plan,
@@ -762,8 +722,6 @@ bool tryPrepareInstancedWalkNear(RaShaderRaw* shader,
                                  uint8_t* globalConstBlk,
                                  bool& outBucket0PreApplied,
                                  bool& outBucket0Failed,
-                                 MaterialDipParams& outBucket0Dip,
-                                 bool& outBucket0HasDip,
                                  const PassPlan*& outCallPlan,
                                  IDirect3DVertexShader9*& outCallOrigVs,
                                  uint32_t& outCallVbBaseOffset);
@@ -772,14 +730,10 @@ uint32_t executeInstancedWalkNear(RaShaderRaw* shader,
                                   RenderQueueEntryRaw** items,
                                   const uint32_t* nextArr,
                                   uint32_t numBuckets,
-                                  const MaterialDipParams& bucket0Dip,
-                                  bool bucket0HasDip,
                                   const PassPlan* callPlan,
                                   IDirect3DVertexShader9* callOrigVs,
                                   uint32_t callVbBaseOffset,
                                   uint8_t* globalConstBlk);
-
-void shrinkInstancingScratch() noexcept;
 
 // ---------------------------------------------------------------------------
 // Opt-in InstProbe (compiled out completely unless PR_OPTI_WITH_INST_PROBE)

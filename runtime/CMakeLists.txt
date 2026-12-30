@@ -18,7 +18,7 @@ if(NOT DEFINED PR_RUNTIME_VERSION OR PR_RUNTIME_VERSION STREQUAL "")
     file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/VERSION" _rt_ver_lines LIMIT_COUNT 1)
     string(STRIP "${_rt_ver_lines}" PR_RUNTIME_VERSION)
   else()
-    set(PR_RUNTIME_VERSION "1.6.2")
+    set(PR_RUNTIME_VERSION "1.6.3")
   endif()
 endif()
 
@@ -189,8 +189,6 @@ set(PR_OPTI_SRCS
   common/thread_pool.cpp
   pr_opti/src/dllmain.cpp
   pr_opti/src/console_opt.cpp
-  pr_opti/src/d3dx24_laa.cpp
-  pr_opti/src/disconnect_opt.cpp
   pr_opti/src/enqueue_bundled.cpp
   pr_opti/src/enqueue_opt.cpp
   pr_opti/src/enqueue_snapshot.cpp
@@ -218,13 +216,11 @@ set(PR_OPTI_SRCS
   pr_opti/src/ra_direct_ops.cpp
   pr_opti/src/ra_instancing.cpp
   pr_opti/src/ra_shader_opt.cpp
-  pr_opti/src/shader_diag.cpp
   pr_opti/src/sim_interp_snap.cpp
   pr_opti/src/sim_phys_nodes.cpp
   pr_opti/src/skel_anim_opt.cpp
   pr_opti/src/terrain_opt.cpp
   pr_opti/src/tex_prefetch_opt.cpp
-  pr_opti/src/tex_va_opt.cpp
 )
 if(PR_OPTI_WITH_INST_PROBE)
   list(APPEND PR_OPTI_SRCS pr_opti/src/ra_inst_probe.cpp)

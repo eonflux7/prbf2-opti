@@ -218,6 +218,7 @@ pub struct Strings {
     pub opti_tier2_bools: [SettingText; 4],
     pub opti_threads: SettingText,
     pub opti_load: [SettingText; 13],
+    pub opti_temporarily_disabled: &'static str,
 
     // QoL sections & warnings
     pub qol_master_disabled: &'static str,
@@ -642,6 +643,7 @@ pub const EN: Strings = Strings {
         SettingText { title: "D3DPOOL_DEFAULT static world textures (OOM relief)", desc: "Moves static 2D .dds textures out of 32-bit managed RAM mirrors (~700-980 MB saved); disable if exclusive-fullscreen Alt-Tab reloads or overlays misbehave." },
         SettingText { title: "Lazy deferred shader compile (opt-in)", desc: "Off by default to prevent mid-match shader compilation hitches." },
     ],
+    opti_temporarily_disabled: "Temporarily paused in v1.6.3 while investigating multiplayer stability.",
 
     qol_master_disabled: "PR QoL master switch is disabled — enable it in [ ALL ] -> General for changes to take effect.",
     qol_sec_general: "General",
@@ -1030,6 +1032,7 @@ pub const PT: Strings = Strings {
         SettingText { title: "Texturas estáticas em D3DPOOL_DEFAULT (alívio de OOM)", desc: "Move texturas 2D .dds estáticas para fora do espelho de RAM 32-bit (~700-980 MB livres); desative se houver problemas em Alt-Tab tela cheia ou overlays." },
         SettingText { title: "Compilação tardia de shaders sob demanda (opcional)", desc: "Desligado por padrão para evitar engasgos durante a partida." },
     ],
+    opti_temporarily_disabled: "Temporariamente pausado na v1.6.3 durante investigação de estabilidade no multiplayer.",
 
     qol_master_disabled: "A chave geral do PR QoL está desativada — ative-a em [ TODOS ] -> Geral para aplicar alterações.",
     qol_sec_general: "Geral",
@@ -1418,6 +1421,7 @@ pub const RU: Strings = Strings {
         SettingText { title: "Статические текстуры в D3DPOOL_DEFAULT (защита от OOM)", desc: "Убирает 32-битные копии статических 2D .dds из ОЗУ (~700–980 МБ экономии); отключите при проблемах Alt-Tab в полном экране или с оверлеями." },
         SettingText { title: "Отложенная ленивая компиляция шейдеров (опция)", desc: "Отключено по умолчанию во избежание фризов в середине матча." },
     ],
+    opti_temporarily_disabled: "Временно отключено в v1.6.3 на время расследования стабильности в мультиплеере.",
 
     qol_master_disabled: "Главный переключатель PR QoL отключён — включите его в [ ВСЕ ] -> Общие для применения настроек.",
     qol_sec_general: "Общие",

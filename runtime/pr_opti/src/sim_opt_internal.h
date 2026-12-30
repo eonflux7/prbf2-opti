@@ -30,6 +30,8 @@ inline void copyMat4Sse(Mat4* dst, const Mat4* src) {
 // ---------------------------------------------------------------------------
 // Shared globals across Wave 5 sim TUs (defined in sim_interp_snap.cpp)
 // ---------------------------------------------------------------------------
+extern uint8_t* g_exeBase;
+extern uint8_t* g_rendBase;
 extern bool g_logEnabled;
 extern FnVecResize g_fnPtrVecResize;
 extern void** g_gameLogicPtr;

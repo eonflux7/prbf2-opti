@@ -15,22 +15,15 @@ TmplRotCacheEntry g_sharedTmplRotCache[256]{};
 namespace frame {
 
 bool g_logEnabled = false;
+int64_t g_qpcFreq = 1000000;
 double g_qpcFreqMs = 1000.0;
+double g_qpcToMs = 0.001;
+int64_t g_geomStreamMinIntervalTicks = 60000;
 void** g_psmGlobalPtr = nullptr;
-
-// Cross-TU Wave B4 hooks implemented in anim_lod_opt.cpp and frame_interp_opt.cpp
-int installAnimLodExtraHooks(uint8_t* exeBase, LogFn logFn);
-void logAnimLodExtraStats(LogFn logFn);
-int installFrameInterpExtraHooks(uint8_t* exeBase, LogFn logFn);
-void logFrameInterpExtraStats(LogFn logFn);
 
 namespace {
 
-int64_t g_qpcFreq = 1000000;
-double g_qpcToMs = 0.001;
-int64_t g_geomStreamMinIntervalTicks = 60000;
 bool g_geomStreamCadenceEnabled = false;
-bool g_skipGeomPreload = false;
 
 // ---------------------------------------------------------------------------
 // 1. Player::handleGasClouds once-per-frame active-cloud cache
@@ -39,6 +32,7 @@ using FnPlayerFloat = void (__attribute__((thiscall)) *)(void*, float);
 using FnPlayerBool = uint8_t (__attribute__((thiscall)) *)(void*);
 
 struct GasCloudCached {
+    void* tmpl;
     int gasType;
     Vec3 pos;
     float radSq;
@@ -122,7 +116,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookPlayerHandleGasClouds(void* pla
                         holdTime = reinterpret_cast<FnGetFloat>(tv[0x140 / 4])(tmpl);
                         blurTime = reinterpret_cast<FnGetFloat>(tv[0x138 / 4])(tmpl);
                     }
-                    g_gasClouds.push_back(GasCloudCached{gasType, pos, rSq, rSq * 5.0f, damage, holdTime, blurTime});
+                    g_gasClouds.push_back(GasCloudCached{tmpl, gasType, pos, rSq, rSq * 5.0f, damage, holdTime, blurTime});
                 }
             }
         }
@@ -188,10 +182,6 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookGeomStreamTick(void* renderer) 
     // (after ParticleMgr::draw + PostProduction + HudMgr::render + EndScene + Present).
     const bool waitedLongForSound = onRenderFrameEndOverlapHook();
     if (!renderer) return;
-    if (g_skipGeomPreload) {
-        ++g_statStreamSkip;
-        return;
-    }
     if (!g_geomStreamCadenceEnabled) {
         g_origGeomStreamTick(renderer);
         return;
@@ -255,163 +245,15 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookGeomStreamTick(void* renderer) 
     }
 }
 
-// ---------------------------------------------------------------------------
-// Wave B4: Player::handleFrameUpdate (0x00502540) per-frame hoisted context
-// ---------------------------------------------------------------------------
-// Retail Player::handleFrameUpdate runs ~82-99x/frame (once per player), doing
-// redundant virtual calls for getLocalHumanPlayer(), isCommanderShown(),
-// getExactTime(), and postProductionFrameWork()->getNightVisionMaxPower().
-// Hoist those once per render frame and fast-path steady-state remote players;
-// fall back verbatim to g_origPlayerFrameUpdate for local player, dedicated server,
-// commander-state transitions, active NV, or the 1 Hz NV update tick.
-constexpr uintptr_t kFn_Player_FrameUpdate = 0x102540; // 0x00502540
-constexpr uintptr_t kGlobal_IsDedicated    = 0x5A4381; // 0x009A4381 (uint8_t)
-constexpr uintptr_t kGlobal_System         = 0x59E2B8; // 0x0099E2B8 (System*)
-constexpr uintptr_t kGlobal_PostProcFW     = 0x5A5580; // 0x009A5580 (PostProductionFrameWork*)
-
-using FnPlayerFrameUpdate = void (__attribute__((thiscall)) *)(void*, float);
-FnPlayerFrameUpdate g_origPlayerFrameUpdate = nullptr;
-uint8_t* g_playerStubPage = nullptr;
-size_t   g_playerStubUsed = 0u;
-
-void**   g_pfuPlayerMgrPtr = nullptr;
-void**   g_pfuHudMgrPtr    = nullptr;
-void**   g_pfuSystemPtr    = nullptr;
-void**   g_pfuPostProcPtr  = nullptr;
-uint8_t* g_pfuIsDedPtr     = nullptr;
-
-uint32_t g_pfuCacheFrame     = 0xFFFFFFFFu;
-bool     g_pfuIsDed          = false;
-bool     g_pfuContextReady   = false;
-bool     g_pfuCommanderShown = false;
-bool     g_pfuHasNvMax       = false;
-void*    g_pfuLocalPlayer    = nullptr;
-double   g_pfuExactTime      = 0.0;
-float    g_pfuNvMaxPower     = 0.0f;
-
-uint64_t g_statPfuCalls    = 0;
-uint64_t g_statPfuFastPath = 0;
-uint64_t g_statPfuFallback = 0;
-
-PR_HOOK_ALIGN void __attribute__((thiscall)) hookPlayerFrameUpdate(void* player, float dt) {
-    ++g_statPfuCalls;
-    void* renderer = g_rendererGlobalPtr ? *g_rendererGlobalPtr : nullptr;
-    if (!player || !renderer || !g_origPlayerFrameUpdate) {
-        ++g_statPfuFallback;
-        if (g_origPlayerFrameUpdate) g_origPlayerFrameUpdate(player, dt);
-        return;
-    }
-
-    const uint32_t frame = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(renderer) + 0x104);
-    if (frame != g_pfuCacheFrame) {
-        g_pfuCacheFrame = frame;
-        g_pfuIsDed = (g_pfuIsDedPtr && *g_pfuIsDedPtr != 0u);
-        g_pfuLocalPlayer = nullptr;
-        g_pfuCommanderShown = false;
-        g_pfuHasNvMax = false;
-        g_pfuNvMaxPower = 0.0f;
-        g_pfuExactTime = 0.0;
-        bool hasExactTime = false;
-        bool hasHudMgr = false;
-        if (!g_pfuIsDed) {
-            using FnGetPtr = void* (__attribute__((thiscall)) *)(void*);
-            using FnGetBool = uint8_t (__attribute__((thiscall)) *)(void*);
-            using FnGetTime = double (__attribute__((thiscall)) *)(void*);
-            using FnGetFloat = float (__attribute__((thiscall)) *)(void*);
-            if (g_pfuPlayerMgrPtr && *g_pfuPlayerMgrPtr) {
-                void* pm = *g_pfuPlayerMgrPtr;
-                g_pfuLocalPlayer = reinterpret_cast<FnGetPtr>(vtblOf(pm)[0x30 / 4])(pm);
-            }
-            if (g_pfuHudMgrPtr && *g_pfuHudMgrPtr) {
-                void* hm = *g_pfuHudMgrPtr;
-                g_pfuCommanderShown = (reinterpret_cast<FnGetBool>(vtblOf(hm)[0x1EC / 4])(hm) != 0u);
-                hasHudMgr = true;
-            }
-            if (g_pfuSystemPtr && *g_pfuSystemPtr) {
-                void* sys = *g_pfuSystemPtr;
-                g_pfuExactTime = reinterpret_cast<FnGetTime>(vtblOf(sys)[0x14 / 4])(sys);
-                hasExactTime = true;
-            }
-            if (g_pfuPostProcPtr && *g_pfuPostProcPtr) {
-                void* pp = *g_pfuPostProcPtr;
-                void* nv = reinterpret_cast<FnGetPtr>(vtblOf(pp)[0x34 / 4])(pp);
-                if (nv) {
-                    g_pfuNvMaxPower = reinterpret_cast<FnGetFloat>(vtblOf(nv)[0x54 / 4])(nv);
-                    g_pfuHasNvMax = true;
-                }
-            }
-        }
-        g_pfuContextReady = (!g_pfuIsDed && hasExactTime && hasHudMgr);
-    }
-
-    auto* pb = static_cast<uint8_t*>(player);
-    const uint8_t cmdByte = g_pfuCommanderShown ? 1u : 0u;
-    const float lastNvTime = *reinterpret_cast<const float*>(pb + 0x364);
-    if (!g_pfuContextReady || (g_pfuLocalPlayer != nullptr && player == g_pfuLocalPlayer) ||
-        pb[0x370] != cmdByte || pb[0x368] != 0u || pb[0x371] != 0u ||
-        (g_pfuExactTime - static_cast<double>(lastNvTime)) >= 1.0) {
-        ++g_statPfuFallback;
-        g_origPlayerFrameUpdate(player, dt);
-        return;
-    }
-
-    // Check Player::isNightVisionEnabled (+0x2E4) before skipping handleNightVision's tail.
-    if (reinterpret_cast<FnPlayerBool>(vtblOf(player)[0x2E4 / 4])(player) != 0u) {
-        ++g_statPfuFallback;
-        g_origPlayerFrameUpdate(player, dt);
-        return;
-    }
-
-    ++g_statPfuFastPath;
-
-    // 1. Decay m_28c (0x00502575..0x0050259E)
-    float& f28c = *reinterpret_cast<float*>(pb + 0x28C);
-    f28c -= dt * 3.0f;
-    if (f28c <= 0.0001f) f28c = 0.0f;
-
-    // 2. Ramp m_c4 toward m_c0 at rate dt * m_c8 (0x005025A1..0x00502625)
-    float& curC4 = *reinterpret_cast<float*>(pb + 0xC4);
-    const float tgtC0 = *reinterpret_cast<const float*>(pb + 0xC0);
-    const float rateC8 = *reinterpret_cast<const float*>(pb + 0xC8);
-    if (curC4 > tgtC0) {
-        curC4 -= dt * rateC8;
-        if (curC4 <= tgtC0) curC4 = tgtC0;
-    } else if (curC4 < tgtC0) {
-        curC4 += dt * rateC8;
-        if (curC4 >= tgtC0) curC4 = tgtC0;
-    }
-
-    // 3. Cached gas clouds (0x00502810)
-    hookPlayerHandleGasClouds(player, dt);
-
-    // 4. Steady-state handleNightVision clamps & timer (0x004FAC44..0x004FAD99)
-    float& nvPower = *reinterpret_cast<float*>(pb + 0x36C);
-    if (nvPower <= 0.0f) {
-        nvPower = 0.0f;
-    } else if (g_pfuHasNvMax && nvPower >= g_pfuNvMaxPower) {
-        nvPower = g_pfuNvMaxPower;
-    }
-    float& f354 = *reinterpret_cast<float*>(pb + 0x354);
-    if (f354 > 0.0f) f354 -= dt;
-
-    // 5. Trailing timers (0x0050281D..0x00502861)
-    float& f350 = *reinterpret_cast<float*>(pb + 0x350);
-    if (f350 > 0.0f) f350 -= dt;
-    float& f358 = *reinterpret_cast<float*>(pb + 0x358);
-    if (f358 > 0.0f) f358 -= dt;
-}
-
 } // namespace
 
 } // namespace frame
 
 bool installFrameOptHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, LogFn logFn) {
-    const bool needGeomStream = (cfg.optCullPrep || cfg.mtOverlap || cfg.optSkipGeomPreload);
-    if ((!needGeomStream && !cfg.mtEnqueue) || !exeMod || !rendMod) return false;
+    if ((!cfg.optCullPrep && !cfg.mtOverlap) || !exeMod || !rendMod) return false;
 
     frame::g_logEnabled = cfg.logEnabled;
     frame::g_geomStreamCadenceEnabled = cfg.optCullPrep;
-    frame::g_skipGeomPreload = cfg.optSkipGeomPreload;
 
     // Hoist QPC frequency & TSC calibration once at init for geomStreamTick & ragdoll deadline checks.
     frame::g_qpcFreq = qpcFreq();
@@ -432,39 +274,23 @@ bool installFrameOptHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Lo
     frame::g_origGeomStreamTick =
         reinterpret_cast<frame::FnGeomStreamTick>(rendBase + proffsets::renddx9::kFn_GeomStreamTick);
 
-    int geomStreamOk = 0;
-    if (needGeomStream) {
-        geomStreamOk = patchRel32CallRva(
-            rendBase,
-            proffsets::renddx9::kCallSite_GeomStreamTick,
-            proffsets::renddx9::kFn_GeomStreamTick,
-            reinterpret_cast<const void*>(&frame::hookGeomStreamTick),
-            nullptr,
-            logFn,
-            "Renderer::geomStreamTick") ? 1 : 0;
-        if (geomStreamOk) {
-            setRenderEndBarrierActive(true);
-        }
+    const int geomStreamOk = patchRel32CallRva(
+        rendBase,
+        proffsets::renddx9::kCallSite_GeomStreamTick,
+        proffsets::renddx9::kFn_GeomStreamTick,
+        reinterpret_cast<const void*>(&frame::hookGeomStreamTick),
+        nullptr,
+        logFn,
+        "Renderer::geomStreamTick") ? 1 : 0;
+    if (geomStreamOk) {
+        setRenderEndBarrierActive(true);
     }
 
     if (!cfg.optCullPrep) {
-        int okSkel = 0;
-        if (cfg.mtEnqueue) {
-            frame::initInterpSkel(exeBase);
-            okSkel = patchRel32CallRva(
-                exeBase,
-                proffsets::exe::kCallSite_Skel_ExecAnims,
-                proffsets::exe::kFn_Skel_ExecuteAnimations,
-                reinterpret_cast<const void*>(&frame::hookSkeletonExecuteAnimations),
-                nullptr,
-                logFn,
-                "Skeleton::executeAnimations") ? 1 : 0;
-        }
         if (logFn) {
-            logFn("frame_opt minimal hooks installed: geomStreamTick=%d/1 skelExec=%d/1 (cull=0 mt_enqueue=%d skip_geom_preload=%d)",
-                  geomStreamOk, okSkel, cfg.mtEnqueue ? 1 : 0, frame::g_skipGeomPreload ? 1 : 0);
+            logFn("frame_opt geomStreamTick barrier hook installed: %d/1 (cull=0)", geomStreamOk);
         }
-        return (geomStreamOk + okSkel) > 0;
+        return geomStreamOk > 0;
     }
 
     frame::g_psmGlobalPtr          = reinterpret_cast<void**>(rendBase + proffsets::renddx9::kGlobal_ParticleManager);
@@ -557,32 +383,9 @@ bool installFrameOptHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Lo
         logFn,
         "RagDollTmpl::updateInstances") ? 1 : 0;
 
-    // Wave B4: Sleeping RagDoll quadtree-only + sleeping corpse setAbsTrans skip +
-    // Player::handleFrameUpdate hoisted context + FrameInterp postRender/updateGrid fix.
-    const int okAnimExtra = frame::installAnimLodExtraHooks(exeBase, logFn);
-    const int okFiExtra = frame::installFrameInterpExtraHooks(exeBase, logFn);
-
-    frame::g_pfuPlayerMgrPtr = reinterpret_cast<void**>(exeBase + proffsets::exe::kGlobal_PlayerManager);
-    frame::g_pfuHudMgrPtr    = reinterpret_cast<void**>(exeBase + proffsets::exe::kGlobal_HudManager);
-    frame::g_pfuSystemPtr    = reinterpret_cast<void**>(exeBase + frame::kGlobal_System);
-    frame::g_pfuPostProcPtr  = reinterpret_cast<void**>(exeBase + frame::kGlobal_PostProcFW);
-    frame::g_pfuIsDedPtr     = exeBase + frame::kGlobal_IsDedicated;
-    static const uint8_t kPfuExpected[5] = {0x55, 0x8B, 0xEC, 0x53, 0x56};
-    const int okPfu = patchDetourWithTrampoline(
-        exeBase + frame::kFn_Player_FrameUpdate,
-        kPfuExpected, sizeof(kPfuExpected),
-        reinterpret_cast<const void*>(&frame::hookPlayerFrameUpdate),
-        reinterpret_cast<void**>(&frame::g_origPlayerFrameUpdate),
-        frame::g_playerStubPage, frame::g_playerStubUsed,
-        logFn,
-        "Player::handleFrameUpdate") ? 1 : 0;
-    if (frame::g_playerStubPage) {
-        protectExecStubReadOnly(frame::g_playerStubPage);
-    }
-
-    logFn("frame_opt hooks installed: %d/2 (gasClouds + geomStreamTick, skip_geom_preload=%d), interpObj=%d/4, skelExec=%d/1, spritePrep=%d/2, soldAnim=%d/1, ragUpd=%d/1, waveB4(animExtra=%d/2 fiExtra=%d/3 pfu=%d/1)",
-          ok, frame::g_skipGeomPreload ? 1 : 0, okInterp, okSkel, okSprite, okSoldAnim, okRag, okAnimExtra, okFiExtra, okPfu);
-    return (ok + okInterp + okSkel + okSprite + okSoldAnim + okRag + okAnimExtra + okFiExtra + okPfu) > 0;
+    logFn("frame_opt hooks installed: %d/2 (gasClouds + geomStreamTick), interpObj=%d/4, skelExec=%d/1, spritePrep=%d/2, soldAnim=%d/1, ragUpd=%d/1",
+          ok, okInterp, okSkel, okSprite, okSoldAnim, okRag);
+    return (ok + okInterp + okSkel + okSprite + okSoldAnim + okRag) > 0;
 }
 
 void shutdownFrameOpt() {
@@ -596,27 +399,22 @@ void setFrameOptInterpGuards(bool enabled) {
 void resetFrameCaches() {
     frame::resetInterpSkelCaches();
     frame::resetAnimLodCaches();
-    frame::resetSpriteOptCaches();
     frame::g_streamHasLast = false;
     frame::g_lastStreamTs = 0u;
     frame::g_gasClouds.clear();
     frame::g_lastGasScanFrame = 0xFFFFFFFFu;
     frame::g_lastGasVecFirst = nullptr;
     frame::g_lastGasVecLast = nullptr;
-    frame::g_pfuCacheFrame = 0xFFFFFFFFu;
-    frame::g_pfuContextReady = false;
-    frame::g_pfuLocalPlayer = nullptr;
 }
 
 void logFrameOptStats(LogFn logFn) {
     const frame::InterpSkelStats is = frame::getInterpSkelStats();
-    if (!logFn || (frame::g_statGasCalls == 0 && frame::g_statStreamRun == 0 &&
-                   frame::g_statStreamSkip == 0 && is.interpVisited == 0)) return;
+    if (!logFn || (frame::g_statGasCalls == 0 && frame::g_statStreamRun == 0 && is.interpVisited == 0)) return;
     const double origGsMs = frame::g_qpcToMs;
     const double origGsAvg = frame::g_statStreamRun ? (frame::g_ticksOrigGeomStream * origGsMs / frame::g_statStreamRun) : 0.0;
     const double origGsMax = frame::g_maxTicksOrigGeomStream * origGsMs;
     logFn("frame_opt stats: gasClouds(calls=%llu scans=%llu empty=%llu cached=%llu blurs=%llu) "
-          "geomStream(run=%llu skip=%llu skip_geom_preload=%d origAvg=%.3fms origMax=%.3fms) interpObj(vis=%llu skipSame=%llu transOnly=%llu slerp=%llu tp3d=%llu fastVert=%llu) "
+          "geomStream(run=%llu skip=%llu origAvg=%.3fms origMax=%.3fms) interpObj(vis=%llu skipSame=%llu transOnly=%llu slerp=%llu tp3d=%llu fastVert=%llu) "
           "skelExec(calls=%u bones=%u cSkip=%u nlerp=%u slerp=%u)",
           static_cast<unsigned long long>(frame::g_statGasCalls),
           static_cast<unsigned long long>(frame::g_statGasScans),
@@ -625,7 +423,6 @@ void logFrameOptStats(LogFn logFn) {
           static_cast<unsigned long long>(frame::g_statGasBlursTriggered),
           static_cast<unsigned long long>(frame::g_statStreamRun),
           static_cast<unsigned long long>(frame::g_statStreamSkip),
-          frame::g_skipGeomPreload ? 1 : 0,
           origGsAvg, origGsMax,
           static_cast<unsigned long long>(is.interpVisited),
           static_cast<unsigned long long>(is.interpSkipSame),
@@ -654,13 +451,6 @@ void logFrameOptStats(LogFn logFn) {
           static_cast<unsigned long long>(al.ragRunSleep),
           static_cast<unsigned long long>(al.ragSkipAwake),
           static_cast<unsigned long long>(al.ragSkipSleep));
-    frame::logAnimLodExtraStats(logFn);
-    frame::logFrameInterpExtraStats(logFn);
-    frame::logSpriteOptStats(logFn);
-    logFn("waveB4 playerFrameUpdate stats: calls=%llu fast=%llu fallback=%llu",
-          static_cast<unsigned long long>(frame::g_statPfuCalls),
-          static_cast<unsigned long long>(frame::g_statPfuFastPath),
-          static_cast<unsigned long long>(frame::g_statPfuFallback));
 }
 
 } // namespace propti

@@ -11,7 +11,6 @@
 #include "config.h"
 #include "console_opt.h"
 #include "diag.h"
-#include "disconnect_opt.h"
 #include "enqueue_opt.h"
 #include "file_index_opt.h"
 #include "frame_opt.h"
@@ -30,7 +29,6 @@
 #include "status_overlay.h"
 #include "terrain_opt.h"
 #include "tex_prefetch_opt.h"
-#include "tex_va_opt.h"
 #include "thread_pool.h"
 
 namespace {
@@ -66,7 +64,6 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookStateMgrOnResetDevice(void* sel
     if (g_origStateMgrOnResetDevice) {
         g_origStateMgrOnResetDevice(self);
     }
-    prstatus::onDeviceReset();
 }
 
 bool installStateMgrResetVtableHook(HMODULE rendMod);
@@ -87,8 +84,6 @@ void logAllStatsOnce() {
     if (g_statsLogged.exchange(true, std::memory_order_acq_rel)) return;
     propti::logMemoryOptStats(&logLine);
     propti::logLoadOptStats(&logLine);
-    propti::logDisconnectOptStats(&logLine);
-    propti::logTexVaOptStats(&logLine);
     propti::logFileIndexStats(&logLine);
     propti::logConsoleOptStats(&logLine);
     propti::logHudOptStats(&logLine);
@@ -104,8 +99,12 @@ void logAllStatsOnce() {
     propti::logTerrainOptStats(&logLine);
 }
 
+std::string getModuleDir(HMODULE mod) {
+    return prdiag::getModuleDirUtf8(mod);
+}
+
 PR_HOOK_ALIGN BOOL CALLBACK initOnceCallback(PINIT_ONCE, PVOID, PVOID*) {
-    std::string dir = prdiag::getModuleDirUtf8(g_self);
+    std::string dir = getModuleDir(g_self);
     std::string iniPath = dir + "\\pr_opti.ini";
     g_cfg = propti::loadConfig(iniPath.c_str());
 
@@ -117,18 +116,16 @@ PR_HOOK_ALIGN BOOL CALLBACK initOnceCallback(PINIT_ONCE, PVOID, PVOID*) {
     HMODULE memMod = GetModuleHandleA("Memory.dll");
 
 #ifndef PR_OPTI_VERSION_STR
-#define PR_OPTI_VERSION_STR "1.6.2"
+#define PR_OPTI_VERSION_STR "1.6.3"
 #endif
 #ifndef PR_OPTI_GIT_SHA_STR
 #define PR_OPTI_GIT_SHA_STR "unknown"
 #endif
 
-    logLine("loaded: version=%s git=%s enabled=%d profile=%d shader_diag=%d crash_dumps=%d allow_unverified=%d cull=%d sim=%d light_fast=%d rashader=%d instancing=%d terrain=%d hud_render=%d mt_cull=%d mt_enq=%d mt_ovl=%d mt_og=%d l1_gsi=%d l2a=%d l2b=%d l2c=%d l5=%d l6=%d l7=%d l8=%d l9=%d l10=%d l11=%d l12=%d fast_disc=%d skip_geom_pre=%d snd_occ=%d reclaim_mem=%d def_pool_tex=%d threads=%d",
+    logLine("loaded: version=%s git=%s enabled=%d crash_dumps=%d allow_unverified=%d cull=%d sim=%d light_fast=%d rashader=%d instancing=%d terrain=%d hud_render=%d mt_cull=%d mt_enq=%d mt_ovl=%d mt_og=%d l1_gsi=%d l2a=%d l2b=%d l2c=%d l5=%d l6=%d l7=%d l8=%d l9=%d l10=%d l11=%d threads=%d",
             PR_OPTI_VERSION_STR,
             PR_OPTI_GIT_SHA_STR,
             g_cfg.enabled ? 1 : 0,
-            g_cfg.profileEnabled ? 1 : 0,
-            g_cfg.shaderDiag ? 1 : 0,
             g_cfg.crashDumps ? 1 : 0,
             g_cfg.allowUnverified ? 1 : 0,
             g_cfg.optCullPrep ? 1 : 0,
@@ -153,12 +150,6 @@ PR_HOOK_ALIGN BOOL CALLBACK initOnceCallback(PINIT_ONCE, PVOID, PVOID*) {
             g_cfg.optFastCpuProbe ? 1 : 0,
             g_cfg.optShaderFxCache ? 1 : 0,
             g_cfg.optFastUiTexLoad ? 1 : 0,
-            g_cfg.optThrottleShaderLoadUi ? 1 : 0,
-            g_cfg.optFastDisconnect ? 1 : 0,
-            g_cfg.optSkipGeomPreload ? 1 : 0,
-            g_cfg.optSoundObstructionCache ? 1 : 0,
-            g_cfg.optReclaimMemory ? 1 : 0,
-            g_cfg.optDefaultPoolTextures ? 1 : 0,
             g_cfg.workerThreads);
     if (g_log.fallbackUsed) {
         logLine("WARN: game folder (%s) not writable; writing logs to fallback %s",
@@ -208,7 +199,6 @@ PR_HOOK_ALIGN BOOL CALLBACK initOnceCallback(PINIT_ONCE, PVOID, PVOID*) {
     std::string memStatus;
     bool safeMem = prdiag::isThreadSafeMemoryDll(memMod, memStatus);
     logLine("Memory.dll check: standalone_thread_safe=%d status=\"%s\"", safeMem ? 1 : 0, memStatus.c_str());
-    propti::setMemoryOptReclaimEnabled(g_cfg.optReclaimMemory);
     if (!safeMem) {
         if (propti::installRuntimeMemoryAllocator(memMod, g_self, &logLine)) {
             safeMem = true;
@@ -228,10 +218,8 @@ PR_HOOK_ALIGN BOOL CALLBACK initOnceCallback(PINIT_ONCE, PVOID, PVOID*) {
     g_initHookMismatches = 0;
     g_trackingInitMismatches = true;
 
-    // Load-time, disconnect & 32-bit VA optimizations (install early, before SwiffHost::init / level load)
+    // Load-time optimizations (install early, before SwiffHost::init / level load)
     propti::installLoadOptHooks(exeMod, rendMod, g_cfg, g_log.dir.c_str(), &logLine);
-    propti::installDisconnectOptHooks(exeMod, g_cfg, &logLine);
-    propti::installTexVaOptHooks(exeMod, rendMod, g_cfg, &logLine);
     propti::installFileIndexHooks(exeMod, g_cfg, &logLine);
     propti::installConsoleOptHooks(exeMod, g_cfg, &logLine);
     propti::installHudOptHooks(exeMod, g_cfg, &logLine);
@@ -247,15 +235,12 @@ PR_HOOK_ALIGN BOOL CALLBACK initOnceCallback(PINIT_ONCE, PVOID, PVOID*) {
 
     // Hook modules (Phase 1A/2A ObjectDrawer, Phase 1B LightManager, Phase 1C RaShader,
     // Phase 2B parallel enqueue, Phase 2C async overlap) attach here.
-    bool stateMgrDeviceHooksInstalled = false;
     if (rendMod) {
         installStateMgrResetVtableHook(rendMod);
-        stateMgrDeviceHooksInstalled =
-            (g_origStateMgrOnLostDevice != nullptr && g_origStateMgrOnResetDevice != nullptr);
         if (g_cfg.optCullPrep) {
             propti::installObjectDrawerHooks(exeMod, rendMod, g_cfg, &g_pool, &logLine);
         }
-        if (g_cfg.optCullPrep || g_cfg.mtOverlap || g_cfg.optSkipGeomPreload || g_cfg.mtEnqueue) {
+        if (g_cfg.optCullPrep || g_cfg.mtOverlap) {
             propti::installFrameOptHooks(exeMod, rendMod, g_cfg, &logLine);
         }
         if (g_cfg.optSimOpt) {
@@ -276,7 +261,7 @@ PR_HOOK_ALIGN BOOL CALLBACK initOnceCallback(PINIT_ONCE, PVOID, PVOID*) {
         if (g_cfg.mtOverGrowth) {
             propti::installOverGrowthHooks(rendMod, g_cfg, &g_pool, &logLine);
         }
-        if (g_cfg.mtOverlap || g_cfg.optSoundObstructionCache) {
+        if (g_cfg.mtOverlap) {
             propti::installOverlapHooks(exeMod, rendMod, g_cfg, &logLine);
         }
     }
@@ -322,7 +307,7 @@ PR_HOOK_ALIGN BOOL CALLBACK initOnceCallback(PINIT_ONCE, PVOID, PVOID*) {
                                    binRes.exeOk, binRes.rendOk,
                                    overlayMode, modState,
                                    PR_OPTI_VERSION_STR, detail.c_str(), &logLine,
-                                   /*manageDeviceHooks=*/!stateMgrDeviceHooksInstalled);
+                                   false);
     return TRUE;
 }
 
@@ -356,24 +341,14 @@ void initOnce() {
     InitOnceExecuteOnce(&g_initOnce, initOnceCallback, nullptr, nullptr);
 }
 
-void shutdownOnce(bool inDllMain) {
+void shutdownOnce() {
     if (g_shutdownDone.exchange(true, std::memory_order_acq_rel)) return;
-    if (inDllMain) {
-        // Under OS loader lock (DllMain DLL_PROCESS_DETACH): never call g_pool.stop()
-        // (WaitForSingleObject deadlocks because DLL_THREAD_DETACH needs the loader lock),
-        // never call COM Release(), and flush stats via the heap/CRT-free raw Win32 path.
-        g_log.setDetaching(true);
-        logAllStatsOnce();
-        return;
-    }
     prstatus::shutdownStatusOverlay();
     propti::shutdownOverlapHooks();
     g_pool.stop();
     propti::shutdownFrameOpt();
     propti::shutdownTexPrefetch();
-    propti::resetTexVaOptCaches();
     propti::resetRaShaderCaches();
-    propti::resetHudOptCaches();
     propti::drainMemoryOptDeferredFrees();
     logAllStatsOnce();
 }
@@ -400,12 +375,9 @@ void notifyLevelReset() {
     resetFrameCaches();
     resetLightManagerCaches();
     resetLoadOptSessionCaches();
-    resetTexVaOptCaches();
     invalidateConsoleCache();
     invalidatePrefetchCdCache();
     drainMemoryOptDeferredFrees();
-    flushCurrentThreadMemoryCache();
-    reclaimEmptyMemorySlabs(true);
 }
 
 void unbindDirectDeviceResources() {
@@ -416,9 +388,6 @@ void unbindDirectDeviceResources() {
     auto** pDev = reinterpret_cast<IDirect3DDevice9**>(static_cast<uint8_t*>(*pRendObj) + 0x0C);
     if (!propti::isReadable(pDev, sizeof(void*)) || !*pDev) return;
     IDirect3DDevice9* dev = *pDev;
-    // Unbind any direct-D3D textures, instancing VB streams, and index buffer before
-    // StateManager::onLostDevice / IDirect3DDevice9::Reset so no device or wrapper layer
-    // holds a lingering reference to a D3DPOOL_DEFAULT resource.
     for (UINT stage = 0; stage < 16; ++stage) {
         dev->SetTexture(stage, nullptr);
     }
@@ -434,6 +403,7 @@ void notifyDeviceLost() {
     if (n <= 32) {
         logLine("event: device_lost #%u", static_cast<unsigned>(n));
     }
+    prstatus::onDeviceLost();
     unbindDirectDeviceResources();
     resetOverlapCaches();
     resetRaShaderCaches();
@@ -441,10 +411,7 @@ void notifyDeviceLost() {
     resetEnqueueCaches();
     resetOverGrowthCaches();
     resetHudOptCaches();
-    resetFrameCaches();
     resetLightManagerCaches();
-    resetTexVaOptCaches();
-    prstatus::onDeviceLost();
 }
 
 void notifyDeviceReset() {
@@ -457,12 +424,10 @@ void notifyDeviceReset() {
     resetRaShaderCaches();
     resetTerrainCaches();
     resetEnqueueCaches();
-    resetObjectDrawerCaches();
     resetOverGrowthCaches();
     resetHudOptCaches();
-    resetFrameCaches();
     resetLightManagerCaches();
-    resetTexVaOptCaches();
+    prstatus::onDeviceReset();
 }
 
 } // namespace propti
@@ -475,7 +440,7 @@ PR_HOOK_ALIGN __declspec(dllexport) int WINAPI PrOpti_Init() {
 }
 
 PR_HOOK_ALIGN __declspec(dllexport) void WINAPI PrOpti_Shutdown() {
-    shutdownOnce(false);
+    shutdownOnce();
 }
 
 PR_HOOK_ALIGN __declspec(dllexport) int WINAPI PrOpti_Version() {
@@ -499,7 +464,12 @@ PR_HOOK_ALIGN BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lp
     } else if (fdwReason == DLL_THREAD_DETACH) {
         propti::onMemoryOptThreadDetach();
     } else if (fdwReason == DLL_PROCESS_DETACH) {
-        shutdownOnce(true);
+        if (lpvReserved == nullptr) {
+            shutdownOnce();
+        } else {
+            g_log.setDetaching(true);
+            logAllStatsOnce();
+        }
     }
     return TRUE;
 }

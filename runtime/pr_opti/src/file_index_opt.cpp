@@ -55,7 +55,6 @@ SRWLOCK g_arcRwLock = SRWLOCK_INIT;
 CRITICAL_SECTION g_looseCs;
 bool g_looseCsInit = false;
 bool g_installed = false;
-bool g_fastDisconnectEnabled = false;
 std::atomic<bool> g_indexDirty{true};
 uint64_t g_looseEpoch = 0;
 
@@ -97,16 +96,8 @@ struct ArcSharedGuard {
 
 struct ArcExclGuard {
     bool acquired = false;
-    int  savedSharedDepth = 0;
     ArcExclGuard() noexcept {
         if (t_arcExclDepth == 0) {
-            if (t_arcSharedDepth > 0) {
-                // SRWLock cannot upgrade shared -> exclusive on the same thread;
-                // temporarily drop the shared lock to prevent self-deadlock.
-                savedSharedDepth = t_arcSharedDepth;
-                t_arcSharedDepth = 0;
-                ReleaseSRWLockShared(&g_arcRwLock);
-            }
             AcquireSRWLockExclusive(&g_arcRwLock);
             acquired = true;
         }
@@ -116,10 +107,6 @@ struct ArcExclGuard {
         --t_arcExclDepth;
         if (acquired) {
             ReleaseSRWLockExclusive(&g_arcRwLock);
-            if (savedSharedDepth > 0) {
-                AcquireSRWLockShared(&g_arcRwLock);
-                t_arcSharedDepth = savedSharedDepth;
-            }
         }
     }
     ArcExclGuard(const ArcExclGuard&) = delete;
@@ -160,27 +147,11 @@ struct FlatLooseCache {
     std::vector<char>  keyArena;
     std::vector<char>  valArena;
 
-    template <typename T>
-    static void releaseIfOversized(std::vector<T>& v) noexcept {
-        if (v.capacity() * sizeof(T) > 256u * 1024u) {
-            std::vector<T>().swap(v);
-        } else {
-            v.clear();
-        }
-    }
-
-    void clear(bool releaseOversized = false) noexcept {
-        if (releaseOversized) {
-            releaseIfOversized(slots);
-            releaseIfOversized(entries);
-            releaseIfOversized(keyArena);
-            releaseIfOversized(valArena);
-        } else {
-            slots.clear();
-            entries.clear();
-            keyArena.clear();
-            valArena.clear();
-        }
+    void clear() noexcept {
+        slots.clear();
+        entries.clear();
+        keyArena.clear();
+        valArena.clear();
     }
 
     static uint32_t tagOf(uint64_t h) noexcept {
@@ -295,7 +266,6 @@ std::atomic<uint64_t> g_pathArcHits{0};
 std::atomic<uint64_t> g_pathLooseHits{0};
 std::atomic<uint64_t> g_pathNegHits{0};
 std::atomic<uint64_t> g_pathFallbacks{0};
-std::atomic<uint64_t> g_unmountNoopSkips{0};
 
 struct NormPathBuf {
     char stack[1024];
@@ -322,7 +292,7 @@ bool normalizeVirtualPath(const char* raw, size_t len, NormPathBuf& out, bool& c
     canUseArchive = true;
     out.data = out.stack;
     out.len = 0u;
-    if (!raw || len == 0u || len > 4096u) return false;
+    if (!raw || len == 0u || len > 4096u || !isReadable(raw, len)) return false;
 
     size_t cap = sizeof(out.stack);
     if (len >= cap) {
@@ -471,10 +441,10 @@ void growSnapshotTable(ArchiveSnapshot& snap) {
     }
 }
 
-void clearLooseCaches(bool releaseOversized = false) {
+void clearLooseCaches() {
     EnterCriticalSection(&g_looseCs);
-    g_looseCache.clear(releaseOversized);
-    g_looseOnlyCache.clear(releaseOversized);
+    g_looseCache.clear();
+    g_looseOnlyCache.clear();
     ++g_looseEpoch;
     LeaveCriticalSection(&g_looseCs);
 }
@@ -492,7 +462,7 @@ void rebuildIndexLocked(void* fileMgr) {
 
     releaseSnapshotInternal(g_snapshot);
     g_snapshot = nullptr;
-    clearLooseCaches(true);
+    clearLooseCaches();
     g_indexDirty.store(false, std::memory_order_release);
     g_rebuilds.fetch_add(1, std::memory_order_relaxed);
 
@@ -508,7 +478,6 @@ void rebuildIndexLocked(void* fileMgr) {
     size_t estArchives = 0u;
     walkVc71Tree(archivesMap, 1024u, [&](Vc71TreeNode* mountNode) {
         auto* nodeBytes = reinterpret_cast<uint8_t*>(mountNode);
-        if (!isReadable(nodeBytes, 0x38)) return;
         const auto* vec = reinterpret_cast<const VC71Vector<void*>*>(nodeBytes + 0x28);
         if (!isReadable(vec, sizeof(VC71Vector<void*>)) || !vec->first || !vec->last || vec->last < vec->first) return;
         size_t nArcs = static_cast<size_t>(vec->last - vec->first);
@@ -595,18 +564,11 @@ void rebuildIndexLocked(void* fileMgr) {
             const uint16_t zipId = static_cast<uint16_t>(snap->archives.size());
             snap->archives.push_back(std::move(zinfo));
 
-            ReadRangeCache nodeCache;
-            ReadRangeCache strCache;
             walkVc71Tree(entriesMap, 250000u, [&](Vc71TreeNode* entNode) {
                 const auto* entStr = reinterpret_cast<const VC71String*>(reinterpret_cast<uint8_t*>(entNode) + 0x0C);
-                if (!nodeCache.isReadable(entStr, sizeof(VC71String))) return;
-                const uint32_t sz = entStr->size;
-                const uint32_t cap = entStr->capacity;
-                if (sz == 0u || cap > 65536u || sz > cap) return;
-                const char* entPtr = entStr->c_str();
-                if (!entPtr) return;
-                if (cap >= 16u && !strCache.isReadable(entPtr, sz)) return;
-                const size_t entLen = sz;
+                const char* entPtr = nullptr;
+                size_t entLen = 0u;
+                if (!readVc71StringView(entStr, entPtr, entLen) || entLen == 0u) return;
 
                 const size_t maxFull = normMountLen + entLen + 1u;
                 char* fullBuf = fullStack;
@@ -689,33 +651,12 @@ ArchiveSnapshot* ensureSnapshotShared(void* fileMgr, ArcSharedGuard& guard) {
     return g_indexDirty.load(std::memory_order_acquire) ? nullptr : g_snapshot;
 }
 
-void invalidateAll(bool invalidatePrefetch = true) {
+void invalidateAll() {
     releaseSnapshotInternal(g_snapshot);
     g_snapshot = nullptr;
     g_indexDirty.store(true, std::memory_order_release);
-    clearLooseCaches(true);
-    if (invalidatePrefetch) {
-        invalidatePrefetchCdCache();
-    }
-}
-
-size_t countMountedArchives(void* fileMgr) noexcept {
-    if (!fileMgr) return 0u;
-    auto* fmBytes = reinterpret_cast<uint8_t*>(fileMgr);
-    const auto* archivesMap = reinterpret_cast<const Vc71MapHead*>(fmBytes + proffsets::exe::kFileMgr_ArchivesOff);
-    if (!isReadable(archivesMap, sizeof(Vc71MapHead)) || archivesMap->size == 0u) return 0u;
-    size_t total = 0u;
-    walkVc71Tree(archivesMap, 1024u, [&](Vc71TreeNode* mountNode) {
-        auto* nodeBytes = reinterpret_cast<uint8_t*>(mountNode);
-        if (!isReadable(nodeBytes, 0x38)) return;
-        const auto* vec = reinterpret_cast<const VC71Vector<void*>*>(nodeBytes + 0x28);
-        if (!isReadable(vec, sizeof(VC71Vector<void*>)) || !vec->first || !vec->last || vec->last < vec->first) return;
-        const size_t nArcs = static_cast<size_t>(vec->last - vec->first);
-        if (nArcs <= 256u) {
-            total += nArcs;
-        }
-    });
-    return total;
+    clearLooseCaches();
+    invalidatePrefetchCdCache();
 }
 
 void invalidateLooseOnly() {
@@ -807,18 +748,11 @@ PR_HOOK_ALIGN void* __fastcall hookOpen(void* self, void* /*edx*/, const VC71Str
     g_openFallbacks.fetch_add(1, std::memory_order_relaxed);
     void* res = g_origOpen(self, name, mode, access, a6);
     if (!res && canArc) {
-        // Verified retail PRBF2.exe FileManager::getFileResolveMode (+0xA8 -> mov eax,[ecx+0x68]):
-        // when m_fileResolveMode != 0, open() suppresses loose-file fallback for most paths;
-        // never poison g_looseCache (which is shared with fileExists / getFilePath).
-        const uint32_t fileResolveMode = *reinterpret_cast<const uint32_t*>(
-            reinterpret_cast<const uint8_t*>(self) + proffsets::exe::kFileMgr_FileResolveModeOff);
-        if (fileResolveMode == 0u) {
-            EnterCriticalSection(&g_looseCs);
-            if (g_looseEpoch == epoch) {
-                g_looseCache.insert(normView, normHash, false, {});
-            }
-            LeaveCriticalSection(&g_looseCs);
+        EnterCriticalSection(&g_looseCs);
+        if (g_looseEpoch == epoch) {
+            g_looseCache.insert(normView, normHash, false, {});
         }
+        LeaveCriticalSection(&g_looseCs);
     }
     return res;
 }
@@ -999,32 +933,15 @@ PR_HOOK_ALIGN void* __fastcall hookMountArchive(void* self, void* /*edx*/, const
 }
 PR_HOOK_ALIGN bool __fastcall hookUnmountArchive(void* self, void* /*edx*/, const VC71String* name) {
     ArcExclGuard arcGuard;
-    // Retail FileManager::unmountArchive unconditionally returns true for wildcard ("*...")
-    // patterns even when nothing matched; check actual m_archives count delta before invalidating.
-    const bool trackCount = g_fastDisconnectEnabled && self == g_fileMgr;
-    const size_t beforeCount = trackCount ? countMountedArchives(self) : 0u;
     bool r = g_origUnmountArchive(self, name);
-    if (!g_fastDisconnectEnabled) {
-        invalidateAll();
-    } else if (trackCount) {
-        if (countMountedArchives(self) != beforeCount) {
-            invalidateAll();
-        } else {
-            g_unmountNoopSkips.fetch_add(1, std::memory_order_relaxed);
-        }
-    } else if (r) {
-        invalidateAll();
-    } else {
-        g_unmountNoopSkips.fetch_add(1, std::memory_order_relaxed);
-    }
+    invalidateAll();
     return r;
 }
 PR_HOOK_ALIGN void __fastcall hookUnmountAll(void* self, void* /*edx*/) {
     {
         ArcExclGuard arcGuard;
         g_origUnmountAll(self);
-        // notifyLevelReset() below calls invalidatePrefetchCdCache().
-        invalidateAll(false);
+        invalidateAll();
     }
     propti::notifyLevelReset();
 }
@@ -1045,7 +962,6 @@ PR_HOOK_ALIGN void __fastcall hookRemoveAllPaths(void* self, void* /*edx*/) {
 
 void installFileIndexHooks(HMODULE exeMod, const Config& cfg, FileIndexLogFn logFn) {
     if (!cfg.optFastArchiveIndex || !exeMod || g_installed) return;
-    g_fastDisconnectEnabled = cfg.optFastDisconnect;
 
     if (!g_looseCsInit) {
         InitializeCriticalSection(&g_looseCs);
@@ -1151,7 +1067,7 @@ void releaseArchiveSnapshot(ArchiveSnapshot* snap) noexcept {
 
 void logFileIndexStats(FileIndexLogFn logFn) {
     if (!logFn || !g_installed) return;
-    logFn("L5 fast_archive_index stats: rebuilds=%llu indexed=%llu | open(arcHit=%llu negHit=%llu fb=%llu) | exists(arcHit=%llu negHit=%llu fb=%llu) | path(arc=%llu loose=%llu neg=%llu fb=%llu) | unmountNoopSkips=%llu",
+    logFn("L5 fast_archive_index stats: rebuilds=%llu indexed=%llu | open(arcHit=%llu negHit=%llu fb=%llu) | exists(arcHit=%llu negHit=%llu fb=%llu) | path(arc=%llu loose=%llu neg=%llu fb=%llu)",
           static_cast<unsigned long long>(g_rebuilds.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(g_indexedEntries.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(g_openArcHits.load(std::memory_order_relaxed)),
@@ -1163,8 +1079,7 @@ void logFileIndexStats(FileIndexLogFn logFn) {
           static_cast<unsigned long long>(g_pathArcHits.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(g_pathLooseHits.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(g_pathNegHits.load(std::memory_order_relaxed)),
-          static_cast<unsigned long long>(g_pathFallbacks.load(std::memory_order_relaxed)),
-          static_cast<unsigned long long>(g_unmountNoopSkips.load(std::memory_order_relaxed)));
+          static_cast<unsigned long long>(g_pathFallbacks.load(std::memory_order_relaxed)));
 }
 
 } // namespace propti

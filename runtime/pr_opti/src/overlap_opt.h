@@ -24,10 +24,6 @@ void setEnqueueBarrierActive(bool active);
 // Invoked at the start of ObjectDrawer::enqueue (strictly before captureFrameSnapshot & height probes).
 void onEnqueueBeginOverlapHook();
 
-// Invoked right after ObjectDrawer::enqueue classifies visibleSet/drawSet (before parallel batch dispatch)
-// to launch pending Stage 2 BfSound::update earlier so it overlaps static/skinned batch prep too.
-void onEnqueuePostClassifyOverlapHook();
-
 // Invoked at the end of ObjectDrawer::enqueue (right before Terrain::worldBegin / OverGrowth / flushWorld).
 void onEnqueueEndOverlapHook();
 

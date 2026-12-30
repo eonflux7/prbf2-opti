@@ -24,8 +24,7 @@ extern TmplRotCacheEntry g_sharedTmplRotCache[256];
 inline const TmplRotCacheEntry& lookupTmplRotCached(TmplRotCacheEntry (&cache)[256],
                                                     void* tmpl,
                                                     uint32_t rotBundleCid) {
-    const uint32_t idx =
-        ((static_cast<uint32_t>(reinterpret_cast<uintptr_t>(tmpl)) >> 4) * 2654435761u) >> 24;
+    const uint32_t idx = (static_cast<uint32_t>(reinterpret_cast<uintptr_t>(tmpl)) >> 4) & 255u;
     TmplRotCacheEntry& slot = cache[idx];
     if (slot.tmpl != tmpl) {
         using FnGetU32    = uint32_t (__attribute__((thiscall)) *)(void*);

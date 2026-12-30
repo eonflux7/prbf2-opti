@@ -15,10 +15,8 @@ constexpr uint32_t kBmShaderCacheSize = 256u;
 BmShaderCacheSlot g_bmShaderCache[kBmShaderCacheSize];
 
 inline void* lookupBmShaderCached(void* tmpl, uint32_t mask) {
-    const uint32_t mixed =
-        (static_cast<uint32_t>(reinterpret_cast<uintptr_t>(tmpl)) * 2654435761u) ^
-        (mask * 2246822519u);
-    const uint32_t h = (mixed >> 24) & (kBmShaderCacheSize - 1u);
+    const uint32_t h = (static_cast<uint32_t>(reinterpret_cast<uintptr_t>(tmpl) * 2654435761u) ^
+                        (mask * 2246822519u)) & (kBmShaderCacheSize - 1u);
     BmShaderCacheSlot& s = g_bmShaderCache[h];
     if (s.valid && s.tmpl == tmpl && s.mask == mask) return s.shader;
     void* sh = g_bmTmplGetShader(tmpl, mask);

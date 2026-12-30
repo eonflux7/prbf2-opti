@@ -26,7 +26,7 @@ inline void quatSlerpFast(Quat& out, const Quat& a, const Quat& b, float t, Skel
         dot = -dot;
         sign = -1.0f;
     }
-    if (!(dot < 0.98f)) {
+    if (dot >= 0.98f) {
         const __m128 va = _mm_loadu_ps(&a.x);
         const __m128 vb = _mm_loadu_ps(&b.x);
         const __m128 vs0 = _mm_set1_ps(1.0f - t);
@@ -38,16 +38,14 @@ inline void quatSlerpFast(Quat& out, const Quat& a, const Quat& b, float t, Skel
             const __m128 sum1 = _mm_add_ps(sq, sh1);
             const __m128 sh2 = _mm_shuffle_ps(sum1, sum1, _MM_SHUFFLE(1, 0, 3, 2));
             const __m128 lenSq = _mm_add_ps(sum1, sh2);
-            const __m128 y = _mm_rsqrt_ss(lenSq);
-            const __m128 invLen = _mm_mul_ss(
-                y, _mm_sub_ss(_mm_set_ss(1.5f),
-                              _mm_mul_ss(_mm_mul_ss(_mm_set_ss(0.5f), lenSq), _mm_mul_ss(y, y))));
+            const __m128 invLen = _mm_div_ss(_mm_set_ss(1.0f), _mm_sqrt_ss(lenSq));
             vr = _mm_mul_ps(vr, _mm_shuffle_ps(invLen, invLen, 0));
         }
         _mm_storeu_ps(&out.x, vr);
         if (ls) ++ls->nlerp;
         return;
     }
+    if (dot > 1.0f) dot = 1.0f;
     const float theta = std::acos(dot);
     const float tTheta = t * theta;
     const float sinTheta = std::sqrt(1.0f - dot * dot);

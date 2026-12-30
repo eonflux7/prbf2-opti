@@ -28,6 +28,12 @@ inline float clampFloat(float v, float lo, float hi) noexcept {
     return v;
 }
 
+// Fast SSE floor matching frame_opt.cpp (assumes finite in-range float).
+inline int32_t fastFloorInt(float x) noexcept {
+    const int32_t i = _mm_cvttss_si32(_mm_set_ss(x));
+    return i - (x < static_cast<float>(i) ? 1 : 0);
+}
+
 // Guarded floor matching light_mgr_opt.cpp: rejects NaN, Inf, and floats outside int32 range.
 inline int32_t fastFloorIntGuarded(float v) noexcept {
     if (!(v >= -2147483648.0f && v < 2147483648.0f)) return 0;
@@ -48,37 +54,27 @@ struct alignas(Align) AlignedVec {
 // SSE2 6-plane frustum tests (zero heap allocation, zero static state)
 // ---------------------------------------------------------------------------
 
-struct alignas(16) FrustumSphereSSE {
+struct alignas(16) FrustumSSE {
     __m128 nx0, ny0, nz0, d0; // planes 4, 5, 0, 1
     __m128 nx1, ny1, nz1, d1; // planes 2, 3, 2, 3
-};
-static_assert(sizeof(FrustumSphereSSE) == 128u, "FrustumSphereSSE must be 128 bytes");
-
-struct alignas(16) FrustumSSE : FrustumSphereSSE {
     __m128 anx0, any0, anz0;  // |n| for planes 4, 5, 0, 1 (AABB test)
     __m128 anx1, any1, anz1;  // |n| for planes 2, 3, 2, 3 (AABB test)
 };
 
-inline FrustumSphereSSE buildFrustumSphereSSE(const Plane3 planes[6]) noexcept {
-    FrustumSphereSSE f;
+inline FrustumSSE buildFrustumSSE(const Plane3 planes[6]) noexcept {
+    const __m128 absMask = _mm_castsi128_ps(_mm_set1_epi32(0x7FFFFFFF));
+    FrustumSSE f;
     f.nx0 = _mm_set_ps(planes[1].nx, planes[0].nx, planes[5].nx, planes[4].nx);
     f.ny0 = _mm_set_ps(planes[1].ny, planes[0].ny, planes[5].ny, planes[4].ny);
     f.nz0 = _mm_set_ps(planes[1].nz, planes[0].nz, planes[5].nz, planes[4].nz);
     f.d0  = _mm_set_ps(planes[1].d,  planes[0].d,  planes[5].d,  planes[4].d);
+    f.anx0 = _mm_and_ps(f.nx0, absMask);
+    f.any0 = _mm_and_ps(f.ny0, absMask);
+    f.anz0 = _mm_and_ps(f.nz0, absMask);
     f.nx1 = _mm_set_ps(planes[3].nx, planes[2].nx, planes[3].nx, planes[2].nx);
     f.ny1 = _mm_set_ps(planes[3].ny, planes[2].ny, planes[3].ny, planes[2].ny);
     f.nz1 = _mm_set_ps(planes[3].nz, planes[2].nz, planes[3].nz, planes[2].nz);
     f.d1  = _mm_set_ps(planes[3].d,  planes[2].d,  planes[3].d,  planes[2].d);
-    return f;
-}
-
-inline FrustumSSE buildFrustumSSE(const Plane3 planes[6]) noexcept {
-    const __m128 absMask = _mm_castsi128_ps(_mm_set1_epi32(0x7FFFFFFF));
-    FrustumSSE f;
-    static_cast<FrustumSphereSSE&>(f) = buildFrustumSphereSSE(planes);
-    f.anx0 = _mm_and_ps(f.nx0, absMask);
-    f.any0 = _mm_and_ps(f.ny0, absMask);
-    f.anz0 = _mm_and_ps(f.nz0, absMask);
     f.anx1 = _mm_and_ps(f.nx1, absMask);
     f.any1 = _mm_and_ps(f.ny1, absMask);
     f.anz1 = _mm_and_ps(f.nz1, absMask);
@@ -88,7 +84,7 @@ inline FrustumSSE buildFrustumSSE(const Plane3 planes[6]) noexcept {
 // RejectNaNAndEq == true  : uses _mm_cmpnle_ps (rejects d >= r and NaN; matches object_drawer_opt).
 // RejectNaNAndEq == false : uses _mm_cmpgt_ps  (rejects d > r; matches overgrowth_opt).
 template <bool RejectNaNAndEq>
-inline bool frustumTestSphereSSE(const FrustumSphereSSE& f, float cx, float cy, float cz, float r) noexcept {
+inline bool frustumTestSphereSSE(const FrustumSSE& f, float cx, float cy, float cz, float r) noexcept {
     const __m128 px = _mm_set1_ps(cx);
     const __m128 py = _mm_set1_ps(cy);
     const __m128 pz = _mm_set1_ps(cz);
@@ -113,7 +109,7 @@ inline bool frustumTestSphereSSE(const FrustumSphereSSE& f, float cx, float cy, 
 // RejectNaNAndEq == true  : matches object_drawer_opt (_mm_cmpnle_ps reject, d < -r fullyInside).
 // RejectNaNAndEq == false : matches overgrowth_opt (_mm_cmpgt_ps reject, signbit(d + r) fullyInside).
 template <bool RejectNaNAndEq>
-inline bool frustumTestNodeSSE(const FrustumSphereSSE& f, float cx, float cy, float cz, float r,
+inline bool frustumTestNodeSSE(const FrustumSSE& f, float cx, float cy, float cz, float r,
                                bool& fullyInside) noexcept {
     const __m128 px = _mm_set1_ps(cx);
     const __m128 py = _mm_set1_ps(cy);
@@ -130,7 +126,7 @@ inline bool frustumTestNodeSSE(const FrustumSphereSSE& f, float cx, float cy, fl
                                  _mm_add_ps(_mm_mul_ps(f.nz1, pz), f.d1));
     if constexpr (RejectNaNAndEq) {
         if (_mm_movemask_ps(_mm_cmpnle_ps(d1, rv)) != 0) return false;
-        const __m128 negR = _mm_xor_ps(rv, _mm_set1_ps(-0.0f));
+        const __m128 negR = _mm_set1_ps(-r);
         const int inMask = _mm_movemask_ps(_mm_and_ps(_mm_cmplt_ps(d0, negR), _mm_cmplt_ps(d1, negR)));
         fullyInside = (inMask == 0xF);
     } else {
@@ -191,60 +187,10 @@ inline bool obbOutsidePlane(const LocalBoundingBoxRaw& bounds, const Mat4& world
 
 // Exact O(1) OBB-vs-6-plane-frustum rejection (matches enqueue_opt.cpp::obbOutsideFrustum).
 inline bool obbOutsideFrustum(const LocalBoundingBoxRaw& bounds, const Mat4& world, const Plane3 planes[6]) noexcept {
-    const float lcx = (bounds.minPt.x + bounds.maxPt.x) * 0.5f;
-    const float lcy = (bounds.minPt.y + bounds.maxPt.y) * 0.5f;
-    const float lcz = (bounds.minPt.z + bounds.maxPt.z) * 0.5f;
-    const float hx  = (bounds.maxPt.x - bounds.minPt.x) * 0.5f;
-    const float hy  = (bounds.maxPt.y - bounds.minPt.y) * 0.5f;
-    const float hz  = (bounds.maxPt.z - bounds.minPt.z) * 0.5f;
-    if (__builtin_expect(hx < 0.0f || hy < 0.0f || hz < 0.0f, 0)) {
-        for (int p = 0; p < 6; ++p) {
-            if (obbOutsidePlane(bounds, world, planes[p])) return true;
+    for (int p = 0; p < 6; ++p) {
+        if (obbOutsidePlane(bounds, world, planes[p])) {
+            return true;
         }
-        return false;
-    }
-
-    const float* m = world.m;
-    const float cx = m[0] * lcx + m[4] * lcy + m[8]  * lcz + m[12];
-    const float cy = m[1] * lcx + m[5] * lcy + m[9]  * lcz + m[13];
-    const float cz = m[2] * lcx + m[6] * lcy + m[10] * lcz + m[14];
-    const float exx = m[0] * hx, exy = m[1] * hx, exz = m[2]  * hx;
-    const float eyx = m[4] * hy, eyy = m[5] * hy, eyz = m[6]  * hy;
-    const float ezx = m[8] * hz, ezy = m[9] * hz, ezz = m[10] * hz;
-
-    const __m128 signMask = _mm_set1_ps(-0.0f);
-    const __m128 nx = _mm_set_ps(planes[3].nx, planes[2].nx, planes[1].nx, planes[0].nx);
-    const __m128 ny = _mm_set_ps(planes[3].ny, planes[2].ny, planes[1].ny, planes[0].ny);
-    const __m128 nz = _mm_set_ps(planes[3].nz, planes[2].nz, planes[1].nz, planes[0].nz);
-    const __m128 pd = _mm_set_ps(planes[3].d,  planes[2].d,  planes[1].d,  planes[0].d);
-
-    const __m128 dist = _mm_add_ps(
-        _mm_add_ps(_mm_mul_ps(_mm_set1_ps(cx), nx), _mm_mul_ps(_mm_set1_ps(cy), ny)),
-        _mm_add_ps(_mm_mul_ps(_mm_set1_ps(cz), nz), pd));
-
-    const __m128 rx = _mm_andnot_ps(
-        signMask,
-        _mm_add_ps(_mm_add_ps(_mm_mul_ps(_mm_set1_ps(exx), nx), _mm_mul_ps(_mm_set1_ps(exy), ny)),
-                   _mm_mul_ps(_mm_set1_ps(exz), nz)));
-    const __m128 ry = _mm_andnot_ps(
-        signMask,
-        _mm_add_ps(_mm_add_ps(_mm_mul_ps(_mm_set1_ps(eyx), nx), _mm_mul_ps(_mm_set1_ps(eyy), ny)),
-                   _mm_mul_ps(_mm_set1_ps(eyz), nz)));
-    const __m128 rz = _mm_andnot_ps(
-        signMask,
-        _mm_add_ps(_mm_add_ps(_mm_mul_ps(_mm_set1_ps(ezx), nx), _mm_mul_ps(_mm_set1_ps(ezy), ny)),
-                   _mm_mul_ps(_mm_set1_ps(ezz), nz)));
-    const __m128 proj = _mm_add_ps(_mm_add_ps(rx, ry), rz);
-    if (_mm_movemask_ps(_mm_cmpgt_ps(dist, proj)) != 0) return true;
-
-    for (int p = 4; p < 6; ++p) {
-        const Plane3& pl = planes[p];
-        const float d = cx * pl.nx + cy * pl.ny + cz * pl.nz + pl.d;
-        const float px = exx * pl.nx + exy * pl.ny + exz * pl.nz;
-        const float py = eyx * pl.nx + eyy * pl.ny + eyz * pl.nz;
-        const float pz = ezx * pl.nx + ezy * pl.ny + ezz * pl.nz;
-        const float r = (px < 0.0f ? -px : px) + (py < 0.0f ? -py : py) + (pz < 0.0f ? -pz : pz);
-        if (d > r) return true;
     }
     return false;
 }

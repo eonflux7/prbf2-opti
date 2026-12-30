@@ -8,27 +8,6 @@
 
 namespace propti {
 
-namespace {
-
-SRWLOCK g_cdWaitLock = SRWLOCK_INIT;
-CONDITION_VARIABLE g_cdWaitCv = CONDITION_VARIABLE_INIT;
-
-bool readAtPartial(HANDLE h, uint64_t off, void* buf, uint32_t len, uint32_t& outGot) noexcept {
-    outGot = 0u;
-    if (len == 0u) return true;
-    OVERLAPPED ov{};
-    ov.Offset = static_cast<DWORD>(off & 0xFFFFFFFFull);
-    ov.OffsetHigh = static_cast<DWORD>(off >> 32);
-    DWORD got = 0u;
-    if (!ReadFile(h, buf, len, &got, &ov)) {
-        return false;
-    }
-    outGot = got;
-    return got > 0u;
-}
-
-} // namespace
-
 bool readAt(HANDLE h, uint64_t off, void* buf, uint32_t len) noexcept {
     uint8_t* dst = static_cast<uint8_t*>(buf);
     uint32_t rem = len;
@@ -50,10 +29,8 @@ HANDLE WorkerHandles::getOrOpenSlow(const ArchiveSnapshot* snap, uint16_t zipId)
     if (zipId < kInlineMax) {
         const std::string& path = snap->archives[zipId].zipPath;
         if (path.empty()) return INVALID_HANDLE_VALUE;
-        HANDLE h = CreateFileA(path.c_str(), GENERIC_READ,
-                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                               nullptr, OPEN_EXISTING,
-                               FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
+        HANDLE h = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (h != INVALID_HANDLE_VALUE) inlineH[zipId] = h;
         return h;
     }
@@ -65,10 +42,8 @@ HANDLE WorkerHandles::getOrOpenSlow(const ArchiveSnapshot* snap, uint16_t zipId)
     if (h != INVALID_HANDLE_VALUE) return h;
     const std::string& path = snap->archives[zipId].zipPath;
     if (path.empty()) return INVALID_HANDLE_VALUE;
-    h = CreateFileA(path.c_str(), GENERIC_READ,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                    nullptr, OPEN_EXISTING,
-                    FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
+    h = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h != INVALID_HANDLE_VALUE) extraH[extIdx] = h;
     return h;
 }
@@ -95,16 +70,6 @@ bool ensureZipCdParsed(ArchiveSnapshot* snap, uint16_t zipId, const std::atomic<
     std::string zipPath;
     std::string mountStr;
 
-    auto waitForCd = [&]() {
-        if (cancelFlag.load(std::memory_order_relaxed)) return;
-        AcquireSRWLockExclusive(&g_cdWaitLock);
-        const uint8_t recheck = __atomic_load_n(&snap->archives[zipId].cdState, __ATOMIC_ACQUIRE);
-        if (recheck == 3u && !cancelFlag.load(std::memory_order_relaxed)) {
-            SleepConditionVariableSRW(&g_cdWaitCv, &g_cdWaitLock, 20, 0);
-        }
-        ReleaseSRWLockExclusive(&g_cdWaitLock);
-    };
-
     for (;;) {
         const uint8_t fastState = __atomic_load_n(&snap->archives[zipId].cdState, __ATOMIC_ACQUIRE);
         if (fastState == 1u) return true;
@@ -112,20 +77,20 @@ bool ensureZipCdParsed(ArchiveSnapshot* snap, uint16_t zipId, const std::atomic<
 
         if (fastState == 3u) {
             if (cancelFlag.load(std::memory_order_relaxed)) return false;
-            waitForCd();
+            Sleep(1);
             continue;
         }
 
         {
             SrwExclusiveGuard lk(snap->cdLock);
             ZipArchiveInfo& zinfo = snap->archives[zipId];
-            const uint8_t curState = __atomic_load_n(&zinfo.cdState, __ATOMIC_ACQUIRE);
+            const uint8_t curState = zinfo.cdState;
             if (curState == 1u) return true;
             if (curState == 2u) return false;
             if (curState == 3u) {
                 lk.release();
                 if (cancelFlag.load(std::memory_order_relaxed)) return false;
-                waitForCd();
+                Sleep(1);
                 continue;
             }
             if (zinfo.zipPath.empty()) {
@@ -140,20 +105,13 @@ bool ensureZipCdParsed(ArchiveSnapshot* snap, uint16_t zipId, const std::atomic<
     }
 
     auto setCdState = [&](uint8_t st) {
-        {
-            SrwExclusiveGuard lk(snap->cdLock);
-            __atomic_store_n(&snap->archives[zipId].cdState, st, __ATOMIC_RELEASE);
-        }
-        AcquireSRWLockExclusive(&g_cdWaitLock);
-        WakeAllConditionVariable(&g_cdWaitCv);
-        ReleaseSRWLockExclusive(&g_cdWaitLock);
+        SrwExclusiveGuard lk(snap->cdLock);
+        __atomic_store_n(&snap->archives[zipId].cdState, st, __ATOMIC_RELEASE);
     };
 
     // Disk I/O and Central Directory parsing completely outside cdLock.
-    HANDLE h = CreateFileA(zipPath.c_str(), GENERIC_READ,
-                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                           nullptr, OPEN_EXISTING,
-                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    HANDLE h = CreateFileA(zipPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) {
         setCdState(2u);
         return false;
@@ -285,9 +243,6 @@ bool ensureZipCdParsed(ArchiveSnapshot* snap, uint16_t zipId, const std::atomic<
         }
         __atomic_store_n(&snap->archives[zipId].cdState, static_cast<uint8_t>(1u), __ATOMIC_RELEASE);
     }
-    AcquireSRWLockExclusive(&g_cdWaitLock);
-    WakeAllConditionVariable(&g_cdWaitCv);
-    ReleaseSRWLockExclusive(&g_cdWaitLock);
     return true;
 }
 
@@ -300,69 +255,23 @@ bool inflateJob(const ArchiveSnapshot* snap, const ArchiveEntry& entry,
     HANDLE h = handles.getOrOpen(snap, entry.zipId);
     if (h == INVALID_HANDLE_VALUE) return false;
 
-    if (entry.method == 0u) {
-        if (entry.compSize != entry.uncompSize) return false;
-    } else if (entry.compSize == 0u || entry.compSize > 64u * 1024u * 1024u) {
-        return false;
-    }
-
-    // Coalesce 30-byte local file header + payload into a single ReadFile syscall.
-    constexpr size_t kExtraSlack = 64u;
-    constexpr size_t kMaxStoredCoalesce = 4u * 1024u * 1024u;
-    const bool coalesceStored = (entry.method == 0u && entry.uncompSize <= kMaxStoredCoalesce);
-    const size_t estNameLen = (entry.nameLen >= entry.mountLen)
-        ? static_cast<size_t>(entry.nameLen - entry.mountLen)
-        : static_cast<size_t>(entry.nameLen);
-    const uint8_t* compPtr = nullptr;
-    uint16_t nameLen = 0u;
-    uint16_t extraLen = 0u;
-    uint64_t dataOff = 0u;
-    bool storedCopied = false;
-
-    if (entry.method == 8u || coalesceStored) {
-        const size_t wantBytes = 30u + estNameLen + kExtraSlack + static_cast<size_t>(entry.compSize);
-        if (!compBuf.reserveDiscard(wantBytes)) return false;
-        uint32_t bytesRead = 0u;
-        if (!readAtPartial(h, entry.localHeaderOff, compBuf.data(),
-                           static_cast<uint32_t>(wantBytes), bytesRead) ||
-            bytesRead < 30u) {
-            return false;
-        }
-        const uint8_t* lfh = compBuf.data();
-        if (rd32(lfh) != 0x04034B50u) return false;
-        if ((rd16(lfh + 6) & 1u) != 0u) return false; // encrypted local entry guard
-        nameLen = rd16(lfh + 26);
-        extraLen = rd16(lfh + 28);
-        const size_t relDataOff = 30u + static_cast<size_t>(nameLen) + static_cast<size_t>(extraLen);
-        dataOff = static_cast<uint64_t>(entry.localHeaderOff) + relDataOff;
-        if (extraLen <= kExtraSlack &&
-            relDataOff + static_cast<size_t>(entry.compSize) <= bytesRead) {
-            compPtr = compBuf.data() + relDataOff;
-        }
-    } else {
-        uint8_t lfh[30];
-        if (!readAt(h, entry.localHeaderOff, lfh, 30u)) return false;
-        if (rd32(lfh) != 0x04034B50u) return false;
-        if ((rd16(lfh + 6) & 1u) != 0u) return false; // encrypted local entry guard
-        nameLen = rd16(lfh + 26);
-        extraLen = rd16(lfh + 28);
-        dataOff = static_cast<uint64_t>(entry.localHeaderOff) + 30u + nameLen + extraLen;
-    }
+    uint8_t lfh[30];
+    if (!readAt(h, entry.localHeaderOff, lfh, 30u)) return false;
+    if (rd32(lfh) != 0x04034B50u) return false;
+    if ((rd16(lfh + 6) & 1u) != 0u) return false; // encrypted local entry guard
+    const uint16_t nameLen = rd16(lfh + 26);
+    const uint16_t extraLen = rd16(lfh + 28);
+    const uint64_t dataOff = static_cast<uint64_t>(entry.localHeaderOff) + 30u + nameLen + extraLen;
 
     if (!outBuf.allocExact(entry.uncompSize)) return false;
     if (entry.method == 0u) {
-        if (compPtr) {
-            std::memcpy(outBuf.data(), compPtr, entry.uncompSize);
-            storedCopied = true;
-        }
-        return storedCopied || readAt(h, dataOff, outBuf.data(), entry.uncompSize);
+        if (entry.compSize != entry.uncompSize) return false;
+        return readAt(h, dataOff, outBuf.data(), entry.uncompSize);
     }
 
-    if (!compPtr) {
-        if (!compBuf.reserveDiscard(entry.compSize)) return false;
-        if (!readAt(h, dataOff, compBuf.data(), entry.compSize)) return false;
-        compPtr = compBuf.data();
-    }
+    if (entry.compSize == 0u || entry.compSize > 64u * 1024u * 1024u) return false;
+    if (!compBuf.reserveDiscard(entry.compSize)) return false;
+    if (!readAt(h, dataOff, compBuf.data(), entry.compSize)) return false;
 
     if (!zsOk) {
         zs = {};
@@ -375,7 +284,7 @@ bool inflateJob(const ArchiveSnapshot* snap, const ArchiveEntry& entry,
         if (!zsOk) return false;
     }
 
-    zs.next_in = const_cast<Bytef*>(compPtr);
+    zs.next_in = compBuf.data();
     zs.avail_in = entry.compSize;
     zs.next_out = outBuf.data();
     zs.avail_out = entry.uncompSize;
