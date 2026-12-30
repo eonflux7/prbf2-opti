@@ -4,6 +4,7 @@
 
 namespace propti::od {
 
+GridCullMeta g_gridMeta[2];
 int64_t g_ticksGridCuller = 0;
 int64_t g_ticksGridPar = 0;
 int64_t g_ticksGridRootOnly = 0;
@@ -16,8 +17,11 @@ void* g_collGridCullerPtr = nullptr;
 
 namespace {
 
-AlignedVec<void*> g_gridVecOut[kMaxWorkers];
+AlignedVec<KeyPtrEntry<void>> g_gridVecOut[kMaxWorkers];
+AlignedVec<void*> g_gridNeedsDraw[kMaxWorkers];
+AlignedVec<void*> g_gridVisDist[kMaxWorkers];
 AlignedVec<void*> g_gridDeferMain[kMaxWorkers];
+std::vector<void*> g_rootOnlyOutScratch;
 
 struct FlatGridTask {
     uint32_t nodeIdx;
@@ -26,8 +30,6 @@ struct FlatGridTask {
     bool isLeafSlice;
 };
 std::vector<FlatGridTask> g_flatTasks;
-
-constexpr uint32_t kQuadChunkSize = 128u;
 
 struct alignas(16) FusedGridCullCtx {
     FrustumSSE frustumSse;
@@ -43,12 +45,8 @@ struct alignas(16) FusedGridCullCtx {
     float subCullConstVal;
     float subMinCullVal;
     const FlatBinNode* flatNodes;
-    const FlatBinLeaf* flatLeaves;
+    FlatBinLeaf* flatLeaves;
     const FlatGridTask* flatTasks;
-    const QuadMirrorEntry* quadEntries;
-    uint32_t quadEntryCount;
-    uint32_t quadTaskCount;
-    bool useQuadMirror;
     bool isParallel;
 };
 
@@ -67,7 +65,8 @@ inline void applyGeomOpacityFast(void* geom, float fade, float baseOp) {
     }
 }
 
-inline bool fastSetCullFade(void* /*obj*/, void* geom, const Vec3& pos, float scaledRadius, const CullConstsRaw& fc) {
+inline bool fastSetCullFade(void* /*obj*/, void* geom, const Vec3& pos, float scaledRadius,
+                            const CullConstsRaw& fc, FlatBinLeaf* staticLeaf = nullptr) {
     const float dx = fc.cameraX - pos.x;
     const float dy = fc.cameraY - pos.y;
     const float dz = fc.cameraZ - pos.z;
@@ -79,10 +78,20 @@ inline bool fastSetCullFade(void* /*obj*/, void* geom, const Vec3& pos, float sc
     const float threshold = (areaTerm > fc.minCullDistance) ? areaTerm : fc.minCullDistance;
     const float outer = scaledRadius + fc.radiusBias;
 
-    auto* gb = static_cast<uint8_t*>(geom);
-    const float baseOp = *reinterpret_cast<const float*>(gb + 0x28);
-
     if (distSq > outer * outer || distSq > 1.2f * threshold) {
+        if (staticLeaf) {
+            if (leafFadeState(*staticLeaf) == kLeafFadeCulled) {
+                return false;
+            }
+            auto* gb = static_cast<uint8_t*>(geom);
+            if (*reinterpret_cast<const float*>(gb + 0x2C) != 0.0f) {
+                *reinterpret_cast<float*>(gb + 0x2C) = 0.0f;
+                *reinterpret_cast<float*>(gb + 0x1E8) = 0.0f;
+            }
+            setLeafFadeState(*staticLeaf, kLeafFadeCulled);
+            return false;
+        }
+        auto* gb = static_cast<uint8_t*>(geom);
         const float cur = *reinterpret_cast<const float*>(gb + 0x2C);
         if (*reinterpret_cast<void**>(geom) == g_vtableStaticMesh) {
             if (cur != 0.0f) {
@@ -90,6 +99,7 @@ inline bool fastSetCullFade(void* /*obj*/, void* geom, const Vec3& pos, float sc
                 *reinterpret_cast<float*>(gb + 0x1E8) = 0.0f;
             }
         } else {
+            const float baseOp = *reinterpret_cast<const float*>(gb + 0x28);
             applyGeomOpacityFast(geom, 0.0f, baseOp);
         }
         return false;
@@ -97,6 +107,21 @@ inline bool fastSetCullFade(void* /*obj*/, void* geom, const Vec3& pos, float sc
 
     const float inner = 0.8f * threshold;
     if (!(distSq > inner)) {
+        if (staticLeaf) {
+            if (leafFadeState(*staticLeaf) == kLeafFadeFull) {
+                return true;
+            }
+            auto* gb = static_cast<uint8_t*>(geom);
+            if (*reinterpret_cast<const float*>(gb + 0x2C) != 1.0f) {
+                const float baseOp = *reinterpret_cast<const float*>(gb + 0x28);
+                *reinterpret_cast<float*>(gb + 0x2C) = 1.0f;
+                *reinterpret_cast<float*>(gb + 0x1E8) = baseOp;
+            }
+            setLeafFadeState(*staticLeaf, kLeafFadeFull);
+            return true;
+        }
+        auto* gb = static_cast<uint8_t*>(geom);
+        const float baseOp = *reinterpret_cast<const float*>(gb + 0x28);
         const float cur = *reinterpret_cast<const float*>(gb + 0x2C);
         if (*reinterpret_cast<void**>(geom) == g_vtableStaticMesh) {
             if (cur != 1.0f) {
@@ -110,9 +135,14 @@ inline bool fastSetCullFade(void* /*obj*/, void* geom, const Vec3& pos, float sc
         return true;
     }
 
+    auto* gb = static_cast<uint8_t*>(geom);
+    const float baseOp = *reinterpret_cast<const float*>(gb + 0x28);
     const float cur = *reinterpret_cast<const float*>(gb + 0x2C);
     if (!(distSq > threshold)) {
         if (!(cur < 1.0f)) {
+            if (staticLeaf) {
+                setLeafFadeState(*staticLeaf, (cur == 1.0f) ? kLeafFadeFull : kLeafFadeUnknown);
+            }
             return cur > 0.0f;
         }
         const float target = 1.0f - (distSq - inner) / (0.2f * distSq);
@@ -120,9 +150,16 @@ inline bool fastSetCullFade(void* /*obj*/, void* geom, const Vec3& pos, float sc
         float fade = (rateLimited > target) ? rateLimited : target;
         if (fade > 1.0f) fade = 1.0f;
         applyGeomOpacityFast(geom, fade, baseOp);
+        if (staticLeaf) {
+            setLeafFadeState(*staticLeaf, (fade == 1.0f) ? kLeafFadeFull
+                                        : (fade == 0.0f) ? kLeafFadeCulled : kLeafFadeUnknown);
+        }
         return fade > 0.0f;
     } else {
         if (!(cur > 0.0f)) {
+            if (staticLeaf) {
+                setLeafFadeState(*staticLeaf, (cur == 0.0f) ? kLeafFadeCulled : kLeafFadeUnknown);
+            }
             return false;
         }
         const float target = 1.0f - (distSq - threshold) / (0.2f * distSq);
@@ -130,12 +167,17 @@ inline bool fastSetCullFade(void* /*obj*/, void* geom, const Vec3& pos, float sc
         float fade = (rateLimited < target) ? rateLimited : target;
         if (fade < 0.0f) fade = 0.0f;
         applyGeomOpacityFast(geom, fade, baseOp);
+        if (staticLeaf) {
+            setLeafFadeState(*staticLeaf, (fade == 0.0f) ? kLeafFadeCulled
+                                        : (fade == 1.0f) ? kLeafFadeFull : kLeafFadeUnknown);
+        }
         return fade > 0.0f;
     }
 }
 
 void fastCullChild(void* obj, const CullConstsRaw& parentC, const CullConstsRaw& parentSC,
-                   const FusedGridCullCtx* ctx, std::vector<void*>& out) {
+                   const FusedGridCullCtx* ctx, std::vector<KeyPtrEntry<void>>& out,
+                   std::vector<void*>& needsDraw, std::vector<void*>& visDist) {
     const uint32_t flags = objectFlags(obj);
     if ((flags & 1u) != 0) return;
     if (!evalPredicateObj(obj, flags, ctx->predicator, ctx->predIsFlag, ctx->predMask)) return;
@@ -175,11 +217,13 @@ void fastCullChild(void* obj, const CullConstsRaw& parentC, const CullConstsRaw&
         if (!fastSetCullFade(obj, geom, pos, scaledRadius, *fc)) return;
     }
 
-    out.push_back(obj);
+    out.push_back(KeyPtrEntry<void>{0u, obj});
+    needsDraw.push_back(obj);
+    if ((flags & 0x00001000u) != 0u) visDist.push_back(obj);
 
     if ((flags & 0x00800000u) != 0) {
         for (void* ch = fastObjectChild(obj); ch; ch = objectSibling(ch)) {
-            fastCullChild(ch, *selC, *selSC, ctx, out);
+            fastCullChild(ch, *selC, *selSC, ctx, out, needsDraw, visDist);
         }
     }
 }
@@ -190,7 +234,8 @@ inline void pushDeferMain(std::vector<void*>& defer, void* obj, bool whollyInsid
 }
 
 inline void fastCullRootWithBounds(void* obj, uint32_t flags, const Vec3& pos, float visRad,
-                                   const FusedGridCullCtx* ctx, std::vector<void*>& out) {
+                                   const FusedGridCullCtx* ctx, std::vector<KeyPtrEntry<void>>& out,
+                                   std::vector<void*>& needsDraw, std::vector<void*>& visDist) {
     void* const tmpl = objectTemplate(obj);
     const uint32_t classId = tmpl ? tmplClassId(tmpl) : 0u;
     const bool isPcoOrSoldier = (tmpl && (classId == g_cidPcoTemplate || classId == g_cidSoldierTemplate));
@@ -211,7 +256,9 @@ inline void fastCullRootWithBounds(void* obj, uint32_t flags, const Vec3& pos, f
         }
     }
 
-    out.push_back(obj);
+    out.push_back(KeyPtrEntry<void>{0u, obj});
+    needsDraw.push_back(obj);
+    if ((flags & 0x00001000u) != 0u) visDist.push_back(obj);
 
     if (hasChildren) {
         CullConstsRaw c = baseC;
@@ -219,12 +266,14 @@ inline void fastCullRootWithBounds(void* obj, uint32_t flags, const Vec3& pos, f
         CullConstsRaw sc = ctx->subConsts;
         sc.radiusThreshold = thr;
         for (void* ch = fastObjectChild(obj); ch; ch = objectSibling(ch)) {
-            fastCullChild(ch, c, sc, ctx, out);
+            fastCullChild(ch, c, sc, ctx, out, needsDraw, visDist);
         }
     }
 }
 
-inline void fastCullRoot(void* obj, bool whollyInside, const FusedGridCullCtx* ctx, std::vector<void*>& out) {
+inline void fastCullRoot(void* obj, bool whollyInside, const FusedGridCullCtx* ctx,
+                         std::vector<KeyPtrEntry<void>>& out,
+                         std::vector<void*>& needsDraw, std::vector<void*>& visDist) {
     const uint32_t flags = objectFlags(obj);
     if ((flags & 1u) != 0) return;
     if (!evalPredicateObj(obj, flags, ctx->predicator, ctx->predIsFlag, ctx->predMask)) return;
@@ -244,11 +293,12 @@ inline void fastCullRoot(void* obj, bool whollyInside, const FusedGridCullCtx* c
 
     if (!hasRad) visRad = fastObjectVisualBoundingRadius(obj, flags);
     if (!hasPos) pos = fastObjectAbsolutePosition(obj, flags);
-    fastCullRootWithBounds(obj, flags, pos, visRad, ctx, out);
+    fastCullRootWithBounds(obj, flags, pos, visRad, ctx, out, needsDraw, visDist);
 }
 
-inline void fastCullFlatLeaf(const FlatBinLeaf& leaf, bool whollyInside,
-                             const FusedGridCullCtx* ctx, std::vector<void*>& out,
+inline void fastCullFlatLeaf(FlatBinLeaf& leaf, bool whollyInside,
+                             const FusedGridCullCtx* ctx, std::vector<KeyPtrEntry<void>>& out,
+                             std::vector<void*>& needsDraw, std::vector<void*>& visDist,
                              std::vector<void*>* deferMain) {
     void* const obj = leaf.obj;
     if (!obj) return;
@@ -257,15 +307,17 @@ inline void fastCullFlatLeaf(const FlatBinLeaf& leaf, bool whollyInside,
     if (!evalPredicateObj(obj, flags, ctx->predicator, ctx->predIsFlag, ctx->predMask)) return;
 
     void* const geom = objectGeometry(obj);
-    const bool posFresh = ((flags & 0x00080000u) == 0) && ((leaf.bits & 2u) != 0);
-    const bool radFresh = (geom == leaf.geom) && ((flags & 0x00040001u) == 0) && ((leaf.bits & 4u) != 0);
+    const bool geomSame = (geom == leaf.geom);
+    const bool posFresh = ((flags & 0x00080000u) == 0) && ((leaf.bits & kLeafFastPos) != 0);
+    const bool radFresh = geomSame && ((flags & 0x00040001u) == 0) && ((leaf.bits & kLeafFastRad) != 0);
     const bool hasChildren = (flags & 0x00800000u) != 0;
+    const bool isCachedStaticMesh = geomSame && ((leaf.bits & kLeafStaticMesh) != 0);
 
     // On parallel workers, defer any object that would invoke virtual lazy-updating getters,
     // non-StaticMesh geomSetOpacity, or child recursion so workers never race on shared
     // GeometryTemplate::LocalBoundingBox or parent transform chains.
     if (deferMain && (!posFresh || !radFresh || hasChildren ||
-                      (geom && *reinterpret_cast<void**>(geom) != g_vtableStaticMesh))) {
+                      (geom && !isCachedStaticMesh && *reinterpret_cast<void**>(geom) != g_vtableStaticMesh))) {
         pushDeferMain(*deferMain, obj, whollyInside);
         return;
     }
@@ -281,7 +333,7 @@ inline void fastCullFlatLeaf(const FlatBinLeaf& leaf, bool whollyInside,
         if (!frustumTestSphereSSE<true>(ctx->frustumSse, pos.x, pos.y, pos.z, visRad)) return;
     }
 
-    const bool isPcoOrSoldier = (leaf.bits & 1u) != 0;
+    const bool isPcoOrSoldier = (leaf.bits & kLeafPcoOrSoldier) != 0;
 
     if (geom || hasChildren) {
         if (!hasRad) visRad = objectVisualBoundingRadius(obj);
@@ -290,10 +342,16 @@ inline void fastCullFlatLeaf(const FlatBinLeaf& leaf, bool whollyInside,
 
         if (geom) {
             if (!hasPos) pos = objectAbsolutePosition(obj);
-            if (!fastSetCullFade(obj, geom, pos, scaledRadius, baseC)) return;
+            FlatBinLeaf* staticLeaf = isCachedStaticMesh ? &leaf : nullptr;
+            if (!fastSetCullFade(obj, geom, pos, scaledRadius, baseC, staticLeaf)) return;
         }
 
-        out.push_back(obj);
+        const uint32_t sortKey = isCachedStaticMesh ? static_cast<uint32_t>(leafTemplateId(leaf)) : 0u;
+        out.push_back(KeyPtrEntry<void>{sortKey, obj});
+        if ((flags & 0x00001000u) != 0u) visDist.push_back(obj);
+        const bool skipDrawObj = ((leaf.bits & kLeafSimpleStatic) != 0u) && (geom != nullptr) &&
+                                 ((flags & 0x40001000u) == 0u);
+        if (!skipDrawObj) needsDraw.push_back(obj);
 
         if (hasChildren) {
             const float thr = scaledRadius * 0.8f;
@@ -302,18 +360,22 @@ inline void fastCullFlatLeaf(const FlatBinLeaf& leaf, bool whollyInside,
             CullConstsRaw sc = ctx->subConsts;
             sc.radiusThreshold = thr;
             for (void* ch = fastObjectChild(obj); ch; ch = objectSibling(ch)) {
-                fastCullChild(ch, c, sc, ctx, out);
+                fastCullChild(ch, c, sc, ctx, out, needsDraw, visDist);
             }
         }
         return;
     }
 
-    out.push_back(obj);
+    out.push_back(KeyPtrEntry<void>{0u, obj});
+    needsDraw.push_back(obj);
+    if ((flags & 0x00001000u) != 0u) visDist.push_back(obj);
 }
 
 void traverseFlatBinSubtree(uint32_t startIdx, const FusedGridCullCtx* ctx,
-                            std::vector<void*>& out, std::vector<void*>* deferMain) {
-    const FlatBinLeaf* leaves = ctx->flatLeaves;
+                            std::vector<KeyPtrEntry<void>>& out,
+                            std::vector<void*>& needsDraw, std::vector<void*>& visDist,
+                            std::vector<void*>* deferMain) {
+    FlatBinLeaf* leaves = ctx->flatLeaves;
     walkFlatBinNodes(
         startIdx, ctx->flatNodes, ctx->frustumSse,
         [&](const FlatBinNode& n) {
@@ -321,63 +383,34 @@ void traverseFlatBinSubtree(uint32_t startIdx, const FusedGridCullCtx* ctx,
                 if (li + 4u < n.leafEnd && leaves[li + 4u].obj) {
                     _mm_prefetch(static_cast<const char*>(leaves[li + 4u].obj), _MM_HINT_T0);
                 }
-                fastCullFlatLeaf(leaves[li], true, ctx, out, deferMain);
+                fastCullFlatLeaf(leaves[li], true, ctx, out, needsDraw, visDist, deferMain);
             }
         },
         [&](uint32_t leafIdx) {
-            fastCullFlatLeaf(leaves[leafIdx], false, ctx, out, deferMain);
+            fastCullFlatLeaf(leaves[leafIdx], false, ctx, out, needsDraw, visDist, deferMain);
         });
 }
 
 void fusedGridWorkerSlice(uint32_t begin, uint32_t end, uint32_t workerIdx, void* rawCtx) {
     auto* ctx = static_cast<FusedGridCullCtx*>(rawCtx);
     const uint32_t wIdx = (workerIdx < kMaxWorkers) ? workerIdx : 0u;
-    std::vector<void*>& wOut = g_gridVecOut[wIdx].v;
+    std::vector<KeyPtrEntry<void>>& wOut = g_gridVecOut[wIdx].v;
+    std::vector<void*>& wDraw = g_gridNeedsDraw[wIdx].v;
+    std::vector<void*>& wVis = g_gridVisDist[wIdx].v;
     std::vector<void*>* deferMain = ctx->isParallel ? &g_gridDeferMain[wIdx].v : nullptr;
 
     for (uint32_t t = begin; t < end; ++t) {
-        if (t < ctx->quadTaskCount) {
-            if (ctx->useQuadMirror) {
-                const uint32_t qBegin = t * kQuadChunkSize;
-                const uint32_t qEnd = std::min<uint32_t>(qBegin + kQuadChunkSize, ctx->quadEntryCount);
-                const QuadMirrorEntry* entries = ctx->quadEntries;
-                for (uint32_t i = qBegin; i < qEnd; ++i) {
-                    if (i + 4u < qEnd && entries[i + 4u].obj) {
-                        _mm_prefetch(static_cast<const char*>(entries[i + 4u].obj), _MM_HINT_T0);
-                    }
-                    void* obj = entries[i].obj;
-                    if (!obj) continue;
-                    const uint32_t flags = objectFlags(obj);
-                    if ((flags & 1u) != 0) continue;
-                    if (ctx->predIsFlag && (flags & ctx->predMask) != ctx->predMask) continue;
-                    if (deferMain) {
-                        void* geom = objectGeometry(obj);
-                        if (!objSafeForParallelPosRad(obj, flags) || (flags & 0x00800000u) != 0u ||
-                            (geom && *reinterpret_cast<void**>(geom) != g_vtableStaticMesh)) {
-                            pushDeferMain(*deferMain, obj, false);
-                            continue;
-                        }
-                    }
-                    const float visRad = fastObjectVisualBoundingRadius(obj, flags);
-                    const Vec3& pos = fastObjectAbsolutePosition(obj, flags);
-                    if (!frustumTestSphereSSE<true>(ctx->frustumSse, pos.x, pos.y, pos.z, visRad)) continue;
-                    fastCullRootWithBounds(obj, flags, pos, visRad, ctx, wOut);
+        const FlatGridTask& ft = ctx->flatTasks[t];
+        if (ft.isLeafSlice) {
+            FlatBinLeaf* leaves = ctx->flatLeaves;
+            for (uint32_t li = ft.leafBegin; li < ft.leafEnd; ++li) {
+                if (li + 4u < ft.leafEnd && leaves[li + 4u].obj) {
+                    _mm_prefetch(static_cast<const char*>(leaves[li + 4u].obj), _MM_HINT_T0);
                 }
+                fastCullFlatLeaf(leaves[li], true, ctx, wOut, wDraw, wVis, deferMain);
             }
         } else {
-            const uint32_t btIdx = t - ctx->quadTaskCount;
-            const FlatGridTask& ft = ctx->flatTasks[btIdx];
-            if (ft.isLeafSlice) {
-                const FlatBinLeaf* leaves = ctx->flatLeaves;
-                for (uint32_t li = ft.leafBegin; li < ft.leafEnd; ++li) {
-                    if (li + 4u < ft.leafEnd && leaves[li + 4u].obj) {
-                        _mm_prefetch(static_cast<const char*>(leaves[li + 4u].obj), _MM_HINT_T0);
-                    }
-                    fastCullFlatLeaf(leaves[li], true, ctx, wOut, deferMain);
-                }
-            } else {
-                traverseFlatBinSubtree(ft.nodeIdx, ctx, wOut, deferMain);
-            }
+            traverseFlatBinSubtree(ft.nodeIdx, ctx, wOut, wDraw, wVis, deferMain);
         }
     }
 }
@@ -385,8 +418,10 @@ void fusedGridWorkerSlice(uint32_t begin, uint32_t end, uint32_t workerIdx, void
 void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const void* frustum,
                                VC71Vector<void*>* out, void* predicator,
                                uint32_t frustumTestEachObject, float unused, float fadeStep) {
+    GridCullMeta& meta = g_gridMeta[collision ? 0u : 1u];
     if (!self || !frustum || !out || !g_mtCullPrep ||
         !g_ptrVecResize || !g_exeRendererPtr || !*g_exeRendererPtr) {
+        meta.valid = false;
         ++g_statGridFallbackCalls;
         if (collision) g_origGetFromGrid(self, frustum, out, predicator, frustumTestEachObject, unused, fadeStep);
         else g_origGetNoCollFromGrid(self, frustum, out, predicator, frustumTestEachObject, unused, fadeStep);
@@ -405,6 +440,7 @@ void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const voi
     }
 
     if (cullerA && (!g_binTreeHooksInstalled || !g_vtableBinTreeCuller || *reinterpret_cast<void**>(cullerA) != g_vtableBinTreeCuller)) {
+        meta.valid = false;
         ++g_statGridFallbackCalls;
         if (collision) g_origGetFromGrid(self, frustum, out, predicator, frustumTestEachObject, unused, fadeStep);
         else g_origGetNoCollFromGrid(self, frustum, out, predicator, frustumTestEachObject, unused, fadeStep);
@@ -422,13 +458,14 @@ void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const voi
 
     // Fast root-only no-distance-cull path (predFlags & 0x01000000: BF2FrameInterpolator, shadows, etc.).
     if ((predFlags & 0x01000000u) != 0) {
+        if (meta.outVec == out) meta.valid = false;
         const int64_t tr0 = g_logEnabled ? qpcNow() : 0;
         const bool testEach = (frustumTestEachObject & 0xFFu) != 0;
         const bool skipBinTree = predIsFlag && ((predMask & 0x00000008u) != 0);
         if (skipBinTree) ++g_statGridRootMobileCalls;
         else ++g_statGridRootFullCalls;
 
-        std::vector<void*>& tmpOut = g_gridVecOut[0].v;
+        std::vector<void*>& tmpOut = g_rootOnlyOutScratch;
         tmpOut.clear();
         uint32_t partialCount = 0;
 
@@ -547,6 +584,7 @@ void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const voi
     g_flatTasks.clear();
     FlatBinCache* flatCache = cullerA ? ensureFlatBinTree(cullerA) : nullptr;
     if (cullerA && !flatCache) {
+        meta.valid = false;
         ++g_statGridFallbackCalls;
         if (collision) g_origGetFromGrid(self, frustum, out, predicator, frustumTestEachObject, unused, fadeStep);
         else g_origGetNoCollFromGrid(self, frustum, out, predicator, frustumTestEachObject, unused, fadeStep);
@@ -600,13 +638,17 @@ void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const voi
     const uint32_t btCount = static_cast<uint32_t>(g_flatTasks.size());
     const uint32_t extraCount = (flatCache != nullptr) ? static_cast<uint32_t>(flatCache->extraLeaves.size()) : 0u;
     const bool hasQuadFallback = (cullerB != nullptr && !quadMirrorUsed);
-    const bool hasQuadMirrorTask = (cullerB != nullptr && quadMirrorUsed && quadEntryCount > 0u);
-    const uint32_t quadTaskCount = hasQuadMirrorTask
-        ? ((quadEntryCount + kQuadChunkSize - 1u) / kQuadChunkSize)
-        : 0u;
-    const uint32_t totalTasks = btCount + quadTaskCount;
-    if (totalTasks == 0u && extraCount == 0u && !hasQuadFallback) {
+    const bool hasQuadMirror = (cullerB != nullptr && quadMirrorUsed && quadEntryCount > 0u);
+    if (btCount == 0u && extraCount == 0u && !hasQuadMirror && !hasQuadFallback) {
         out->last = out->first;
+        meta.outVec = out;
+        meta.outFirst = out->first;
+        meta.outSize = 0u;
+        meta.sortEntries.clear();
+        meta.needsDrawObj.clear();
+        meta.visDistCands.clear();
+        meta.sortConsumed = false;
+        meta.valid = true;
         return;
     }
 
@@ -616,6 +658,7 @@ void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const voi
     void* renderer = *g_exeRendererPtr;
     void* view = reinterpret_cast<FnGetView>(vtblOf(renderer)[0x48 / 4])(renderer);
     if (!view) {
+        meta.valid = false;
         ++g_statGridFallbackCalls;
         if (collision) g_origGetFromGrid(self, frustum, out, predicator, frustumTestEachObject, unused, fadeStep);
         else g_origGetNoCollFromGrid(self, frustum, out, predicator, frustumTestEachObject, unused, fadeStep);
@@ -650,10 +693,12 @@ void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const voi
 
     for (uint32_t w = 0; w < numSlots; ++w) {
         g_gridVecOut[w].v.clear();
+        g_gridNeedsDraw[w].v.clear();
+        g_gridVisDist[w].v.clear();
         g_gridDeferMain[w].v.clear();
     }
 
-    const bool runParallel = poolActive && (totalTasks >= 4u) && (!predicator || predIsFlag);
+    const bool runParallel = poolActive && (btCount >= 4u) && (!predicator || predIsFlag);
 
     FusedGridCullCtx ctx{};
     ctx.frustumSse = frustumSse;
@@ -671,60 +716,80 @@ void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const voi
     ctx.flatNodes = flatCache ? flatCache->nodes.data() : nullptr;
     ctx.flatLeaves = flatCache ? flatCache->leaves.data() : nullptr;
     ctx.flatTasks = g_flatTasks.data();
-    ctx.quadEntries = quadEntries;
-    ctx.quadEntryCount = quadEntryCount;
-    ctx.quadTaskCount = quadTaskCount;
-    ctx.useQuadMirror = quadMirrorUsed;
     ctx.isParallel = runParallel;
+
+    std::vector<KeyPtrEntry<void>>& out0 = g_gridVecOut[0].v;
+    std::vector<void*>& draw0 = g_gridNeedsDraw[0].v;
+    std::vector<void*>& vis0 = g_gridVisDist[0].v;
 
     if (runParallel) {
         ++g_statGridParDispatches;
-        // totalTasks is already pre-chunked into subtree + quad slices; minGrain=1 balances uneven subtrees.
-        g_pool->parallelFor(totalTasks, 1u, &fusedGridWorkerSlice, &ctx);
-        std::vector<void*>& out0 = g_gridVecOut[0].v;
+        // btCount is already pre-chunked into disjoint FlatBinTree slices; minGrain=1 balances uneven subtrees.
+        g_pool->parallelFor(btCount, 1u, &fusedGridWorkerSlice, &ctx);
         for (uint32_t w = 0; w < numSlots; ++w) {
             for (void* raw : g_gridDeferMain[w].v) {
                 const uintptr_t bits = reinterpret_cast<uintptr_t>(raw);
                 void* obj = reinterpret_cast<void*>(bits & ~static_cast<uintptr_t>(1u));
                 const bool whollyInside = (bits & static_cast<uintptr_t>(1u)) != 0u;
-                fastCullRoot(obj, whollyInside, &ctx, out0);
+                fastCullRoot(obj, whollyInside, &ctx, out0, draw0, vis0);
             }
         }
-    } else if (totalTasks > 0u) {
-        fusedGridWorkerSlice(0, totalTasks, 0, &ctx);
+    } else if (btCount > 0u) {
+        fusedGridWorkerSlice(0, btCount, 0, &ctx);
+    }
+
+    // Direct main-thread QuadMirror routing: almost all QuadTree objects are mobile
+    // non-StaticMesh hierarchies that previously deferred to main thread after worker scanning.
+    if (hasQuadMirror) {
+        for (uint32_t i = 0; i < quadEntryCount; ++i) {
+            if (i + 4u < quadEntryCount && quadEntries[i + 4u].obj) {
+                _mm_prefetch(static_cast<const char*>(quadEntries[i + 4u].obj), _MM_HINT_T0);
+            }
+            void* obj = quadEntries[i].obj;
+            if (!obj) continue;
+            const uint32_t flags = objectFlags(obj);
+            if ((flags & 1u) != 0) continue;
+            if (predIsFlag && (flags & predMask) != predMask) continue;
+            const float visRad = fastObjectVisualBoundingRadius(obj, flags);
+            const Vec3& pos = fastObjectAbsolutePosition(obj, flags);
+            if (!frustumTestSphereSSE<true>(frustumSse, pos.x, pos.y, pos.z, visRad)) continue;
+            fastCullRootWithBounds(obj, flags, pos, visRad, &ctx, out0, draw0, vis0);
+        }
     }
 
     // Run non-mirrored cullerB fallback strictly on the main thread so workers never mutate
     // self->rendVisibleObjects / self->rendAllVisibleObjects concurrently.
     if (hasQuadFallback) {
-        std::vector<void*>& out0 = g_gridVecOut[0].v;
         self->rendAllVisibleObjects.last = self->rendAllVisibleObjects.first;
         self->rendVisibleObjects.last = self->rendVisibleObjects.first;
         reinterpret_cast<FnCullerGetObjects>(vtblOf(cullerB)[0x34 / 4])(
             cullerB, frustum, &self->rendVisibleObjects, &self->rendAllVisibleObjects, predicator);
         for (void** p = self->rendVisibleObjects.first; p != self->rendVisibleObjects.last; ++p) {
-            fastCullRoot(*p, true, &ctx, out0);
+            fastCullRoot(*p, true, &ctx, out0, draw0, vis0);
         }
         for (void** p = self->rendAllVisibleObjects.first; p != self->rendAllVisibleObjects.last; ++p) {
-            fastCullRoot(*p, false, &ctx, out0);
+            fastCullRoot(*p, false, &ctx, out0, draw0, vis0);
         }
     }
 
     if (extraCount > 0u) {
-        const FlatBinLeaf* extraLeaves = flatCache->extraLeaves.data();
-        std::vector<void*>& out0 = g_gridVecOut[0].v;
+        FlatBinLeaf* extraLeaves = flatCache->extraLeaves.data();
         for (uint32_t i = 0; i < extraCount; ++i) {
             if (i + 4u < extraCount && extraLeaves[i + 4u].obj) {
                 _mm_prefetch(static_cast<const char*>(extraLeaves[i + 4u].obj), _MM_HINT_T0);
             }
-            fastCullFlatLeaf(extraLeaves[i], false, &ctx, out0, nullptr);
+            fastCullFlatLeaf(extraLeaves[i], false, &ctx, out0, draw0, vis0, nullptr);
         }
     }
 
-    // 3. Deterministic concatenation into `out` (zero alloc once capacity warms up).
+    // 3. Deterministic concatenation into `out` + side-channel metadata (zero alloc once warmed).
     uint32_t totalOut = 0;
+    uint32_t totalDraw = 0;
+    uint32_t totalVis = 0;
     for (uint32_t w = 0; w < numSlots; ++w) {
-        totalOut += static_cast<uint32_t>(g_gridVecOut[w].v.size());
+        totalOut  += static_cast<uint32_t>(g_gridVecOut[w].v.size());
+        totalDraw += static_cast<uint32_t>(g_gridNeedsDraw[w].v.size());
+        totalVis  += static_cast<uint32_t>(g_gridVisDist[w].v.size());
     }
 
     const size_t outCap = out->first ? static_cast<size_t>(out->end - out->first) : 0u;
@@ -734,14 +799,44 @@ void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const voi
         out->last = out->first + totalOut;
     }
 
+    meta.sortEntries.resize(totalOut);
+    meta.needsDrawObj.resize(totalDraw);
+    meta.visDistCands.resize(totalVis);
+
     void** dst = out->first;
+    KeyPtrEntry<void>* sortDst = meta.sortEntries.data();
+    void** drawDst = meta.needsDrawObj.data();
+    void** visDst = meta.visDistCands.data();
+
     for (uint32_t w = 0; w < numSlots; ++w) {
-        const size_t cnt = g_gridVecOut[w].v.size();
+        const auto& wOut = g_gridVecOut[w].v;
+        const size_t cnt = wOut.size();
         if (cnt > 0) {
-            std::memcpy(dst, g_gridVecOut[w].v.data(), cnt * sizeof(void*));
+            const KeyPtrEntry<void>* src = wOut.data();
+            std::memcpy(sortDst, src, cnt * sizeof(KeyPtrEntry<void>));
+            sortDst += cnt;
+            for (size_t i = 0; i < cnt; ++i) {
+                dst[i] = src[i].ptr;
+            }
             dst += cnt;
         }
+        const auto& wDraw = g_gridNeedsDraw[w].v;
+        if (!wDraw.empty()) {
+            std::memcpy(drawDst, wDraw.data(), wDraw.size() * sizeof(void*));
+            drawDst += wDraw.size();
+        }
+        const auto& wVis = g_gridVisDist[w].v;
+        if (!wVis.empty()) {
+            std::memcpy(visDst, wVis.data(), wVis.size() * sizeof(void*));
+            visDst += wVis.size();
+        }
     }
+
+    meta.outVec = out;
+    meta.outFirst = out->first;
+    meta.outSize = totalOut;
+    meta.sortConsumed = false;
+    meta.valid = true;
 
     if (g_rendCulledObjCount) *g_rendCulledObjCount += totalOut;
     if (g_logEnabled) g_ticksGridPar += (qpcNow() - t1);
@@ -765,9 +860,30 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookGetNoCollisionObjectsFromGrid(O
 
 void reserveGridCullArenas() {
     g_flatTasks.reserve(std::max<size_t>(64u, static_cast<size_t>(kMaxWorkers) * 4u));
+    g_rootOnlyOutScratch.reserve(2048);
     for (uint32_t w = 0; w < kMaxWorkers; ++w) {
         g_gridVecOut[w].v.reserve(2048);
+        g_gridNeedsDraw[w].v.reserve(512);
+        g_gridVisDist[w].v.reserve(256);
         g_gridDeferMain[w].v.reserve(256);
+    }
+    for (uint32_t s = 0; s < 2u; ++s) {
+        g_gridMeta[s].sortEntries.reserve(8192);
+        g_gridMeta[s].needsDrawObj.reserve(1024);
+        g_gridMeta[s].visDistCands.reserve(512);
+    }
+}
+
+void resetGridCullMeta() {
+    for (uint32_t s = 0; s < 2u; ++s) {
+        g_gridMeta[s].outVec = nullptr;
+        g_gridMeta[s].outFirst = nullptr;
+        g_gridMeta[s].outSize = 0u;
+        g_gridMeta[s].valid = false;
+        g_gridMeta[s].sortConsumed = false;
+        g_gridMeta[s].sortEntries.clear();
+        g_gridMeta[s].needsDrawObj.clear();
+        g_gridMeta[s].visDistCands.clear();
     }
 }
 

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <iterator>
 #include <vector>
 
@@ -260,6 +261,153 @@ uint64_t g_statRagRunAwake = 0;
 uint64_t g_statRagRunSleep = 0;
 uint64_t g_statRagSkipAwake = 0;
 uint64_t g_statRagSkipSleep = 0;
+uint64_t g_statRagSleepCollCalls = 0;
+uint64_t g_statRagSleepCollObjs = 0;
+uint64_t g_statSoldRagSetAbsSkip = 0;
+uint64_t g_statSoldRagSetAbsCall = 0;
+
+// ---------------------------------------------------------------------------
+// Wave B4: Sleeping RagDoll quadtree-only query + sleeping-corpse transform skip
+// ---------------------------------------------------------------------------
+// Retail PRBF2.exe RVAs (verified via objdump):
+constexpr uintptr_t kCallSite_RagDoll_SleepGetColl = 0x3EB41B; // 0x007EB41B: call 0x007E9180
+constexpr uintptr_t kFn_RagDoll_GetCollObjs        = 0x3E9180; // 0x007E9180
+constexpr uintptr_t kGlobal_RagDoll_ObjectsVec     = 0x62615C; // 0x00A2615C (VC71Vector<void*>)
+constexpr uintptr_t kGlobal_RagDoll_CollRadius     = 0x626128; // 0x00A26128 (float**)
+constexpr uintptr_t kVtable_RagDollObjPredicator   = 0x53CCF4; // 0x0093CCF4 (flags=0x100)
+constexpr uintptr_t kFn_ObjMgr_AddChildObjects     = 0x324800; // 0x00724800 (__fastcall: ecx=child, edx=out, [esp+4]=pred)
+constexpr uintptr_t kFn_LocalBox_IntersectSphere   = 0x2DB380; // 0x006DB380 (__thiscall bool(box*, const Vec3*, float))
+constexpr uintptr_t kCallSite_Soldier_RagSetAbs    = 0x1A6442; // 0x005A6442: call dword ptr [edx+0x88] (6B)
+
+// Retail ObjectManager culler offsets (verified 0x00724B39..0x00724B72):
+//   +0x08: m_quadTreeCuller (mobile/dynamic + TriggerableTarget [flags 0x6808 & 0x8 != 0])
+//   +0x10: m_gridCuller     (static BinTreeCuller — skipped for sleeping ragdolls)
+constexpr uintptr_t kObjMgr_QuadTreeCullerOff      = 0x08;
+
+struct RagDollPredRaw {
+    void* vtbl;
+    uint32_t flags;
+};
+
+using FnVecResize            = void (__attribute__((thiscall)) *)(void*, uint32_t, uint32_t);
+using FnCullerGetObjsSphere  = void (__attribute__((thiscall)) *)(void*, const Vec3*, float, void*, void*);
+using FnAddChildObjects      = void (__attribute__((fastcall)) *)(void*, void*, void*);
+using FnBoxIntersectSphere   = uint8_t (__attribute__((thiscall)) *)(const void*, const Vec3*, float);
+
+void**                g_ragObjMgrPtr         = nullptr;
+VC71Vector<void*>*    g_ragObjectsVec        = nullptr;
+float**               g_ragCollRadiusPtr     = nullptr;
+void*                 g_ragObjPredVtbl       = nullptr;
+FnVecResize           g_ragFnVecResize       = nullptr;
+FnAddChildObjects     g_ragFnAddChildObjects = nullptr;
+FnBoxIntersectSphere  g_ragFnBoxIntersectSph = nullptr;
+
+// Sleeping ragdoll wake loop (0x007EB432..0x007EB4A8) only wakes on:
+//   - CID_TriggerableTargetTemplate (flags 0x6808 -> OFHasMobilePhysics -> m_quadTreeCuller)
+//   - node->getIsMobile() && !node->getIsSleeping() && speedSq >= 0.001f (also m_quadTreeCuller)
+// So querying only m_quadTreeCuller (+0x08) skips the 10k-building static BinTreeCuller (+0x10)
+// with zero physics/wake behavior drift while preserving the exact LOD-2 OBB sphere test.
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookSleepingRagDollGetCollidingObjects(void* rag) {
+    ++g_statRagSleepCollCalls;
+    if (!rag || !g_ragObjectsVec || !g_ragFnVecResize) return;
+    g_ragFnVecResize(g_ragObjectsVec, 0u, 0u);
+
+    void* objMgr = g_ragObjMgrPtr ? *g_ragObjMgrPtr : nullptr;
+    if (!objMgr) return;
+    void* quadTree = *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(objMgr) + kObjMgr_QuadTreeCullerOff);
+    if (!quadTree) return;
+
+    const auto* rb = static_cast<const uint8_t*>(rag);
+    const uint8_t* tmpl = *reinterpret_cast<const uint8_t* const*>(rb + 0x14);
+    if (!tmpl) return;
+    const int32_t hipIdx = *reinterpret_cast<const int32_t*>(tmpl + 0xEC);
+    if (hipIdx < 0) return;
+    const uint8_t* particles = *reinterpret_cast<const uint8_t* const*>(rb + 0x08);
+    if (!particles) return;
+    const Vec3* centre = reinterpret_cast<const Vec3*>(particles + static_cast<size_t>(hipIdx) * 0x58u);
+    const float radius = (g_ragCollRadiusPtr && *g_ragCollRadiusPtr) ? **g_ragCollRadiusPtr : 0.0f;
+
+    RagDollPredRaw pred{g_ragObjPredVtbl, 0x100u};
+    reinterpret_cast<FnCullerGetObjsSphere>(vtblOf(quadTree)[0x3C / 4])(quadTree, centre, radius, g_ragObjectsVec, &pred);
+
+    // Match ObjectManager::getObjectsFromGridByRadiusInternal (0x00724B89..0x00724BD0):
+    // RagDollObjectPredicator has flags=0x100 (bit 0x01000000 clear), so expand flagged children.
+    if (g_ragFnAddChildObjects && g_ragObjectsVec->first && g_ragObjectsVec->last > g_ragObjectsVec->first) {
+        const size_t initialCount = static_cast<size_t>(g_ragObjectsVec->last - g_ragObjectsVec->first);
+        using FnGetPtr = void* (__attribute__((thiscall)) *)(void*);
+        for (size_t i = 0u; i < initialCount; ++i) {
+            void* obj = g_ragObjectsVec->first[i];
+            if (!obj) continue;
+            const uint32_t flags = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(obj) + 0x04);
+            if ((flags & 0x00800000u) == 0u) continue;
+            void* child = reinterpret_cast<FnGetPtr>(vtblOf(obj)[0xEC / 4])(obj);
+            if (child) {
+                g_ragFnAddChildObjects(child, g_ragObjectsVec, &pred);
+            }
+        }
+    }
+
+    if (!g_ragObjectsVec->first || g_ragObjectsVec->last <= g_ragObjectsVec->first) return;
+
+    using FnHasLod   = uint8_t (__attribute__((thiscall)) *)(void*, int32_t);
+    using FnGetBox   = const void* (__attribute__((thiscall)) *)(void*, int32_t);
+    using FnGetMat   = const Mat4& (__attribute__((thiscall)) *)(void*);
+
+    void** cur = g_ragObjectsVec->first;
+    void** end = g_ragObjectsVec->last;
+    g_statRagSleepCollObjs += static_cast<uint64_t>(end - cur);
+    for (; cur != end; ++cur) {
+        void* obj = *cur;
+        if (!obj) continue;
+        void** oVt = vtblOf(obj);
+        if (!reinterpret_cast<FnHasLod>(oVt[0xC8 / 4])(obj, 2)) {
+            *cur = nullptr;
+            continue;
+        }
+        void* colMesh = *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(obj) + 0x40);
+        if (!colMesh) {
+            *cur = nullptr;
+            continue;
+        }
+        const void* box = reinterpret_cast<FnGetBox>(vtblOf(colMesh)[0x54 / 4])(colMesh, 2);
+        if (!box) {
+            *cur = nullptr;
+            continue;
+        }
+        const Mat4& absM = reinterpret_cast<FnGetMat>(oVt[0x80 / 4])(obj);
+        const Mat4& invM = reinterpret_cast<FnGetMat>(oVt[0x84 / 4])(obj);
+        const float dx = centre->x - absM.m[12];
+        const float dy = centre->y - absM.m[13];
+        const float dz = centre->z - absM.m[14];
+        Vec3 local;
+        local.x = invM.m[4] * dy + invM.m[0] * dx + invM.m[8]  * dz;
+        local.y = invM.m[5] * dy + invM.m[1] * dx + invM.m[9]  * dz;
+        local.z = invM.m[6] * dy + invM.m[2] * dx + invM.m[10] * dz;
+        if (!g_ragFnBoxIntersectSph(box, &local, radius)) {
+            *cur = nullptr;
+        }
+    }
+}
+
+// Eliminates dead per-frame ObjectManager::addObjectToUpdateInGrid() QuadTree re-insertion
+// for motionless sleeping ragdoll corpses in Soldier::handleFrameUpdate (0x005A6442).
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookSoldierRagDollSetAbsTrans(void* soldier, const Mat4* mat) {
+    if (soldier && mat) {
+        const auto* sb = static_cast<const uint8_t*>(soldier);
+        const uint8_t* rag = *reinterpret_cast<const uint8_t* const*>(sb + 0x254);
+        if (rag && rag[0x1D] == 0u &&
+            *reinterpret_cast<void* const*>(sb + 0x28) == nullptr &&
+            *reinterpret_cast<void* const*>(sb + 0x08) == nullptr &&
+            (*reinterpret_cast<const uint32_t*>(sb + 0x04) & 0x00280000u) == 0u &&
+            std::memcmp(sb + 0x88, mat, sizeof(Mat4)) == 0) {
+            ++g_statSoldRagSetAbsSkip;
+            return;
+        }
+    }
+    ++g_statSoldRagSetAbsCall;
+    using FnSetAbs = void (__attribute__((thiscall)) *)(void*, const Mat4*);
+    reinterpret_cast<FnSetAbs>(vtblOf(soldier)[0x88 / 4])(soldier, mat);
+}
 
 } // namespace
 
@@ -271,6 +419,13 @@ void initAnimLodOpt(uint8_t* exeBase) {
     g_fnRagDollApplySkel = reinterpret_cast<FnRagDollApplySkel>(exeBase + proffsets::exe::kFn_RagDoll_ApplyOnSkeleton);
     g_ragClientMaxMsPtr  = reinterpret_cast<float**>(exeBase + proffsets::exe::kGlobal_RagDollClientMaxMs);
     g_ragDtPtr           = reinterpret_cast<float**>(exeBase + proffsets::exe::kGlobal_RagDollDt);
+    g_ragObjMgrPtr         = reinterpret_cast<void**>(exeBase + proffsets::exe::kGlobal_ObjectManager);
+    g_ragObjectsVec        = reinterpret_cast<VC71Vector<void*>*>(exeBase + kGlobal_RagDoll_ObjectsVec);
+    g_ragCollRadiusPtr     = reinterpret_cast<float**>(exeBase + kGlobal_RagDoll_CollRadius);
+    g_ragObjPredVtbl       = exeBase + kVtable_RagDollObjPredicator;
+    g_ragFnVecResize       = reinterpret_cast<FnVecResize>(exeBase + proffsets::exe::kFn_PtrVec_Resize);
+    g_ragFnAddChildObjects = reinterpret_cast<FnAddChildObjects>(exeBase + kFn_ObjMgr_AddChildObjects);
+    g_ragFnBoxIntersectSph = reinterpret_cast<FnBoxIntersectSphere>(exeBase + kFn_LocalBox_IntersectSphere);
     g_ragSortBuf.reserve(64);
     const uint64_t tscPerUs = calibrateTscPerUs();
     if (tscPerUs > 1u) {
@@ -500,7 +655,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookRagDollUpdateInstances(
         const bool awake = (rag[0x1D] != 0);
         uint32_t stride = awake ? 1u : 6u;
         const bool behind = (e.dotRaw < 0.0f) && (e.dotRaw * e.dotRaw > 0.04f * e.distSq);
-        bool useFastMode2 = false;
+        bool useFastMode2 = (behind && e.distSq >= 4.0f);
         if (e.distSq >= 200.0f * 200.0f) {
             stride = awake ? 5u : 30u;
             useFastMode2 = true;
@@ -613,6 +768,36 @@ void resetAnimLodCaches() {
     g_ragFrameCounter = 1024u;
     g_soldFrameAnimCachedVisFrame = 0xFFFFFFFFu;
     g_soldFrameAnimLocalSoldier = nullptr;
+}
+
+int installAnimLodExtraHooks(uint8_t* exeBase, LogFn logFn) {
+    int ok = 0;
+    ok += patchRel32CallRva(
+        exeBase,
+        kCallSite_RagDoll_SleepGetColl,
+        kFn_RagDoll_GetCollObjs,
+        reinterpret_cast<const void*>(&hookSleepingRagDollGetCollidingObjects),
+        nullptr,
+        logFn,
+        "RagDoll::sleepGetCollObjs") ? 1 : 0;
+
+    static const uint8_t kSetAbsExpected[6] = {0xFF, 0x92, 0x88, 0x00, 0x00, 0x00};
+    ok += patchBytesToCall(
+        exeBase + kCallSite_Soldier_RagSetAbs,
+        kSetAbsExpected, sizeof(kSetAbsExpected),
+        reinterpret_cast<const void*>(&hookSoldierRagDollSetAbsTrans),
+        logFn,
+        "Soldier::ragSetAbsTrans") ? 1 : 0;
+    return ok;
+}
+
+void logAnimLodExtraStats(LogFn logFn) {
+    if (!logFn) return;
+    logFn("waveB4 anim/rag stats: ragSleepColl(calls=%llu qtObjs=%llu) soldRagSetAbs(skip=%llu call=%llu)",
+          static_cast<unsigned long long>(g_statRagSleepCollCalls),
+          static_cast<unsigned long long>(g_statRagSleepCollObjs),
+          static_cast<unsigned long long>(g_statSoldRagSetAbsSkip),
+          static_cast<unsigned long long>(g_statSoldRagSetAbsCall));
 }
 
 AnimLodStats getAnimLodStats() {

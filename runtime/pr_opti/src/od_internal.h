@@ -232,6 +232,9 @@ extern void* g_vtableExeFlagPredicator;
 extern void* g_fnObjGetAbsPos;
 extern void* g_fnObjGetVisRad;
 extern void* g_fnObjGetChild;
+extern void* g_fnObjUpdateGeom;
+extern void* g_fnObjGetDecal;
+extern void* g_fnObjGetDecalNull;
 extern void* g_fnTmplGetCullScale;
 extern uint32_t g_cidPcoTemplate;
 extern uint32_t g_cidSoldierTemplate;
@@ -303,16 +306,48 @@ struct FlatBinNode {
 };
 static_assert(sizeof(FlatBinNode) == 32, "FlatBinNode must be 32 bytes");
 
+// FlatBinLeaf::bits layout (32 bits, keeping sizeof(FlatBinLeaf) == 36):
+//   bit 0       : kLeafPcoOrSoldier
+//   bit 1       : kLeafFastPos
+//   bit 2       : kLeafFastRad
+//   bit 3       : kLeafStaticMesh   (leaf.geom != nullptr && *leaf.geom == g_vtableStaticMesh)
+//   bit 4       : kLeafSimpleStatic (Object::updateGeometry + null decalObj => objectDrawerDrawObject no-op when clean)
+//   bits 8..9   : fadeState (0 = culled/0.0f, 1 = fading/unknown, 2 = full/1.0f)
+//   bits 16..31 : uint16_t dense templateId (1..65534; 0 = fallback/unknown)
+constexpr uint32_t kLeafPcoOrSoldier = 1u << 0;
+constexpr uint32_t kLeafFastPos      = 1u << 1;
+constexpr uint32_t kLeafFastRad      = 1u << 2;
+constexpr uint32_t kLeafStaticMesh   = 1u << 3;
+constexpr uint32_t kLeafSimpleStatic = 1u << 4;
+constexpr uint32_t kLeafFadeShift    = 8u;
+constexpr uint32_t kLeafFadeMask     = 3u << kLeafFadeShift;
+constexpr uint32_t kLeafFadeCulled   = 0u;
+constexpr uint32_t kLeafFadeUnknown  = 1u;
+constexpr uint32_t kLeafFadeFull     = 2u;
+constexpr uint32_t kLeafTmplIdShift  = 16u;
+
 struct FlatBinLeaf {
     void* obj;           // +0x00
     Vec3 pos;            // +0x04
     float visRad;        // +0x10
     float cullScale;     // +0x14
-    void* geom;          // +0x18 (guards cached visRad against wreck geometry swaps)
-    uint32_t bits;       // +0x1C (bit0=isPcoOrSoldier, bit1=fastPos, bit2=fastRad)
+    void* geom;          // +0x18 (guards cached visRad, fadeState & templateId against wreck geometry swaps)
+    uint32_t bits;       // +0x1C (packed flags + 2-bit fadeState + 16-bit templateId)
     float cullerRadius;  // +0x20 (max(visRad, BinTreeNodeRaw::radius), NaN-preserving)
 };
 static_assert(sizeof(FlatBinLeaf) == 36, "FlatBinLeaf must be 36 bytes");
+
+inline uint32_t leafFadeState(const FlatBinLeaf& leaf) noexcept {
+    return (leaf.bits >> kLeafFadeShift) & 3u;
+}
+
+inline void setLeafFadeState(FlatBinLeaf& leaf, uint32_t state) noexcept {
+    leaf.bits = (leaf.bits & ~kLeafFadeMask) | ((state & 3u) << kLeafFadeShift);
+}
+
+inline uint16_t leafTemplateId(const FlatBinLeaf& leaf) noexcept {
+    return static_cast<uint16_t>(leaf.bits >> kLeafTmplIdShift);
+}
 
 constexpr uint32_t kMaxFlatExtraLeaves = 512u;
 constexpr uint32_t kMaxFlatTombstones  = 1024u;
@@ -456,6 +491,7 @@ void walkFlatBinNodes(uint32_t startIdx,
 
 void reserveSpatialCacheArenas();
 void markFlatBinCachesDirty();
+uint16_t assignSortTemplateId(uint32_t rawKey);
 void installSpatialCacheHooks(uint8_t* exeBase, LogFn logFn);
 bool anyActiveOccluderLeaves();
 QuadMirror* findQuadMirrorLocked(void* culler);
@@ -506,6 +542,18 @@ PR_HOOK_ALIGN bool __attribute__((thiscall)) hookIsBoundsOccluded(ObjectDrawerRa
 // Grid culling declarations (od_grid_cull.cpp)
 // ---------------------------------------------------------------------------
 
+struct GridCullMeta {
+    VC71Vector<void*>* outVec = nullptr;
+    void** outFirst = nullptr;
+    size_t outSize = 0;
+    bool valid = false;
+    bool sortConsumed = false;
+    std::vector<KeyPtrEntry<void>> sortEntries;
+    std::vector<void*> needsDrawObj;
+    std::vector<void*> visDistCands;
+};
+
+extern GridCullMeta g_gridMeta[2];
 extern int64_t g_ticksGridCuller;
 extern int64_t g_ticksGridPar;
 extern int64_t g_ticksGridRootOnly;
@@ -517,6 +565,7 @@ extern uint64_t g_statGridFallbackCalls;
 extern void* g_collGridCullerPtr;
 
 void reserveGridCullArenas();
+void resetGridCullMeta();
 int installGridCullHooks(uint8_t* exeBase, LogFn logFn);
 
 } // namespace propti::od

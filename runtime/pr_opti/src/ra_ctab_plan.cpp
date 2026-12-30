@@ -1073,6 +1073,46 @@ const PassPlan* getOrCompilePlan(RaShaderRaw* self, RenderQueueEntryRaw* entry) 
                                           directCnt, fallbackCnt);
         if (okI && directCnt > 0) {
             plan.canBypass = true;
+            // Non-pointlight RaShaderSM: _USEPERPIXELHEMIMAP_ is undefined in PR, so PS_SkinnedMesh
+            // only uses (float3x3)World (psCount == 3) inside Ra_GetWorldLightDir(-Lights[0].dir).
+            // Upload PS World = Identity once per pass and transform Lights[0].dir to world-space
+            // so both World and Lights PS uploads deduplicate across soldiers with bit-exact visuals.
+            if (isSmShader && shaderName.find("pointlight") == std::string::npos) {
+                size_t worldIdx = ~static_cast<size_t>(0);
+                size_t lightsIdx = ~static_cast<size_t>(0);
+                uint32_t worldMatches = 0;
+                uint32_t lightsMatches = 0;
+                for (size_t i = 0; i < plan.directConstOps.size(); ++i) {
+                    const DirectOp& op = plan.directConstOps[i];
+                    if (op.metaIdx >= plan.directConstMetas.size()) continue;
+                    const std::string nm = toLowerAsciiStr(plan.directConstMetas[op.metaIdx].debugName);
+                    if (op.kind == HolderKind::Mat4 && op.psReg >= 0 && op.psCount == 3u && nm == "world") {
+                        worldIdx = i;
+                        ++worldMatches;
+                    } else if (op.kind == HolderKind::LightRecordPtr && op.vsReg < 0 &&
+                               op.psReg >= 0 && op.psCount >= 3u && op.psCount <= 5u && nm == "lights") {
+                        lightsIdx = i;
+                        ++lightsMatches;
+                    }
+                }
+                if (worldMatches == 1u && lightsMatches == 1u) {
+                    DirectOp& wOp = plan.directConstOps[worldIdx];
+                    const DirectOp& lOp = plan.directConstOps[lightsIdx];
+                    plan.smWorldPsFixup.active           = true;
+                    plan.smWorldPsFixup.worldBlockIdx    = wOp.blockIdx;
+                    plan.smWorldPsFixup.worldPsTranspose = wOp.psTranspose;
+                    plan.smWorldPsFixup.worldPsReg       = wOp.psReg;
+                    plan.smWorldPsFixup.worldPsCount     = wOp.psCount;
+                    plan.smWorldPsFixup.worldByteOffset  = wOp.byteOffset;
+                    plan.smWorldPsFixup.lightsBlockIdx   = lOp.blockIdx;
+                    plan.smWorldPsFixup.lightsPsReg      = lOp.psReg;
+                    plan.smWorldPsFixup.lightsPsCount    = lOp.psCount;
+                    plan.smWorldPsFixup.lightsByteOffset = lOp.byteOffset;
+                    wOp.psReg = -1;
+                    wOp.psCount = 0;
+                    plan.directConstOps.erase(plan.directConstOps.begin() + static_cast<ptrdiff_t>(lightsIdx));
+                }
+            }
             // General contiguous VS-only non-dedup constant-range batching (up to 32 regs).
             fuseContiguousVsOps(plan.directTemplateOps);
             fuseContiguousVsOps(plan.directConstOps);

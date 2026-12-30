@@ -35,6 +35,41 @@ FnOgSetDistFade    g_ogSetDistFade = nullptr;
 FnAttachShadowRecv g_attachShadowRecv = nullptr;
 FnIsMultisample    g_isMultisample = nullptr;
 
+// Verified retail RendDX9.dll RVAs used to hoist frame-invariant shifted shadow frustums
+// matching LightManager::attachShadowReceiver (RendDX9+0x161800).
+constexpr uintptr_t kFn_Frustum_Copy       = 0x0F5FC0;
+constexpr uintptr_t kFn_Frustum_SetViewMat = 0x07B1C0;
+using FnFrustumCopy       = void (__attribute__((thiscall)) *)(void* dst, const void* src);
+using FnFrustumSetViewMat = void (__attribute__((thiscall)) *)(void* frustum, const Mat4* viewMat);
+FnFrustumCopy       g_frustumCopy = nullptr;
+FnFrustumSetViewMat g_frustumSetViewMat = nullptr;
+void*               g_vtableStaticMesh = nullptr;
+
+struct alignas(16) ShiftedShadowFrustum {
+    FrustumSphereSSE sse;
+    uint8_t* record;
+};
+constexpr uint32_t kMaxHoistedShadowFrustums = 64u;
+alignas(16) FrustumSphereSSE g_globalShadowFrustumSse{};
+alignas(16) ShiftedShadowFrustum g_recordShadowFrustums[kMaxHoistedShadowFrustums]{};
+uint32_t g_recordShadowFrustumCount = 0u;
+
+inline void buildShiftedShadowFrustumSSE(const uint8_t* srcFrustum, float bias, FrustumSphereSSE& outSse) {
+    alignas(16) uint8_t copyBuf[0x200];
+    g_frustumCopy(copyBuf, srcFrustum);
+    Mat4 T;
+    std::memcpy(&T, copyBuf + 0x174, sizeof(Mat4));
+    const float nx = *reinterpret_cast<const float*>(copyBuf + 0x40);
+    const float ny = *reinterpret_cast<const float*>(copyBuf + 0x44);
+    const float nz = *reinterpret_cast<const float*>(copyBuf + 0x48);
+    T.m[12] += nx * bias;
+    T.m[13] += ny * bias;
+    T.m[14] += nz * bias;
+    *reinterpret_cast<float*>(copyBuf + 0x1E0) += bias;
+    g_frustumSetViewMat(copyBuf, &T);
+    outSse = buildFrustumSphereSSE(reinterpret_cast<const Plane3*>(copyBuf));
+}
+
 void** g_rendererBasePtr = nullptr;
 void** g_lightManagerPtr = nullptr;
 uint8_t* g_drawObjInstsPtr = nullptr;
@@ -1102,19 +1137,40 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookOverGrowthRender(OverGrowthRaw*
     const int64_t tCull = g_logEnabled ? qpcNow() : 0;
     if (g_logEnabled) g_ticksCull += (tCull - tUpd);
 
-    // 5. Hoist per-frame shadow & alpha-to-coverage flags ONCE
+    // 5. Hoist per-frame shifted shadow frustums (matching LightManager::attachShadowReceiver 0x10161800)
+    //    and alpha-to-coverage flags ONCE — eliminates per-tree 488-byte frustum copies, fsincos & fdiv!
     void* lightMgr = g_lightManagerPtr ? *g_lightManagerPtr : nullptr;
     bool hasShadowRecords = false;
+    bool hoistedShadowFrustums = false;
+    uint32_t frameOrdinal = 0u;
+    g_recordShadowFrustumCount = 0u;
+    void* rendererBase = g_rendererBasePtr ? *g_rendererBasePtr : nullptr;
     if (lightMgr) {
-        // LightManager::shadowRecords VC7.1 std::vector at +0x79C (_First=+0x7A0, _Last=+0x7A4)
-        auto* lm = static_cast<const uint8_t*>(lightMgr);
-        const void* first = *reinterpret_cast<void* const*>(lm + 0x7A0);
-        const void* last  = *reinterpret_cast<void* const*>(lm + 0x7A4);
+        // LightManager::shadowRecords VC7.1 std::vector at +0x79C (_First=+0x7A0, _Last=+0x7A4, stride 0x498)
+        const auto* lm = static_cast<const uint8_t*>(lightMgr);
+        const uint8_t* first = *reinterpret_cast<const uint8_t* const*>(lm + 0x7A0);
+        const uint8_t* last  = *reinterpret_cast<const uint8_t* const*>(lm + 0x7A4);
         hasShadowRecords = (first != last);
+        if (hasShadowRecords && g_frustumCopy && g_frustumSetViewMat && rendererBase) {
+            using FnGetUint = uint32_t (__attribute__((thiscall)) *)(void*);
+            frameOrdinal = reinterpret_cast<FnGetUint>(vtblOf(rendererBase)[0x54 / 4])(rendererBase);
+            const float bias = *reinterpret_cast<const float*>(lm + 0x16C);
+            buildShiftedShadowFrustumSSE(lm + 0x278, bias, g_globalShadowFrustumSse);
+            bool overflowed = false;
+            for (const uint8_t* rec = first; rec < last; rec += 0x498u) {
+                if (g_recordShadowFrustumCount >= kMaxHoistedShadowFrustums) {
+                    overflowed = true;
+                    break;
+                }
+                ShiftedShadowFrustum& sf = g_recordShadowFrustums[g_recordShadowFrustumCount++];
+                buildShiftedShadowFrustumSSE(rec + 0x10, bias, sf.sse);
+                sf.record = const_cast<uint8_t*>(rec);
+            }
+            hoistedShadowFrustums = (!overflowed && g_recordShadowFrustumCount > 0u);
+        }
     }
 
     bool doubleAlphaA2C = false;
-    void* rendererBase = g_rendererBasePtr ? *g_rendererBasePtr : nullptr;
     if (rendererBase && g_isMultisample) {
         if (g_isMultisample(rendererBase) != 0 &&
             static_cast<const uint8_t*>(rendererBase)[0x516] != 0) {
@@ -1131,15 +1187,39 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookOverGrowthRender(OverGrowthRaw*
         visCount += vec.size();
         for (const VisibleInst& vi : vec) {
             OverGrowthInstanceRaw* inst = vi.inst;
-            OverGrowthGeometryPairRaw* pair = types + inst->geometryIndex;
+            const uint32_t gIdx = static_cast<uint32_t>(inst->geometryIndex);
+            OverGrowthGeometryPairRaw* pair = types + gIdx;
             const float fade = vi.fade;
 
             void* fullGeom = nullptr;
             if (fade > 0.0f) {
                 fullGeom = g_ogAcquireGeom(&pair->full, inst);
                 if (fullGeom && hasShadowRecords) {
-                    g_attachShadowRecv(lightMgr, fullGeom);
-                    ++g_statShadowCalls;
+                    if (hoistedShadowFrustums && gIdx < typeCount && g_typeMeta[gIdx].valid &&
+                        *reinterpret_cast<void**>(fullGeom) == g_vtableStaticMesh) {
+                        const float px = inst->transform.m[12];
+                        const float py = inst->transform.m[13];
+                        const float pz = inst->transform.m[14];
+                        const float rad = g_typeMeta[gIdx].radius;
+                        bool matched = false;
+                        if (frustumTestSphereSSE<false>(g_globalShadowFrustumSse, px, py, pz, rad)) {
+                            for (uint32_t sfi = 0u; sfi < g_recordShadowFrustumCount; ++sfi) {
+                                const ShiftedShadowFrustum& sf = g_recordShadowFrustums[sfi];
+                                if (frustumTestSphereSSE<false>(sf.sse, px, py, pz, rad)) {
+                                    auto* sm = static_cast<uint8_t*>(fullGeom);
+                                    *reinterpret_cast<uint8_t**>(sm + 0x34C) = sf.record;
+                                    *reinterpret_cast<uint32_t*>(sm + 0x350) = frameOrdinal;
+                                    matched = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (matched) ++g_statShadowCalls;
+                        else ++g_statShadowSkips;
+                    } else {
+                        g_attachShadowRecv(lightMgr, fullGeom);
+                        ++g_statShadowCalls;
+                    }
                 } else {
                     ++g_statShadowSkips;
                 }
@@ -1213,6 +1293,9 @@ bool installOverGrowthHooks(HMODULE rendMod, const Config& cfg, ThreadPool* pool
     g_ogAcquireGeom     = reinterpret_cast<FnOgAcquireGeom>(g_rendBase + kFn_OverGrowth_AcquireGeometry);
     g_ogSetDistFade     = reinterpret_cast<FnOgSetDistFade>(g_rendBase + kFn_OverGrowth_SetDistanceFade);
     g_attachShadowRecv  = reinterpret_cast<FnAttachShadowRecv>(g_rendBase + kFn_LightMgr_AttachShadowReceiver);
+    g_frustumCopy       = reinterpret_cast<FnFrustumCopy>(g_rendBase + kFn_Frustum_Copy);
+    g_frustumSetViewMat = reinterpret_cast<FnFrustumSetViewMat>(g_rendBase + kFn_Frustum_SetViewMat);
+    g_vtableStaticMesh  = g_rendBase + kVtable_StaticMesh;
     g_isMultisample     = reinterpret_cast<FnIsMultisample>(g_rendBase + kFn_RendBase_IsMultisampleActive);
     // Verified RendDX9.dll RVAs for one-time low-LOD atlas lookup & MSVCP71 string IAT
     g_atlasLookup       = reinterpret_cast<FnAtlasLookup>(g_rendBase + kFn_OverGrowth_AtlasLookup);

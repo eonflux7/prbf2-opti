@@ -326,19 +326,11 @@ struct alignas(64) WorkerScratch {
     std::vector<uint32_t> missingStaticKeys;
     std::vector<uint32_t> missingSkinnedKeys;
     uint32_t culledMaterials = 0;
-    uint32_t poolCur = 0;
-    uint32_t poolEnd = 0;
+    uint32_t dynLightKeptFast = 0;
+    uint32_t dynLightHitFb = 0;
     uint32_t poolChunkSize = kPoolChunkSize;
     ShaderLookupEntry staticShaderCache[kStaticShaderCacheMask + 1u][2];
     ShaderLookupEntry skinnedShaderCache[kSkinnedShaderCacheMask + 1u][2];
-
-    inline uint32_t claimPoolSlot(std::atomic<uint32_t>& nextPoolSlot) {
-        if (poolCur == poolEnd) {
-            poolCur = nextPoolSlot.fetch_add(poolChunkSize, std::memory_order_relaxed);
-            poolEnd = poolCur + poolChunkSize;
-        }
-        return poolCur++;
-    }
 
     // Never invokes g_findShaderBits on a worker thread (avoids off-main-thread D3DXCreateEffect / D3D9).
     // On a cache miss during parallel execution, records the missing key and returns false so the mesh
@@ -572,6 +564,73 @@ inline bool geometryIntersectsDynamicLight(const FrameSnapshot& snap, void* geom
     return sphereIntersectsAnyDynamicLight(snap, pos, rad);
 }
 
+inline bool isStaticMeshEligibleForFastPath(uint8_t* sm,
+                                            const FrameSnapshot& snap,
+                                            bool allowVirtualOwnerCheck,
+                                            uint32_t* outDynKept = nullptr,
+                                            uint32_t* outDynFb = nullptr,
+                                            bool* outWindOk = nullptr,
+                                            bool* outLmOk = nullptr) {
+    using FnGetBool = uint8_t (__attribute__((thiscall)) *)(void*);
+
+    const uint8_t* tmpl = cfieldAt<const uint8_t*>(sm, 0x280);
+    const auto* matVec = cfieldAt<const VC71Vector<uint8_t>*>(sm, 0x310);
+    const Mat4* smTransform = cfieldAt<const Mat4*>(sm, 0x284);
+    const bool isVeg = (tmpl != nullptr && cfieldAt<uint8_t>(tmpl, 0x29E) != 0);
+    const bool lmOk = (cfieldAt<uintptr_t>(sm, 0x26C) != 0 || cfieldAt<uint8_t>(sm, 0x35A) != 0 || isVeg);
+    const bool windOk = (!isVeg || !pointInsideActiveWindAffector(snap, smTransform));
+    if (outWindOk) *outWindOk = windOk;
+    if (outLmOk) *outLmOk = lmOk;
+
+    bool canFast = snap.smrEnabled && tmpl != nullptr &&
+                   cfieldAt<void*>(tmpl, 0x154) != nullptr &&
+                   cfieldAt<uint8_t>(tmpl, 0x29C) == 0 && // !isRoad
+                   cfieldAt<uint8_t>(tmpl, 0x2A4) == 0 && // !isWater
+                   windOk &&
+                   cfieldAt<uint32_t>(sm, 0x308) == 0xBF800000u && // fov == -1.0f
+                   cfieldAt<uint8_t>(sm, 0x356) == 0 && // !materialOverride
+                   lmOk &&
+                   smTransform != nullptr &&
+                   matVec != nullptr && !matVec->empty() &&
+                   snap.qualityMasksFirst != nullptr;
+
+    if (canFast && !snap.allowOvergrowth) {
+        void* owner = cfieldAt<void*>(sm, 0x330);
+        if (owner) {
+            if (!allowVirtualOwnerCheck) {
+                canFast = false;
+            } else if (reinterpret_cast<FnGetBool>(vtblOf(owner)[0x12C / 4])(owner)) {
+                canFast = false;
+            }
+        }
+    }
+
+    if (canFast && (snap.forceAllDynamicLights || snap.dynLightCount > 0u)) {
+        // Read StaticMeshLod bounds directly without calling virtual getBoundingRadius (+0x44),
+        // which lazily calls LocalBoundingBox::finalize() on shared lod records when +0x24 != 0
+        // (unsafe from parallel worker threads). Verified against RendDX9+0x0FC4E0.
+        bool hitsDynLight = snap.forceAllDynamicLights;
+        if (!hitsDynLight) {
+            const uint8_t* lod = cfieldAt<const uint8_t*>(sm, 0x30C);
+            if (lod && cfieldAt<uint8_t>(lod, 0x24) != 0u) {
+                hitsDynLight = true; // defer unfinalized LOD to main thread
+            } else {
+                const float rad = lod ? cfieldAt<float>(lod, 0x20) : 0.0f;
+                const Vec3 pos{smTransform->m[12], smTransform->m[13], smTransform->m[14]};
+                hitsDynLight = sphereIntersectsAnyDynamicLight(snap, pos, rad);
+            }
+        }
+        if (hitsDynLight) {
+            if (outDynFb) ++(*outDynFb);
+            canFast = false;
+        } else if (outDynKept) {
+            ++(*outDynKept);
+        }
+    }
+
+    return canFast;
+}
+
 // ---------------------------------------------------------------------------
 // Cross-TU declarations
 // ---------------------------------------------------------------------------
@@ -590,7 +649,7 @@ bool captureFrameSnapshot(FrameSnapshot& snap,
 bool dispatchStaticAndSkinnedBatch(FrameSnapshot& snap,
                                    RenderEntryPoolRaw* pool,
                                    uint8_t* smr,
-                                   uint32_t maxPooledEntries,
+                                   uint32_t staticSlotsPerMesh,
                                    uint32_t staticCount,
                                    uint32_t skinnedCount,
                                    uint32_t numSlots,

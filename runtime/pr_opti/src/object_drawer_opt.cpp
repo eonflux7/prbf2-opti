@@ -18,6 +18,9 @@ void* g_vtableExeFlagPredicator = nullptr;
 void* g_fnObjGetAbsPos = nullptr;
 void* g_fnObjGetVisRad = nullptr;
 void* g_fnObjGetChild = nullptr;
+void* g_fnObjUpdateGeom = nullptr;
+void* g_fnObjGetDecal = nullptr;
+void* g_fnObjGetDecalNull = nullptr;
 void* g_fnTmplGetCullScale = nullptr;
 uint32_t g_cidPcoTemplate = 0;
 uint32_t g_cidSoldierTemplate = 0;
@@ -39,10 +42,23 @@ bool g_visDistCandValid = false;
 
 namespace {
 
+// Verified retail RVAs (PRBF2.exe v1.9.0.1 & RendDX9.dll):
+constexpr uintptr_t kRva_Exe_ObjUpdateGeometry = 0x31D600; // 0x0071D600 Object::updateGeometry (slot +0xB4)
+constexpr uintptr_t kRva_Exe_ObjGetDecalObject = 0x104C60; // 0x00504C60 SimpleObject::getDecalObject (slot +0xD8 -> [this+0x148])
+constexpr uintptr_t kRva_Exe_ObjGetDecalNull   = 0x40D430; // 0x0080D430 IObject::getDecalObject (slot +0xD8 -> 0)
+constexpr uintptr_t kRva_Rend_ObjectManager    = 0x244AD8; // 0x10244AD8 g_objectManager in RendDX9.dll
+
 using FnODFloat = void (__attribute__((thiscall)) *)(ObjectDrawerRaw*, float);
+using FnObjVoid = void (__attribute__((thiscall)) *)(void*);
 
 FnODFloat g_origUpdateVisible = nullptr;
 FnODFloat g_origDraw = nullptr;
+void** g_rendObjMgrPtr = nullptr;
+
+struct FlagPredicatorRaw {
+    void* vptr;
+    uint32_t mask;
+};
 
 std::vector<KeyPtrEntry<void>> g_sortScratch;
 std::vector<KeyPtrEntry<void>> g_sortTmp;
@@ -288,11 +304,90 @@ uint64_t g_statUpdateVisCalls = 0;
 uint64_t g_statDrawCalls = 0;
 uint64_t g_statSortCalls = 0;
 uint64_t g_statSortObjects = 0;
+uint64_t g_statSort16Calls = 0;
+uint64_t g_statDrawObjFastSkips = 0;
 
 int64_t g_ticksUpdateVis = 0;
 int64_t g_ticksDraw = 0;
 int64_t g_ticksSort = 0;
 int64_t g_ticksVisDist = 0;
+
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookObjectDrawerSort(int count, void** first, void** last, uint32_t comp);
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookVisualDistanceUpdate(ObjectDrawerRaw* self, VC71Vector<void*>* set, float time);
+
+// Verified 1:1 against retail RendDX9+0x0F8070 (objectDrawerDrawObject):
+//   - ignores null, OFIsDisabled (bit 0), or !OFIsVisible (bit 1)
+//   - calls getDecalObject (+0xD8) and decal->setVisible(1) (+0x0C) if non-null
+//   - if m_geometry != nullptr: calls updateGeometry (+0xB4) (pure no-op for 0x0071D600 when (flags & 0x40000000) == 0)
+//   - else if getGeometryPart (+0xC4) > 0: calls getAbsoluteTransformation (+0x80) then updateGeometry (+0xB4)
+inline void fastDrawObject(void* obj) {
+    if (!obj) return;
+    const uint32_t flags = objectFlags(obj);
+    if ((flags & 1u) != 0u || (flags & 2u) == 0u) return;
+
+    void** const vt = vtblOf(obj);
+    void* const fnDecal = vt[0xD8 / 4];
+    void* decal = nullptr;
+    if (fnDecal == g_fnObjGetDecalNull) {
+        decal = nullptr;
+    } else if (fnDecal == g_fnObjGetDecal) {
+        decal = *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(obj) + 0x148);
+    } else {
+        using FnGetDecal = void* (__attribute__((thiscall)) *)(void*);
+        decal = reinterpret_cast<FnGetDecal>(fnDecal)(obj);
+    }
+    if (decal) {
+        using FnDecalSetVis = void (__attribute__((thiscall)) *)(void*, int);
+        reinterpret_cast<FnDecalSetVis>(vtblOf(decal)[0x0C / 4])(decal, 1);
+    }
+
+    if (objectGeometry(obj) != nullptr) {
+        void* const fnUpd = vt[0xB4 / 4];
+        if (fnUpd == g_fnObjUpdateGeom) {
+            if ((flags & 0x40000000u) != 0u) {
+                reinterpret_cast<FnObjVoid>(fnUpd)(obj);
+            }
+        } else {
+            reinterpret_cast<FnObjVoid>(fnUpd)(obj);
+        }
+    } else {
+        using FnGetGeomPart = int (__attribute__((thiscall)) *)(void*);
+        if (reinterpret_cast<FnGetGeomPart>(vt[0xC4 / 4])(obj) > 0) {
+            (void)objectAbsoluteTransformation(obj);
+            reinterpret_cast<FnObjVoid>(vt[0xB4 / 4])(obj);
+        }
+    }
+}
+
+inline void runDrawObjectLoop(VC71Vector<void*>& set, GridCullMeta& meta) {
+    const size_t setSize = set.size();
+    const bool useFastList = meta.valid &&
+                             meta.outVec == &set &&
+                             meta.outFirst == set.first &&
+                             meta.outSize == setSize;
+    meta.valid = false;
+    if (useFastList) {
+        const size_t needCount = meta.needsDrawObj.size();
+        if (setSize > needCount) g_statDrawObjFastSkips += (setSize - needCount);
+        void** cur = meta.needsDrawObj.data();
+        void** end = cur + needCount;
+        for (; cur != end; ++cur) {
+            if (cur + 4 < end && cur[4]) {
+                _mm_prefetch(static_cast<const char*>(cur[4]), _MM_HINT_T0);
+            }
+            fastDrawObject(*cur);
+        }
+        return;
+    }
+    void** cur = set.first;
+    void** end = set.last;
+    for (; cur != end; ++cur) {
+        if (cur + 4 < end && cur[4]) {
+            _mm_prefetch(static_cast<const char*>(cur[4]), _MM_HINT_T0);
+        }
+        fastDrawObject(*cur);
+    }
+}
 
 PR_HOOK_ALIGN void __attribute__((thiscall)) hookObjectDrawerUpdateVisible(ObjectDrawerRaw* self, float time) {
     ++g_visFrameCounter;
@@ -302,16 +397,99 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookObjectDrawerUpdateVisible(Objec
     ++g_statUpdateVisCalls;
 }
 
+// Verified 1:1 against retail RendDX9+0x0F9400 (ObjectDrawer::draw).
 PR_HOOK_ALIGN void __attribute__((thiscall)) hookObjectDrawerDraw(ObjectDrawerRaw* self, float time) {
     const int64_t t0 = g_logEnabled ? qpcNow() : 0;
-    g_origDraw(self, time);
+    if (!self || !self->updateVisibleHasRun || !self->renderView ||
+        !g_rendObjMgrPtr || !*g_rendObjMgrPtr || !g_vtableFlagPredicator ||
+        !g_fnObjUpdateGeom || !g_fnObjGetDecal || !g_fnObjGetDecalNull) {
+        g_origDraw(self, time);
+        if (g_logEnabled) g_ticksDraw += (qpcNow() - t0);
+        ++g_statDrawCalls;
+        return;
+    }
+
+    // 1. Update decals & dirty geometries on m_visibleSet (collision objects).
+    runDrawObjectLoop(self->visibleSet, g_gridMeta[0]);
+
+    // 2. Clear m_drawSet (retains capacity, matching VC71Vector::resize(0)).
+    self->drawSet.last = self->drawSet.first;
+
+    // 3. Query non-collision objects into m_drawSet.
+    FlagPredicatorRaw pred{g_vtableFlagPredicator, 2u};
+    using FnGetFrustum = const void* (__attribute__((thiscall)) *)(void*);
+    const void* frustum = reinterpret_cast<FnGetFrustum>(vtblOf(self->renderView)[0x74 / 4])(self->renderView);
+    void* objMgr = *g_rendObjMgrPtr;
+    reinterpret_cast<FnGetFromGrid>(vtblOf(objMgr)[0x4C / 4])(
+        reinterpret_cast<ObjectManagerRaw*>(objMgr), frustum, &self->drawSet, &pred, 1u, 0.0f, time);
+
+    // 4. Sort m_drawSet by geometry template.
+    hookObjectDrawerSort(static_cast<int>(self->drawSet.size()), self->drawSet.first, self->drawSet.last, 0u);
+
+    // 5. Occluder cull m_drawSet.
+    const uint32_t beforeCull = static_cast<uint32_t>(self->drawSet.size());
+    self->dword78 = beforeCull;
+    if (self->byte60 != 0u) {
+        hookCullObjects(self, &self->drawSet);
+    }
+    self->dword78 -= static_cast<uint32_t>(self->drawSet.size());
+
+    // 6. Visual distance update on m_drawSet.
+    hookVisualDistanceUpdate(self, &self->drawSet, time);
+
+    // 7. Update decals & dirty geometries on m_drawSet.
+    runDrawObjectLoop(self->drawSet, g_gridMeta[1]);
+
+    self->byte0E = 1u;
     if (g_logEnabled) g_ticksDraw += (qpcNow() - t0);
     ++g_statDrawCalls;
 }
 
 // ---------------------------------------------------------------------------
-// 1. Key-cached O(N) radix sort (shared radixSortKeyPtr<void> in pr_math_sse.h)
+// 1. Key-cached O(N) radix sort (2-pass 16-bit fast path + 4-pass 32-bit fallback)
 // ---------------------------------------------------------------------------
+
+[[nodiscard]] inline KeyPtrEntry<void>* radixSortKeyPtr16(KeyPtrEntry<void>* entries,
+                                                          KeyPtrEntry<void>* tmp,
+                                                          size_t n) {
+    if (n <= 1u) return entries;
+    if (n < 128u || !tmp) {
+        std::sort(entries, entries + n, [](const KeyPtrEntry<void>& a, const KeyPtrEntry<void>& b) {
+            return a.key < b.key;
+        });
+        return entries;
+    }
+
+    KeyPtrEntry<void>* src = entries;
+    KeyPtrEntry<void>* dst = tmp;
+
+    uint32_t hist[2][256] = {};
+    for (size_t i = 0; i < n; ++i) {
+        const uint32_t k = src[i].key;
+        ++hist[0][k & 0xFFu];
+        ++hist[1][(k >> 8) & 0xFFu];
+    }
+
+    for (int pass = 0; pass < 2; ++pass) {
+        uint32_t* h = hist[pass];
+        const uint32_t firstByte = (src[0].key >> (pass * 8)) & 0xFFu;
+        if (h[firstByte] == n) continue;
+
+        uint32_t sum = 0;
+        for (int b = 0; b < 256; ++b) {
+            const uint32_t c = h[b];
+            h[b] = sum;
+            sum += c;
+        }
+        const int shift = pass * 8;
+        for (size_t i = 0; i < n; ++i) {
+            const uint32_t b = (src[i].key >> shift) & 0xFFu;
+            dst[h[b]++] = src[i];
+        }
+        std::swap(src, dst);
+    }
+    return src;
+}
 
 inline uint32_t fastGeomSortKey(void* geom) {
     void* const vt = *reinterpret_cast<void**>(geom);
@@ -335,6 +513,68 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookObjectDrawerSort(int /*count*/,
     ++g_statSortCalls;
     g_statSortObjects += n;
     if (n <= 1) return;
+
+    // Fast path: reuse cached 16-bit dense templateIds + visDistCandidates emitted by gridFused.
+    GridCullMeta* matchedMeta = nullptr;
+    for (uint32_t s = 0; s < 2u; ++s) {
+        if (g_gridMeta[s].valid && !g_gridMeta[s].sortConsumed &&
+            g_gridMeta[s].outFirst == first && g_gridMeta[s].outSize == n) {
+            matchedMeta = &g_gridMeta[s];
+            break;
+        }
+    }
+
+    if (matchedMeta) {
+        matchedMeta->sortConsumed = true;
+        g_visDistCandidates.assign(matchedMeta->visDistCands.begin(), matchedMeta->visDistCands.end());
+        g_visDistCandFirst = first;
+        g_visDistCandSize = n;
+        g_visDistCandValid = true;
+
+        KeyPtrEntry<void>* entries = matchedMeta->sortEntries.data();
+        bool all16Bit = true;
+        bool isSorted = true;
+        uint32_t prevKey = 0u;
+        for (size_t i = 0; i < n; ++i) {
+            uint32_t k = entries[i].key;
+            if (k == 0u) {
+                void* obj = entries[i].ptr;
+                void* geom = obj ? objectGeometry(obj) : nullptr;
+                if (!geom) {
+                    k = 0xFFFFu;
+                } else {
+                    const uint32_t rawKey = fastGeomSortKey(geom);
+                    const uint16_t tid = assignSortTemplateId(rawKey);
+                    if (tid != 0u) {
+                        k = tid;
+                    } else {
+                        all16Bit = false;
+                        break;
+                    }
+                }
+                entries[i].key = k;
+            }
+            if (k < prevKey) isSorted = false;
+            prevKey = k;
+        }
+
+        if (all16Bit) {
+            ++g_statSort16Calls;
+            if (!isSorted) {
+                KeyPtrEntry<void>* tmpPtr = nullptr;
+                if (n >= 128u) {
+                    g_sortTmp.resize(n);
+                    tmpPtr = g_sortTmp.data();
+                }
+                const KeyPtrEntry<void>* sorted = radixSortKeyPtr16(entries, tmpPtr, n);
+                for (size_t i = 0; i < n; ++i) {
+                    first[i] = sorted[i].ptr;
+                }
+            }
+            if (g_logEnabled) g_ticksSort += (qpcNow() - t0);
+            return;
+        }
+    }
 
     g_visDistCandidates.clear();
     g_sortScratch.resize(n);
@@ -603,6 +843,7 @@ bool installObjectDrawerHooksImpl(HMODULE exeMod, HMODULE rendMod, const Config&
 
     uint8_t* base = reinterpret_cast<uint8_t*>(rendMod);
     g_visualTickPtr = base + proffsets::renddx9::kGlobal_ObjectDrawerVisualTick;
+    g_rendObjMgrPtr = reinterpret_cast<void**>(base + kRva_Rend_ObjectManager);
     g_vtableSoldier = exeMod ? (reinterpret_cast<uint8_t*>(exeMod) + proffsets::exe::kVtable_Soldier) : nullptr;
     g_vtableStaticMesh = base + proffsets::renddx9::kVtable_StaticMesh;
     g_vtableBundledMesh = base + proffsets::renddx9::kVtable_BundledMesh;
@@ -616,6 +857,9 @@ bool installObjectDrawerHooksImpl(HMODULE exeMod, HMODULE rendMod, const Config&
         g_fnObjGetAbsPos = exeBase + proffsets::exe::kFn_Obj_GetAbsPos;
         g_fnObjGetVisRad = exeBase + proffsets::exe::kFn_Obj_GetVisRad;
         g_fnObjGetChild  = exeBase + proffsets::exe::kFn_Obj_GetChild;
+        g_fnObjUpdateGeom = exeBase + kRva_Exe_ObjUpdateGeometry;
+        g_fnObjGetDecal   = exeBase + kRva_Exe_ObjGetDecalObject;
+        g_fnObjGetDecalNull = exeBase + kRva_Exe_ObjGetDecalNull;
         g_fnTmplGetCullScale = exeBase + proffsets::exe::kFn_ObjTmpl_GetCullScale;
         g_cidPcoTemplate = *reinterpret_cast<const uint32_t*>(exeBase + proffsets::exe::kGlobal_CID_PcoTemplate);
         g_cidSoldierTemplate = *reinterpret_cast<const uint32_t*>(exeBase + proffsets::exe::kGlobal_CID_SoldierTemplate);
@@ -710,6 +954,7 @@ bool wasSoldierVisibleRecentlyImpl(void* soldier) {
 void resetObjectDrawerCachesImpl() {
     resetOdOccluders();
     markFlatBinCachesDirty();
+    resetGridCullMeta();
     std::fill(std::begin(g_soldierAnimCache), std::end(g_soldierAnimCache), SoldierAnimCacheSlot{});
     g_ragDollVisCache.reset();
     g_soldierVisSeen.reset();
@@ -725,10 +970,12 @@ void resetObjectDrawerCachesImpl() {
 
 void logObjectDrawerStatsImpl(LogFn logFn) {
     if (!logFn || g_statCullCalls == 0) return;
-    logFn("ObjectDrawer stats: sortCalls=%llu sortObjs=%llu buildCalls=%llu occluders=%llu "
+    logFn("ObjectDrawer stats: sortCalls=%llu sort16=%llu sortObjs=%llu drawObjSkips=%llu buildCalls=%llu occluders=%llu "
           "cullCalls=%llu tested=%llu hidden=%llu mtDispatches=%llu",
           static_cast<unsigned long long>(g_statSortCalls),
+          static_cast<unsigned long long>(g_statSort16Calls),
           static_cast<unsigned long long>(g_statSortObjects),
+          static_cast<unsigned long long>(g_statDrawObjFastSkips),
           static_cast<unsigned long long>(g_statBuildCalls),
           static_cast<unsigned long long>(g_statOccludersBuilt),
           static_cast<unsigned long long>(g_statCullCalls),

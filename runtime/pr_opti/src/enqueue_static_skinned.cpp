@@ -18,9 +18,223 @@ struct EnqueueWorkCtx {
     uint32_t skGrain;
     uint32_t skChunks;
     uint32_t stGrain;
+    uint32_t basePoolSlot;
+    uint32_t skStride;
+    uint32_t stStride;
+    uint32_t stBaseOffset;
+    uint32_t poolCap;
+    float skmLodScale84C;
+    float skmLodScale8B8;
+    float skmInvZoom;
     bool allowDirectShaderLookup;
-    std::atomic<uint32_t> nextPoolSlot{0};
+    std::atomic<uint32_t> overflowPoolSlot{0};
 };
+
+inline bool claimDeterministicPoolSlot(uint32_t& chunkCur, uint32_t chunkEnd,
+                                       std::atomic<uint32_t>& overflowPoolSlot,
+                                       uint32_t poolCap, uint32_t& outSlot) noexcept {
+    if (chunkCur < chunkEnd) {
+        outSlot = chunkCur++;
+        return true;
+    }
+    const uint32_t s = overflowPoolSlot.fetch_add(1u, std::memory_order_relaxed);
+    if (s < poolCap) {
+        outSlot = s;
+        return true;
+    }
+    return false;
+}
+
+inline void storeZeroMat4(float out[16]) noexcept {
+    const __m128 z = _mm_setzero_ps();
+    _mm_storeu_ps(&out[0], z);
+    _mm_storeu_ps(&out[4], z);
+    _mm_storeu_ps(&out[8], z);
+    _mm_storeu_ps(&out[12], z);
+}
+
+inline void storeIdentityMat4(float out[16]) noexcept {
+    _mm_storeu_ps(&out[0], _mm_set_ps(0.0f, 0.0f, 0.0f, 1.0f));
+    _mm_storeu_ps(&out[4], _mm_set_ps(0.0f, 0.0f, 1.0f, 0.0f));
+    _mm_storeu_ps(&out[8], _mm_set_ps(0.0f, 1.0f, 0.0f, 0.0f));
+    _mm_storeu_ps(&out[12], _mm_set_ps(1.0f, 0.0f, 0.0f, 0.0f));
+}
+
+// Fast 3x3 orthonormal rigid inverse (matches retail Mat4::fullInvert to < 1e-3 tolerance);
+// falls back to g_mat4FullInvert for any scaled, sheared, or projective transform.
+inline void invertRigidOrFull(const Mat4* src, Mat4* dst) {
+    const float* m = src->m;
+    if (m[3] == 0.0f && m[7] == 0.0f && m[11] == 0.0f && m[15] == 1.0f) {
+        const float l0 = m[0] * m[0] + m[1] * m[1] + m[2]  * m[2];
+        const float l1 = m[4] * m[4] + m[5] * m[5] + m[6]  * m[6];
+        const float l2 = m[8] * m[8] + m[9] * m[9] + m[10] * m[10];
+        const float d01 = m[0] * m[4] + m[1] * m[5] + m[2]  * m[6];
+        const float d02 = m[0] * m[8] + m[1] * m[9] + m[2]  * m[10];
+        const float d12 = m[4] * m[8] + m[5] * m[9] + m[6]  * m[10];
+        if (std::fabs(l0 - 1.0f) < 1e-4f &&
+            std::fabs(l1 - 1.0f) < 1e-4f &&
+            std::fabs(l2 - 1.0f) < 1e-4f &&
+            std::fabs(d01) < 1e-4f &&
+            std::fabs(d02) < 1e-4f &&
+            std::fabs(d12) < 1e-4f) {
+            float* o = dst->m;
+            o[0]  = m[0]; o[1]  = m[4]; o[2]  = m[8];  o[3]  = 0.0f;
+            o[4]  = m[1]; o[5]  = m[5]; o[6]  = m[9];  o[7]  = 0.0f;
+            o[8]  = m[2]; o[9]  = m[6]; o[10] = m[10]; o[11] = 0.0f;
+            const float tx = m[12];
+            const float ty = m[13];
+            const float tz = m[14];
+            o[12] = -(tx * m[0] + ty * m[1] + tz * m[2]);
+            o[13] = -(tx * m[4] + ty * m[5] + tz * m[6]);
+            o[14] = -(tx * m[8] + ty * m[9] + tz * m[10]);
+            o[15] = 1.0f;
+            return;
+        }
+    }
+    g_mat4FullInvert(src, dst);
+}
+
+// Inline SkinnedMesh::updateLod matching retail RendDX9+0x1A7660.
+inline void inlineSkinnedUpdateLod(uint8_t* skm, float distance, uint32_t frameOrdinal,
+                                   float invZoom, float r84c, float r8b8) {
+    if (cfieldAt<uint32_t>(skm, 0x350) == frameOrdinal) return;
+    if (cfieldAt<uint8_t>(skm, 0x44) != 0) {
+        fieldAt<uint32_t>(skm, 0x350) = frameOrdinal;
+        return;
+    }
+    if (cfieldAt<uint32_t>(skm, 0x340) != 0xBF800000u) {
+        g_skinnedUpdateLod(skm);
+        return;
+    }
+    const uint8_t* skTmpl = cfieldAt<const uint8_t*>(skm, 0x58);
+    if (!skTmpl) {
+        g_skinnedUpdateLod(skm);
+        return;
+    }
+    const uint32_t gIdx = cfieldAt<uint32_t>(skm, 0x3C);
+    const uint8_t* geomsBase = cfieldAt<const uint8_t*>(skTmpl, 0xE0);
+    const uint8_t* geomsLast = cfieldAt<const uint8_t*>(skTmpl, 0xE4);
+    const size_t geomCount = (geomsBase && geomsLast > geomsBase)
+        ? static_cast<size_t>(geomsLast - geomsBase) / 32u : 0u;
+    if (gIdx >= geomCount) {
+        g_skinnedUpdateLod(skm);
+        return;
+    }
+    const uint8_t* gEntry = geomsBase + (gIdx << 5);
+    const uint8_t* lod0 = cfieldAt<const uint8_t*>(gEntry, 0x04);
+    const uint8_t* lodsEnd = cfieldAt<const uint8_t*>(gEntry, 0x08);
+    if (!lod0 || lodsEnd <= lod0 || cfieldAt<uint8_t>(lod0, 0x20) != 0) {
+        g_skinnedUpdateLod(skm);
+        return;
+    }
+
+    fieldAt<uint32_t>(skm, 0x350) = frameOrdinal;
+    const float lodDist = invZoom * distance - cfieldAt<float>(lod0, 0x1C);
+    const auto* switchDists = reinterpret_cast<const VC71Vector<float>*>(gEntry + 0x10);
+    const uint32_t count = (switchDists->first && switchDists->last > switchDists->first)
+        ? static_cast<uint32_t>(switchDists->last - switchDists->first) : 0u;
+
+    uint32_t selected = 0u;
+    const float* dists = switchDists->first;
+    for (uint32_t i = 0u; i < count; ++i) {
+        const float thresh = (dists[i] * r84c) * r8b8;
+        if (thresh < lodDist) {
+            selected = i + 1u;
+        }
+    }
+
+    if (selected != cfieldAt<uint32_t>(skm, 0x40)) {
+        const uint8_t* geomMatsBase = cfieldAt<const uint8_t*>(skTmpl, 0xD0);
+        if (!geomMatsBase) {
+            fieldAt<uint32_t>(skm, 0x350) = frameOrdinal - 1u;
+            g_skinnedUpdateLod(skm);
+            return;
+        }
+        fieldAt<uint32_t>(skm, 0x40) = selected;
+        fieldAt<const uint8_t*>(skm, 0x34) = lod0 + selected * 0x84u; // (32 + 1) * 4
+        fieldAt<const uint8_t*>(skm, 0x38) =
+            cfieldAt<const uint8_t*>(geomMatsBase + (gIdx << 4), 0x04) + (selected << 4);
+    }
+}
+
+// Inline SSE SkinnedMesh::updateBones matching retail RendDX9+0x1A7850.
+// BoneMap entry layout: { uint32_t boneIdx; Mat4 invBindMat; } (stride 0x44).
+inline void inlineSkinnedUpdateBones(uint8_t* skm, uint32_t frameOrdinal) {
+    if (cfieldAt<uint32_t>(skm, 0x34C) == frameOrdinal) return;
+
+    const auto* matVec = cfieldAt<const VC71Vector<uint8_t>*>(skm, 0x38);
+    const uint8_t* lodRec = cfieldAt<const uint8_t*>(skm, 0x34);
+    const uint8_t* skeleton = cfieldAt<const uint8_t*>(skm, 0x174);
+    if (!matVec || !matVec->first || matVec->last < matVec->first || !lodRec || !skeleton) {
+        g_skinnedUpdateBones(skm);
+        return;
+    }
+
+    const uint32_t matCount = static_cast<uint32_t>(
+        static_cast<size_t>(matVec->last - matVec->first) / kSkinnedMeshMaterialSize);
+    if (matCount > 4u) {
+        g_skinnedUpdateBones(skm);
+        return;
+    }
+
+    constexpr uint32_t kBoneEntryStride = 0x44u;
+    constexpr uint32_t kMaxPaletteBones = 26u; // 0x68 / sizeof(Mat4*)
+    // Pre-validate every material's bone map before mutating frame stamp or palette slots.
+    for (uint32_t i = 0u; i < matCount; ++i) {
+        const uint8_t* begin = cfieldAt<const uint8_t*>(lodRec, 0x44u + (i << 4));
+        const uint8_t* end   = cfieldAt<const uint8_t*>(lodRec, 0x48u + (i << 4));
+        if (end < begin) {
+            g_skinnedUpdateBones(skm);
+            return;
+        }
+        const size_t span = static_cast<size_t>(end - begin);
+        if ((span % kBoneEntryStride) != 0u || (span / kBoneEntryStride) > kMaxPaletteBones) {
+            g_skinnedUpdateBones(skm);
+            return;
+        }
+        auto** dstPtrs = reinterpret_cast<Mat4**>(skm + 0x180 + i * 0x68u);
+        const uint32_t count = static_cast<uint32_t>(span / kBoneEntryStride);
+        for (uint32_t b = 0u; b < count; ++b) {
+            if (!dstPtrs[b]) {
+                g_skinnedUpdateBones(skm);
+                return;
+            }
+        }
+        if (count == 0u && i == 0u && !dstPtrs[0]) {
+            g_skinnedUpdateBones(skm);
+            return;
+        }
+    }
+
+    fieldAt<uint32_t>(skm, 0x34C) = frameOrdinal;
+    const uint32_t sentinel = cfieldAt<uint32_t>(skm, 0x17C);
+
+    for (uint32_t i = 0u; i < matCount; ++i) {
+        const uint8_t* begin = cfieldAt<const uint8_t*>(lodRec, 0x44u + (i << 4));
+        const uint8_t* end   = cfieldAt<const uint8_t*>(lodRec, 0x48u + (i << 4));
+        auto** dstPtrs = reinterpret_cast<Mat4**>(skm + 0x180 + i * 0x68u);
+        uint32_t boneCount = 0u;
+
+        for (const uint8_t* entry = begin; entry != end; entry += kBoneEntryStride) {
+            const uint32_t boneIdx = *reinterpret_cast<const uint32_t*>(entry);
+            Mat4* dst = dstPtrs[boneCount];
+            if (boneIdx == sentinel) {
+                storeZeroMat4(dst->m);
+            } else {
+                const float* invBind = reinterpret_cast<const float*>(entry + 4u);
+                const float* skelMat = reinterpret_cast<const float*>(skeleton + (boneIdx << 6));
+                mat4FullMult(dst->m, invBind, skelMat);
+            }
+            ++boneCount;
+        }
+
+        if (boneCount == 0u && i == 0u) {
+            storeIdentityMat4(dstPtrs[0]->m);
+            boneCount = 1u;
+        }
+        fieldAt<uint32_t>(skm, 0x320u + i * 4u) = boneCount;
+    }
+}
 
 inline void swapD3DTextureMainThread(void*& slot, void* incoming) {
     if (slot == incoming) return;
@@ -34,7 +248,15 @@ inline void swapD3DTextureMainThread(void*& slot, void* incoming) {
 }
 
 void processStaticMeshOnWorker(uint8_t* sm, const FrameSnapshot& snap, WorkerScratch& scratch,
-                               std::atomic<uint32_t>& nextPoolSlot, bool allowDirectShaderLookup) {
+                               uint32_t& chunkCur, uint32_t chunkEnd,
+                               std::atomic<uint32_t>& overflowPoolSlot, uint32_t poolCap,
+                               bool allowDirectShaderLookup) {
+    if (!isStaticMeshEligibleForFastPath(sm, snap, /*allowVirtualOwnerCheck=*/false,
+                                         &scratch.dynLightKeptFast, &scratch.dynLightHitFb)) {
+        scratch.fallbackStatic.push_back(sm);
+        return;
+    }
+
     const float transparency = cfieldAt<float>(sm, 0x1E8);
     if (transparency < 0.0000099999997f) return;
 
@@ -204,6 +426,7 @@ void processStaticMeshOnWorker(uint8_t* sm, const FrameSnapshot& snap, WorkerScr
     }
 
     const size_t itemsMark = scratch.items.size();
+    const uint32_t chunkCurMark = chunkCur;
     for (uint32_t i = 0; i < matCount; ++i) {
         uint8_t* mat = matVec->first + i * kStaticMeshMaterialSize;
 
@@ -237,12 +460,14 @@ void processStaticMeshOnWorker(uint8_t* sm, const FrameSnapshot& snap, WorkerScr
         const uint8_t* shaderMat = cfieldAt<const uint8_t*>(mat, 0x28);
         if (!shaderMat) {
             scratch.items.resize(itemsMark);
+            chunkCur = chunkCurMark;
             scratch.fallbackStatic.push_back(sm);
             return;
         }
         const uint32_t combo = cfieldAt<uint32_t>(shaderMat, 0x24);
         if (combo >= 64u) {
             scratch.items.resize(itemsMark);
+            chunkCur = chunkCurMark;
             scratch.fallbackStatic.push_back(sm);
             return;
         }
@@ -267,6 +492,7 @@ void processStaticMeshOnWorker(uint8_t* sm, const FrameSnapshot& snap, WorkerScr
         void* shader = nullptr;
         if (!scratch.tryLookupStaticShader(shaderKey, allowDirectShaderLookup, shader)) {
             scratch.items.resize(itemsMark);
+            chunkCur = chunkCurMark;
             scratch.fallbackStatic.push_back(sm);
             return;
         }
@@ -274,7 +500,13 @@ void processStaticMeshOnWorker(uint8_t* sm, const FrameSnapshot& snap, WorkerScr
         void* queue = transparent ? snap.transparencyQueue : (shader ? cfieldAt<void*>(shader, 0x04) : nullptr);
         if (!queue) continue;
 
-        const uint32_t slot = scratch.claimPoolSlot(nextPoolSlot);
+        uint32_t slot = 0u;
+        if (!claimDeterministicPoolSlot(chunkCur, chunkEnd, overflowPoolSlot, poolCap, slot)) {
+            scratch.items.resize(itemsMark);
+            chunkCur = chunkCurMark;
+            scratch.fallbackStatic.push_back(sm);
+            return;
+        }
         uint8_t* entry = snap.poolEntries[slot];
         fieldAt<uint32_t>(entry, 0x114) = 0;
         fieldAt<uint32_t>(entry, 0x13C) = 0;
@@ -337,7 +569,10 @@ void processStaticMeshOnWorker(uint8_t* sm, const FrameSnapshot& snap, WorkerScr
 }
 
 void processSkinnedMeshFullOnWorker(const SkinnedWorkItem& job, const FrameSnapshot& snap,
-                                    WorkerScratch& scratch, std::atomic<uint32_t>& nextPoolSlot,
+                                    WorkerScratch& scratch,
+                                    uint32_t& chunkCur, uint32_t chunkEnd,
+                                    std::atomic<uint32_t>& overflowPoolSlot, uint32_t poolCap,
+                                    float skmInvZoom, float r84c, float r8b8,
                                     bool allowDirectShaderLookup) {
     uint8_t* skm = job.skm;
     const float transparency = cfieldAt<float>(skm, 0x510);
@@ -354,9 +589,9 @@ void processSkinnedMeshFullOnWorker(const SkinnedWorkItem& job, const FrameSnaps
     fieldAt<float>(skm, 0x344) = distance;
     fieldAt<float>(skm, 0x580) = distance;
 
-    // 2. LOD selection + bone palette assembly
-    g_skinnedUpdateLod(skm);
-    g_skinnedUpdateBones(skm);
+    // 2. Inline LOD selection + inline SSE bone palette assembly
+    inlineSkinnedUpdateLod(skm, distance, snap.frameOrdinal, skmInvZoom, r84c, r8b8);
+    inlineSkinnedUpdateBones(skm, snap.frameOrdinal);
 
     const auto* matVec = cfieldAt<const VC71Vector<uint8_t>*>(skm, 0x38);
     if (!matVec || !matVec->first || matVec->last <= matVec->first) {
@@ -377,8 +612,8 @@ void processSkinnedMeshFullOnWorker(const SkinnedWorkItem& job, const FrameSnaps
     // 3. Cheap lighting flag
     fieldAt<uint8_t>(skm, 0x348) = (snap.skmShaderLodDist <= distance || snap.skmMode == 2) ? 1u : 0u;
 
-    // 4. Inverse world transform
-    g_mat4FullInvert(transform, reinterpret_cast<Mat4*>(skm + 0x60));
+    // 4. Inverse world transform (fast 3x3 orthonormal rigid transpose + -R^T * t)
+    invertRigidOrFull(transform, reinterpret_cast<Mat4*>(skm + 0x60));
 
     // 5. Hemi / simple shadow map factor (skips std::pow when factor == 1.0)
     const float hemiFactor = computeHemiShadowFactor(
@@ -455,6 +690,7 @@ void processSkinnedMeshFullOnWorker(const SkinnedWorkItem& job, const FrameSnaps
 
     // 10. Emit one RenderQueueEntry per material (do NOT write shared material->shaderSlot +0x184!)
     const size_t itemsMark = scratch.items.size();
+    const uint32_t chunkCurMark = chunkCur;
     for (uint32_t i = 0; i < matCount; ++i) {
         uint8_t* mat = matVec->first + i * kSkinnedMeshMaterialSize;
 
@@ -474,12 +710,19 @@ void processSkinnedMeshFullOnWorker(const SkinnedWorkItem& job, const FrameSnaps
         void* shader = nullptr;
         if (!scratch.tryLookupSkinnedShader(bits, allowDirectShaderLookup, shader)) {
             scratch.items.resize(itemsMark);
+            chunkCur = chunkCurMark;
             scratch.fallbackStatic.push_back(skm);
             return;
         }
         if (!shader) continue;
 
-        const uint32_t slot = scratch.claimPoolSlot(nextPoolSlot);
+        uint32_t slot = 0u;
+        if (!claimDeterministicPoolSlot(chunkCur, chunkEnd, overflowPoolSlot, poolCap, slot)) {
+            scratch.items.resize(itemsMark);
+            chunkCur = chunkCurMark;
+            scratch.fallbackStatic.push_back(skm);
+            return;
+        }
         uint8_t* entry = snap.poolEntries[slot];
         fieldAt<uint32_t>(entry, 0x114) = 0;
         fieldAt<uint32_t>(entry, 0x13C) = 0;
@@ -529,17 +772,26 @@ void enqueueWorkerSlice(uint32_t begin, uint32_t end, uint32_t workerIdx, void* 
     const bool allowDirect = ctx->allowDirectShaderLookup;
     for (uint32_t c = begin; c < end; ++c) {
         if (c < skChunks) {
+            uint32_t chunkCur = ctx->basePoolSlot + c * ctx->skStride;
+            const uint32_t chunkEnd = chunkCur + ctx->skStride;
             const uint32_t sBegin = c * ctx->skGrain;
             const uint32_t sEnd = std::min<uint32_t>(sBegin + ctx->skGrain, ctx->skinnedCount);
             for (uint32_t i = sBegin; i < sEnd; ++i) {
-                processSkinnedMeshFullOnWorker(ctx->skinnedMeshes[i], snap, scratch, ctx->nextPoolSlot, allowDirect);
+                processSkinnedMeshFullOnWorker(ctx->skinnedMeshes[i], snap, scratch,
+                                               chunkCur, chunkEnd, ctx->overflowPoolSlot, ctx->poolCap,
+                                               ctx->skmInvZoom, ctx->skmLodScale84C, ctx->skmLodScale8B8,
+                                               allowDirect);
             }
         } else {
             const uint32_t sc = c - skChunks;
+            uint32_t chunkCur = ctx->basePoolSlot + ctx->stBaseOffset + sc * ctx->stStride;
+            const uint32_t chunkEnd = chunkCur + ctx->stStride;
             const uint32_t tBegin = sc * ctx->stGrain;
             const uint32_t tEnd = std::min<uint32_t>(tBegin + ctx->stGrain, ctx->staticCount);
             for (uint32_t i = tBegin; i < tEnd; ++i) {
-                processStaticMeshOnWorker(ctx->staticMeshes[i], snap, scratch, ctx->nextPoolSlot, allowDirect);
+                processStaticMeshOnWorker(ctx->staticMeshes[i], snap, scratch,
+                                          chunkCur, chunkEnd, ctx->overflowPoolSlot, ctx->poolCap,
+                                          allowDirect);
             }
         }
     }
@@ -550,7 +802,7 @@ void enqueueWorkerSlice(uint32_t begin, uint32_t end, uint32_t workerIdx, void* 
 bool dispatchStaticAndSkinnedBatch(FrameSnapshot& snap,
                                    RenderEntryPoolRaw* pool,
                                    uint8_t* smr,
-                                   uint32_t maxPooledEntries,
+                                   uint32_t staticSlotsPerMesh,
                                    uint32_t staticCount,
                                    uint32_t skinnedCount,
                                    uint32_t numSlots,
@@ -561,17 +813,24 @@ bool dispatchStaticAndSkinnedBatch(FrameSnapshot& snap,
                                    uint64_t* outMergedEntries,
                                    int64_t* outAfterParallelQpc,
                                    int64_t* outAfterMergeQpc) {
-    uint32_t poolChunkSize = kPoolChunkSize;
-    if (maxPooledEntries <= 64u) {
-        poolChunkSize = 4u;
-    } else if (maxPooledEntries <= 256u) {
-        poolChunkSize = 8u;
-    } else if (maxPooledEntries <= 512u) {
-        poolChunkSize = 16u;
-    }
+    const uint32_t totalJobs = staticCount + skinnedCount;
+    const uint32_t skGrain = capSkinnedGrain
+        ? ((skinnedCount >= numSlots * 4u) ? 4u : 2u)
+        : 4u;
+    const uint32_t stGrain = (staticCount > 0u)
+        ? std::max<uint32_t>(staticGrain, staticCount / (numSlots * staticGrainDiv))
+        : staticGrain;
+    const uint32_t skChunks = (skinnedCount > 0u) ? ((skinnedCount + skGrain - 1u) / skGrain) : 0u;
+    const uint32_t stChunks = (staticCount > 0u) ? ((staticCount + stGrain - 1u) / stGrain) : 0u;
+    const uint32_t totalChunks = skChunks + stChunks;
+
+    const uint32_t skStride = skGrain * 4u;
+    const uint32_t stStride = stGrain * std::max<uint32_t>(1u, staticSlotsPerMesh);
+    const uint32_t reservedSlots = skChunks * skStride + stChunks * stStride;
+    const uint32_t overflowSlack = (staticCount > 0u) ? std::max<uint32_t>(256u, staticCount / 2u) : 0u;
 
     const uint32_t savedPoolNext = pool->next;
-    const uint32_t neededEntries = savedPoolNext + maxPooledEntries + numSlots * poolChunkSize;
+    const uint32_t neededEntries = savedPoolNext + reservedSlots + overflowSlack;
     bool poolReady = true;
     if (pool->entries.size() < neededEntries) {
         while (pool->entries.size() < neededEntries) {
@@ -590,29 +849,33 @@ bool dispatchStaticAndSkinnedBatch(FrameSnapshot& snap,
     }
     snap.poolEntries = pool->entries.first;
 
-    const uint32_t totalJobs = staticCount + skinnedCount;
     for (uint32_t w = 0; w < numSlots; ++w) {
         g_workerScratch[w].items.clear();
         g_workerScratch[w].fallbackStatic.clear();
         g_workerScratch[w].missingStaticKeys.clear();
         g_workerScratch[w].missingSkinnedKeys.clear();
         g_workerScratch[w].culledMaterials = 0;
-        g_workerScratch[w].poolCur = 0;
-        g_workerScratch[w].poolEnd = 0;
-        g_workerScratch[w].poolChunkSize = poolChunkSize;
+        g_workerScratch[w].dynLightKeptFast = 0;
+        g_workerScratch[w].dynLightHitFb = 0;
     }
 
-    const uint32_t skGrain = capSkinnedGrain
-        ? ((skinnedCount >= numSlots * 4u) ? 4u : 2u)
-        : 4u;
-    const uint32_t stGrain = (staticCount > 0u)
-        ? std::max<uint32_t>(staticGrain, staticCount / (numSlots * staticGrainDiv))
-        : staticGrain;
-    const uint32_t skChunks = (skinnedCount > 0u) ? ((skinnedCount + skGrain - 1u) / skGrain) : 0u;
-    const uint32_t stChunks = (staticCount > 0u) ? ((staticCount + stGrain - 1u) / stGrain) : 0u;
-    const uint32_t totalChunks = skChunks + stChunks;
     const bool runParallel = (totalChunks > 0u) && g_mtEnqueue && g_pool && g_pool->active() &&
                              totalChunks >= 2u && (totalJobs >= minParallelJobs || skinnedCount >= 8u);
+
+    float skmInvZoom = snap.invZoom;
+    float r84c = 1.0f;
+    float r8b8 = 1.0f;
+    if (skinnedCount > 0u) {
+        if (snap.viewDup) {
+            using FnGetFloat = float (__attribute__((thiscall)) *)(void*);
+            skmInvZoom = reinterpret_cast<FnGetFloat>(vtblOf(snap.viewDup)[0x2C / 4])(snap.viewDup);
+        }
+        const uint8_t* renderer = g_rendererPtr ? static_cast<const uint8_t*>(*g_rendererPtr) : nullptr;
+        if (renderer) {
+            r84c = cfieldAt<float>(renderer, 0x84C);
+            r8b8 = cfieldAt<float>(renderer, 0x8B8);
+        }
+    }
 
     EnqueueWorkCtx workCtx{};
     workCtx.snap = &snap;
@@ -623,8 +886,16 @@ bool dispatchStaticAndSkinnedBatch(FrameSnapshot& snap,
     workCtx.skGrain = skGrain;
     workCtx.skChunks = skChunks;
     workCtx.stGrain = stGrain;
+    workCtx.basePoolSlot = savedPoolNext;
+    workCtx.skStride = skStride;
+    workCtx.stStride = stStride;
+    workCtx.stBaseOffset = skChunks * skStride;
+    workCtx.poolCap = neededEntries;
+    workCtx.skmLodScale84C = r84c;
+    workCtx.skmLodScale8B8 = r8b8;
+    workCtx.skmInvZoom = skmInvZoom;
     workCtx.allowDirectShaderLookup = !runParallel;
-    workCtx.nextPoolSlot.store(savedPoolNext, std::memory_order_relaxed);
+    workCtx.overflowPoolSlot.store(savedPoolNext + reservedSlots, std::memory_order_relaxed);
 
     if (totalChunks > 0u) {
         if (runParallel) {
@@ -638,6 +909,8 @@ bool dispatchStaticAndSkinnedBatch(FrameSnapshot& snap,
     // Resolve any newly-seen shader bitmask keys strictly on the main thread (D3D9 / D3DX safe)
     // so subsequent frames hit g_knownStaticShaders / g_knownSkinnedShaders lock-free.
     for (uint32_t w = 0; w < numSlots; ++w) {
+        g_statDynLightKeptFast += g_workerScratch[w].dynLightKeptFast;
+        g_statDynLightHitFb += g_workerScratch[w].dynLightHitFb;
         for (uint32_t key : g_workerScratch[w].missingStaticKeys) {
             void* dummy = nullptr;
             if (!g_knownStaticShaders.find(key, dummy)) {
@@ -653,10 +926,13 @@ bool dispatchStaticAndSkinnedBatch(FrameSnapshot& snap,
         }
     }
 
-    pool->next = workCtx.nextPoolSlot.load(std::memory_order_relaxed);
+    uint32_t finalPoolNext = workCtx.overflowPoolSlot.load(std::memory_order_relaxed);
+    if (finalPoolNext > neededEntries) finalPoolNext = neededEntries;
+    pool->next = finalPoolNext;
     if (outAfterParallelQpc && g_logEnabled) *outAfterParallelQpc = qpcNow();
 
     uint32_t totalCulled = 0;
+    uint32_t inlineQueuedStats = 0;
     uint64_t mergedEntries = 0;
     for (uint32_t w = 0; w < numSlots; ++w) {
         totalCulled += g_workerScratch[w].culledMaterials;
@@ -670,8 +946,28 @@ bool dispatchStaticAndSkinnedBatch(FrameSnapshot& snap,
                 swapD3DTextureMainThread(entryLmSlot, nullptr);
             }
             if (it.queue) {
+                // Inline RenderQueue::add (RendDX9+0x03BEC0) fast path; fall back if disabled,
+                // shader missing, or vector capacity full.
+                if (cfieldAt<uint8_t>(it.queue, 0x288) != 0 &&
+                    cfieldAt<void*>(it.entry, 0x138) != nullptr) {
+                    auto& entries = fieldAt<VC71Vector<uint8_t*>>(it.queue, 0x278);
+                    if (entries.first && entries.last < entries.end) {
+                        *entries.last++ = it.entry;
+                        ++inlineQueuedStats;
+                        continue;
+                    }
+                }
                 g_renderQueueAdd(it.queue, it.entry);
             }
+        }
+    }
+    if (inlineQueuedStats > 0u && g_rendererBasePtr && *g_rendererBasePtr) {
+        using FnGetPtr = void* (__attribute__((thiscall)) *)(void*);
+        void* stats = reinterpret_cast<FnGetPtr>(vtblOf(*g_rendererBasePtr)[0x6C / 4])(*g_rendererBasePtr);
+        if (stats) {
+            const uint32_t idx = cfieldAt<uint32_t>(stats, 0x14);
+            fieldAt<uint32_t>(stats, 0x04 + idx * 4u) += inlineQueuedStats;
+            fieldAt<uint32_t>(stats, 0x10) += inlineQueuedStats;
         }
     }
     fieldAt<uint32_t>(smr, 0x5C) += totalCulled;

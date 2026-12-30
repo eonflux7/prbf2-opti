@@ -685,4 +685,91 @@ void executeDirectOps(IDirect3DDevice9* dev,
     }
 }
 
+void executeSmWorldPsFixup(IDirect3DDevice9* dev,
+                           RenderQueueEntryRaw* entry,
+                           const InstStmWorldPsFixup& fx,
+                           uint8_t* globalConstBlk) {
+    if (!g_smWorldPsUploaded) {
+        alignas(16) static constexpr float kIdentity4x3[12] = {
+            1.0f, 0.0f, 0.0f, 0.0f,
+            0.0f, 1.0f, 0.0f, 0.0f,
+            0.0f, 0.0f, 1.0f, 0.0f
+        };
+        dev->SetPixelShaderConstantF(static_cast<UINT>(fx.worldPsReg), kIdentity4x3, fx.worldPsCount);
+        if (g_profileEnabled) ++g_statConstWrites;
+        g_smWorldPsUploaded = true;
+    } else {
+        if (g_profileEnabled) ++g_statConstSkipped;
+    }
+
+    uint8_t* blocks[5];
+    fillEntryBlocks(blocks, entry, globalConstBlk);
+    uint8_t* wBlk = blocks[fx.worldBlockIdx];
+    uint8_t* lBlk = blocks[fx.lightsBlockIdx];
+    if (!wBlk || !lBlk) return;
+
+    const float* f = *reinterpret_cast<const float* const*>(lBlk + fx.lightsByteOffset + 4);
+    if (!f) return;
+
+    const float* m = reinterpret_cast<const float*>(wBlk + fx.worldByteOffset + 4);
+    const float dx = f[3], dy = f[4], dz = f[5];
+    float wx, wy, wz;
+    if (fx.worldPsTranspose) {
+        wx = dx * m[0] + dy * m[4] + dz * m[8];
+        wy = dx * m[1] + dy * m[5] + dz * m[9];
+        wz = dx * m[2] + dy * m[6] + dz * m[10];
+    } else {
+        wx = dx * m[0] + dy * m[1] + dz * m[2];
+        wy = dx * m[4] + dy * m[5] + dz * m[6];
+        wz = dx * m[8] + dy * m[9] + dz * m[10];
+    }
+
+    const uint32_t keyDwords = (fx.lightsPsCount >= 5u) ? 9u
+                             : (fx.lightsPsCount >= 4u) ? 8u : 4u;
+    bool same = false;
+    if (g_smLightsPsUploaded) {
+        const float ex = wx - g_smLastWorldDir[0];
+        const float ey = wy - g_smLastWorldDir[1];
+        const float ez = wz - g_smLastWorldDir[2];
+        constexpr float kDirEps = 2e-5f;
+        if (ex >= -kDirEps && ex <= kDirEps &&
+            ey >= -kDirEps && ey <= kDirEps &&
+            ez >= -kDirEps && ez <= kDirEps) {
+            uint32_t diff = 0u;
+            for (uint32_t i = 0; i < keyDwords; ++i) {
+                uint32_t cur;
+                std::memcpy(&cur, f + 6 + i, 4);
+                diff |= (cur ^ g_smLastLightKey[i]);
+            }
+            same = (diff == 0u);
+        }
+    }
+
+    if (same) {
+        if (g_profileEnabled) ++g_statConstSkipped;
+        return;
+    }
+
+    alignas(16) float lregs[5][4] = {};
+    lregs[1][0] = wx;   lregs[1][1] = wy;   lregs[1][2] = wz;   lregs[1][3] = 0.0f;
+    lregs[2][0] = f[6]; lregs[2][1] = f[7]; lregs[2][2] = f[8]; lregs[2][3] = f[9];
+    if (fx.lightsPsCount >= 4u) {
+        lregs[3][0] = f[10]; lregs[3][1] = f[11]; lregs[3][2] = f[12]; lregs[3][3] = f[13];
+    }
+    if (fx.lightsPsCount >= 5u) {
+        lregs[4][0] = f[14];
+    }
+    dev->SetPixelShaderConstantF(static_cast<UINT>(fx.lightsPsReg), &lregs[0][0], fx.lightsPsCount);
+    if (g_profileEnabled) ++g_statConstWrites;
+
+    g_smLastWorldDir[0] = wx;
+    g_smLastWorldDir[1] = wy;
+    g_smLastWorldDir[2] = wz;
+    for (uint32_t i = 0; i < keyDwords; ++i) {
+        std::memcpy(&g_smLastLightKey[i], f + 6 + i, 4);
+    }
+    g_smLightsPsUploaded = true;
+    g_lastDirectLightsRegs = 0;
+}
+
 } // namespace propti::ra

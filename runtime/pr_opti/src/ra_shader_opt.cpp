@@ -66,6 +66,10 @@ alignas(16) uint32_t g_dedupVal[32][4] = {};
 uint32_t g_dedupValidMask = 0;
 alignas(16) float g_lastDirectLights[15] = {};
 uint8_t g_lastDirectLightsRegs = 0;
+bool g_smWorldPsUploaded = false;
+bool g_smLightsPsUploaded = false;
+float g_smLastWorldDir[3] = {};
+uint32_t g_smLastLightKey[9] = {};
 
 DWORD g_lastRsVal[4] = {};
 bool g_lastRsValid[4] = {};
@@ -103,6 +107,262 @@ constexpr uintptr_t kRenderQueue_SortModeOff      = 0x0C;
 constexpr int       kSlot_Renderer_IsExpansionPack = 0xAC / 4;
 constexpr uintptr_t kFn_QueueProfiler_Begin       = 0x0479F0; // mov [g_currentQueueProfiler], ecx; ret
 constexpr uintptr_t kFn_QueueProfiler_End         = 0x047A00; // mov eax, [g_defaultQueueProfiler]; mov [g_currentQueueProfiler], eax; ret
+
+// Local verified retail RendDX9.dll RVAs/offsets for Material::applyStreams + DIP cache (Wave B1)
+constexpr uintptr_t kVtable_BundledMeshMaterial   = 0x21A6CC; // applyStreams=0x0E9EE0 (stream 0 + vdecl + ib)
+constexpr uintptr_t kVtable_SkinnedMeshMaterial   = 0x21BFC0; // applyStreams=0x10FBC0 (stream 0 + vdecl + ib)
+constexpr uintptr_t kVtable_StaticMeshMaterial    = 0x21C4E4; // applyStreams=0x119440 (streams 0..N-1 + vdecl + ib)
+constexpr uintptr_t kRaShader_BuildSerialOff      = 0x174;    // uint32_t m_buildSerial (verified at 0x0E9EF1/0x10FBD1/0x11944E)
+constexpr uintptr_t kStateMgr_CurIBOff            = 0x1E70;   // void* indices (verified in preDrawApply 0x026CB0+0xFA)
+constexpr uintptr_t kStateMgr_DirtyIBOff          = 0x1E74;   // uint32_t indicesDirty (verified in preDrawApply 0x026CB0+0xEF)
+constexpr uintptr_t kStateMgr_MaxStreamTouchedOff = 0x1EA0;   // uint32_t maxStreamTouched (verified in preDrawApply 0x026CB0+0xE7)
+
+static void* g_vtBundledMeshMat = nullptr;
+static void* g_vtSkinnedMeshMat = nullptr;
+static void* g_vtStaticMeshMat  = nullptr;
+
+struct CachedMatStream {
+    void* vb;
+    uint32_t offset;
+    uint32_t stride;
+};
+
+struct MaterialStreamEntry {
+    uint64_t key = 0; // (uintptr_t(mat) << 32) | buildSerial; 0 == empty
+    void** matVtbl = nullptr;
+    void* vdecl = nullptr;
+    void* ib = nullptr;
+    const void* liveTagA = nullptr; // live buffer/owner validation against mid-match UAF reuse
+    const void* liveTagB = nullptr;
+    uint8_t streamCount = 0;
+    uint8_t hasDip = 0;
+    uint8_t nonCacheable = 0;
+    uint8_t pad = 0;
+    CachedMatStream streams[8]{};
+    MaterialDipParams dip{};
+};
+
+static inline void readMaterialLiveTags(const void* mat, void** matVtbl,
+                                        const void*& outA, const void*& outB) noexcept {
+    const auto* mb = static_cast<const uint8_t*>(mat);
+    if (matVtbl == g_vtStaticMeshMat) {
+        outA = *reinterpret_cast<const void* const*>(mb + 0x1F4); // ownerPtr
+        outB = *reinterpret_cast<const void* const*>(mb + 0x18);  // streamVecFirst
+    } else if (matVtbl == g_vtSkinnedMeshMat) {
+        outA = *reinterpret_cast<const void* const*>(mb + 0x194); // vb
+        outB = *reinterpret_cast<const void* const*>(mb + 0x19C); // ib
+    } else { // BundledMeshMaterial
+        outA = *reinterpret_cast<const void* const*>(mb + 0x178); // vb
+        outB = *reinterpret_cast<const void* const*>(mb + 0x180); // ib
+    }
+}
+
+static std::vector<MaterialStreamEntry> g_matStreamCache;
+static uint32_t g_matStreamCacheCount = 0;
+static uint64_t g_statMatStreamHits = 0;
+static uint64_t g_statMatStreamMisses = 0;
+
+static inline uint32_t hashMatStreamKey(uint64_t k) noexcept {
+    k ^= k >> 33;
+    k *= 0xFF51AFD7ED558CCDULL;
+    k ^= k >> 33;
+    return static_cast<uint32_t>(k);
+}
+
+[[gnu::noinline]] static void growMatStreamCache(uint32_t newCap) {
+    std::vector<MaterialStreamEntry> next(newCap);
+    const uint32_t mask = newCap - 1u;
+    for (const auto& e : g_matStreamCache) {
+        if (e.key == 0u) continue;
+        uint32_t idx = hashMatStreamKey(e.key) & mask;
+        while (next[idx].key != 0u) {
+            idx = (idx + 1u) & mask;
+        }
+        next[idx] = e;
+    }
+    g_matStreamCache.swap(next);
+}
+
+static inline void upsertMatStreamCache(const MaterialStreamEntry& entry) {
+    if (g_matStreamCache.empty()) {
+        growMatStreamCache(2048u);
+    } else if ((g_matStreamCacheCount + 1u) * 10u >= static_cast<uint32_t>(g_matStreamCache.size()) * 7u) {
+        growMatStreamCache(static_cast<uint32_t>(g_matStreamCache.size()) * 2u);
+    }
+    const uint32_t mask = static_cast<uint32_t>(g_matStreamCache.size()) - 1u;
+    uint32_t idx = hashMatStreamKey(entry.key) & mask;
+    for (;;) {
+        MaterialStreamEntry& s = g_matStreamCache[idx];
+        if (s.key == 0u) {
+            s = entry;
+            ++g_matStreamCacheCount;
+            return;
+        }
+        if (s.key == entry.key) {
+            s = entry;
+            return;
+        }
+        idx = (idx + 1u) & mask;
+    }
+}
+
+bool applyMaterialStreamsCached(void* mat,
+                                void** matVtbl,
+                                RaShaderRaw* shader,
+                                MaterialDipParams& outDip,
+                                bool& outHasDip) {
+    using namespace proffsets::renddx9;
+    const bool knownMat =
+        (matVtbl == g_vtStaticMeshMat ||
+         matVtbl == g_vtBundledMeshMat ||
+         matVtbl == g_vtSkinnedMeshMat);
+    if (__builtin_expect(!knownMat || !g_stateManagerPtr || !*g_stateManagerPtr || !shader, 0)) {
+        if (reinterpret_cast<FnApplyStreams>(matVtbl[kSlot_Mat_ApplyStreams])(mat, shader) == 0) {
+            outHasDip = false;
+            return false;
+        }
+        outHasDip = fetchMaterialDip(mat, matVtbl, outDip);
+        return true;
+    }
+
+    const uint32_t buildSerial = *reinterpret_cast<const uint32_t*>(
+        reinterpret_cast<const uint8_t*>(shader) + kRaShader_BuildSerialOff);
+    const uint64_t key = (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(mat)) << 32) |
+                         static_cast<uint64_t>(buildSerial);
+    auto* const smBase = static_cast<uint8_t*>(*g_stateManagerPtr);
+
+    const void* liveTagA = nullptr;
+    const void* liveTagB = nullptr;
+    readMaterialLiveTags(mat, matVtbl, liveTagA, liveTagB);
+
+    if (__builtin_expect(!g_matStreamCache.empty(), 1)) {
+        const uint32_t mask = static_cast<uint32_t>(g_matStreamCache.size()) - 1u;
+        uint32_t idx = hashMatStreamKey(key) & mask;
+        for (;;) {
+            const MaterialStreamEntry& s = g_matStreamCache[idx];
+            if (s.key == 0u) break;
+            if (s.key == key) {
+                if (__builtin_expect(s.matVtbl == matVtbl && !s.nonCacheable &&
+                                     s.liveTagA == liveTagA && s.liveTagB == liveTagB, 1)) {
+                    auto*& smVDecl = *reinterpret_cast<void**>(smBase + kStateMgr_CurVDeclOff);
+                    if (smVDecl != s.vdecl) {
+                        smVDecl = s.vdecl;
+                        *reinterpret_cast<uint32_t*>(smBase + kStateMgr_DirtyVDeclOff) = 1u;
+                    }
+                    auto* const smVBs     = reinterpret_cast<void**>(smBase + kStateMgr_StreamVBBaseOff);
+                    auto* const smOffsets = reinterpret_cast<uint32_t*>(smBase + kStateMgr_StreamOffsetBaseOff);
+                    auto* const smStrides = reinterpret_cast<uint32_t*>(smBase + kStateMgr_StreamStrideBaseOff);
+                    auto* const smDirty   = reinterpret_cast<uint32_t*>(smBase + kStateMgr_StreamDirtyBaseOff);
+                    auto& smMaxStr        = *reinterpret_cast<uint32_t*>(smBase + kStateMgr_MaxStreamTouchedOff);
+                    const uint32_t sc = s.streamCount;
+                    if (sc > 0u && smMaxStr < sc - 1u) {
+                        smMaxStr = sc - 1u;
+                    }
+                    for (uint32_t st = 0; st < sc; ++st) {
+                        const CachedMatStream& cs = s.streams[st];
+                        if (smVBs[st] != cs.vb || smOffsets[st] != cs.offset || smStrides[st] != cs.stride) {
+                            smVBs[st]     = cs.vb;
+                            smOffsets[st] = cs.offset;
+                            smStrides[st] = cs.stride;
+                            smDirty[st]   = 1u;
+                        }
+                    }
+                    auto*& smIB = *reinterpret_cast<void**>(smBase + kStateMgr_CurIBOff);
+                    if (smIB != s.ib) {
+                        smIB = s.ib;
+                        *reinterpret_cast<uint32_t*>(smBase + kStateMgr_DirtyIBOff) = 1u;
+                    }
+                    outDip = s.dip;
+                    outHasDip = (s.hasDip != 0);
+                    if (g_profileEnabled) ++g_statMatStreamHits;
+                    return true;
+                }
+                if (s.matVtbl == matVtbl && s.nonCacheable) {
+                    if (reinterpret_cast<FnApplyStreams>(matVtbl[kSlot_Mat_ApplyStreams])(mat, shader) == 0) {
+                        outHasDip = false;
+                        return false;
+                    }
+                    outHasDip = fetchMaterialDip(mat, matVtbl, outDip);
+                    return true;
+                }
+                break;
+            }
+            idx = (idx + 1u) & mask;
+        }
+    }
+
+    // Cache miss: observe exact StateManager streams/IB/VDecl bound by retail applyStreams().
+    auto* const smVBs     = reinterpret_cast<void**>(smBase + kStateMgr_StreamVBBaseOff);
+    auto* const smOffsets = reinterpret_cast<uint32_t*>(smBase + kStateMgr_StreamOffsetBaseOff);
+    auto* const smStrides = reinterpret_cast<uint32_t*>(smBase + kStateMgr_StreamStrideBaseOff);
+    auto* const smDirty   = reinterpret_cast<uint32_t*>(smBase + kStateMgr_StreamDirtyBaseOff);
+    auto& smMaxStr        = *reinterpret_cast<uint32_t*>(smBase + kStateMgr_MaxStreamTouchedOff);
+
+    void* const kStreamSentinel = reinterpret_cast<void*>(static_cast<uintptr_t>(1u));
+    const uint32_t oldMaxStr = smMaxStr;
+    void* oldVB[8];
+    uint32_t oldOff[8], oldStr[8], oldDirty[8];
+    for (uint32_t st = 0; st < 8u; ++st) {
+        oldVB[st] = smVBs[st];
+        oldOff[st] = smOffsets[st];
+        oldStr[st] = smStrides[st];
+        oldDirty[st] = smDirty[st];
+        smVBs[st] = kStreamSentinel;
+        smDirty[st] = 0u;
+    }
+    smMaxStr = 0u;
+
+    const uint8_t ok = reinterpret_cast<FnApplyStreams>(matVtbl[kSlot_Mat_ApplyStreams])(mat, shader);
+    const uint32_t newMaxStr = smMaxStr;
+    smMaxStr = (oldMaxStr > newMaxStr) ? oldMaxStr : newMaxStr;
+
+    if (!ok) {
+        for (uint32_t st = 0; st < 8u; ++st) {
+            smVBs[st] = oldVB[st];
+            smOffsets[st] = oldOff[st];
+            smStrides[st] = oldStr[st];
+            smDirty[st] = oldDirty[st];
+        }
+        outHasDip = false;
+        return false;
+    }
+
+    MaterialStreamEntry entry{};
+    entry.key = key;
+    entry.matVtbl = matVtbl;
+    entry.vdecl = *reinterpret_cast<void**>(smBase + kStateMgr_CurVDeclOff);
+    entry.ib = *reinterpret_cast<void**>(smBase + kStateMgr_CurIBOff);
+    readMaterialLiveTags(mat, matVtbl, entry.liveTagA, entry.liveTagB);
+
+    bool contiguous = (newMaxStr < 8u);
+    uint32_t sc = 0u;
+    for (uint32_t st = 0; st < 8u; ++st) {
+        const bool touched = (smDirty[st] != 0u && smVBs[st] != kStreamSentinel);
+        if (touched) {
+            if (st != sc) contiguous = false;
+            entry.streams[st] = CachedMatStream{smVBs[st], smOffsets[st], smStrides[st]};
+            if (st == sc) ++sc;
+            smDirty[st] = (oldDirty[st] != 0u ||
+                           smVBs[st] != oldVB[st] ||
+                           smOffsets[st] != oldOff[st] ||
+                           smStrides[st] != oldStr[st]) ? 1u : 0u;
+        } else {
+            smVBs[st] = oldVB[st];
+            smOffsets[st] = oldOff[st];
+            smStrides[st] = oldStr[st];
+            smDirty[st] = oldDirty[st];
+        }
+    }
+
+    outHasDip = fetchMaterialDip(mat, matVtbl, outDip);
+    entry.dip = outDip;
+    entry.hasDip = outHasDip ? 1u : 0u;
+    entry.streamCount = static_cast<uint8_t>(sc);
+    entry.nonCacheable = (contiguous && sc > 0u) ? 0u : 1u;
+    upsertMatStreamCache(entry);
+    if (g_profileEnabled) ++g_statMatStreamMisses;
+    return true;
+}
 
 using FnFlushWithArg       = void (__attribute__((thiscall)) *)(void*, uint8_t);
 using FnQueueProfilerBegin = void (__attribute__((thiscall)) *)(void*);
@@ -394,6 +654,9 @@ static PR_HOOK_ALIGN void __attribute__((thiscall)) hookRaShaderDraw(RaShaderRaw
                      static_cast<uint32_t>(g_activePlan->directConstOps.size()),
                      g_activePlan->directConstMetas.data(),
                      globalConstBlk, g_activePlan->hasConstBytesOp);
+    if (__builtin_expect(g_activePlan->smWorldPsFixup.active, 0)) {
+        executeSmWorldPsFixup(self->device, entry, g_activePlan->smWorldPsFixup, globalConstBlk);
+    }
     if (__builtin_expect(g_activePlan->hasConstBytesOp && g_templateDirectDirty, 0)) {
         reapplyTemplateDirectOps(self->device, self->effect, g_activePlan, entry, globalConstBlk);
     }
@@ -439,6 +702,9 @@ void emitNonInstancedDirectLoop(IDirect3DDevice9* dev,
 
         flushTemplateDirectOps(dev, eff, plan, e, globalConstBlk);
         executeDirectOps(dev, eff, e, constOps, constCount, constMetas, globalConstBlk, hasConstBytes);
+        if (__builtin_expect(plan->smWorldPsFixup.active, 0)) {
+            executeSmWorldPsFixup(dev, e, plan->smWorldPsFixup, globalConstBlk);
+        }
         if (__builtin_expect(hasConstBytes && g_templateDirectDirty, 0)) {
             reapplyTemplateDirectOps(dev, eff, plan, e, globalConstBlk);
         }
@@ -470,6 +736,9 @@ void emitNonInstancedDirectLoop(IDirect3DDevice9* dev,
             }
         }
         executeDirectOps(dev, eff, e, constOps, constCount, constMetas, globalConstBlk, hasConstBytes);
+        if (__builtin_expect(plan->smWorldPsFixup.active, 0)) {
+            executeSmWorldPsFixup(dev, e, plan->smWorldPsFixup, globalConstBlk);
+        }
         if (__builtin_expect(hasConstBytes && g_templateDirectDirty, 0)) {
             reapplyTemplateDirectOps(dev, eff, plan, e, globalConstBlk);
         }
@@ -581,7 +850,7 @@ static PR_HOOK_ALIGN void __attribute__((thiscall)) hookRenderQueueDrawWalkNear(
     const uint32_t count = static_cast<uint32_t>(vec.size());
     if (count == 0) return;
 
-    if (count <= 8 || !g_raBeginPass || !g_raEndPass) {
+    if (!g_raBeginPass || !g_raEndPass) {
         g_origDrawWalkNear(rawSelf);
         if (g_profileEnabled) g_ticksWalkNear += (qpcNowRa() - t0);
         return;
@@ -602,6 +871,115 @@ static PR_HOOK_ALIGN void __attribute__((thiscall)) hookRenderQueueDrawWalkNear(
         : nullptr;
     if (!shader) {
         g_origDrawWalkNear(rawSelf);
+        if (g_profileEnabled) g_ticksWalkNear += (qpcNowRa() - t0);
+        return;
+    }
+
+    // Compact stack-allocated fast path for small queues (1 <= count <= 8):
+    // avoids hash-table overhead while still using cached Material::applyStreams + DIP + direct loop.
+    if (count <= 8u) {
+        MatBucket smallBuckets[8];
+        uint32_t smallNext[8];
+        uint32_t numBuckets = 0u;
+        for (uint32_t i = 0; i < count; ++i) {
+            RenderQueueEntryRaw* e = items[i];
+            if (!e || !e->material) continue;
+            const float dist = safeEntryDist(e);
+            void* mat = e->material;
+            uint32_t found = numBuckets;
+            for (uint32_t b = 0; b < numBuckets; ++b) {
+                if (smallBuckets[b].material == mat) { found = b; break; }
+            }
+            if (found == numBuckets) {
+                smallBuckets[numBuckets++] = MatBucket{mat, i, i, dist};
+            } else {
+                MatBucket& b = smallBuckets[found];
+                smallNext[b.tail] = i;
+                b.tail = i;
+                if (dist < b.minDist) b.minDist = dist;
+            }
+        }
+        for (uint32_t b = 0; b < numBuckets; ++b) {
+            smallNext[smallBuckets[b].tail] = 0xFFFFFFFFu;
+        }
+        const uint32_t sortMode = *reinterpret_cast<const uint32_t*>(q + kRenderQueue_SortModeOff);
+        if (sortMode == 1u && numBuckets > 1u) {
+            for (uint32_t i = 1u; i < numBuckets; ++i) {
+                const MatBucket key = smallBuckets[i];
+                uint32_t j = i;
+                while (j > 0u && key.minDist < smallBuckets[j - 1u].minDist) {
+                    smallBuckets[j] = smallBuckets[j - 1u];
+                    --j;
+                }
+                smallBuckets[j] = key;
+            }
+        }
+
+        *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(shader) + kRaShader_QueueProfilerOff) = q + kRenderQueue_ProfilerOff;
+        void** shVtbl = *reinterpret_cast<void***>(shader);
+        if (!reinterpret_cast<FnBegin>(shVtbl[kSlot_RaShader_Begin])(shader, firstNonNull)) {
+            if (g_profileEnabled) g_ticksWalkNear += (qpcNowRa() - t0);
+            return;
+        }
+        g_raBeginPass(shader, 0);
+        if (g_profileEnabled) g_statWalkNearGroups += numBuckets;
+
+        const bool fastRaSlotsOk =
+            (g_stateManagerPtr && *g_stateManagerPtr && g_stateMgrPreDraw &&
+             canUseFastRaSlots(*reinterpret_cast<void***>(shader), shader));
+        uint8_t* const globalConstBlk = getGlobalConstBlock(g_raShaderConstantsPtr);
+
+        uint32_t failedBucket = numBuckets;
+        for (uint32_t b = 0; b < numBuckets; ++b) {
+            const MatBucket& bucket = smallBuckets[b];
+            void* mat = bucket.material;
+            void** matVtbl = *reinterpret_cast<void***>(mat);
+            RenderQueueEntryRaw* firstEntry = items[bucket.head];
+            MaterialDipParams dip{};
+            bool hasDip = false;
+            if (!applyMaterialStreamsCached(mat, matVtbl, shader, dip, hasDip)) {
+                failedBucket = b;
+                break;
+            }
+            g_materialStateDirty = true;
+            g_cachedMat.material = nullptr;
+            shVtbl = *reinterpret_cast<void***>(shader);
+            reinterpret_cast<FnApplyTemplate>(shVtbl[kSlot_RaShader_ApplyTemplate])(shader, firstEntry);
+
+            const PassPlan* plan = g_activePlan;
+            const bool canFastLoop =
+                (fastRaSlotsOk && plan && plan->canBypass && plan->shader == shader &&
+                 (plan->instanceFallbackOps.empty() || plan->instanceFallbackOnlyRs));
+
+            if (canFastLoop) {
+                if (!hasDip) continue;
+                emitNonInstancedDirectLoop(shader->device, shader->effect, plan, dip,
+                                           items, smallNext, bucket.head, globalConstBlk);
+            } else {
+                emitVirtualFallbackLoop(shader, shVtbl, items, smallNext, bucket.head);
+            }
+        }
+
+        g_raEndPass(shader);
+        shVtbl = *reinterpret_cast<void***>(shader);
+        reinterpret_cast<FnEnd>(shVtbl[kSlot_RaShader_End])(shader);
+
+        if (__builtin_expect(failedBucket < numBuckets, 0)) {
+            RenderQueueEntryRaw* rem[8];
+            uint32_t w = 0u;
+            for (uint32_t b = failedBucket; b < numBuckets; ++b) {
+                uint32_t idx = smallBuckets[b].head;
+                while (idx != 0xFFFFFFFFu) {
+                    rem[w++] = items[idx];
+                    idx = smallNext[idx];
+                }
+            }
+            if (w > 0u) {
+                std::memcpy(items, rem, w * sizeof(RenderQueueEntryRaw*));
+                vec.last = vec.first + w;
+                g_origDrawWalkNear(rawSelf);
+            }
+        }
         if (g_profileEnabled) g_ticksWalkNear += (qpcNowRa() - t0);
         return;
     }
@@ -707,17 +1085,21 @@ static PR_HOOK_ALIGN void __attribute__((thiscall)) hookRenderQueueDrawWalkNear(
 
     bool bucket0PreApplied = false;
     bool bucket0Failed = false;
+    MaterialDipParams bucket0Dip{};
+    bool bucket0HasDip = false;
     const PassPlan* callPlan = nullptr;
     IDirect3DVertexShader9* callOrigVs = nullptr;
     uint32_t callVbBaseOffset = 0;
     const bool callInstActive =
         (g_optInstancing && fastRaSlotsOk && !isInstProbeEnabled() &&
          tryPrepareInstancedWalkNear(shader, items, nextArr, count, numBuckets, globalConstBlk,
-                                      bucket0PreApplied, bucket0Failed, callPlan, callOrigVs, callVbBaseOffset));
+                                      bucket0PreApplied, bucket0Failed, bucket0Dip, bucket0HasDip,
+                                      callPlan, callOrigVs, callVbBaseOffset));
 
     uint32_t failedBucket = numBuckets;
     if (callInstActive) {
         failedBucket = executeInstancedWalkNear(shader, items, nextArr, numBuckets,
+                                                bucket0Dip, bucket0HasDip,
                                                 callPlan, callOrigVs, callVbBaseOffset, globalConstBlk);
     } else if (bucket0Failed) {
         failedBucket = 0;
@@ -727,8 +1109,10 @@ static PR_HOOK_ALIGN void __attribute__((thiscall)) hookRenderQueueDrawWalkNear(
             void* mat = bucket.material;
             void** matVtbl = *reinterpret_cast<void***>(mat);
             RenderQueueEntryRaw* firstEntry = items[bucket.head];
+            MaterialDipParams dip{};
+            bool hasDip = false;
             if (!(b == 0 && bucket0PreApplied)) {
-                if (reinterpret_cast<FnApplyStreams>(matVtbl[kSlot_Mat_ApplyStreams])(mat, shader) == 0) {
+                if (!applyMaterialStreamsCached(mat, matVtbl, shader, dip, hasDip)) {
                     failedBucket = b;
                     break;
                 }
@@ -736,6 +1120,9 @@ static PR_HOOK_ALIGN void __attribute__((thiscall)) hookRenderQueueDrawWalkNear(
                 g_cachedMat.material = nullptr;
                 shVtbl = *reinterpret_cast<void***>(shader);
                 reinterpret_cast<FnApplyTemplate>(shVtbl[kSlot_RaShader_ApplyTemplate])(shader, firstEntry);
+            } else {
+                dip = bucket0Dip;
+                hasDip = bucket0HasDip;
             }
 
             const PassPlan* plan = g_activePlan;
@@ -744,8 +1131,7 @@ static PR_HOOK_ALIGN void __attribute__((thiscall)) hookRenderQueueDrawWalkNear(
                  (plan->instanceFallbackOps.empty() || plan->instanceFallbackOnlyRs));
 
             if (canFastLoop) {
-                MaterialDipParams dip{};
-                if (!fetchMaterialDip(mat, matVtbl, dip)) continue;
+                if (!hasDip) continue;
 
                 IDirect3DDevice9* const dev = shader->device;
                 ID3DXEffect* const eff = shader->effect;
@@ -764,8 +1150,6 @@ static PR_HOOK_ALIGN void __attribute__((thiscall)) hookRenderQueueDrawWalkNear(
             } else {
                 emitVirtualFallbackLoop(shader, shVtbl, items, nextArr, bucket.head);
                 if (__builtin_expect(isInstProbeEnabled() && plan && plan->canBypass && plan->shader == shader, 0)) {
-                    MaterialDipParams dip{};
-                    fetchMaterialDip(mat, matVtbl, dip);
                     probeAnalyzeWalkNearBucket(plan, shader->device, items, nextArr, bucket.head, dip.primitiveCount);
                 }
             }
@@ -892,6 +1276,8 @@ static PR_HOOK_ALIGN void __attribute__((thiscall)) hookRenderQueueDrawWalkDefau
     uint32_t passCount = 0;
     void* lastMaterial = nullptr;
     void* lastMatParams = nullptr;
+    MaterialDipParams lastDip{};
+    bool lastHasDip = false;
     uint32_t lastKey = 0;
     bool transparentStatesReady = false;
 
@@ -955,10 +1341,17 @@ static PR_HOOK_ALIGN void __attribute__((thiscall)) hookRenderQueueDrawWalkDefau
                     lastMatParams = nullptr;
                     g_cachedMat.material = nullptr;
                     void** matVtbl = *reinterpret_cast<void***>(e->material);
-                    draw = (reinterpret_cast<FnApplyStreams>(matVtbl[kSlot_Mat_ApplyStreams])(e->material, shader) != 0);
+                    MaterialDipParams tmpDip{};
+                    bool tmpHasDip = false;
+                    draw = applyMaterialStreamsCached(e->material, matVtbl, shader, tmpDip, tmpHasDip);
                     if (draw) {
                         lastMaterial = e->material;
+                        lastDip = tmpDip;
+                        lastHasDip = tmpHasDip;
                         g_materialStateDirty = true;
+                    } else {
+                        lastMaterial = nullptr;
+                        lastHasDip = false;
                     }
                 }
 
@@ -975,9 +1368,8 @@ static PR_HOOK_ALIGN void __attribute__((thiscall)) hookRenderQueueDrawWalkDefau
                     if (passCount == 1 && plan && plan->canBypass && plan->shader == shader &&
                         (plan->instanceFallbackOps.empty() || plan->instanceFallbackOnlyRs) &&
                         g_stateMgrPreDraw && canUseFastRaSlots(shVtbl, shader)) {
-                        void** matVtbl = *reinterpret_cast<void***>(e->material);
-                        MaterialDipParams dip{};
-                        if (fetchMaterialDip(e->material, matVtbl, dip)) {
+                        if (lastHasDip) {
+                            const MaterialDipParams& dip = lastDip;
                             IDirect3DDevice9* const dev = shader->device;
                             ID3DXEffect* const eff = shader->effect;
                             void* const runMat = e->material;
@@ -1030,6 +1422,9 @@ static PR_HOOK_ALIGN void __attribute__((thiscall)) hookRenderQueueDrawWalkDefau
                                     ++runCommitSkip;
                                 }
                                 executeDirectOps(dev, eff, fe, constOps, constCount, constMetas, globalConstBlk, hasConstBytes);
+                                if (__builtin_expect(plan->smWorldPsFixup.active, 0)) {
+                                    executeSmWorldPsFixup(dev, fe, plan->smWorldPsFixup, globalConstBlk);
+                                }
                                 if (__builtin_expect(hasConstBytes && g_templateDirectDirty, 0)) {
                                     reapplyTemplateDirectOps(dev, eff, plan, fe, globalConstBlk);
                                     if (transparentPass) {
@@ -1164,13 +1559,9 @@ static PR_HOOK_ALIGN void __attribute__((thiscall)) hookRenderQueueFlushWithArg(
 
     RenderQueueEntryRaw** const items = vec.first;
     if (sortMode == 1u && useWalkNear) {
-        if (count > 8u || count <= 1u) {
-            // Skip per-entry sort completely; hookRenderQueueDrawWalkNear sorts material buckets by minDist.
-            if (g_profileEnabled) ++g_statFlushSkipSort;
-        } else {
-            insertionSortAscending(items, count);
-            if (g_profileEnabled) ++g_statFlushFastSort;
-        }
+        // Skip per-entry sort completely; hookRenderQueueDrawWalkNear sorts material buckets by minDist
+        // for all counts (1..8 via stack insertion sort, >8 via std::sort).
+        if (g_profileEnabled) ++g_statFlushSkipSort;
     } else {
         if (count <= 1u) {
             if (g_profileEnabled) ++g_statFlushSkipSort;
@@ -1264,6 +1655,9 @@ bool installRaShaderHooks(HMODULE rendMod, const Config& cfg, LogFn logFn) {
     g_vtMat4               = base + kVtable_RaParam_Mat4;
     g_vtBytes              = base + kVtable_RaParam_Bytes;
     g_vtLightRecordPtr     = base + kVtable_RaParam_LightRecordPtr;
+    g_vtBundledMeshMat     = base + kVtable_BundledMeshMaterial;
+    g_vtSkinnedMeshMat     = base + kVtable_SkinnedMeshMaterial;
+    g_vtStaticMeshMat      = base + kVtable_StaticMeshMaterial;
 
     int ok = 0;
     void* origBegin = nullptr;
@@ -1376,6 +1770,8 @@ bool installRaShaderHooks(HMODULE rendMod, const Config& cfg, LogFn logFn) {
 void resetRaShaderCaches() {
     using namespace ra;
     g_planCache.clear();
+    g_matStreamCache.clear();
+    g_matStreamCacheCount = 0;
     g_instDeclCache.releaseAll();
     g_instVbRing.release();
     g_instCapsChecked = false;
@@ -1473,6 +1869,12 @@ void logRaShaderStats(LogFn logFn) {
               static_cast<unsigned long long>(g_statFlushSkipSort),
               static_cast<unsigned long long>(g_statFlushFastSort),
               static_cast<unsigned long long>(g_statFlushFallback));
+    }
+    if (g_statMatStreamHits > 0 || g_statMatStreamMisses > 0) {
+        logFn("Material::applyStreams cache stats: hits=%llu misses=%llu entries=%u",
+              static_cast<unsigned long long>(g_statMatStreamHits),
+              static_cast<unsigned long long>(g_statMatStreamMisses),
+              g_matStreamCacheCount);
     }
     if (g_statInstShadersBuilt > 0 || g_statInstShadersFailed > 0 || g_statInstBatches > 0) {
         logFn("RaShader Phase 1F instancing stats: vsBuilt=%llu vsFail=%llu batches=%llu instances=%llu drawsSaved=%llu fallbacks=%llu vbLocks=%llu vbDiscards=%llu",

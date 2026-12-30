@@ -14,11 +14,15 @@ uint64_t g_statFlatFrustCalls = 0;
 
 namespace {
 
-constexpr uint32_t kMaxFlatBinCaches = 8u;
-constexpr uint32_t kMaxQuadMirrors   = 4u;
+constexpr uint32_t kMaxFlatBinCaches   = 8u;
+constexpr uint32_t kMaxQuadMirrors     = 4u;
+constexpr uint32_t kMaxDenseTemplateId = 65533u;
+constexpr uint16_t kZeroRawKeyTmplId   = 65534u;
 
 FlatBinCache g_flatBinCaches[kMaxFlatBinCaches];
 QuadMirror g_quadMirrors[kMaxQuadMirrors];
+FlatPtrMap g_sortTemplateIds;
+uint32_t g_nextSortTemplateId = 1u;
 bool g_flatCacheOverflow = false;
 bool g_quadMirrorOverflow = false;
 
@@ -184,23 +188,50 @@ inline FlatBinLeaf makeFlatBinLeaf(void* obj, float nodeRadius) {
     leaf.obj = obj;
     if (obj) {
         const uint32_t flags = objectFlags(obj);
-        leaf.geom = objectGeometry(obj);
+        void* const geom = objectGeometry(obj);
+        leaf.geom = geom;
         leaf.pos = fastObjectAbsolutePosition(obj, flags);
         leaf.visRad = fastObjectVisualBoundingRadius(obj, flags);
         leaf.cullerRadius = !(nodeRadius <= leaf.visRad) ? nodeRadius : leaf.visRad;
         void* tmpl = objectTemplate(obj);
         leaf.cullScale = tmpl ? fastTmplCullRadiusScale(tmpl) : 1.0f;
-        uint32_t bits = 0u;
+        uint32_t bits = (kLeafFadeUnknown << kLeafFadeShift);
         if (tmpl) {
             const uint32_t cid = tmplClassId(tmpl);
-            if (cid == g_cidPcoTemplate || cid == g_cidSoldierTemplate) bits |= 1u;
+            if (cid == g_cidPcoTemplate || cid == g_cidSoldierTemplate) bits |= kLeafPcoOrSoldier;
         }
         void** vt = vtblOf(obj);
-        if (g_fnObjGetAbsPos && vt[0x68 / 4] == g_fnObjGetAbsPos) bits |= 2u;
-        if (g_fnObjGetVisRad && vt[0x90 / 4] == g_fnObjGetVisRad) bits |= 4u;
+        if (g_fnObjGetAbsPos && vt[0x68 / 4] == g_fnObjGetAbsPos) bits |= kLeafFastPos;
+        if (g_fnObjGetVisRad && vt[0x90 / 4] == g_fnObjGetVisRad) bits |= kLeafFastRad;
+        if (geom && g_vtableStaticMesh && *reinterpret_cast<void**>(geom) == g_vtableStaticMesh) {
+            bits |= kLeafStaticMesh;
+            const uint32_t rawTmpl = *reinterpret_cast<const uint32_t*>(
+                static_cast<const uint8_t*>(geom) + 0x280);
+            const uint16_t tid = assignSortTemplateId(rawTmpl);
+            bits |= (static_cast<uint32_t>(tid) << kLeafTmplIdShift);
+        }
+        // SimpleObject::m_decalObject (+0x148) is only created in SimpleObject::SimpleObject
+        // (PRBF2+0x227CFA) before BinTree insertion and only cleared in ~SimpleObject (PRBF2+0x227D40),
+        // never lazily on bullet impact. Combined with Object::updateGeometry (PRBF2+0x31D600) being
+        // a pure no-op when (flags & 0x40000000) == 0, such leaves can skip objectDrawerDrawObject.
+        if (geom && g_fnObjUpdateGeom && vt[0xB4 / 4] == g_fnObjUpdateGeom) {
+            void* const fnDecal = vt[0xD8 / 4];
+            bool noDecal = false;
+            if (g_fnObjGetDecalNull && fnDecal == g_fnObjGetDecalNull) {
+                noDecal = true;
+            } else if (g_fnObjGetDecal && fnDecal == g_fnObjGetDecal) {
+                void* const decalObj = *reinterpret_cast<void* const*>(
+                    static_cast<const uint8_t*>(obj) + 0x148);
+                noDecal = (decalObj == nullptr);
+            }
+            if (noDecal) {
+                bits |= kLeafSimpleStatic;
+            }
+        }
         leaf.bits = bits;
     } else {
         leaf.cullerRadius = nodeRadius;
+        leaf.bits = (kLeafFadeUnknown << kLeafFadeShift);
     }
     return leaf;
 }
@@ -531,10 +562,26 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookBinTreeGetObjectsFrustum(void* 
 
 } // namespace
 
+uint16_t assignSortTemplateId(uint32_t rawKey) {
+    if (rawKey == 0u) return kZeroRawKeyTmplId;
+    void* const keyPtr = reinterpret_cast<void*>(static_cast<uintptr_t>(rawKey));
+    if (uint32_t* found = g_sortTemplateIds.find(keyPtr)) {
+        return static_cast<uint16_t>(*found);
+    }
+    if (g_nextSortTemplateId > kMaxDenseTemplateId) {
+        return 0u; // overflow fallback to 32-bit sort
+    }
+    const uint32_t id = g_nextSortTemplateId++;
+    g_sortTemplateIds.insertOrAssign(keyPtr, id);
+    return static_cast<uint16_t>(id);
+}
+
 void markFlatBinCachesDirty() {
     g_flatCacheOverflow = false;
     g_quadMirrorOverflow = false;
     g_collGridCullerPtr = nullptr;
+    g_sortTemplateIds.clear();
+    g_nextSortTemplateId = 1u;
     for (uint32_t i = 0; i < kMaxFlatBinCaches; ++i) {
         if (g_flatBinCaches[i].culler) {
             g_flatBinCaches[i].dirty = true;
@@ -580,6 +627,7 @@ void reserveSpatialCacheArenas() {
     g_quadMirrorScratch.reserve(256);
     g_btFrustVisScratch.reserve(1024);
     g_btFrustAllScratch.reserve(512);
+    g_sortTemplateIds.reserve(2048);
 }
 
 QuadMirror* findQuadMirrorLocked(void* culler) {

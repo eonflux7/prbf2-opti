@@ -1091,12 +1091,16 @@ bool tryPrepareInstancedWalkNear(RaShaderRaw* shader,
                                  uint8_t* globalConstBlk,
                                  bool& outBucket0PreApplied,
                                  bool& outBucket0Failed,
+                                 MaterialDipParams& outBucket0Dip,
+                                 bool& outBucket0HasDip,
                                  const PassPlan*& outCallPlan,
                                  IDirect3DVertexShader9*& outCallOrigVs,
                                  uint32_t& outCallVbBaseOffset) {
     using namespace proffsets::renddx9;
     outBucket0PreApplied = false;
     outBucket0Failed = false;
+    outBucket0Dip = MaterialDipParams{};
+    outBucket0HasDip = false;
     outCallPlan = nullptr;
     outCallOrigVs = nullptr;
     outCallVbBaseOffset = 0;
@@ -1106,7 +1110,7 @@ bool tryPrepareInstancedWalkNear(RaShaderRaw* shader,
     const MatBucket& b0 = g_walkNearBuckets[0];
     void* mat0 = b0.material;
     void** mat0Vtbl = *reinterpret_cast<void***>(mat0);
-    if (reinterpret_cast<FnApplyStreams>(mat0Vtbl[kSlot_Mat_ApplyStreams])(mat0, shader) == 0) {
+    if (!applyMaterialStreamsCached(mat0, mat0Vtbl, shader, outBucket0Dip, outBucket0HasDip)) {
         outBucket0Failed = true;
         return false;
     }
@@ -1227,6 +1231,8 @@ uint32_t executeInstancedWalkNear(RaShaderRaw* shader,
                                   RenderQueueEntryRaw** items,
                                   const uint32_t* nextArr,
                                   uint32_t numBuckets,
+                                  const MaterialDipParams& bucket0Dip,
+                                  bool bucket0HasDip,
                                   const PassPlan* callPlan,
                                   IDirect3DVertexShader9* callOrigVs,
                                   uint32_t callVbBaseOffset,
@@ -1306,8 +1312,10 @@ uint32_t executeInstancedWalkNear(RaShaderRaw* shader,
         void** matVtbl = *reinterpret_cast<void***>(mat);
         RenderQueueEntryRaw* firstEntry = items[bucket.head];
 
+        MaterialDipParams dip{};
+        bool hasDip = false;
         if (b > 0) {
-            if (reinterpret_cast<FnApplyStreams>(matVtbl[kSlot_Mat_ApplyStreams])(mat, shader) == 0) {
+            if (!applyMaterialStreamsCached(mat, matVtbl, shader, dip, hasDip)) {
                 restoreInstState();
                 failedBucket = b;
                 break;
@@ -1316,11 +1324,13 @@ uint32_t executeInstancedWalkNear(RaShaderRaw* shader,
             g_cachedMat.material = nullptr;
             shVtbl = *reinterpret_cast<void***>(shader);
             reinterpret_cast<FnApplyTemplate>(shVtbl[kSlot_RaShader_ApplyTemplate])(shader, firstEntry);
+        } else {
+            dip = bucket0Dip;
+            hasDip = bucket0HasDip;
         }
 
         const InstBucketRange& range = g_instBucketRanges[b];
-        MaterialDipParams dip{};
-        if (!fetchMaterialDip(mat, matVtbl, dip)) continue;
+        if (!hasDip) continue;
 
         if (range.eligible && g_activePlan == callPlan) {
             IDirect3DVertexDeclaration9* origDecl =

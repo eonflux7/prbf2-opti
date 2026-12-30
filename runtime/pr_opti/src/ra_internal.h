@@ -248,6 +248,7 @@ struct PassPlan {
     std::vector<InstVsRegSource> instVsSources;
     std::vector<DirectOp> instBatchSharedOps;
     InstStmWorldPsFixup instStmPsFixup;
+    InstStmWorldPsFixup smWorldPsFixup;
     mutable InstancedVsProgram instProg;
     mutable std::vector<InstPackStep> instPackSteps;
     mutable InstFastPackKind instFastPack = InstFastPackKind::Generic;
@@ -595,6 +596,10 @@ extern uint32_t g_dedupVal[32][4];
 extern uint32_t g_dedupValidMask;
 extern float g_lastDirectLights[15];
 extern uint8_t g_lastDirectLightsRegs;
+extern bool g_smWorldPsUploaded;
+extern bool g_smLightsPsUploaded;
+extern float g_smLastWorldDir[3];
+extern uint32_t g_smLastLightKey[9];
 
 extern DWORD g_lastRsVal[4];
 extern bool g_lastRsValid[4];
@@ -651,6 +656,8 @@ inline void resetDirectCachesAfterPreDraw() noexcept {
     g_lastTexValidMask = 0;
     g_dedupValidMask = 0;
     g_lastDirectLightsRegs = 0;
+    g_smWorldPsUploaded = false;
+    g_smLightsPsUploaded = false;
     g_lastRsValid[0] = g_lastRsValid[1] = g_lastRsValid[2] = g_lastRsValid[3] = false;
     g_templateDirectDirty = true;
 }
@@ -683,6 +690,11 @@ void executeDirectOps(IDirect3DDevice9* dev,
                       const DirectOpMeta* metas,
                       uint8_t* globalConstBlk,
                       bool hasBytesOp = false);
+
+void executeSmWorldPsFixup(IDirect3DDevice9* dev,
+                           RenderQueueEntryRaw* entry,
+                           const InstStmWorldPsFixup& fx,
+                           uint8_t* globalConstBlk);
 
 inline void fillEntryBlocks(uint8_t* (&blocks)[5],
                             RenderQueueEntryRaw* entry,
@@ -720,6 +732,12 @@ const PassPlan* getOrCompilePlan(RaShaderRaw* self, RenderQueueEntryRaw* entry);
                                               IDirect3DVertexShader9* origVs);
 
 // ra_shader_opt.cpp helpers (used by ra_instancing.cpp on rare ineligible buckets)
+bool applyMaterialStreamsCached(void* mat,
+                                void** matVtbl,
+                                RaShaderRaw* shader,
+                                MaterialDipParams& outDip,
+                                bool& outHasDip);
+
 void emitNonInstancedDirectLoop(IDirect3DDevice9* dev,
                                 ID3DXEffect* eff,
                                 const PassPlan* plan,
@@ -744,6 +762,8 @@ bool tryPrepareInstancedWalkNear(RaShaderRaw* shader,
                                  uint8_t* globalConstBlk,
                                  bool& outBucket0PreApplied,
                                  bool& outBucket0Failed,
+                                 MaterialDipParams& outBucket0Dip,
+                                 bool& outBucket0HasDip,
                                  const PassPlan*& outCallPlan,
                                  IDirect3DVertexShader9*& outCallOrigVs,
                                  uint32_t& outCallVbBaseOffset);
@@ -752,6 +772,8 @@ uint32_t executeInstancedWalkNear(RaShaderRaw* shader,
                                   RenderQueueEntryRaw** items,
                                   const uint32_t* nextArr,
                                   uint32_t numBuckets,
+                                  const MaterialDipParams& bucket0Dip,
+                                  bool bucket0HasDip,
                                   const PassPlan* callPlan,
                                   IDirect3DVertexShader9* callOrigVs,
                                   uint32_t callVbBaseOffset,

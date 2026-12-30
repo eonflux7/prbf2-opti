@@ -114,55 +114,6 @@ constexpr uint32_t kHeightSetMask = 1023u; // 1024 sets x 4 ways = 4096 slots (~
 constexpr uint32_t kHeightWays = 4u;
 HeightProbeSlot g_heightCache[(kHeightSetMask + 1u) * kHeightWays];
 
-inline bool isStaticMeshEligibleForFastPath(uint8_t* sm,
-                                            const FrameSnapshot& snap,
-                                            uint32_t& outMatCount,
-                                            bool* outWindOk = nullptr,
-                                            bool* outLmOk = nullptr) {
-    using FnGetBool = uint8_t (__attribute__((thiscall)) *)(void*);
-
-    const uint8_t* tmpl = cfieldAt<const uint8_t*>(sm, 0x280);
-    const auto* matVec = cfieldAt<const VC71Vector<uint8_t>*>(sm, 0x310);
-    const Mat4* smTransform = cfieldAt<const Mat4*>(sm, 0x284);
-    const bool isVeg = (tmpl != nullptr && cfieldAt<uint8_t>(tmpl, 0x29E) != 0);
-    const bool lmOk = (cfieldAt<uintptr_t>(sm, 0x26C) != 0 || cfieldAt<uint8_t>(sm, 0x35A) != 0 || isVeg);
-    const bool windOk = (!isVeg || !pointInsideActiveWindAffector(snap, smTransform));
-    if (outWindOk) *outWindOk = windOk;
-    if (outLmOk) *outLmOk = lmOk;
-
-    bool canFast = snap.smrEnabled && tmpl != nullptr &&
-                   cfieldAt<void*>(tmpl, 0x154) != nullptr &&
-                   cfieldAt<uint8_t>(tmpl, 0x29C) == 0 && // !isRoad
-                   cfieldAt<uint8_t>(tmpl, 0x2A4) == 0 && // !isWater
-                   windOk &&
-                   cfieldAt<uint32_t>(sm, 0x308) == 0xBF800000u && // fov == -1.0f
-                   cfieldAt<uint8_t>(sm, 0x356) == 0 && // !materialOverride
-                   lmOk &&
-                   smTransform != nullptr &&
-                   matVec != nullptr && !matVec->empty() &&
-                   snap.qualityMasksFirst != nullptr;
-
-    if (canFast && !snap.allowOvergrowth) {
-        void* owner = cfieldAt<void*>(sm, 0x330);
-        if (owner && reinterpret_cast<FnGetBool>(vtblOf(owner)[0x12C / 4])(owner)) {
-            canFast = false;
-        }
-    }
-
-    if (canFast && (snap.forceAllDynamicLights || snap.dynLightCount > 0u)) {
-        if (geometryIntersectsDynamicLight(snap, sm, smTransform)) {
-            ++g_statDynLightHitFb;
-            canFast = false;
-        } else {
-            ++g_statDynLightKeptFast;
-        }
-    }
-
-    if (!canFast) return false;
-    outMatCount = fastStaticMatCount(static_cast<size_t>(matVec->last - matVec->first));
-    return true;
-}
-
 namespace {
 
 // Generation-stamped pointer set prevents the same StaticMesh*/SkinnedMesh* from being
@@ -271,7 +222,6 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookObjectDrawerEnqueue(ObjectDrawe
 
     const uint32_t seenGen = beginSeenBatch();
 
-    uint32_t maxPooledEntries = 0;
     uint32_t probesThisFrame = 0;
 
     auto classifySet = [&](const VC71Vector<void*>& set) {
@@ -286,10 +236,6 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookObjectDrawerEnqueue(ObjectDrawe
                 void* pgeom = cfieldAt<void*>(cur[4], 0x38);
                 if (pgeom) {
                     _mm_prefetch(static_cast<const char*>(pgeom), _MM_HINT_T0);
-                    _mm_prefetch(static_cast<const char*>(pgeom) + 0x26C, _MM_HINT_T0);
-                    _mm_prefetch(static_cast<const char*>(pgeom) + 0x280, _MM_HINT_T0);
-                    _mm_prefetch(static_cast<const char*>(pgeom) + 0x308, _MM_HINT_T0);
-                    _mm_prefetch(static_cast<const char*>(pgeom) + 0x340, _MM_HINT_T0);
                 }
             }
             void* obj = *cur;
@@ -304,10 +250,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookObjectDrawerEnqueue(ObjectDrawe
 
                 if (vptr == g_vtableStaticMesh) {
                     uint8_t* sm = static_cast<uint8_t*>(geom);
-                    uint32_t matCount = 0;
-                    if (isStaticMeshEligibleForFastPath(sm, snap, matCount) &&
-                        markBatchGeomUnique(sm, seenGen, g_staticBatch.size() + g_skinnedBatch.size())) {
-                        maxPooledEntries += matCount;
+                    if (markBatchGeomUnique(sm, seenGen, g_staticBatch.size() + g_skinnedBatch.size())) {
                         g_staticBatch.push_back(sm);
                     } else {
                         g_mainFallback.push_back(FallbackItem{geom, 1});
@@ -372,7 +315,6 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookObjectDrawerEnqueue(ObjectDrawe
                                             isCaster = 1;
                                         }
                                     }
-                                    maxPooledEntries += 4u;
                                     g_skinnedBatch.push_back(SkinnedWorkItem{skm, isCaster});
                                     queuedFastSkinned = true;
                                 }
@@ -408,7 +350,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookObjectDrawerEnqueue(ObjectDrawe
     int64_t tParallel = tClassify;
     int64_t tMerge = tClassify;
 
-    if (!dispatchStaticAndSkinnedBatch(snap, pool, smr, maxPooledEntries,
+    if (!dispatchStaticAndSkinnedBatch(snap, pool, smr, /*staticSlotsPerMesh=*/2u,
                                        staticCount, skinnedCount, numSlots,
                                        /*minParallelJobs=*/64u, /*staticGrain=*/16u, /*staticGrainDiv=*/6u,
                                        /*capSkinnedGrain=*/true,
@@ -627,30 +569,19 @@ bool enqueueStaticMeshBatchImpl(void* const* geometries, uint32_t count, void* r
     g_staticBatch.clear();
     g_mainFallback.clear();
     const uint32_t seenGen = beginSeenBatch();
-    uint32_t maxStaticEntries = 0;
 
     for (uint32_t i = 0; i < count; ++i) {
         if (i + 4u < count && geometries[i + 4u]) {
-            const char* pgeom = static_cast<const char*>(geometries[i + 4u]);
-            _mm_prefetch(pgeom, _MM_HINT_T0);
-            _mm_prefetch(pgeom + 0x280, _MM_HINT_T0);
-            _mm_prefetch(pgeom + 0x308, _MM_HINT_T0);
+            _mm_prefetch(static_cast<const char*>(geometries[i + 4u]), _MM_HINT_T0);
         }
         void* geom = geometries[i];
         if (!geom) continue;
         void* vptr = *reinterpret_cast<void**>(geom);
         if (vptr == g_vtableStaticMesh) {
             uint8_t* sm = static_cast<uint8_t*>(geom);
-            uint32_t matCount = 0;
-            bool windOk = true;
-            bool lmOk = true;
-            if (isStaticMeshEligibleForFastPath(sm, snap, matCount, &windOk, &lmOk) &&
-                markBatchGeomUnique(sm, seenGen, g_staticBatch.size())) {
-                maxStaticEntries += matCount;
+            if (markBatchGeomUnique(sm, seenGen, g_staticBatch.size())) {
                 g_staticBatch.push_back(sm);
             } else {
-                if (!windOk) ++g_statExtFbWind;
-                else if (!lmOk) ++g_statExtFbLm;
                 g_mainFallback.push_back(FallbackItem{geom, 0});
             }
         } else {
@@ -661,7 +592,7 @@ bool enqueueStaticMeshBatchImpl(void* const* geometries, uint32_t count, void* r
     const uint32_t staticCount = static_cast<uint32_t>(g_staticBatch.size());
     if (staticCount > 0) {
         const uint32_t numSlots = std::min<uint32_t>(kMaxWorkers, (g_pool ? g_pool->workerCount() : 0) + 1u);
-        if (!dispatchStaticAndSkinnedBatch(snap, pool, smr, maxStaticEntries,
+        if (!dispatchStaticAndSkinnedBatch(snap, pool, smr, /*staticSlotsPerMesh=*/2u,
                                            staticCount, /*skinnedCount=*/0u, numSlots,
                                            /*minParallelJobs=*/64u, /*staticGrain=*/32u, /*staticGrainDiv=*/4u,
                                            /*capSkinnedGrain=*/false,
@@ -812,13 +743,21 @@ bool shouldRunHeightProbe(void* mesh, uint32_t frame, double nowSec, float x, fl
     const float distSq = dx * dx + dy * dy + dz * dz;
     const double stagger = static_cast<double>((reinterpret_cast<uintptr_t>(mesh) >> 6) & 7u) * 0.02;
 
+    const float cdx = x - g_cachedSnap.dupCamMat.m[12];
+    const float cdy = y - g_cachedSnap.dupCamMat.m[13];
+    const float cdz = z - g_cachedSnap.dupCamMat.m[14];
+    const float camDistSq = cdx * cdx + cdy * cdy + cdz * cdz;
+    const bool farAway = (camDistSq > 6400.0f); // > 80m
+
     const bool teleport = (distSq >= 100.0f);
-    const bool urgent = teleport || ((probesThisFrame < 4u) &&
-                        ((distSq >= 25.0f) || (distSq >= 4.0f && ageSec >= 0.08)));
+    const bool urgent = teleport || ((probesThisFrame < 2u) &&
+                        ((distSq >= 25.0f) || (!farAway && distSq >= 9.0f && ageSec >= 0.15)));
     bool need = urgent;
     if (!need) {
-        if (probesThisFrame < 2u) {
-            if (distSq >= 0.09f) {
+        if (probesThisFrame < 1u) {
+            if (farAway) {
+                need = (ageSec >= 1.00 + stagger);
+            } else if (distSq >= 0.09f) {
                 need = (ageSec >= 0.16 + stagger);
             } else {
                 need = (ageSec >= 1.50 + stagger * 2.0);
