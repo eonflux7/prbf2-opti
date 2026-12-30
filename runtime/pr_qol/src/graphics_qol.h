@@ -8,6 +8,7 @@
 namespace prqol {
 
 void installGraphicsQol(uintptr_t rendBase, const QolConfig& cfg, LogFn logFn);
+void onDirect3DCreate9(void* d3d9Ptr);
 void logGraphicsQolStats(LogFn logFn);
 
 } // namespace prqol

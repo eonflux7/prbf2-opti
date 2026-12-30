@@ -66,6 +66,7 @@ pub struct PrQolConfig {
     pub audio_limiter: bool,
 
     // Phase 5: Alt-Tab & opt-in ergonomics
+    pub borderless: bool,
     pub flash_on_load: bool,
     pub unfocused_volume: f32, // 0.0..=1.0
     pub loading_volume: f32,   // 0.0..=1.0
@@ -148,6 +149,7 @@ impl PrQolConfig {
             audio_hrtf: 0,
             audio_hrtf_id: -1,
             audio_limiter: true,
+            borderless: false,
             flash_on_load: true,
             unfocused_volume: 1.0,
             loading_volume: 1.0,
@@ -175,6 +177,7 @@ impl PrQolConfig {
         c.frame_pacer = false;
         c.pacer_mode = 0;
         c.render_ahead_limit = 0;
+        c.borderless = false;
         c.flash_on_load = false;
         c.unfocused_volume = 1.0;
         c.loading_volume = 1.0;
@@ -358,6 +361,7 @@ impl PrQolConfig {
                     }
                 }
                 "audio_limiter" => cfg.audio_limiter = parse_bool(v),
+                "borderless" => cfg.borderless = parse_bool(v),
                 "flash_on_load" => cfg.flash_on_load = parse_bool(v),
                 "unfocused_volume" => {
                     if let Ok(f) = v.parse::<f32>() {
@@ -539,6 +543,7 @@ impl PrQolConfig {
         out.push_str(&format!("audio_limiter = {}\n\n", b(self.audio_limiter)));
 
         out.push_str("; Phase 5: Alt-Tab & opt-in ergonomics\n");
+        out.push_str(&format!("borderless = {}\n", b(self.borderless)));
         out.push_str(&format!("flash_on_load = {}\n", b(self.flash_on_load)));
         out.push_str(&format!(
             "unfocused_volume = {:.2}\n",
@@ -681,6 +686,7 @@ mod tests {
         cfg.audio_hrtf = 2;
         cfg.audio_hrtf_id = 1;
         cfg.audio_limiter = true;
+        cfg.borderless = true;
         cfg.unfocused_volume = 0.25;
         cfg.loading_volume = 0.40;
         cfg.earplugs_key = 0x77;
@@ -719,7 +725,8 @@ mod tests {
         assert!(PrQolConfig::recommended().fix_remote_turret_interp);
         assert!(!PrQolConfig::bugfixes_only().fix_remote_soldier_interp);
         assert!(!PrQolConfig::bugfixes_only().fix_remote_turret_interp);
-        for cfg in [PrQolConfig::recommended(), PrQolConfig::bugfixes_only()] {
+        for cfg in [PrQolConfig::recommended(), PrQolConfig::bugfixes_only(), PrQolConfig::disabled()] {
+            assert!(!cfg.borderless);
             assert!(!cfg.net_interp_fix);
             assert!(!cfg.force_lan_rate);
             assert!(!cfg.net_socket_tuning);

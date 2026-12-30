@@ -16,6 +16,7 @@ serde_json = "1"
 sha2 = "0.10"
 ureq = { version = "2.10", default-features = false, features = ["tls", "gzip"] }
 zip = { version = "2.2", default-features = false, features = ["deflate"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 dirs = "5"
 open = "5"
 

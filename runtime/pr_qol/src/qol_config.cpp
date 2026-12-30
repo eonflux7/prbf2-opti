@@ -198,6 +198,7 @@ void applyKeyValue(QolConfig& cfg, const std::string& rawKey, const std::string&
         cfg.audioHrtfId = (req < 0) ? -1 : std::clamp(req, 0, 64);
     }
     else if (k == "audio_limiter") cfg.audioLimiter = parseBool(v);
+    else if (k == "borderless") cfg.borderless = parseBool(v);
     else if (k == "flash_on_load") cfg.flashOnLoad = parseBool(v);
     else if (k == "unfocused_volume") {
         cfg.unfocusedVolume = std::clamp(parseFloat(v, cfg.unfocusedVolume), 0.0f, 1.0f);

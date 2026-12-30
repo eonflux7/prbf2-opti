@@ -68,6 +68,7 @@ struct QolConfig {
     bool audioLimiter = true;        // OpenAL Soft output peak limiter (prevents artillery/explosion clipping)
 
     // Phase 5: Alt-Tab & opt-in ergonomics
+    bool borderless = false;       // opt-in borderless windowed fullscreen (instant Alt-Tab, no exclusive mode switch)
     bool flashOnLoad = true;
     float unfocusedVolume = 1.0f;  // [0.0, 1.0]; < 1.0 enables smooth WASAPI focus ducking
     float loadingVolume = 1.0f;    // [0.0, 1.0]; < 1.0 enables smooth WASAPI menu/loading-screen ducking

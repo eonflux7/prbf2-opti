@@ -79,12 +79,17 @@ struct LoaderStatus {
     volatile LONG overlayAlwaysRequested;
     volatile LONG checkUpdates;   // 1 = enabled (default), 0 = disabled by either ini
     volatile LONG statusSeq;      // incremented whenever module status or overlayMode changes
+
+    // Active D3D9 backend and display mode (published by d3d9.dll loader & pr_qol.dll)
+    char d3dBackend[32];          // e.g. "D3D9", "DXVK", "DXVK (Wine)", "D3D9 + ReShade"
+    char displayMode[32];         // e.g. "Borderless", "Windowed", "Fullscreen"
 };
 
 #ifdef _WIN32
 using FnGetLoaderStatus = LoaderStatus* (WINAPI*)();
 using FnReportModuleStatus = void (WINAPI*)(int32_t moduleId, int32_t state, const char* version, const char* detail);
 using FnReportOverlayPrefs = void (WINAPI*)(int32_t overlayMode, int32_t checkUpdates);
+using FnReportDisplayMode = void (WINAPI*)(const char* mode);
 #endif
 
 } // namespace prloader

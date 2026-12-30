@@ -14,3 +14,4 @@ EXPORTS
     PrLoader_GetStatus
     PrLoader_ReportModuleStatus
     PrLoader_ReportOverlayPrefs
+    PrLoader_ReportDisplayMode

@@ -68,7 +68,7 @@ struct BannerLine {
     int measuredFontPx = 0;
 };
 
-constexpr size_t kMaxBannerLines = 5;
+constexpr size_t kMaxBannerLines = 6;
 
 uintptr_t g_exeBase = 0;
 uintptr_t g_rendBase = 0;
@@ -107,6 +107,8 @@ HANDLE g_fallbackOwnerEvent = nullptr;
 LONG g_cachedStatusSeq = -1;
 LONG g_cachedUpdateSeq = -1;
 LONG g_cachedUpdateState = -1;
+IDirect3DDevice9* g_probedDisplayDev = nullptr;
+char g_probedDisplayMode[32] = {};
 BannerLine g_lines[kMaxBannerLines];
 size_t g_lineCount = 0;
 
@@ -219,6 +221,20 @@ void refreshCachedLines(prloader::LoaderStatus* st) {
     appendModuleLine("PR Opti", st->opti);
     appendModuleLine("PR QoL", st->qol);
 
+    const char* backendStr = (st->d3dBackend[0] != '\0') ? st->d3dBackend : "";
+    const char* displayStr = (st->displayMode[0] != '\0') ? st->displayMode : g_probedDisplayMode;
+    if (backendStr[0] != '\0' || displayStr[0] != '\0') {
+        std::string info;
+        if (backendStr[0] != '\0') {
+            info += backendStr;
+        }
+        if (displayStr[0] != '\0') {
+            if (!info.empty()) info += " | ";
+            info += displayStr;
+        }
+        pushLine(std::move(info), kColMuted);
+    }
+
     const LONG checkEnabled = InterlockedCompareExchange(&st->checkUpdates, 0, 0);
     if (checkEnabled != 0) {
         switch (uState) {
@@ -283,6 +299,44 @@ IDirect3DDevice9* getRendererDevice() {
     return *reinterpret_cast<IDirect3DDevice9* const*>(reinterpret_cast<const uint8_t*>(rb) + 0x0C);
 }
 
+void probeLiveDisplayMode(prloader::LoaderStatus* st) {
+    IDirect3DDevice9* dev = getRendererDevice();
+    if (!dev || dev == g_probedDisplayDev) return;
+    g_probedDisplayDev = dev;
+
+    const char* detected = nullptr;
+    IDirect3DSwapChain9* sc = nullptr;
+    if (SUCCEEDED(dev->GetSwapChain(0, &sc)) && sc) {
+        D3DPRESENT_PARAMETERS pp{};
+        if (SUCCEEDED(sc->GetPresentParameters(&pp))) {
+            if (!pp.Windowed) {
+                detected = "Fullscreen";
+            } else {
+                HWND hwnd = pp.hDeviceWindow;
+                if (!hwnd) {
+                    D3DDEVICE_CREATION_PARAMETERS cp{};
+                    if (SUCCEEDED(dev->GetCreationParameters(&cp))) {
+                        hwnd = cp.hFocusWindow;
+                    }
+                }
+                if (hwnd && IsWindow(hwnd)) {
+                    const DWORD style = static_cast<DWORD>(GetWindowLongA(hwnd, GWL_STYLE));
+                    detected = ((style & (WS_CAPTION | WS_THICKFRAME)) == 0) ? "Borderless" : "Windowed";
+                } else {
+                    detected = "Windowed";
+                }
+            }
+        }
+        sc->Release();
+    }
+    if (detected) {
+        copyTrunc(g_probedDisplayMode, sizeof(g_probedDisplayMode), detected);
+        if (st && st->displayMode[0] == '\0') {
+            g_cachedStatusSeq = -1; // trigger banner refresh
+        }
+    }
+}
+
 bool getViewportSize(float& outW, float& outH) {
     if (!g_rendBase) return false;
     void* rb = *reinterpret_cast<void* volatile*>(g_rendBase + proffsets::renddx9::kGlobal_RendererBase);
@@ -330,6 +384,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookStateMgrOnLost(void* self) {
 
 PR_HOOK_ALIGN void __attribute__((thiscall)) hookStateMgrOnReset(void* self) {
     if (g_origOnReset) g_origOnReset(self);
+    g_probedDisplayDev = nullptr;
     onDeviceReset();
 }
 
@@ -612,6 +667,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookDebugTextWriterMgrDraw(void* mg
     float vpW = 0.0f, vpH = 0.0f;
     if (!getViewportSize(vpW, vpH)) return;
 
+    probeLiveDisplayMode(st);
     refreshCachedLines(st);
     if (g_lineCount == 0) return;
 

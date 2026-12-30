@@ -8,13 +8,15 @@ use zip::{CompressionMethod, ZipWriter};
 
 use crate::constants::{
     APP_NAME, APP_VERSION, CRASH_DUMP_FILE_NAME, CRASH_LOG_FILE_NAME, CRASH_PREV_DUMP_FILE_NAME,
-    CRASH_PREV_LOG_FILE_NAME, DLL_BF2_OPENAL, DLL_D3D9, DLL_D3D9_CHAIN, DLL_MEMORY, DLL_PR_OPTI,
-    DLL_PR_QOL, INI_FILE_NAME, LOADER_LOG_FILE_NAME, LOADER_LOG_PREV_FILE_NAME, LOG_FILE_NAME,
-    LOG_PREV_FILE_NAME, QOL_INI_FILE_NAME, QOL_LOG_FILE_NAME, QOL_LOG_PREV_FILE_NAME,
-    STATE_FILE_NAME,
+    CRASH_PREV_LOG_FILE_NAME, DLL_BF2_OPENAL, DLL_D3D9, DLL_D3D9_CHAIN, DLL_D3D9_DXVK, DLL_MEMORY,
+    DLL_PR_OPTI, DLL_PR_QOL, DXVK_CONF_FILE_NAME, INI_FILE_NAME, LOADER_LOG_FILE_NAME,
+    LOADER_LOG_PREV_FILE_NAME, LOG_FILE_NAME, LOG_PREV_FILE_NAME, QOL_INI_FILE_NAME,
+    QOL_LOG_FILE_NAME, QOL_LOG_PREV_FILE_NAME, STATE_FILE_NAME,
 };
 use crate::detect::find_file_ci;
+use crate::dxvk::{is_managed_dxvk_conf, probe_vulkan_support, VulkanSupportStatus};
 use crate::installer::InstallReport;
+use crate::qol_ini::PrQolConfig;
 use crate::wine::check_d3d9_override;
 
 const MAX_DUMP_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB cap for minidumps
@@ -488,7 +490,7 @@ fn export_support_bundle_inner(
     }
 
     // 2. Collect config files and manager state from game_dir (scrubbing usernames from text configs/state)
-    for name in [INI_FILE_NAME, QOL_INI_FILE_NAME, STATE_FILE_NAME] {
+    for name in [INI_FILE_NAME, QOL_INI_FILE_NAME, DXVK_CONF_FILE_NAME, STATE_FILE_NAME] {
         if let Some(p) = find_file_ci(game_dir, name) {
             match fs::read(&p) {
                 Ok(bytes) => {
@@ -558,10 +560,11 @@ fn export_support_bundle_inner(
         summary.push_str(&format!("PR Opti:       {:?}\n", rep.opti_health));
         summary.push_str(&format!("PR QoL:        {:?}\n", rep.qol_health));
         summary.push_str(&format!("OpenAL Soft:   {:?}\n", rep.openal_health));
+        summary.push_str(&format!("DXVK:          {:?}\n", rep.dxvk_health));
         summary.push_str(&format!("Overall:       {:?}\n", rep.health));
 
         summary.push_str("\n--- Binary SHA-256 Fingerprints ---\n");
-        let rows: [(&str, Option<&str>); 7] = [
+        let rows: [(&str, Option<&str>); 8] = [
             ("PRBF2.exe", rep.check.prbf2_exe_sha256.as_deref()),
             ("RendDX9.dll", rep.check.renddx9_sha256.as_deref()),
             (DLL_MEMORY, rep.check.memory_dll_sha256.as_deref()),
@@ -569,6 +572,7 @@ fn export_support_bundle_inner(
             (DLL_PR_OPTI, rep.check.pr_opti_dll_sha256.as_deref()),
             (DLL_PR_QOL, rep.check.pr_qol_dll_sha256.as_deref()),
             (DLL_D3D9, rep.check.d3d9_dll_sha256.as_deref()),
+            (DLL_D3D9_DXVK, rep.check.d3d9_dxvk_dll_sha256.as_deref()),
         ];
         for (name, hash) in rows {
             summary.push_str(&format!(
@@ -578,14 +582,107 @@ fn export_support_bundle_inner(
             ));
         }
         summary.push_str(&format!(
-            "  flags: stock_memory={} stock_openal={} openal_soft={} propti_d3d9={} {}_present={}\n",
+            "  flags: stock_memory={} stock_openal={} openal_soft={} propti_d3d9={} {}_present={} d3d9_chain_reshade={} dxvk_conf={}\n",
             rep.check.is_stock_memory_dll,
             rep.check.is_stock_bf2openal_dll,
             rep.check.bf2openal_is_openal_soft,
             rep.check.d3d9_is_propti_loader,
             DLL_D3D9_CHAIN,
-            rep.check.d3d9_chain_present
+            rep.check.d3d9_chain_present,
+            rep.check.d3d9_chain_is_reshade,
+            rep.check.dxvk_conf_present
         ));
+    }
+
+    // Display & Graphics Backend status (Vulkan preflight, configured backend, dxvk.conf, borderless, last runtime log lines)
+    summary.push_str("\n--- Display & Graphics Backend ---\n");
+    let vk_preflight = probe_vulkan_support();
+    summary.push_str(&format!("Vulkan Preflight:  {}\n", vk_preflight.summary_line()));
+    if let Some(rep) = report {
+        let configured_backend = if rep.check.d3d9_dxvk_dll_sha256.is_some() {
+            let ver = rep
+                .state
+                .as_ref()
+                .and_then(|s| s.effective_dxvk_version())
+                .unwrap_or("unmanaged");
+            if rep.check.d3d9_chain_is_reshade {
+                format!(
+                    "DXVK ({}, v{}) — D3D9 ReShade in {} skipped at runtime",
+                    DLL_D3D9_DXVK, ver, DLL_D3D9_CHAIN
+                )
+            } else {
+                format!("DXVK ({}, v{})", DLL_D3D9_DXVK, ver)
+            }
+        } else if matches!(vk_preflight.status, VulkanSupportStatus::LinuxNativeWine) {
+            "DXVK (Wine / Proton native)".to_string()
+        } else if rep.check.d3d9_chain_is_reshade {
+            format!("D3D9 + ReShade ({})", DLL_D3D9_CHAIN)
+        } else if rep.check.d3d9_chain_present {
+            format!("Chained D3D9 ({})", DLL_D3D9_CHAIN)
+        } else {
+            "Native D3D9 (System32)".to_string()
+        };
+        summary.push_str(&format!("D3D9 Backend:      {}\n", configured_backend));
+
+        let dxvk_conf_status = match find_file_ci(game_dir, DXVK_CONF_FILE_NAME) {
+            Some(p) if is_managed_dxvk_conf(&p) => "present (managed by PR Opti Manager)",
+            Some(_) => "present (custom user file)",
+            None => "not present",
+        };
+        summary.push_str(&format!("dxvk.conf:         {}\n", dxvk_conf_status));
+    }
+
+    let borderless_status = match find_file_ci(game_dir, QOL_INI_FILE_NAME) {
+        Some(p) => match PrQolConfig::load_from_file(&p) {
+            Ok(cfg) => {
+                let qol_present = report
+                    .map(|r| r.check.pr_qol_dll_sha256.is_some())
+                    .unwrap_or(false);
+                if cfg.borderless {
+                    if qol_present {
+                        "Borderless Windowed (borderless = 1)".to_string()
+                    } else {
+                        "Borderless Windowed (borderless = 1, PR QoL DLL not installed)".to_string()
+                    }
+                } else {
+                    "Default / PRLauncher (borderless = 0)".to_string()
+                }
+            }
+            Err(e) => format!("unreadable {} ({})", QOL_INI_FILE_NAME, e),
+        },
+        None => "Default / PRLauncher (pr_qol.ini not present)".to_string(),
+    };
+    summary.push_str(&format!("Window Mode:       {}\n", borderless_status));
+
+    if let Some(loader_log) = resolve_runtime_log(game_dir, LOADER_LOG_FILE_NAME)
+        .or_else(|| resolve_runtime_log(game_dir, LOADER_LOG_PREV_FILE_NAME))
+    {
+        if let Ok((text, _)) = read_text_tail_capped(&loader_log.path, 256 * 1024) {
+            if let Some(line) = text
+                .lines()
+                .rev()
+                .find(|l| l.contains("real d3d9:") || l.contains("falling back to system"))
+            {
+                summary.push_str(&format!(
+                    "Last Loader Log:   {}\n",
+                    sanitize_text_for_report(line.trim())
+                ));
+            }
+        }
+    }
+    if let Some(qol_log) = resolve_runtime_log(game_dir, QOL_LOG_FILE_NAME)
+        .or_else(|| resolve_runtime_log(game_dir, QOL_LOG_PREV_FILE_NAME))
+    {
+        if let Ok((text, _)) = read_text_tail_capped(&qol_log.path, 256 * 1024) {
+            if let Some(line) = text.lines().rev().find(|l| {
+                l.contains("borderless(") || l.contains("window_borderless_stats:") || l.contains("borderless: applied")
+            }) {
+                summary.push_str(&format!(
+                    "Last Window Log:   {}\n",
+                    sanitize_text_for_report(line.trim())
+                ));
+            }
+        }
     }
 
     if let Some(pfx) = wine_prefix {

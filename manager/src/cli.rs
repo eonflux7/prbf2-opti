@@ -1,7 +1,14 @@
 use std::path::PathBuf;
 
-use crate::constants::{APP_NAME, APP_VERSION, DEFAULT_GITHUB_REPO, OPENAL_SOFT_VERSION};
-use crate::detect::discover_pr_installs;
+use crate::constants::{
+    APP_NAME, APP_VERSION, DEFAULT_GITHUB_REPO, DXVK_DOWNLOAD_URL, DXVK_TARBALL_SHA256,
+    DXVK_VERSION, OPENAL_SOFT_VERSION, QOL_INI_FILE_NAME,
+};
+use crate::detect::{discover_pr_installs, find_file_ci};
+use crate::dxvk::{
+    download_dxvk_d3d9, install_dxvk_bytes, probe_vulkan_support, uninstall_dxvk,
+};
+use crate::qol_ini::PrQolConfig;
 use crate::hash::short_hash;
 use crate::installer::{
     inspect_install, install_components, uninstall_components, InstallComponents, InstallHealth,
@@ -86,7 +93,16 @@ pub fn maybe_run_cli(args: &[String]) -> CliOutcome {
             }
             return CliOutcome::LaunchGui(path_arg);
         }
-        "status" | "install" | "update" | "uninstall" | "check-update" | "self-update" | "diag" => {}
+        "status"
+        | "install"
+        | "update"
+        | "uninstall"
+        | "check-update"
+        | "self-update"
+        | "diag"
+        | "vulkan-check"
+        | "dxvk-install"
+        | "dxvk-uninstall" => {}
         _ => {
             eprintln!("Unknown command '{}'. Run with --help for usage.", cmd);
             return CliOutcome::Exit(2);
@@ -106,6 +122,7 @@ pub fn maybe_run_cli(args: &[String]) -> CliOutcome {
     let mut openal_only = false;
     let mut with_openal = false;
     let mut no_openal = false;
+    let mut borderless_flag = false;
 
     let mut i = 2;
     while i < args.len() {
@@ -160,6 +177,7 @@ pub fn maybe_run_cli(args: &[String]) -> CliOutcome {
             "--openal-only" => openal_only = true,
             "--with-openal" => with_openal = true,
             "--no-openal" => no_openal = true,
+            "--borderless" => borderless_flag = true,
             other => {
                 eprintln!("Unknown flag '{}'", other);
                 return CliOutcome::Exit(2);
@@ -212,6 +230,28 @@ pub fn maybe_run_cli(args: &[String]) -> CliOutcome {
                 .unwrap_or_else(|| DEFAULT_GITHUB_REPO.to_string()),
         )
     };
+
+    if cmd == "vulkan-check" {
+        let preflight = probe_vulkan_support();
+        println!("Vulkan preflight: {}", preflight.summary_line());
+        for adapter in &preflight.adapters {
+            let kind = if adapter.is_discrete {
+                "discrete"
+            } else if adapter.is_integrated {
+                "integrated"
+            } else {
+                "other"
+            };
+            println!(
+                "  - {} [Vulkan {}, {}, GPL={}]",
+                adapter.name,
+                adapter.api_version_string(),
+                kind,
+                adapter.has_gpl
+            );
+        }
+        return CliOutcome::Exit(0);
+    }
 
     if cmd == "check-update" {
         match fetch_manifest(&source) {
@@ -326,6 +366,10 @@ pub fn maybe_run_cli(args: &[String]) -> CliOutcome {
             println!("PR Opti:     {:?}", report.opti_health);
             println!("PR QoL:      {:?}", report.qol_health);
             println!("OpenAL Soft: {:?}", report.openal_health);
+            println!("DXVK:        {:?}", report.dxvk_health);
+            if report.check.d3d9_chain_is_reshade {
+                println!("Note:        D3D9 ReShade detected in d3d9_chain.dll");
+            }
             println!("Overall:     {:?}", report.health);
             match report.health {
                 InstallHealth::InvalidDirectory => CliOutcome::Exit(1),
@@ -417,6 +461,80 @@ pub fn maybe_run_cli(args: &[String]) -> CliOutcome {
                 }
             }
         }
+        "dxvk-install" => {
+            if let Some(msg) = probe_dir_writable(&game_dir).message() {
+                eprintln!("DXVK install failed: {}", msg);
+                return CliOutcome::Exit(1);
+            }
+            let check = crate::detect::inspect_game_dir(&game_dir, &[]);
+            if !check.valid_dir {
+                eprintln!(
+                    "DXVK install failed: {} does not contain PRBF2.exe and RendDX9.dll",
+                    game_dir.display()
+                );
+                return CliOutcome::Exit(1);
+            }
+            if !check.is_compatible() && !allow_unverified {
+                eprintln!("DXVK install failed: unverified PRBF2.exe / RendDX9.dll binary (pass --allow-unverified to override).");
+                return CliOutcome::Exit(1);
+            }
+            if crate::detect::is_prbf2_running(&game_dir) {
+                eprintln!("DXVK install failed: PRBF2.exe appears to be running.");
+                return CliOutcome::Exit(1);
+            }
+            let preflight = probe_vulkan_support();
+            println!("Vulkan preflight: {}", preflight.summary_line());
+            if !preflight.is_eligible() && !allow_unverified {
+                eprintln!(
+                    "Vulkan preflight did not pass (pass --force / --allow-unverified to install DXVK anyway)."
+                );
+                return CliOutcome::Exit(1);
+            }
+            let borderless = borderless_flag
+                || find_file_ci(&game_dir, QOL_INI_FILE_NAME)
+                    .and_then(|p| PrQolConfig::load_from_file(&p).ok())
+                    .is_some_and(|c| c.borderless);
+            let (dll_bytes, dll_sha256) =
+                match download_dxvk_d3d9(DXVK_DOWNLOAD_URL, Some(DXVK_TARBALL_SHA256)) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("Failed downloading DXVK v{}: {}", DXVK_VERSION, e);
+                        return CliOutcome::Exit(1);
+                    }
+                };
+            match install_dxvk_bytes(
+                &game_dir,
+                &dll_bytes,
+                &dll_sha256,
+                DXVK_VERSION,
+                borderless,
+                &[],
+                allow_unverified,
+            ) {
+                Ok(lines) => {
+                    for line in lines {
+                        println!("{}", line);
+                    }
+                    CliOutcome::Exit(0)
+                }
+                Err(e) => {
+                    eprintln!("DXVK install failed: {}", e);
+                    CliOutcome::Exit(1)
+                }
+            }
+        }
+        "dxvk-uninstall" => match uninstall_dxvk(&game_dir) {
+            Ok(lines) => {
+                for line in lines {
+                    println!("{}", line);
+                }
+                CliOutcome::Exit(0)
+            }
+            Err(e) => {
+                eprintln!("DXVK uninstall failed: {}", e);
+                CliOutcome::Exit(1)
+            }
+        },
         "uninstall" => {
             let components = resolve_uninstall_components(
                 opti_only,
@@ -454,6 +572,9 @@ USAGE:
   pr-opti-manager check-update [OPTIONS]     Check latest release manifest
   pr-opti-manager self-update [OPTIONS]      Update PR Opti Manager itself
   pr-opti-manager diag [OPTIONS]             Export a support bundle ZIP (logs, configs, hashes)
+  pr-opti-manager vulkan-check               Probe Vulkan 1.3 + GPL GPU support for DXVK
+  pr-opti-manager dxvk-install [OPTIONS]     Download and install opt-in DXVK v{dxvk} (d3d9_dxvk.dll)
+  pr-opti-manager dxvk-uninstall [OPTIONS]   Remove opt-in DXVK (d3d9_dxvk.dll & managed dxvk.conf)
 
 OPTIONS:
   --path <dir>            PR:BF2 installation directory (auto-detected if omitted)
@@ -467,6 +588,7 @@ OPTIONS:
   --openal-only           Install/update/uninstall OpenAL Soft v{oal} (BF2OpenAL.dll) only
   --with-openal           Include OpenAL Soft (BF2OpenAL.dll) (default on full install; combine with --opti-only/--qol-only)
   --no-openal             Skip OpenAL Soft (BF2OpenAL.dll) on full install/update/uninstall
+  --borderless            (dxvk-install) Configure managed dxvk.conf for borderless windowed mode
   --allow-unverified      Allow installing onto unverified PRBF2.exe / RendDX9.dll
   --purge-config          (uninstall) Also remove .ini and .log files for uninstalled component(s)
   -h, --help              Show this help message
@@ -474,7 +596,8 @@ OPTIONS:
         name = APP_NAME,
         ver = APP_VERSION,
         repo = DEFAULT_GITHUB_REPO,
-        oal = OPENAL_SOFT_VERSION
+        oal = OPENAL_SOFT_VERSION,
+        dxvk = DXVK_VERSION
     );
 }
 

@@ -6,11 +6,15 @@ use std::sync::Arc;
 use crate::config_ini::{ConfigPreset, PrOptiConfig};
 use crate::constants::{
     github_releases_page_url, APP_NAME, APP_VERSION, CRASH_LOG_FILE_NAME,
-    CRASH_PREV_LOG_FILE_NAME, DLL_BF2_OPENAL, DLL_D3D9, DLL_D3D9_CHAIN, DLL_MEMORY, DLL_PR_OPTI,
-    DLL_PR_QOL, INI_FILE_NAME, LOADER_LOG_FILE_NAME, LOG_FILE_NAME, QOL_INI_FILE_NAME,
-    QOL_LOG_FILE_NAME,
+    CRASH_PREV_LOG_FILE_NAME, DLL_BF2_OPENAL, DLL_D3D9, DLL_D3D9_CHAIN, DLL_D3D9_DXVK, DLL_MEMORY,
+    DLL_PR_OPTI, DLL_PR_QOL, DXVK_DOWNLOAD_URL, DXVK_TARBALL_SHA256, DXVK_VERSION, INI_FILE_NAME,
+    LOADER_LOG_FILE_NAME, LOG_FILE_NAME, QOL_INI_FILE_NAME, QOL_LOG_FILE_NAME,
 };
 use crate::detect::discover_pr_installs;
+use crate::dxvk::{
+    download_dxvk_d3d9, install_dxvk_bytes, probe_vulkan_support, sync_managed_dxvk_conf,
+    uninstall_dxvk, VulkanPreflight, VulkanSupportStatus,
+};
 use crate::hash::short_hash;
 use crate::i18n::{strings, Language, SettingText, Strings, EN};
 use crate::installer::{
@@ -266,6 +270,8 @@ enum WorkerMsg {
     ManifestFetched(Result<ReleaseManifest, String>),
     InstallFinished(Result<Vec<String>, String>),
     UninstallFinished(Result<Vec<String>, String>),
+    DxvkInstallFinished(Result<Vec<String>, String>),
+    DxvkUninstallFinished(Result<Vec<String>, String>),
     SelfUpdateFinished(Result<(PathBuf, String), String>),
 }
 
@@ -304,6 +310,7 @@ pub struct ManagerApp {
     is_elevated: bool,
     dir_write_access: DirWriteAccess,
     exe_write_access: DirWriteAccess,
+    vulkan_preflight: VulkanPreflight,
     game_dir_edit_pending: bool,
 
     purge_config_on_uninstall: bool,
@@ -343,6 +350,7 @@ impl ManagerApp {
         let update_source_expanded = prefs.source_kind != SourceKind::GitHub;
         let elevated = is_elevated();
         let exe_write_access = can_self_update_in_place();
+        let vulkan_preflight = probe_vulkan_support();
         let (tx, rx) = mpsc::channel();
         let mut app = Self {
             prefs,
@@ -374,6 +382,7 @@ impl ManagerApp {
             is_elevated: elevated,
             dir_write_access: DirWriteAccess::Writable,
             exe_write_access,
+            vulkan_preflight,
             game_dir_edit_pending: false,
             purge_config_on_uninstall: false,
             last_check_was_startup: false,
@@ -599,33 +608,41 @@ impl ManagerApp {
         }
     }
 
-    fn save_qol_ini(&mut self) {
+    fn save_qol_ini(&mut self) -> bool {
         if self.flush_pending_game_dir_edit() {
-            return;
+            return false;
         }
         if !self.valid_game_dir() {
-            return;
+            return false;
         }
         if let Some(err) = self.qol_load_error.clone() {
             self.set_error(format!(
                 "Refusing to overwrite {} while existing file could not be read ({}). Resolve the issue and click Reload first.",
                 QOL_INI_FILE_NAME, err
             ));
-            return;
+            return false;
         }
-        let qol_path = resolve_target_path(&self.game_dir_path(), QOL_INI_FILE_NAME);
+        let dir = self.game_dir_path();
+        let qol_path = resolve_target_path(&dir, QOL_INI_FILE_NAME);
         match self.qol_cfg.save_to_file(&qol_path) {
             Ok(()) => {
+                match sync_managed_dxvk_conf(&dir, self.qol_cfg.borderless) {
+                    Ok(true) => self.push_log("Updated managed dxvk.conf to match borderless setting".to_string()),
+                    Ok(false) => {}
+                    Err(e) => self.push_log(format!("Warning: failed syncing managed dxvk.conf: {}", e)),
+                }
                 self.qol_dirty = false;
                 self.qol_load_error = None;
                 self.active_error_banner = None;
                 let msg = Strings::saved_file(self.lang(), &qol_path.display().to_string());
                 self.push_log(msg.clone());
                 self.status_banner = Some((ACCENT_GREEN, msg));
+                true
             }
             Err(e) => {
                 self.dir_write_access = probe_dir_writable(&self.game_dir_path());
                 self.set_error(e);
+                false
             }
         }
     }
@@ -860,6 +877,89 @@ impl ManagerApp {
         });
     }
 
+    fn trigger_dxvk_install(&mut self) {
+        if self.busy.is_some() {
+            return;
+        }
+        self.flush_pending_game_dir_edit();
+        let game_dir = self.game_dir_path();
+        let access = probe_dir_writable(&game_dir);
+        self.dir_write_access = access.clone();
+        if let Some(msg) = access.message() {
+            self.set_error(msg);
+            return;
+        }
+
+        let borderless = self.qol_cfg.borderless;
+        let allow_unverified = self.prefs.allow_unverified_game;
+        let targets = self
+            .manifest
+            .as_ref()
+            .map(|m| m.compatible_targets.clone())
+            .unwrap_or_default();
+
+        self.active_error_banner = None;
+        self.busy = Some(format!("Downloading & installing DXVK v{}...", DXVK_VERSION));
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let res = catch_worker_panic(|| {
+                let check = crate::detect::inspect_game_dir(&game_dir, &targets);
+                if !check.valid_dir {
+                    return Err(format!(
+                        "{} does not contain PRBF2.exe and RendDX9.dll",
+                        game_dir.display()
+                    ));
+                }
+                if !check.is_compatible() && !allow_unverified {
+                    return Err(
+                        "Unverified PRBF2.exe / RendDX9.dll binary version. Enable 'Allow unverified PR binary' in Diagnostics if you know this build is compatible."
+                            .to_string(),
+                    );
+                }
+                if crate::detect::is_prbf2_running(&game_dir) {
+                    return Err(
+                        "PRBF2.exe appears to be running. Close the game before installing DXVK."
+                            .to_string(),
+                    );
+                }
+                let (bytes, sha) =
+                    download_dxvk_d3d9(DXVK_DOWNLOAD_URL, Some(DXVK_TARBALL_SHA256))?;
+                install_dxvk_bytes(
+                    &game_dir,
+                    &bytes,
+                    &sha,
+                    DXVK_VERSION,
+                    borderless,
+                    &targets,
+                    allow_unverified,
+                )
+            });
+            let _ = tx.send(WorkerMsg::DxvkInstallFinished(res));
+        });
+    }
+
+    fn trigger_dxvk_uninstall(&mut self) {
+        if self.busy.is_some() {
+            return;
+        }
+        self.flush_pending_game_dir_edit();
+        let game_dir = self.game_dir_path();
+        let access = probe_dir_writable(&game_dir);
+        self.dir_write_access = access.clone();
+        if let Some(msg) = access.message() {
+            self.set_error(msg);
+            return;
+        }
+
+        self.active_error_banner = None;
+        self.busy = Some(format!("Removing DXVK ({})...", DLL_D3D9_DXVK));
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let res = catch_worker_panic(|| uninstall_dxvk(&game_dir));
+            let _ = tx.send(WorkerMsg::DxvkUninstallFinished(res));
+        });
+    }
+
     fn trigger_self_update(&mut self, info: ManagerBinaryInfo) {
         if self.busy.is_some() {
             return;
@@ -1005,6 +1105,43 @@ impl ManagerApp {
                     self.set_error(e);
                     self.refresh_local_state();
                 }
+                WorkerMsg::DxvkInstallFinished(Ok(lines)) => {
+                    let has_warnings = lines.iter().any(|l| l.starts_with("Warning:"));
+                    for l in lines {
+                        self.push_log(l);
+                    }
+                    self.active_error_banner = None;
+                    if has_warnings {
+                        self.status_banner =
+                            Some((ACCENT_GOLD, s.warning_completed_with_notes.to_string()));
+                    } else {
+                        self.status_banner = Some((ACCENT_GREEN, s.dxvk_installed_ok.to_string()));
+                    }
+                    self.refresh_local_state();
+                }
+                WorkerMsg::DxvkInstallFinished(Err(e)) => {
+                    self.set_error(e);
+                    self.refresh_local_state();
+                }
+                WorkerMsg::DxvkUninstallFinished(Ok(lines)) => {
+                    let has_warnings = lines.iter().any(|l| l.starts_with("Warning:"));
+                    for l in lines {
+                        self.push_log(l);
+                    }
+                    self.active_error_banner = None;
+                    if has_warnings {
+                        self.status_banner =
+                            Some((ACCENT_GOLD, s.warning_completed_with_notes.to_string()));
+                    } else {
+                        self.status_banner =
+                            Some((ACCENT_GREEN, s.dxvk_uninstalled_ok.to_string()));
+                    }
+                    self.refresh_local_state();
+                }
+                WorkerMsg::DxvkUninstallFinished(Err(e)) => {
+                    self.set_error(e);
+                    self.refresh_local_state();
+                }
                 WorkerMsg::SelfUpdateFinished(Ok((exe_path, ver))) => {
                     let dir = self.game_dir_path();
                     let dir_opt = if self.prefs.game_dir.trim().is_empty() {
@@ -1087,7 +1224,9 @@ impl eframe::App for ManagerApp {
         if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S)) {
             match self.tab {
                 Tab::Settings => self.save_opti_ini(),
-                Tab::Qol => self.save_qol_ini(),
+                Tab::Qol => {
+                    self.save_qol_ini();
+                }
                 _ => {}
             }
         }
@@ -2127,6 +2266,374 @@ impl ManagerApp {
         }
         if let Some(c) = uninstall_action.or(bulk_uninstall_action) {
             self.trigger_uninstall(c);
+        }
+
+        // 1b. Display & Vulkan (DXVK) box on Main Screen
+        if valid_dir {
+            ui.add_space(10.0);
+
+            let dxvk_health = self
+                .report
+                .as_ref()
+                .map(|r| r.dxvk_health.clone())
+                .unwrap_or(ComponentHealth::NotInstalled);
+            let (dxvk_txt, dxvk_bg, dxvk_bd, dxvk_fg, _, dxvk_installed, _) =
+                format_comp_status(s, &dxvk_health);
+            let dxvk_needs_reinstall = matches!(
+                dxvk_health,
+                ComponentHealth::UpdateAvailable { .. }
+                    | ComponentHealth::ModifiedExternally { .. }
+                    | ComponentHealth::Unmanaged { .. }
+            );
+            let is_linux_wine = matches!(
+                self.vulkan_preflight.status,
+                VulkanSupportStatus::LinuxNativeWine
+            );
+            let vk_eligible = self.vulkan_preflight.is_eligible();
+            let reshade_chained = self
+                .report
+                .as_ref()
+                .is_some_and(|r| r.check.d3d9_chain_is_reshade);
+            let loader_installed = self
+                .report
+                .as_ref()
+                .is_some_and(|r| r.check.d3d9_is_propti_loader);
+            let show_missing_loader =
+                dxvk_installed && (!loader_installed || (!opti_installed && !qol_installed));
+            let show_va_note = cfg!(windows) && (vk_eligible || dxvk_installed) && !opti_installed;
+
+            let mut borderless_val = self.qol_cfg.borderless;
+            let mut borderless_toggled = false;
+            let mut do_dxvk_install = false;
+            let mut do_dxvk_uninstall = false;
+
+            section_box(
+                ui,
+                s.sec_display_dxvk,
+                Some(s.sec_display_dxvk_sub),
+                |_| {},
+                |ui| {
+                    // Row 1: Borderless Windowed (PR QoL)
+                    egui::Frame::NONE
+                        .fill(BG_CARD)
+                        .corner_radius(CornerRadius::ZERO)
+                        .stroke(Stroke::new(1.0_f32, BORDER_DIM))
+                        .inner_margin(egui::Margin::symmetric(11, 9))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            two_column_row(
+                                ui,
+                                80.0,
+                                14.0,
+                                |ui| {
+                                    ui.scope(|ui| {
+                                        ui.spacing_mut().interact_size.y = 0.0;
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(
+                                                RichText::new(s.disp_borderless_title)
+                                                    .size(13.0)
+                                                    .family(semibold_family())
+                                                    .color(TEXT_PRIMARY),
+                                            );
+                                            ini_key_chip(ui, "borderless");
+                                        });
+                                    });
+                                    ui.add_space(3.0);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(s.disp_borderless_desc)
+                                                .size(12.0)
+                                                .color(TEXT_MUTED),
+                                        )
+                                        .wrap(),
+                                    );
+                                    if !qol_installed {
+                                        ui.add_space(3.0);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(s.disp_borderless_requires_qol)
+                                                    .size(11.0)
+                                                    .color(ACCENT_BLUE),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+                                },
+                                |ui| {
+                                    ui.add_enabled_ui(
+                                        can_act && self.qol_load_error.is_none(),
+                                        |ui| {
+                                            if toggle_switch(ui, &mut borderless_val).changed() {
+                                                borderless_toggled = true;
+                                            }
+                                        },
+                                    );
+                                },
+                            );
+                        });
+
+                    ui.add_space(5.0);
+
+                    // Row 2: DXVK Vulkan Backend (d3d9_dxvk.dll, Windows)
+                    let enable_w = measure_btn_w(ui, s.btn_enable_dxvk, 112.0);
+                    let disable_w = measure_btn_w(ui, s.btn_disable_dxvk, 124.0);
+                    let reinstall_w = measure_btn_w(ui, s.btn_reinstall, 80.0);
+                    let show_reinstall = dxvk_installed && dxvk_needs_reinstall && !is_linux_wine;
+                    let dxvk_buttons_w = if dxvk_installed {
+                        if show_reinstall {
+                            disable_w + reinstall_w + 8.0
+                        } else {
+                            disable_w
+                        }
+                    } else if !is_linux_wine {
+                        enable_w
+                    } else {
+                        0.0
+                    };
+
+                    egui::Frame::NONE
+                        .fill(BG_ROW_ALT)
+                        .corner_radius(CornerRadius::ZERO)
+                        .stroke(Stroke::new(1.0_f32, BORDER_DIM))
+                        .inner_margin(egui::Margin::symmetric(11, 9))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            let render_dxvk_left = |ui: &mut egui::Ui| {
+                                ui.scope(|ui| {
+                                    ui.spacing_mut().interact_size.y = 0.0;
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            RichText::new(s.disp_dxvk_title)
+                                                .size(13.0)
+                                                .family(semibold_family())
+                                                .color(TEXT_PRIMARY),
+                                        );
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "({} · v{})",
+                                                DLL_D3D9_DXVK, DXVK_VERSION
+                                            ))
+                                            .monospace()
+                                            .size(11.0)
+                                            .color(FILE_SAGE),
+                                        );
+                                        if is_linux_wine && !dxvk_installed {
+                                            rect_tag(
+                                                ui,
+                                                s.dxvk_linux_pill,
+                                                BLUE_BG,
+                                                BLUE_BD,
+                                                ACCENT_BLUE,
+                                            );
+                                        } else {
+                                            rect_tag(ui, &dxvk_txt, dxvk_bg, dxvk_bd, dxvk_fg);
+                                        }
+                                    });
+                                });
+                                ui.add_space(3.0);
+                                let dxvk_desc = if is_linux_wine {
+                                    s.dxvk_linux_note
+                                } else {
+                                    s.disp_dxvk_desc
+                                };
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(dxvk_desc).size(12.0).color(TEXT_MUTED),
+                                    )
+                                    .wrap(),
+                                );
+
+                                // Vulkan preflight status line
+                                match &self.vulkan_preflight.status {
+                                    VulkanSupportStatus::LinuxNativeWine => {}
+                                    VulkanSupportStatus::Eligible { adapter } => {
+                                        ui.add_space(5.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            let lbl = format!(
+                                                "VULKAN {}.{} + GPL — {}",
+                                                adapter.api_major, adapter.api_minor, adapter.name
+                                            );
+                                            rect_tag(
+                                                ui,
+                                                &lbl,
+                                                GREEN_BG,
+                                                GREEN_BD,
+                                                ACCENT_GREEN,
+                                            );
+                                            if adapter.is_integrated {
+                                                rect_tag(
+                                                    ui,
+                                                    s.dxvk_igpu_badge,
+                                                    BLUE_BG,
+                                                    BLUE_BD,
+                                                    ACCENT_BLUE,
+                                                );
+                                            }
+                                        });
+                                    }
+                                    VulkanSupportStatus::EligibleNoGpl { adapter } => {
+                                        ui.add_space(5.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            let lbl = format!(
+                                                "VULKAN {}.{} (NO GPL) — {}",
+                                                adapter.api_major, adapter.api_minor, adapter.name
+                                            );
+                                            rect_tag(
+                                                ui,
+                                                &lbl,
+                                                AMBER_BG,
+                                                AMBER_BD,
+                                                ACCENT_GOLD,
+                                            );
+                                        });
+                                        ui.add_space(2.0);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(s.dxvk_no_gpl_note)
+                                                    .size(11.0)
+                                                    .color(TEXT_MUTED),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+                                    VulkanSupportStatus::UnsupportedVersion { best } => {
+                                        ui.add_space(5.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            let lbl = format!(
+                                                "VULKAN {}.{} < 1.3 — {}",
+                                                best.api_major, best.api_minor, best.name
+                                            );
+                                            rect_tag(ui, &lbl, RED_BG, RED_BD, ACCENT_RED);
+                                        });
+                                    }
+                                    VulkanSupportStatus::NoVulkanDriver { reason } => {
+                                        ui.add_space(5.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            rect_tag(
+                                                ui,
+                                                s.dxvk_no_driver_tag,
+                                                RED_BG,
+                                                RED_BD,
+                                                ACCENT_RED,
+                                            )
+                                            .on_hover_text(reason);
+                                            ui.label(
+                                                RichText::new(reason)
+                                                    .size(11.0)
+                                                    .color(TEXT_DIM),
+                                            );
+                                        });
+                                    }
+                                }
+                            };
+
+                            if dxvk_buttons_w > 0.0 {
+                                two_column_row(
+                                    ui,
+                                    dxvk_buttons_w,
+                                    14.0,
+                                    render_dxvk_left,
+                                    |ui| {
+                                        if dxvk_installed {
+                                            if retro_button(
+                                                ui,
+                                                s.btn_disable_dxvk,
+                                                Vec2::new(disable_w, 25.0),
+                                                can_act,
+                                                true,
+                                            )
+                                            .clicked()
+                                            {
+                                                do_dxvk_uninstall = true;
+                                            }
+                                            if show_reinstall
+                                                && retro_button(
+                                                    ui,
+                                                    s.btn_reinstall,
+                                                    Vec2::new(reinstall_w, 25.0),
+                                                    can_act && vk_eligible,
+                                                    false,
+                                                )
+                                                .clicked()
+                                            {
+                                                do_dxvk_install = true;
+                                            }
+                                        } else if !is_linux_wine {
+                                            if can_act && vk_eligible {
+                                                if gold_cta_button(
+                                                    ui,
+                                                    s.btn_enable_dxvk,
+                                                    Vec2::new(enable_w, 25.0),
+                                                    true,
+                                                )
+                                                .clicked()
+                                                {
+                                                    do_dxvk_install = true;
+                                                }
+                                            } else {
+                                                retro_button(
+                                                    ui,
+                                                    s.btn_enable_dxvk,
+                                                    Vec2::new(enable_w, 25.0),
+                                                    false,
+                                                    false,
+                                                );
+                                            }
+                                        }
+                                    },
+                                );
+                            } else {
+                                render_dxvk_left(ui);
+                            }
+                        });
+
+                    // Coexistence callouts
+                    if reshade_chained && (!is_linux_wine || dxvk_installed) {
+                        ui.add_space(7.0);
+                        callout_banner(
+                            ui,
+                            AMBER_BG,
+                            AMBER_BD,
+                            Color32::from_rgb(235, 208, 140),
+                            s.dxvk_reshade_warning,
+                        );
+                    }
+                    if show_missing_loader {
+                        ui.add_space(7.0);
+                        callout_banner(
+                            ui,
+                            AMBER_BG,
+                            AMBER_BD,
+                            Color32::from_rgb(235, 208, 140),
+                            s.dxvk_missing_loader_warning,
+                        );
+                    }
+                    if show_va_note {
+                        ui.add_space(7.0);
+                        callout_banner(
+                            ui,
+                            BLUE_BG,
+                            BLUE_BD,
+                            Color32::from_rgb(184, 220, 250),
+                            s.dxvk_va_headroom_note,
+                        );
+                    }
+                },
+            );
+
+            if borderless_toggled {
+                let prev_borderless = self.qol_cfg.borderless;
+                self.qol_cfg.borderless = borderless_val;
+                if !self.save_qol_ini() {
+                    self.qol_cfg.borderless = prev_borderless;
+                }
+            }
+            if do_dxvk_install {
+                self.trigger_dxvk_install();
+            }
+            if do_dxvk_uninstall {
+                self.trigger_dxvk_uninstall();
+            }
         }
 
         ui.add_space(10.0);
@@ -4199,7 +4706,7 @@ impl ManagerApp {
 
             // 5. RETAIL PR BUGFIXES & WINDOW
             if show_all || self.qol_cat == QolCategory::Bugfixes {
-                const KEYS: [&str; 10] = [
+                const KEYS: [&str; 11] = [
                     "fix_large_map_jitter",
                     "fix_minimap_laa",
                     "fix_water_snap",
@@ -4210,8 +4717,9 @@ impl ManagerApp {
                     "fix_first_spawn_kit",
                     "fix_video_fallback",
                     "flash_on_load",
+                    "borderless",
                 ];
-                let vis_bug: Vec<usize> = (0..10)
+                let vis_bug: Vec<usize> = (0..11)
                     .filter(|&i| matches_setting(&q, s.qol_bugs[i], EN.qol_bugs[i], KEYS[i]))
                     .collect();
                 if !vis_bug.is_empty() {
@@ -4237,7 +4745,8 @@ impl ManagerApp {
                                     6 => &mut self.qol_cfg.fix_logo_url,
                                     7 => &mut self.qol_cfg.fix_first_spawn_kit,
                                     8 => &mut self.qol_cfg.fix_video_fallback,
-                                    _ => &mut self.qol_cfg.flash_on_load,
+                                    9 => &mut self.qol_cfg.flash_on_load,
+                                    _ => &mut self.qol_cfg.borderless,
                                 };
                                 changed |= setting_toggle(ui, val, st.title, st.desc, KEYS[idx]);
                             }
@@ -4385,29 +4894,42 @@ impl ManagerApp {
                     let mut rows: Vec<(
                         &str,
                         Option<&str>,
-                        Option<(&str, Color32, Color32, Color32)>,
+                        Option<(String, Color32, Color32, Color32)>,
                     )> = vec![
                         (
                             "PRBF2.exe",
                             rep.check.prbf2_exe_sha256.as_deref(),
-                            rep.check
-                                .matched_version_label
-                                .as_deref()
-                                .map(|_| (s.tag_pr_verified, GREEN_BG, GREEN_BD, ACCENT_GREEN)),
+                            rep.check.matched_version_label.as_deref().map(|_| {
+                                (
+                                    s.tag_pr_verified.to_string(),
+                                    GREEN_BG,
+                                    GREEN_BD,
+                                    ACCENT_GREEN,
+                                )
+                            }),
                         ),
                         (
                             "RendDX9.dll",
                             rep.check.renddx9_sha256.as_deref(),
-                            rep.check
-                                .matched_version_label
-                                .as_deref()
-                                .map(|_| (s.tag_pr_verified, GREEN_BG, GREEN_BD, ACCENT_GREEN)),
+                            rep.check.matched_version_label.as_deref().map(|_| {
+                                (
+                                    s.tag_pr_verified.to_string(),
+                                    GREEN_BG,
+                                    GREEN_BD,
+                                    ACCENT_GREEN,
+                                )
+                            }),
                         ),
                         (
                             DLL_MEMORY,
                             rep.check.memory_dll_sha256.as_deref(),
                             if rep.check.is_stock_memory_dll {
-                                Some((s.tag_stock_retail, BG_INSET, BORDER_SUBTLE, TEXT_MUTED))
+                                Some((
+                                    s.tag_stock_retail.to_string(),
+                                    BG_INSET,
+                                    BORDER_SUBTLE,
+                                    TEXT_MUTED,
+                                ))
                             } else {
                                 None
                             },
@@ -4416,9 +4938,19 @@ impl ManagerApp {
                             DLL_BF2_OPENAL,
                             rep.check.bf2openal_dll_sha256.as_deref(),
                             if rep.check.is_stock_bf2openal_dll {
-                                Some((s.tag_stock_creative, BG_INSET, BORDER_SUBTLE, TEXT_MUTED))
+                                Some((
+                                    s.tag_stock_creative.to_string(),
+                                    BG_INSET,
+                                    BORDER_SUBTLE,
+                                    TEXT_MUTED,
+                                ))
                             } else if rep.check.bf2openal_is_openal_soft {
-                                Some((s.tag_openal_soft, GREEN_BG, GREEN_BD, ACCENT_GREEN))
+                                Some((
+                                    s.tag_openal_soft.to_string(),
+                                    GREEN_BG,
+                                    GREEN_BD,
+                                    ACCENT_GREEN,
+                                ))
                             } else {
                                 None
                             },
@@ -4429,18 +4961,54 @@ impl ManagerApp {
                             DLL_D3D9,
                             rep.check.d3d9_dll_sha256.as_deref(),
                             if rep.check.d3d9_is_propti_loader {
-                                Some((s.tag_propti_loader, GREEN_BG, GREEN_BD, ACCENT_GREEN))
+                                Some((
+                                    s.tag_propti_loader.to_string(),
+                                    GREEN_BG,
+                                    GREEN_BD,
+                                    ACCENT_GREEN,
+                                ))
                             } else {
                                 None
                             },
                         ),
                     ];
-                    if rep.check.d3d9_chain_present {
+                    if rep.check.d3d9_dxvk_dll_sha256.is_some() {
+                        let dxvk_tag = match &rep.dxvk_health {
+                            ComponentHealth::UpToDate { version } => Some((
+                                format!("DXVK v{}", version),
+                                GREEN_BG,
+                                GREEN_BD,
+                                ACCENT_GREEN,
+                            )),
+                            ComponentHealth::ModifiedExternally { version, .. } => Some((
+                                format!("DXVK v{} · {}", version, s.st_modified),
+                                AMBER_BG,
+                                AMBER_BD,
+                                ACCENT_GOLD,
+                            )),
+                            ComponentHealth::Unmanaged { .. } => {
+                                Some((s.tag_unmanaged.to_string(), AMBER_BG, AMBER_BD, ACCENT_GOLD))
+                            }
+                            _ => None,
+                        };
                         rows.push((
-                            DLL_D3D9_CHAIN,
-                            Some("present"),
-                            Some((s.tag_chained, BLUE_BG, BLUE_BD, ACCENT_BLUE)),
+                            DLL_D3D9_DXVK,
+                            rep.check.d3d9_dxvk_dll_sha256.as_deref(),
+                            dxvk_tag,
                         ));
+                    }
+                    if rep.check.d3d9_chain_present {
+                        let chain_tag = if rep.check.d3d9_chain_is_reshade {
+                            (
+                                s.tag_chained_reshade.to_string(),
+                                AMBER_BG,
+                                AMBER_BD,
+                                ACCENT_GOLD,
+                            )
+                        } else {
+                            (s.tag_chained.to_string(), BLUE_BG, BLUE_BD, ACCENT_BLUE)
+                        };
+                        rows.push((DLL_D3D9_CHAIN, Some("present"), Some(chain_tag)));
                     }
 
                     let left_cell = |ui: &mut egui::Ui,
@@ -4532,7 +5100,7 @@ impl ManagerApp {
                                         }
                                     });
                                     if let Some((lbl, bg_t, bd_t, fg_t)) = tag_opt {
-                                        rect_tag(ui, lbl, bg_t, bd_t, fg_t);
+                                        rect_tag(ui, &lbl, bg_t, bd_t, fg_t);
                                     }
                                 });
                             });
@@ -4542,6 +5110,31 @@ impl ManagerApp {
                 }
 
                 ui.add_space(9.0);
+                subtle_divider(ui);
+                ui.add_space(7.0);
+                let vk_col = match &self.vulkan_preflight.status {
+                    VulkanSupportStatus::Eligible { .. } => ACCENT_GREEN,
+                    VulkanSupportStatus::EligibleNoGpl { .. } => ACCENT_GOLD,
+                    VulkanSupportStatus::LinuxNativeWine => ACCENT_BLUE,
+                    VulkanSupportStatus::UnsupportedVersion { .. }
+                    | VulkanSupportStatus::NoVulkanDriver { .. } => ACCENT_RED,
+                };
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(s.diag_vulkan_lbl)
+                            .family(mono_semibold_family())
+                            .size(11.0)
+                            .color(TEXT_MUTED),
+                    );
+                    ui.label(
+                        RichText::new(self.vulkan_preflight.summary_line())
+                            .monospace()
+                            .size(11.0)
+                            .color(vk_col),
+                    );
+                });
+
+                ui.add_space(7.0);
                 subtle_divider(ui);
                 ui.add_space(7.0);
                 if ui

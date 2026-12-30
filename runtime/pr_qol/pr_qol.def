@@ -6,3 +6,4 @@ EXPORTS
     PrQol_Version
     PrQol_GetRaFastLoopBridge
     PrQol_WantsFrameInterpGuards
+    PrQol_OnDirect3DCreate9

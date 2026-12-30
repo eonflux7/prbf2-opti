@@ -3,8 +3,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::constants::{
-    DLL_BF2_OPENAL, DLL_D3D9, DLL_D3D9_CHAIN, DLL_MEMORY, DLL_PR_OPTI, DLL_PR_QOL,
-    KNOWN_GAME_VERSIONS,
+    DLL_BF2_OPENAL, DLL_D3D9, DLL_D3D9_CHAIN, DLL_D3D9_DXVK, DLL_MEMORY, DLL_PR_OPTI, DLL_PR_QOL,
+    DXVK_CONF_FILE_NAME, KNOWN_GAME_VERSIONS,
 };
 use crate::hash::sha256_file;
 use crate::manifest::CompatibleTarget;
@@ -20,6 +20,9 @@ pub struct GameBinaryCheck {
     pub d3d9_dll_sha256: Option<String>,
     pub d3d9_is_propti_loader: bool,
     pub d3d9_chain_present: bool,
+    pub d3d9_chain_is_reshade: bool,
+    pub d3d9_dxvk_dll_sha256: Option<String>,
+    pub dxvk_conf_present: bool,
     pub bf2openal_dll_sha256: Option<String>,
     pub is_stock_bf2openal_dll: bool,
     pub bf2openal_is_openal_soft: bool,
@@ -77,7 +80,15 @@ pub fn inspect_game_dir(dir: &Path, extra_targets: &[CompatibleTarget]) -> GameB
     let d3d9_is_propti_loader = d3d9_path
         .as_deref()
         .is_some_and(is_propti_d3d9_loader_file);
-    let d3d9_chain_present = find_file_ci(dir, DLL_D3D9_CHAIN).is_some();
+    let d3d9_chain_path = find_file_ci(dir, DLL_D3D9_CHAIN);
+    let d3d9_chain_present = d3d9_chain_path.is_some();
+    let d3d9_chain_is_reshade = d3d9_chain_path
+        .as_deref()
+        .is_some_and(is_reshade_dll_file);
+    let d3d9_dxvk_dll_sha256 = find_file_ci(dir, DLL_D3D9_DXVK)
+        .as_deref()
+        .and_then(|p| sha256_file(p).ok());
+    let dxvk_conf_present = find_file_ci(dir, DXVK_CONF_FILE_NAME).is_some();
     let bf2openal_path = find_file_ci(dir, DLL_BF2_OPENAL);
     let bf2openal_dll_sha256 = bf2openal_path.as_deref().and_then(|p| sha256_file(p).ok());
     let is_stock_bf2openal_dll = bf2openal_dll_sha256.as_deref().is_some_and(|h| {
@@ -127,6 +138,9 @@ pub fn inspect_game_dir(dir: &Path, extra_targets: &[CompatibleTarget]) -> GameB
         d3d9_dll_sha256,
         d3d9_is_propti_loader,
         d3d9_chain_present,
+        d3d9_chain_is_reshade,
+        d3d9_dxvk_dll_sha256,
+        dxvk_conf_present,
         bf2openal_dll_sha256,
         is_stock_bf2openal_dll,
         bf2openal_is_openal_soft,
@@ -145,6 +159,47 @@ fn read_capped_bytes(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
 }
 
 const MAX_SIGNATURE_SCAN_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_RESHADE_SCAN_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Check whether a byte slice begins with a valid PE header (`MZ` + `e_lfanew` -> `PE\0\0`).
+fn has_valid_pe_header(bytes: &[u8]) -> bool {
+    if bytes.len() < 0x40 || &bytes[0..2] != b"MZ" {
+        return false;
+    }
+    let e_lfanew = u32::from_le_bytes([bytes[0x3C], bytes[0x3D], bytes[0x3E], bytes[0x3F]]) as usize;
+    e_lfanew
+        .checked_add(4)
+        .is_some_and(|end| end <= bytes.len() && &bytes[e_lfanew..end] == b"PE\0\0")
+}
+
+/// Detect whether a DLL file is ReShade 4.x/5.x/6.x (valid PE header + ReShade markers, excluding PR Opti loader).
+pub fn is_reshade_dll_file(path: &Path) -> bool {
+    let Some(bytes) = read_capped_bytes(path, MAX_RESHADE_SCAN_BYTES) else {
+        return false;
+    };
+    if !has_valid_pe_header(&bytes) || bytes_contain(&bytes, b"PR_OPTI_REAL_D3D9") {
+        return false;
+    }
+    let has_reshade_5_plus = bytes_contain(&bytes, b"ReShadeVersion")
+        || bytes_contain(&bytes, b"ReShadeRegisterAddon")
+        || bytes_contain(&bytes, b"ReShadeLogMessage");
+    let has_reshade_4_multi_api = bytes_contain(&bytes, b"Direct3DCreate9")
+        && bytes_contain(&bytes, b"D3D11CreateDevice")
+        && bytes_contain(&bytes, b"CreateDXGIFactory")
+        && bytes_contain(&bytes, b"wglCreateContext");
+    has_reshade_5_plus || has_reshade_4_multi_api
+}
+
+/// Detect whether a DLL file is DXVK (valid PE header + DXVK D3D9/Vulkan markers).
+#[allow(dead_code)]
+pub fn is_dxvk_dll_file(path: &Path) -> bool {
+    let Some(bytes) = read_capped_bytes(path, MAX_RESHADE_SCAN_BYTES) else {
+        return false;
+    };
+    has_valid_pe_header(&bytes)
+        && (bytes_contain(&bytes, b"d3d9.maxFrameLatency")
+            || (bytes_contain(&bytes, b"DXVK") && bytes_contain(&bytes, b"vkCreateInstance")))
+}
 
 /// Detect whether a `d3d9.dll` file is any build of PR Opti's own loader shim (so we never chain it to itself).
 pub fn is_propti_d3d9_loader_file(path: &Path) -> bool {

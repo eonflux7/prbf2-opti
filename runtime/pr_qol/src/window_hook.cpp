@@ -39,6 +39,41 @@ std::atomic<uint64_t> g_suppressedSysMenu{0};
 std::atomic<uint64_t> g_drainedRawMsgs{0};
 std::atomic<uint64_t> g_hwSetCursorGuards{0};
 
+std::atomic<bool> g_borderlessEnabled{false};
+std::atomic<bool> g_borderlessLogged{false};
+std::atomic<uint64_t> g_borderlessApplies{0};
+std::atomic<uint64_t> g_borderlessPosClamps{0};
+std::atomic<uint64_t> g_borderlessStyleStrips{0};
+thread_local bool t_inBorderlessPos = false;
+
+constexpr DWORD kBorderlessStripStyle =
+    WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU;
+constexpr DWORD kBorderlessStripExStyle =
+    WS_EX_TOPMOST | WS_EX_DLGMODALFRAME | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE | WS_EX_WINDOWEDGE;
+
+bool getMonitorRectForWindow(HWND hwnd, RECT& outRc) {
+    HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    if (!mon) return false;
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(mon, &mi)) return false;
+    const LONG monW = mi.rcMonitor.right - mi.rcMonitor.left;
+    const LONG monH = mi.rcMonitor.bottom - mi.rcMonitor.top;
+    if (monW <= 0 || monH <= 0) return false;
+    outRc = mi.rcMonitor;
+    return true;
+}
+
+void enforceBorderlessIfDecorated(HWND hwnd) {
+    if (!g_borderlessEnabled.load(std::memory_order_relaxed) || t_inBorderlessPos) return;
+    if (!hwnd || !IsWindow(hwnd) || IsIconic(hwnd)) return;
+    const DWORD style = static_cast<DWORD>(GetWindowLongA(hwnd, GWL_STYLE));
+    const DWORD exStyle = static_cast<DWORD>(GetWindowLongA(hwnd, GWL_EXSTYLE));
+    if ((style & (WS_CAPTION | WS_THICKFRAME)) != 0 || (exStyle & WS_EX_TOPMOST) != 0) {
+        applyBorderlessWindow(hwnd);
+    }
+}
+
 std::atomic<RawInputCallback> g_rawInputCb{nullptr};
 std::atomic<RawMouseDataCallback> g_rawMouseDataCb{nullptr};
 std::atomic<SetCursorGuardCallback> g_setCursorGuardCb{nullptr};
@@ -192,6 +227,62 @@ LRESULT CALLBACK hookWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 
     const bool isGameWnd = (!cur || hwnd == cur);
 
+    if (g_borderlessEnabled.load(std::memory_order_relaxed) && isGameWnd && !t_inBorderlessPos) {
+        if (msg == WM_WINDOWPOSCHANGED) {
+            enforceBorderlessIfDecorated(hwnd);
+        } else if (msg == WM_WINDOWPOSCHANGING && lParam != 0 && !IsIconic(hwnd)) {
+            auto* wp = reinterpret_cast<WINDOWPOS*>(lParam);
+            const bool hidingOrMinimizing =
+                ((wp->flags & SWP_HIDEWINDOW) != 0) ||
+                ((wp->flags & SWP_NOMOVE) == 0 && wp->x <= -30000 && wp->y <= -30000);
+            if (!hidingOrMinimizing) {
+                if ((wp->flags & SWP_NOZORDER) == 0 && wp->hwndInsertAfter == HWND_TOPMOST) {
+                    wp->hwndInsertAfter = HWND_NOTOPMOST;
+                }
+                const bool hasMove = ((wp->flags & SWP_NOMOVE) == 0);
+                const bool hasSize = ((wp->flags & SWP_NOSIZE) == 0);
+                if (hasMove || hasSize) {
+                    RECT rc{};
+                    if (getMonitorRectForWindow(hwnd, rc)) {
+                        const int monX = static_cast<int>(rc.left);
+                        const int monY = static_cast<int>(rc.top);
+                        const int monW = static_cast<int>(rc.right - rc.left);
+                        const int monH = static_cast<int>(rc.bottom - rc.top);
+                        bool clamped = false;
+                        if (hasMove && (wp->x != monX || wp->y != monY)) {
+                            wp->x = monX;
+                            wp->y = monY;
+                            clamped = true;
+                        }
+                        if (hasSize && (wp->cx != monW || wp->cy != monH)) {
+                            wp->cx = monW;
+                            wp->cy = monH;
+                            clamped = true;
+                        }
+                        if (clamped) {
+                            g_borderlessPosClamps.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    }
+                }
+            }
+        } else if (msg == WM_STYLECHANGING && lParam != 0) {
+            auto* ss = reinterpret_cast<STYLESTRUCT*>(lParam);
+            if (wParam == static_cast<WPARAM>(GWL_STYLE)) {
+                const DWORD cleaned = (ss->styleNew & ~kBorderlessStripStyle) | static_cast<DWORD>(WS_POPUP);
+                if (cleaned != ss->styleNew) {
+                    ss->styleNew = cleaned;
+                    g_borderlessStyleStrips.fetch_add(1, std::memory_order_relaxed);
+                }
+            } else if (wParam == static_cast<WPARAM>(GWL_EXSTYLE)) {
+                const DWORD cleaned = ss->styleNew & ~kBorderlessStripExStyle;
+                if (cleaned != ss->styleNew) {
+                    ss->styleNew = cleaned;
+                    g_borderlessStyleStrips.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        }
+    }
+
     if (isGameWnd &&
         (msg == WM_MOUSEMOVE || msg == WM_ACTIVATEAPP || msg == WM_ACTIVATE ||
          msg == WM_SETFOCUS || msg == WM_KEYDOWN)) {
@@ -213,9 +304,12 @@ LRESULT CALLBACK hookWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         // Run PRBF2's original WM_ACTIVATEAPP handler FIRST so DirectInput8 finishes any
         // Acquire() call, then reclaim WM_INPUT ownership for gameHwnd afterward.
         LRESULT res = g_origWndProc(hwnd, msg, wParam, lParam);
-        if (focused && hwnd && g_wantRawMouse.load(std::memory_order_relaxed)) {
-            ensureRawMouseRegisteredInternal(hwnd, true);
-            g_focusGainEpoch.fetch_add(1, std::memory_order_release);
+        if (focused && hwnd) {
+            enforceBorderlessIfDecorated(hwnd);
+            if (g_wantRawMouse.load(std::memory_order_relaxed)) {
+                ensureRawMouseRegisteredInternal(hwnd, true);
+                g_focusGainEpoch.fetch_add(1, std::memory_order_release);
+            }
         }
         return res;
     }
@@ -234,10 +328,19 @@ LRESULT CALLBACK hookWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
     if (msg == WM_SETFOCUS && isGameWnd) {
         updateFocusState(true, hwnd);
         LRESULT res = g_origWndProc(hwnd, msg, wParam, lParam);
-        if (hwnd && g_wantRawMouse.load(std::memory_order_relaxed)) {
-            ensureRawMouseRegisteredInternal(hwnd, false);
-            g_focusGainEpoch.fetch_add(1, std::memory_order_release);
+        if (hwnd) {
+            enforceBorderlessIfDecorated(hwnd);
+            if (g_wantRawMouse.load(std::memory_order_relaxed)) {
+                ensureRawMouseRegisteredInternal(hwnd, false);
+                g_focusGainEpoch.fetch_add(1, std::memory_order_release);
+            }
         }
+        return res;
+    }
+
+    if (msg == WM_SHOWWINDOW && isGameWnd && wParam != 0) {
+        LRESULT res = g_origWndProc(hwnd, msg, wParam, lParam);
+        enforceBorderlessIfDecorated(hwnd);
         return res;
     }
 
@@ -460,6 +563,79 @@ uint64_t getSuppressedSysMenuCount() {
 
 uint64_t getHwSetCursorGuardCount() {
     return g_hwSetCursorGuards.load(std::memory_order_relaxed);
+}
+
+void setBorderlessMode(bool enabled) {
+    g_borderlessEnabled.store(enabled, std::memory_order_release);
+    if (enabled) {
+        HWND hwnd = g_gameHwnd.load(std::memory_order_acquire);
+        if (hwnd && IsWindow(hwnd)) {
+            applyBorderlessWindow(hwnd);
+        }
+    }
+}
+
+void applyBorderlessWindow(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd) || IsIconic(hwnd)) return;
+    if (t_inBorderlessPos) return;
+
+    RECT rc{};
+    if (!getMonitorRectForWindow(hwnd, rc)) return;
+
+    const int monX = static_cast<int>(rc.left);
+    const int monY = static_cast<int>(rc.top);
+    const int monW = static_cast<int>(rc.right - rc.left);
+    const int monH = static_cast<int>(rc.bottom - rc.top);
+
+    const DWORD curStyle = static_cast<DWORD>(GetWindowLongA(hwnd, GWL_STYLE));
+    const DWORD targetStyle = (curStyle & ~kBorderlessStripStyle) | static_cast<DWORD>(WS_POPUP);
+    const DWORD curExStyle = static_cast<DWORD>(GetWindowLongA(hwnd, GWL_EXSTYLE));
+    const DWORD targetExStyle = curExStyle & ~kBorderlessStripExStyle;
+
+    RECT curRect{};
+    const bool haveRect = (GetWindowRect(hwnd, &curRect) != FALSE);
+    const bool styleDiff = (curStyle != targetStyle);
+    const bool exStyleDiff = (curExStyle != targetExStyle);
+    const bool rectDiff = !haveRect ||
+                          curRect.left != rc.left || curRect.top != rc.top ||
+                          curRect.right != rc.right || curRect.bottom != rc.bottom;
+    if (!styleDiff && !exStyleDiff && !rectDiff) return;
+
+    struct ReentrancyGuard {
+        bool& flag;
+        explicit ReentrancyGuard(bool& f) : flag(f) { flag = true; }
+        ~ReentrancyGuard() { flag = false; }
+    } guard(t_inBorderlessPos);
+
+    if (styleDiff) {
+        SetWindowLongA(hwnd, GWL_STYLE, static_cast<LONG>(targetStyle));
+    }
+    if (exStyleDiff) {
+        SetWindowLongA(hwnd, GWL_EXSTYLE, static_cast<LONG>(targetExStyle));
+    }
+    const bool wasTopmost = ((curExStyle & WS_EX_TOPMOST) != 0);
+    if (wasTopmost) {
+        SetWindowPos(hwnd, HWND_NOTOPMOST, monX, monY, monW, monH,
+                     SWP_FRAMECHANGED | SWP_NOOWNERZORDER | SWP_NOACTIVATE);
+    } else {
+        SetWindowPos(hwnd, nullptr, monX, monY, monW, monH,
+                     SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE);
+    }
+    g_borderlessApplies.fetch_add(1, std::memory_order_relaxed);
+    if (g_logFn && !g_borderlessLogged.exchange(true, std::memory_order_acq_rel)) {
+        g_logFn("borderless: applied to hwnd=%p monitor=(%d,%d %dx%d)",
+                hwnd, monX, monY, monW, monH);
+    }
+}
+
+void logWindowHookStats(LogFn logFn) {
+    if (!logFn) return;
+    if (g_borderlessEnabled.load(std::memory_order_relaxed)) {
+        logFn("window_borderless_stats: applied=%llu pos_clamps=%llu style_strips=%llu",
+              static_cast<unsigned long long>(g_borderlessApplies.load(std::memory_order_relaxed)),
+              static_cast<unsigned long long>(g_borderlessPosClamps.load(std::memory_order_relaxed)),
+              static_cast<unsigned long long>(g_borderlessStyleStrips.load(std::memory_order_relaxed)));
+    }
 }
 
 } // namespace prqol

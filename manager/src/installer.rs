@@ -7,11 +7,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::config_ini::PrOptiConfig;
 use crate::constants::{
     BACKUP_DIR_NAME, CRASH_DUMP_FILE_NAME, CRASH_LOG_FILE_NAME, CRASH_PREV_DUMP_FILE_NAME,
-    CRASH_PREV_LOG_FILE_NAME, DLL_BF2_OPENAL, DLL_D3D9, DLL_D3D9_CHAIN, DLL_MEMORY, DLL_PR_OPTI,
-    DLL_PR_QOL, INI_FILE_NAME, KNOWN_GAME_VERSIONS, LOADER_LOG_FILE_NAME,
-    LOADER_LOG_PREV_FILE_NAME, LOG_FILE_NAME, LOG_PREV_FILE_NAME, MEMORY_BACKUP_NAME,
-    OPENAL_BACKUP_NAME, OPENAL_SOFT_VERSION, QOL_INI_FILE_NAME, QOL_LOG_FILE_NAME,
-    QOL_LOG_PREV_FILE_NAME, STATE_FILE_NAME, UPDATE_CACHE_FILE_NAME,
+    CRASH_PREV_LOG_FILE_NAME, DLL_BF2_OPENAL, DLL_D3D9, DLL_D3D9_CHAIN, DLL_D3D9_DXVK, DLL_MEMORY,
+    DLL_PR_OPTI, DLL_PR_QOL, DXVK_CONF_FILE_NAME, DXVK_VERSION, INI_FILE_NAME, KNOWN_GAME_VERSIONS,
+    LOADER_LOG_FILE_NAME, LOADER_LOG_PREV_FILE_NAME, LOG_FILE_NAME, LOG_PREV_FILE_NAME,
+    MEMORY_BACKUP_NAME, OPENAL_BACKUP_NAME, OPENAL_SOFT_VERSION, QOL_INI_FILE_NAME,
+    QOL_LOG_FILE_NAME, QOL_LOG_PREV_FILE_NAME, STATE_FILE_NAME, UPDATE_CACHE_FILE_NAME,
 };
 use crate::qol_ini::PrQolConfig;
 use crate::detect::{
@@ -92,6 +92,8 @@ pub struct InstalledState {
     #[serde(default)]
     pub openal_version: Option<String>,
     #[serde(default)]
+    pub dxvk_version: Option<String>,
+    #[serde(default)]
     pub opti_config_version: u32,
     #[serde(default)]
     pub qol_config_version: u32,
@@ -143,6 +145,17 @@ impl InstalledState {
             None
         }
     }
+
+    pub fn effective_dxvk_version(&self) -> Option<&str> {
+        if let Some(v) = &self.dxvk_version {
+            return Some(v.as_str());
+        }
+        if self.installed_hashes.contains_key(DLL_D3D9_DXVK) {
+            Some(DXVK_VERSION)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -164,6 +177,7 @@ pub struct InstallReport {
     pub opti_health: ComponentHealth,
     pub qol_health: ComponentHealth,
     pub openal_health: ComponentHealth,
+    pub dxvk_health: ComponentHealth,
 }
 
 #[derive(Debug, Clone)]
@@ -220,6 +234,7 @@ pub fn inspect_install(game_dir: &Path, latest_manifest: Option<&ReleaseManifest
             opti_health: ComponentHealth::NotInstalled,
             qol_health: ComponentHealth::NotInstalled,
             openal_health: ComponentHealth::NotInstalled,
+            dxvk_health: ComponentHealth::NotInstalled,
         };
     }
 
@@ -324,6 +339,52 @@ pub fn inspect_install(game_dir: &Path, latest_manifest: Option<&ReleaseManifest
         check.bf2openal_is_openal_soft,
         DLL_BF2_OPENAL,
     );
+    let dxvk_health = match (
+        state.as_ref(),
+        state.as_ref().and_then(|s| s.effective_dxvk_version()),
+    ) {
+        (Some(st), Some(ver)) => {
+            let expected = st.installed_hashes.get(DLL_D3D9_DXVK).map(String::as_str);
+            match (check.d3d9_dxvk_dll_sha256.as_deref(), expected) {
+                (None, _) => ComponentHealth::ModifiedExternally {
+                    version: ver.to_string(),
+                    details: format!("{} is missing", DLL_D3D9_DXVK),
+                },
+                (Some(cur), Some(exp)) if !cur.eq_ignore_ascii_case(exp) => {
+                    ComponentHealth::ModifiedExternally {
+                        version: ver.to_string(),
+                        details: format!("{} was modified externally", DLL_D3D9_DXVK),
+                    }
+                }
+                _ => {
+                    if compare_versions(crate::constants::DXVK_VERSION, ver)
+                        == std::cmp::Ordering::Greater
+                    {
+                        ComponentHealth::UpdateAvailable {
+                            installed: ver.to_string(),
+                            available: crate::constants::DXVK_VERSION.to_string(),
+                        }
+                    } else {
+                        ComponentHealth::UpToDate {
+                            version: ver.to_string(),
+                        }
+                    }
+                }
+            }
+        }
+        _ => {
+            if check.d3d9_dxvk_dll_sha256.is_some() {
+                ComponentHealth::Unmanaged {
+                    details: format!(
+                        "{} is present without manager state (manual install).",
+                        DLL_D3D9_DXVK
+                    ),
+                }
+            } else {
+                ComponentHealth::NotInstalled
+            }
+        }
+    };
 
     let health = match (&opti_health, &qol_health, &openal_health) {
         (ComponentHealth::ModifiedExternally { version, details }, _, _)
@@ -363,6 +424,7 @@ pub fn inspect_install(game_dir: &Path, latest_manifest: Option<&ReleaseManifest
         opti_health,
         qol_health,
         openal_health,
+        dxvk_health,
     }
 }
 
@@ -810,10 +872,14 @@ pub fn install_components(
             .as_ref()
             .and_then(|s| s.effective_openal_version().map(str::to_string))
     };
+    let dxvk_version = prev_state
+        .as_ref()
+        .and_then(|s| s.effective_dxvk_version().map(str::to_string));
     let summary_ver = opti_version
         .clone()
         .or_else(|| qol_version.clone())
         .or_else(|| openal_version.clone())
+        .or_else(|| dxvk_version.clone())
         .unwrap_or_else(|| payload.version.clone());
 
     let now_unix = SystemTime::now()
@@ -826,6 +892,7 @@ pub fn install_components(
         opti_version: opti_version.clone(),
         qol_version: qol_version.clone(),
         openal_version: openal_version.clone(),
+        dxvk_version,
         opti_config_version,
         qol_config_version,
         installed_at_unix: now_unix,
@@ -903,6 +970,7 @@ pub fn uninstall_components(
                     .clone()
                     .or_else(|| st.qol_version.clone())
                     .or_else(|| st.openal_version.clone())
+                    .or_else(|| st.dxvk_version.clone())
                     .unwrap_or_default();
                 let _ = save_state(game_dir, st);
             }
@@ -1042,6 +1110,41 @@ pub fn uninstall_components(
         }
     }
 
+    // 2c. When uninstalling ALL components, also cleanly uninstall managed DXVK.
+    if components == InstallComponents::ALL
+        && state
+            .as_ref()
+            .and_then(|s| s.effective_dxvk_version())
+            .is_some()
+    {
+        if let Some(p) = find_file_ci(game_dir, DLL_D3D9_DXVK) {
+            if let Err(e) = remove_file_safe(&p) {
+                persist_partial_state(&mut state, state_dirty);
+                return Err(e);
+            }
+            log.push(format!("Removed {}", DLL_D3D9_DXVK));
+        }
+        if let Some(conf_path) = find_file_ci(game_dir, DXVK_CONF_FILE_NAME) {
+            if crate::dxvk::is_managed_dxvk_conf(&conf_path) {
+                if let Err(e) = remove_file_safe(&conf_path) {
+                    persist_partial_state(&mut state, state_dirty);
+                    return Err(e);
+                }
+                log.push(format!("Removed managed {}", DXVK_CONF_FILE_NAME));
+            } else {
+                log.push(format!(
+                    "Preserved custom {} (not managed by PR Opti Manager)",
+                    DXVK_CONF_FILE_NAME
+                ));
+            }
+        }
+        if let Some(st) = state.as_mut() {
+            st.dxvk_version = None;
+            st.installed_hashes.remove(DLL_D3D9_DXVK);
+            state_dirty = true;
+        }
+    }
+
     // 3. Check whether any component still needs the shared d3d9.dll loader or manager state
     let opti_still_present = find_file_ci(game_dir, DLL_PR_OPTI).is_some();
     let qol_still_present = find_file_ci(game_dir, DLL_PR_QOL).is_some();
@@ -1049,6 +1152,10 @@ pub fn uninstall_components(
     let openal_still_managed = state
         .as_ref()
         .and_then(|s| s.effective_openal_version())
+        .is_some();
+    let dxvk_still_managed = state
+        .as_ref()
+        .and_then(|s| s.effective_dxvk_version())
         .is_some();
 
     if !any_d3d9_remaining {
@@ -1113,7 +1220,7 @@ pub fn uninstall_components(
         }
     }
 
-    if !any_d3d9_remaining && !openal_still_managed {
+    if !any_d3d9_remaining && !openal_still_managed && !dxvk_still_managed {
         let state_path = game_dir.join(STATE_FILE_NAME);
         if state_path.is_file() {
             remove_file_safe(&state_path)?;
@@ -1128,6 +1235,7 @@ pub fn uninstall_components(
             .clone()
             .or_else(|| st.qol_version.clone())
             .or_else(|| st.openal_version.clone())
+            .or_else(|| st.dxvk_version.clone())
             .unwrap_or_default();
         save_state(game_dir, &st)?;
         if any_d3d9_remaining {
@@ -1279,6 +1387,7 @@ mod tests {
             opti_version: Some("1.3.0".to_string()),
             qol_version: None,
             openal_version: None,
+            dxvk_version: None,
             opti_config_version: 0,
             qol_config_version: 0,
             installed_at_unix: 1,

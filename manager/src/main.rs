@@ -7,6 +7,7 @@ mod cli;
 mod config_ini;
 mod constants;
 mod detect;
+mod dxvk;
 mod hash;
 mod i18n;
 mod installer;

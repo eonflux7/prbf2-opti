@@ -18,7 +18,15 @@ pub const DLL_PR_QOL: &str = "pr_qol.dll";
 pub const DLL_MEMORY: &str = "Memory.dll";
 pub const DLL_D3D9: &str = "d3d9.dll";
 pub const DLL_D3D9_CHAIN: &str = "d3d9_chain.dll";
+pub const DLL_D3D9_DXVK: &str = "d3d9_dxvk.dll";
 pub const DLL_BF2_OPENAL: &str = "BF2OpenAL.dll";
+pub const DXVK_CONF_FILE_NAME: &str = "dxvk.conf";
+pub const DXVK_VERSION: &str = "2.7.1";
+pub const DXVK_DOWNLOAD_URL: &str =
+    "https://github.com/doitsujin/dxvk/releases/download/v2.7.1/dxvk-2.7.1.tar.gz";
+pub const DXVK_TARBALL_SHA256: &str =
+    "d85ce7c79f57ecd765aaa1b9e7007cb875e6fde9f6d331df799bce73d513ce87";
+pub const DXVK_MANAGED_MARKER: &str = "# Managed by PR Opti Manager";
 pub const INI_FILE_NAME: &str = "pr_opti.ini";
 pub const LOG_FILE_NAME: &str = "pr_opti.log";
 pub const LOG_PREV_FILE_NAME: &str = "pr_opti.prev.log";

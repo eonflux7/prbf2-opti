@@ -35,4 +35,8 @@ uint64_t getDrainedRawMsgCount();
 uint64_t getSuppressedSysMenuCount();
 uint64_t getHwSetCursorGuardCount();
 
+void setBorderlessMode(bool enabled);
+void applyBorderlessWindow(HWND hwnd);
+void logWindowHookStats(LogFn logFn);
+
 } // namespace prqol
