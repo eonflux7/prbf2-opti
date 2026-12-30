@@ -18,7 +18,7 @@ if(NOT DEFINED PR_RUNTIME_VERSION OR PR_RUNTIME_VERSION STREQUAL "")
     file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/VERSION" _rt_ver_lines LIMIT_COUNT 1)
     string(STRIP "${_rt_ver_lines}" PR_RUNTIME_VERSION)
   else()
-    set(PR_RUNTIME_VERSION "1.6.0")
+    set(PR_RUNTIME_VERSION "1.6.1")
   endif()
 endif()
 
