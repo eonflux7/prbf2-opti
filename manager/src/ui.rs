@@ -4566,7 +4566,7 @@ impl ManagerApp {
 
             // 4. NETWORK & INTERPOLATION
             if show_all || self.qol_cat == QolCategory::Network {
-                const KEYS: [&str; 10] = [
+                const KEYS: [&str; 12] = [
                     "net_interp_fix",
                     "force_lan_rate",
                     "interp_ms",
@@ -4577,8 +4577,10 @@ impl ManagerApp {
                     "fix_remote_turret_interp",
                     "fix_remote_vehicle_interp",
                     "fix_remote_projectile_interp",
+                    "fix_recoil_replay",
+                    "recoil_snap_smooth_ms",
                 ];
-                let vis: Vec<usize> = (0..10)
+                let vis: Vec<usize> = (0..12)
                     .filter(|&i| {
                         let visible_by_dep =
                             (i != 2 && i != 3) || self.qol_cfg.net_interp_fix;
@@ -4685,13 +4687,33 @@ impl ManagerApp {
                                             KEYS[idx],
                                         );
                                     }
-                                    _ => {
+                                    9 => {
                                         changed |= setting_toggle(
                                             ui,
                                             &mut self.qol_cfg.fix_remote_projectile_interp,
                                             st.title,
                                             st.desc,
                                             KEYS[idx],
+                                        );
+                                    }
+                                    10 => {
+                                        changed |= setting_toggle(
+                                            ui,
+                                            &mut self.qol_cfg.fix_recoil_replay,
+                                            st.title,
+                                            st.desc,
+                                            KEYS[idx],
+                                        );
+                                    }
+                                    _ => {
+                                        changed |= setting_slider_i32(
+                                            ui,
+                                            &mut self.qol_cfg.recoil_snap_smooth_ms,
+                                            0..=150,
+                                            st.title,
+                                            st.desc,
+                                            KEYS[idx],
+                                            " ms",
                                         );
                                     }
                                 }

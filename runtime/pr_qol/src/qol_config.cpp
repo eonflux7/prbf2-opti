@@ -127,6 +127,11 @@ void applyKeyValue(QolConfig& cfg, const std::string& rawKey, const std::string&
     else if (k == "fix_remote_turret_interp") cfg.fixRemoteTurretInterp = parseBool(v);
     else if (k == "fix_remote_vehicle_interp") cfg.fixRemoteVehicleInterp = parseBool(v);
     else if (k == "fix_remote_projectile_interp") cfg.fixRemoteProjectileInterp = parseBool(v);
+    else if (k == "fix_recoil_replay") cfg.fixRecoilReplay = parseBool(v);
+    else if (k == "recoil_snap_smooth_ms") {
+        int req = parseInt(v, cfg.recoilSnapSmoothMs);
+        cfg.recoilSnapSmoothMs = (req <= 0) ? 0 : std::clamp(req, 10, 150);
+    }
     else if (k == "frame_pacer") cfg.framePacer = parseBool(v);
     else if (k == "pacer_mode") {
         std::string l = toLower(trim(v));
@@ -290,6 +295,9 @@ QolConfig loadQolConfig(const char* iniPath) {
     }
     if (cfg.extrapMs != 0) {
         cfg.extrapMs = std::clamp(cfg.extrapMs, 50, 1200);
+    }
+    if (cfg.recoilSnapSmoothMs != 0) {
+        cfg.recoilSnapSmoothMs = std::clamp(cfg.recoilSnapSmoothMs, 10, 150);
     }
     cfg.hardwareCursor = std::clamp(cfg.hardwareCursor, -1, 1);
     cfg.pacerMode = std::clamp(cfg.pacerMode, 0, 2);

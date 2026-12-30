@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 
 #include "pr_offsets.h"
 
@@ -70,6 +71,13 @@ using FnPhysNodeGetInt = int(__thiscall*)(void* node);
 using FnPhysNodeVoid = void(__thiscall*)(void* node);
 using FnPhysNodeSetVec3 = void(__thiscall*)(void* node, const float* vec3);
 using FnObjSetTransform = void(__thiscall*)(void* obj, const float* mat16);
+using FnRecoilPostFire = void(__thiscall*)(void* recoilFace, void* event);
+using FnRecoilGetRecoil = float(__thiscall*)(void* recoilBase, float recoil);
+using FnHandleCtrlObjState = bool(__thiscall*)(void* gameClientIface, void* stream,
+                                               uint32_t networkableId, int ackIndex,
+                                               uint32_t serverTick, float deltaTime);
+using FnGhostReadCtrlState = bool(__thiscall*)(void* ghostMgr, void* stream);
+using FnFiPushEntryNet = void(__thiscall*)(void* entriesVec, const void* entry);
 
 FnSetConnectionType g_origSetConnType = nullptr;
 FnUdpSocketCreate g_origUdpCreate = nullptr;
@@ -84,6 +92,10 @@ FnSimpleObjPredict g_origSimpleObjPredict = nullptr;
 FnProjPredict g_origProjPredict = nullptr;
 FnSetSleepinessRec g_fnSetSleepinessRec = nullptr;
 FnQuatToMat g_fnQuatToMat = nullptr;
+FnRecoilPostFire g_origRecoilPostFire = nullptr;
+FnRecoilGetRecoil g_origRecoilGetRecoil = nullptr;
+FnHandleCtrlObjState g_origHandleCtrlObjState = nullptr;
+FnGhostReadCtrlState g_origGhostReadCtrlState = nullptr;
 
 FnSetSockOpt g_fnSetSockOpt = nullptr;
 FnGetSockOpt g_fnGetSockOpt = nullptr;
@@ -128,6 +140,41 @@ std::atomic<uint64_t> g_vehicleVelClamps{0};
 std::atomic<uint64_t> g_vehicleSettles{0};
 std::atomic<uint64_t> g_projUnderflows{0};
 std::atomic<uint64_t> g_projVelClamps{0};
+std::atomic<uint64_t> g_recoilShotsRecorded{0};
+std::atomic<uint64_t> g_recoilTickRemaps{0};
+std::atomic<uint64_t> g_recoilCacheSyncs{0};
+std::atomic<uint64_t> g_recoilVanillaOverrides{0};
+std::atomic<uint64_t> g_recoilSnapsSmoothed{0};
+std::atomic<uint64_t> g_recoilSmoothFrames{0};
+std::atomic<uint32_t> g_recoilMaxSnapMdeg{0};
+
+// ---------------------------------------------------------------------------
+// Layer 1: inputIndex-keyed recoil replay alignment (SoldierBasedRecoilComp + rhooks.dll)
+// Layer 2: render-only exponential decay on server aim reconciliation snaps
+// ---------------------------------------------------------------------------
+struct RecoilShotRecord {
+    bool valid = false;
+    int32_t fireInputIndex = -1;
+    float pitchRecoil = 0.0f;
+    float yawRecoil = 0.0f;
+    bool serverTickLocked = false;
+    uint32_t lockedServerTick = 0;
+};
+
+void* g_recoilTrackedComp = nullptr; // IWeaponRecoilComp* (SoldierBasedRecoilComp + 0x10)
+RecoilShotRecord g_recoilShots[10] = {};
+bool g_inRecoilReplay = false;
+
+bool g_rhooksCacheChecked = false;
+float* g_rhooksPitchCache = nullptr; // 32 floats indexed by (tick & 31)
+float* g_rhooksYawCache = nullptr;   // 32 floats indexed by (tick & 31)
+
+// Layer 2 visual-only reconciliation error state (main-thread only)
+float g_visErrPitch = 0.0f;
+float g_visErrYaw = 0.0f;
+void* g_visLastSoldier = nullptr;
+int64_t g_visLastQpc = 0;
+int64_t g_visQpcFreq = 0;
 
 BOOL CALLBACK resolveWinsockOnceCb(PINIT_ONCE, PVOID, PVOID*) {
     HMODULE ws2 = GetModuleHandleA("ws2_32.dll");
@@ -1398,7 +1445,674 @@ void __fastcall hookSoldierSetPredState(void* thisPtr, void* /*edx*/, void* sold
     }
 }
 
+// ---------------------------------------------------------------------------
+// Layer 1 & Layer 2 Helpers (Local Soldier Recoil Replay & Visual Snap Smoothing)
+// ---------------------------------------------------------------------------
+
+void* getLocalHumanPlayerNet() {
+    if (!g_exeBase) return nullptr;
+    void* pm = *reinterpret_cast<void**>(g_exeBase + proffsets::exe::kGlobal_PlayerManager);
+    if (!pm) return nullptr;
+    auto** vt = *reinterpret_cast<void***>(pm);
+    using FnGetLocal = void*(__thiscall*)(void*);
+    return reinterpret_cast<FnGetLocal>(vt[0x30 / 4])(pm);
+}
+
+bool isPlayerAliveNet(void* player) {
+    if (!player) return false;
+    auto** vt = *reinterpret_cast<void***>(player);
+    using FnGetBool = uint8_t(__thiscall*)(void*);
+    return reinterpret_cast<FnGetBool>(vt[0x68 / 4])(player) != 0;
+}
+
+void* getPlayerVehicleNet(void* player) {
+    if (!player) return nullptr;
+    auto** vt = *reinterpret_cast<void***>(player);
+    using FnGetPtr = void*(__thiscall*)(void*);
+    return reinterpret_cast<FnGetPtr>(vt[0x44 / 4])(player);
+}
+
+void* getPlayerDefaultVehicleNet(void* player) {
+    if (!player) return nullptr;
+    auto** vt = *reinterpret_cast<void***>(player);
+    using FnGetPtr = void*(__thiscall*)(void*);
+    return reinterpret_cast<FnGetPtr>(vt[0xA0 / 4])(player);
+}
+
+void* getPlayerActionBufferNet(void* player) {
+    if (!player) return nullptr;
+    auto** vt = *reinterpret_cast<void***>(player);
+    using FnGetPtr = void*(__thiscall*)(void*);
+    return reinterpret_cast<FnGetPtr>(vt[0x94 / 4])(player);
+}
+
+void* getPlayerCameraObjNet(void* player) {
+    if (!player || !g_exeBase) return nullptr;
+    auto** vt = *reinterpret_cast<void***>(player);
+    using FnGetPtr = void*(__thiscall*)(void*);
+    void* cam = reinterpret_cast<FnGetPtr>(vt[0x17C / 4])(player);
+    if (!cam) return nullptr;
+    const uint32_t iidObj = *reinterpret_cast<const uint32_t*>(g_exeBase + proffsets::exe::kGlobal_IID_IObject);
+    auto** camVt = *reinterpret_cast<void***>(cam);
+    using FnQI = void*(__thiscall*)(void*, uint32_t);
+    return reinterpret_cast<FnQI>(camVt[0x0C / 4])(cam, iidObj);
+}
+
+int32_t getCurrentInputIndexNet() {
+    if (!g_exeBase) return -1;
+    void* game = *reinterpret_cast<void**>(g_exeBase + proffsets::exe::kGlobal_GameClient);
+    if (!game) return -1;
+    auto** vt = *reinterpret_cast<void***>(game);
+    using FnGetIdx = int32_t(__thiscall*)(void*);
+    return reinterpret_cast<FnGetIdx>(vt[0x68 / 4])(game);
+}
+
+int32_t getGameStatusNet() {
+    if (!g_exeBase) return 0;
+    void* gl = *reinterpret_cast<void**>(g_exeBase + proffsets::exe::kGlobal_GameLogic);
+    if (!gl) return 0;
+    auto** vt = *reinterpret_cast<void***>(gl);
+    using FnGetStatus = int32_t(__thiscall*)(void*);
+    return reinterpret_cast<FnGetStatus>(vt[0x158 / 4])(gl);
+}
+
+uint32_t getWorldTickCountNet() {
+    if (!g_exeBase) return 0;
+    return *reinterpret_cast<const uint32_t*>(g_exeBase + proffsets::exe::kGlobal_WorldPrefTickCount);
+}
+
+void* getSoldierActiveRecoilFace(void* soldier) {
+    if (!soldier || !g_exeBase) return nullptr;
+    auto* sb = static_cast<uint8_t*>(soldier);
+    // Verify template classId == CID_SoldierTemplate
+    void* tmpl = *reinterpret_cast<void* const*>(sb + 0x14);
+    if (!tmpl) return nullptr;
+    auto** tVt = *reinterpret_cast<void***>(tmpl);
+    using FnGetCid = uint32_t(__thiscall*)(void*);
+    const uint32_t cidSoldier = *reinterpret_cast<const uint32_t*>(
+        g_exeBase + proffsets::exe::kGlobal_CID_SoldierTemplate);
+    if (reinterpret_cast<FnGetCid>(tVt[0x10 / 4])(tmpl) != cidSoldier) return nullptr;
+
+    // Matches Soldier::getYawRecoil (0x005A5F40): activeItemIndex at +0x1E0,
+    // IItemContainerObject face at +0x158 (getItem vslot +0x14),
+    // IWeaponObject via queryInterface(IID_IWeaponObject), m_recoilComp at +0x28 (0x005E08E0).
+    const int32_t activeIdx = *reinterpret_cast<const int32_t*>(sb + 0x1E0);
+    if (activeIdx < 0) return nullptr;
+    void* itemContainer = sb + 0x158;
+    auto** icVt = *reinterpret_cast<void***>(itemContainer);
+    using FnGetItem = void*(__thiscall*)(void*, int32_t);
+    void* item = reinterpret_cast<FnGetItem>(icVt[0x14 / 4])(itemContainer, activeIdx);
+    if (!item) return nullptr;
+
+    const uint32_t iidWeapon = *reinterpret_cast<const uint32_t*>(
+        g_exeBase + proffsets::exe::kGlobal_IID_IWeaponObject);
+    auto** itemVt = *reinterpret_cast<void***>(item);
+    using FnQI = void*(__thiscall*)(void*, uint32_t);
+    void* weaponFace = reinterpret_cast<FnQI>(itemVt[0x0C / 4])(item, iidWeapon);
+    if (!weaponFace) return nullptr;
+    return *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(weaponFace) + 0x28);
+}
+
+void resolveRhooksRecoilCacheOnce(bool finalCheck) {
+    if (g_rhooksCacheChecked || !g_exeBase) return;
+
+    const uint8_t* callSite = reinterpret_cast<const uint8_t*>(
+        g_exeBase + proffsets::exe::kCallSite_Recoil_PitchCall);
+    if (!isReadable(callSite, 5) || callSite[0] != 0xE8) {
+        if (finalCheck) g_rhooksCacheChecked = true;
+        return;
+    }
+
+    int32_t rel = 0;
+    std::memcpy(&rel, callSite + 1, sizeof(rel));
+    const uintptr_t targetAddr = reinterpret_cast<uintptr_t>(callSite + 5) + static_cast<intptr_t>(rel);
+    const uintptr_t vanillaAddr = g_exeBase + proffsets::exe::kFn_SoldierRecoil_GetRecoil;
+    if (targetAddr == vanillaAddr) {
+        // Vanilla BF2 path (or rhooks.dll hasn't patched yet; retry once on first replay if !finalCheck)
+        if (finalCheck) g_rhooksCacheChecked = true;
+        return;
+    }
+
+    g_rhooksCacheChecked = true;
+
+    // Verify rhooks.dll getRecoil replacement at +0xD0 (0x10005250 - 0x10005180):
+    //   BA <pitchCache:4>   mov edx, &pitchCache[32]
+    //   B8 <yawCache:4>     mov eax, &yawCache[32]
+    //   0F 44 C2            cmove eax, edx
+    const uint8_t* probe = reinterpret_cast<const uint8_t*>(targetAddr + 0xD0);
+    if (!isReadable(probe, 13)) return;
+    if (probe[0] != 0xBA || probe[5] != 0xB8 ||
+        probe[10] != 0x0F || probe[11] != 0x44 || probe[12] != 0xC2) {
+        if (g_logFn) {
+            g_logFn("fix_recoil_replay: rhooks recoil hook detected at 0x%08X but cache signature unrecognized; skipping cache sync",
+                    static_cast<unsigned>(targetAddr));
+        }
+        return;
+    }
+
+    uintptr_t pitchAddr = 0;
+    uintptr_t yawAddr = 0;
+    std::memcpy(&pitchAddr, probe + 1, sizeof(pitchAddr));
+    std::memcpy(&yawAddr, probe + 6, sizeof(yawAddr));
+    auto* pitchPtr = reinterpret_cast<float*>(pitchAddr);
+    auto* yawPtr = reinterpret_cast<float*>(yawAddr);
+    if (!isReadable(pitchPtr, 32 * sizeof(float)) || !isReadable(yawPtr, 32 * sizeof(float))) {
+        return;
+    }
+
+    g_rhooksPitchCache = pitchPtr;
+    g_rhooksYawCache = yawPtr;
+    if (g_logFn) {
+        g_logFn("fix_recoil_replay: synced with rhooks recoil cache (pitch=%p yaw=%p)",
+                static_cast<void*>(g_rhooksPitchCache), static_cast<void*>(g_rhooksYawCache));
+    }
+}
+
+void resetRecoilShotHistory(void* newComp) {
+    g_recoilTrackedComp = newComp;
+    for (auto& s : g_recoilShots) {
+        s = RecoilShotRecord{};
+    }
+}
+
+// Find newest recorded shot whose aligned m_recoilTicks[i] <= queryTick (within 32 ticks).
+const RecoilShotRecord* findActiveShotForTick(const uint32_t* recoilTicks, uint32_t queryTick) {
+    const RecoilShotRecord* best = nullptr;
+    for (int i = 0; i < 10; ++i) {
+        const RecoilShotRecord& rec = g_recoilShots[i];
+        if (!rec.valid) continue;
+        const uint32_t shotTick = recoilTicks[i];
+        const uint32_t age = queryTick - shotTick; // unsigned wrap filters future ticks
+        if (age >= 32u) continue;
+        if (!best || rec.fireInputIndex > best->fireInputIndex) {
+            best = &rec;
+        }
+    }
+    return best;
+}
+
+// SoldierBasedRecoilComp::postFire (0x006092B0): record each local soldier shot keyed by inputIndex
+// so GameClient::handleControlObjectState can remap m_recoilTicks[] and rhooks' 32-tick cache onto
+// exact server-aligned ticks when network jitter shifts WorldPref::mTickCount.
+void __fastcall hookRecoilPostFire(void* recoilFace, void* /*edx*/, void* event) {
+    int32_t oldIdx = -1;
+    uint32_t oldTick = 0;
+    if (recoilFace) {
+        auto* rf = static_cast<const uint8_t*>(recoilFace);
+        oldIdx = *reinterpret_cast<const int32_t*>(rf + 0x78);
+        if (oldIdx >= 0 && oldIdx < 10) {
+            oldTick = *reinterpret_cast<const uint32_t*>(rf + 0x50 + static_cast<size_t>(oldIdx) * 4u);
+        }
+    }
+
+    g_origRecoilPostFire(recoilFace, event);
+
+    if (!recoilFace || !g_exeBase) return;
+    auto* rf = static_cast<const uint8_t*>(recoilFace);
+    const int32_t newIdx = *reinterpret_cast<const int32_t*>(rf + 0x78);
+    if (newIdx < 0 || newIdx >= 10) return;
+    const uint32_t newTick = *reinterpret_cast<const uint32_t*>(rf + 0x50 + static_cast<size_t>(newIdx) * 4u);
+    if (newIdx == oldIdx && newTick == oldTick) return;
+
+    void* localPlayer = getLocalHumanPlayerNet();
+    if (!localPlayer) return;
+    void* localDefVeh = getPlayerDefaultVehicleNet(localPlayer);
+    void* localVeh = getPlayerVehicleNet(localPlayer);
+    if (!localDefVeh && !localVeh) return;
+
+    // Walk m_initObject (recoilFace - 0x04) parent chain to verify this shot belongs to the local player
+    void* ownerObj = *reinterpret_cast<void* const*>(rf - 0x04);
+    bool isLocal = false;
+    for (int hop = 0; hop < 8 && ownerObj; ++hop) {
+        if (ownerObj == localDefVeh || ownerObj == localVeh) {
+            isLocal = true;
+            break;
+        }
+        ownerObj = *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(ownerObj) + 0x28);
+    }
+    if (!isLocal) return;
+
+    const int32_t fireIdx = getCurrentInputIndexNet();
+    const float pitchRecoil = *reinterpret_cast<const float*>(rf + 0x80);
+    const float yawRecoil = *reinterpret_cast<const float*>(rf + 0x84);
+    if (!std::isfinite(pitchRecoil) || !std::isfinite(yawRecoil)) return;
+
+    if (g_recoilTrackedComp != recoilFace) {
+        resetRecoilShotHistory(recoilFace);
+    }
+    RecoilShotRecord& rec = g_recoilShots[newIdx];
+    rec.valid = true;
+    rec.fireInputIndex = fireIdx;
+    rec.pitchRecoil = pitchRecoil;
+    rec.yawRecoil = yawRecoil;
+    rec.serverTickLocked = false;
+    rec.lockedServerTick = newTick;
+    g_recoilShotsRecorded.fetch_add(1, std::memory_order_relaxed);
+}
+
+// Vanilla fallback (when rhooks.dll is absent): fix retail replay order inversion where
+// handleInput(..., flags=4) reads m_pitchRecoil/m_yawRecoil BEFORE updateComponent(..., flags=4)
+// recalculates them for the replayed shot tick.
+float __fastcall hookRecoilGetRecoil(void* recoilBase, void* /*edx*/, float recoil) {
+    if (g_inRecoilReplay && recoilBase) {
+        void* recoilFace = static_cast<uint8_t*>(recoilBase) + 0x10;
+        if (recoilFace == g_recoilTrackedComp) {
+            const uint32_t tickNow = getWorldTickCountNet();
+            const auto* ticks = reinterpret_cast<const uint32_t*>(
+                static_cast<const uint8_t*>(recoilBase) + 0x60);
+            if (const RecoilShotRecord* best = findActiveShotForTick(ticks, tickNow)) {
+                const uintptr_t retAddr = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+                const uintptr_t pitchRet = g_exeBase + proffsets::exe::kCallSite_Recoil_PitchCall + 5u;
+                const uintptr_t yawRet = g_exeBase + proffsets::exe::kCallSite_Recoil_YawCall + 5u;
+                if (retAddr == pitchRet) {
+                    recoil = best->pitchRecoil;
+                    g_recoilVanillaOverrides.fetch_add(1, std::memory_order_relaxed);
+                } else if (retAddr == yawRet) {
+                    recoil = best->yawRecoil;
+                    g_recoilVanillaOverrides.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        }
+    }
+    return g_origRecoilGetRecoil(recoilBase, recoil);
+}
+
+// GameClient::handleControlObjectState (0x004D4B30): align SoldierBasedRecoilComp::m_recoilTicks[]
+// and rhooks.dll's 32-tick replay cache to the exact server-clock ticks of the unacked inputs about
+// to be replayed, eliminating +/-31% / +/-55% recoil kick skips and double-applications on tick shifts.
+bool __fastcall hookHandleControlObjectState(void* gameClientIface, void* /*edx*/, void* stream,
+                                             uint32_t networkableId, int ackIndex,
+                                             uint32_t serverTick, float deltaTime) {
+    void* activeRecoilFace = nullptr;
+    uint32_t replayCount = 0;
+
+    if (g_cfg.fixRecoilReplay && g_exeBase && g_recoilTrackedComp && getGameStatusNet() == 1) {
+        void* localPlayer = getLocalHumanPlayerNet();
+        if (localPlayer) {
+            void* soldier = getPlayerVehicleNet(localPlayer);
+            void* liveRecoil = getSoldierActiveRecoilFace(soldier);
+            if (!liveRecoil) {
+                void* defVeh = getPlayerDefaultVehicleNet(localPlayer);
+                if (defVeh && defVeh != soldier) {
+                    liveRecoil = getSoldierActiveRecoilFace(defVeh);
+                }
+            }
+            if (liveRecoil && liveRecoil == g_recoilTrackedComp) {
+                activeRecoilFace = liveRecoil;
+                void* actionBuf = getPlayerActionBufferNet(localPlayer);
+                if (actionBuf && isReadable(actionBuf, 0x10)) {
+                    const auto* ab = static_cast<const uint8_t*>(actionBuf);
+                    const uint8_t* head = *reinterpret_cast<const uint8_t* const*>(ab + 0x04);
+                    const uint32_t listSize = *reinterpret_cast<const uint32_t*>(ab + 0x08);
+
+                    // Read-only walk matching ActionBuffer::removeOlderThanIndex(ackIndex) + popFront()
+                    int32_t replayIndices[64];
+                    if (head && listSize > 0 && listSize <= 256 && isReadable(head, 12)) {
+                        const uint8_t* node = *reinterpret_cast<const uint8_t* const*>(head + 0x00);
+                        if (node && node != head && isReadable(node, 12)) {
+                            const int32_t frontIdx = *reinterpret_cast<const int32_t*>(node + 0x08);
+                            uint32_t guard = 0;
+                            if (ackIndex >= frontIdx) {
+                                while (node && node != head && guard <= listSize) {
+                                    if (!isReadable(node, 12)) { node = head; break; }
+                                    if (*reinterpret_cast<const int32_t*>(node + 0x08) == ackIndex) break;
+                                    node = *reinterpret_cast<const uint8_t* const*>(node + 0x00);
+                                    ++guard;
+                                }
+                            }
+                            if (node && node != head && isReadable(node, 12)) {
+                                // `node` will be popped by popFront() (corresponds to serverTick);
+                                // remaining nodes will replay at serverTick+1 .. serverTick+K.
+                                node = *reinterpret_cast<const uint8_t* const*>(node + 0x00);
+                                while (node && node != head && replayCount < 64 && guard <= listSize + 1) {
+                                    if (!isReadable(node, 12)) break;
+                                    replayIndices[replayCount++] = *reinterpret_cast<const int32_t*>(node + 0x08);
+                                    node = *reinterpret_cast<const uint8_t* const*>(node + 0x00);
+                                    ++guard;
+                                }
+                            }
+                        }
+                    }
+
+                    auto* rf = static_cast<uint8_t*>(activeRecoilFace);
+                    auto* recoilTicks = reinterpret_cast<uint32_t*>(rf + 0x50);
+
+                    for (int slot = 0; slot < 10; ++slot) {
+                        RecoilShotRecord& rec = g_recoilShots[slot];
+                        if (!rec.valid) continue;
+
+                        // Retire long-expired shot records (> 64 ticks behind ackIndex)
+                        if (ackIndex - rec.fireInputIndex > 64) {
+                            rec.valid = false;
+                            continue;
+                        }
+
+                        uint32_t alignedTick = recoilTicks[slot];
+                        bool mapped = false;
+
+                        for (uint32_t j = 0; j < replayCount; ++j) {
+                            if (replayIndices[j] == rec.fireInputIndex) {
+                                alignedTick = serverTick + j + 1u;
+                                mapped = true;
+                                break;
+                            }
+                        }
+
+                        if (!mapped) {
+                            if (rec.fireInputIndex == ackIndex) {
+                                rec.serverTickLocked = true;
+                                rec.lockedServerTick = serverTick;
+                                alignedTick = serverTick;
+                                mapped = true;
+                            } else if (rec.fireInputIndex < ackIndex) {
+                                if (!rec.serverTickLocked) {
+                                    const uint32_t diff = static_cast<uint32_t>(ackIndex - rec.fireInputIndex);
+                                    rec.lockedServerTick = serverTick - diff;
+                                    rec.serverTickLocked = true;
+                                }
+                                alignedTick = rec.lockedServerTick;
+                                mapped = true;
+                            }
+                        }
+
+                        if (mapped && recoilTicks[slot] != alignedTick) {
+                            recoilTicks[slot] = alignedTick;
+                            g_recoilTickRemaps.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    }
+
+                    // Populate rhooks.dll's 32-tick replay cache for each tick about to be replayed
+                    resolveRhooksRecoilCacheOnce(true);
+                    if (g_rhooksPitchCache && g_rhooksYawCache && replayCount > 0) {
+                        for (uint32_t step = 1; step <= replayCount; ++step) {
+                            const uint32_t t = serverTick + step;
+                            if (const RecoilShotRecord* best = findActiveShotForTick(recoilTicks, t)) {
+                                g_rhooksPitchCache[t & 31u] = best->pitchRecoil;
+                                g_rhooksYawCache[t & 31u] = best->yawRecoil;
+                                g_recoilCacheSyncs.fetch_add(1, std::memory_order_relaxed);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    g_inRecoilReplay = (activeRecoilFace != nullptr);
+    const bool ok = g_origHandleCtrlObjState(gameClientIface, stream, networkableId,
+                                             ackIndex, serverTick, deltaTime);
+    g_inRecoilReplay = false;
+
+    // Ensure forward sim on the next tick sees the newest active shot's pitch/yaw recoil
+    if (activeRecoilFace && replayCount > 0) {
+        auto* rf = static_cast<uint8_t*>(activeRecoilFace);
+        const auto* recoilTicks = reinterpret_cast<const uint32_t*>(rf + 0x50);
+        const uint32_t endTick = serverTick + replayCount;
+        if (const RecoilShotRecord* newest = findActiveShotForTick(recoilTicks, endTick)) {
+            *reinterpret_cast<float*>(rf + 0x80) = newest->pitchRecoil;
+            *reinterpret_cast<float*>(rf + 0x84) = newest->yawRecoil;
+        }
+    }
+
+    return ok;
+}
+
+struct LocalSoldierSnapSample {
+    bool valid = false;
+    void* soldier = nullptr;
+    float pitch = 0.0f;
+    float yaw = 0.0f;
+    float pos[3] = {0.0f, 0.0f, 0.0f};
+};
+
+bool trySampleLocalFootSoldier(LocalSoldierSnapSample& out) {
+    out = LocalSoldierSnapSample{};
+    if (!g_exeBase) return false;
+    void* localPlayer = getLocalHumanPlayerNet();
+    if (!localPlayer || !isPlayerAliveNet(localPlayer)) return false;
+
+    void* vehicle = getPlayerVehicleNet(localPlayer);
+    void* defVeh = getPlayerDefaultVehicleNet(localPlayer);
+    if (!vehicle || vehicle != defVeh) return false; // On-foot only (excludes vehicle seats/turrets)
+
+    const auto* sb = static_cast<const uint8_t*>(vehicle);
+    if (*reinterpret_cast<void* const*>(sb + 0x28) != nullptr) return false; // Parented
+    if (*reinterpret_cast<void* const*>(sb + 0x254) != nullptr) return false; // Ragdoll
+
+    // Exclude ladders & ziplines (ISoldier::getLadderId +0x7C, getZiplineId +0x84)
+    const uint32_t iidSoldier = *reinterpret_cast<const uint32_t*>(
+        g_exeBase + proffsets::exe::kGlobal_IID_ISoldier);
+    auto** objVt = *reinterpret_cast<void***>(vehicle);
+    using FnQI = void*(__thiscall*)(void*, uint32_t);
+    void* iSoldier = reinterpret_cast<FnQI>(objVt[0x0C / 4])(vehicle, iidSoldier);
+    if (!iSoldier) return false;
+    auto** solVt = *reinterpret_cast<void***>(iSoldier);
+    using FnGetU32 = uint32_t(__thiscall*)(void*);
+    if (reinterpret_cast<FnGetU32>(solVt[0x7C / 4])(iSoldier) != 0) return false; // ladderId
+    if (reinterpret_cast<FnGetU32>(solVt[0x84 / 4])(iSoldier) != 0) return false; // ziplineId
+
+    const float facing = *reinterpret_cast<const float*>(sb + 0x224);
+    const float lookUpDown = *reinterpret_cast<const float*>(sb + 0x238);
+    const float lookLeftRight = *reinterpret_cast<const float*>(sb + 0x240);
+    if (!isFiniteAngle(facing) || !isFiniteAngle(lookUpDown) || !isFiniteAngle(lookLeftRight)) {
+        return false;
+    }
+
+    using FnGetVec3 = const float*(__thiscall*)(void*);
+    const float* absPos = reinterpret_cast<FnGetVec3>(objVt[0x68 / 4])(vehicle);
+    if (!absPos || !std::isfinite(absPos[0]) || !std::isfinite(absPos[1]) || !std::isfinite(absPos[2])) {
+        return false;
+    }
+
+    out.valid = true;
+    out.soldier = vehicle;
+    out.pitch = lookUpDown;
+    out.yaw = facing + lookLeftRight;
+    out.pos[0] = absPos[0];
+    out.pos[1] = absPos[1];
+    out.pos[2] = absPos[2];
+    return true;
+}
+
+void clearVisualSnapError() {
+    g_visErrPitch = 0.0f;
+    g_visErrYaw = 0.0f;
+    g_visLastSoldier = nullptr;
+}
+
+// GhostManager::readControlObjectState (0x005B9860): measures the net aim reconciliation snap
+// across (setNetUpdate + handleControlObjectState) and feeds it into a render-only decay offset.
+// Simulation angles (m_lookUpDownAngle, m_facingDegrees, m_lookLeftRightAngle) are never modified.
+bool __fastcall hookGhostReadControlObjectState(void* ghostMgr, void* /*edx*/, void* stream) {
+    LocalSoldierSnapSample pre{};
+    if (g_cfg.recoilSnapSmoothMs > 0) {
+        trySampleLocalFootSoldier(pre);
+    }
+
+    const bool ok = g_origGhostReadCtrlState(ghostMgr, stream);
+
+    if (g_cfg.recoilSnapSmoothMs <= 0) return ok;
+
+    LocalSoldierSnapSample post{};
+    trySampleLocalFootSoldier(post);
+
+    if (!pre.valid || !post.valid || pre.soldier != post.soldier) {
+        clearVisualSnapError();
+        if (post.valid) g_visLastSoldier = post.soldier;
+        return ok;
+    }
+
+    const float dx = post.pos[0] - pre.pos[0];
+    const float dy = post.pos[1] - pre.pos[1];
+    const float dz = post.pos[2] - pre.pos[2];
+    if (dx * dx + dy * dy + dz * dz > 16.0f) { // > 4m teleport / respawn
+        clearVisualSnapError();
+        g_visLastSoldier = post.soldier;
+        return ok;
+    }
+
+    bool wrapped = false;
+    const float dPitch = pre.pitch - post.pitch;
+    const float dYaw = wrapAngleDiff180(pre.yaw - post.yaw, wrapped);
+    if (!std::isfinite(dPitch) || !std::isfinite(dYaw)) {
+        clearVisualSnapError();
+        return ok;
+    }
+
+    const float mag = std::hypot(dPitch, dYaw);
+    if (mag > 12.0f) {
+        // Large intentional rotation (spawn / teleport / admin force): snap immediately
+        clearVisualSnapError();
+        g_visLastSoldier = post.soldier;
+        return ok;
+    }
+
+    if (mag >= 0.05f) {
+        g_visErrPitch = std::clamp(g_visErrPitch + dPitch, -10.0f, 10.0f);
+        g_visErrYaw = std::clamp(g_visErrYaw + dYaw, -10.0f, 10.0f);
+        g_visLastSoldier = post.soldier;
+        g_recoilSnapsSmoothed.fetch_add(1, std::memory_order_relaxed);
+
+        const uint32_t mdeg = static_cast<uint32_t>(mag * 1000.0f);
+        uint32_t prevMax = g_recoilMaxSnapMdeg.load(std::memory_order_relaxed);
+        while (mdeg > prevMax &&
+               !g_recoilMaxSnapMdeg.compare_exchange_weak(prevMax, mdeg, std::memory_order_relaxed)) {}
+    }
+
+    return ok;
+}
+
 } // namespace
+
+// Called from frame_pacer.cpp's BF2FrameInterpolator::interpolate hook right after retail finishes
+// updating the local soldier camera. Temporarily applies the decaying visual-only reconciliation
+// error to cameraObject->m_relativeTransformation and pushes its original matrix onto
+// BF2FrameInterpolator::m_entries so postRender() (retail or pr_opti.dll) restores it cleanly.
+void applyRecoilSnapSmoothing(void* frameInterpThis, void* pushEntryFn) {
+    if (g_cfg.recoilSnapSmoothMs <= 0 || !frameInterpThis || !pushEntryFn || !g_exeBase) return;
+
+    LARGE_INTEGER nowLi{};
+    QueryPerformanceCounter(&nowLi);
+    if (g_visQpcFreq <= 0) {
+        LARGE_INTEGER freqLi{};
+        QueryPerformanceFrequency(&freqLi);
+        g_visQpcFreq = (freqLi.QuadPart > 0) ? freqLi.QuadPart : 1;
+    }
+    double dtSec = 0.0;
+    if (g_visLastQpc > 0 && nowLi.QuadPart > g_visLastQpc) {
+        dtSec = static_cast<double>(nowLi.QuadPart - g_visLastQpc) / static_cast<double>(g_visQpcFreq);
+        if (dtSec > 0.1) dtSec = 0.1;
+    }
+    g_visLastQpc = nowLi.QuadPart;
+
+    if (g_visErrPitch == 0.0f && g_visErrYaw == 0.0f) return;
+
+    if (dtSec > 0.0) {
+        const float tauSec = static_cast<float>(g_cfg.recoilSnapSmoothMs) * 0.001f;
+        const float decay = std::exp(static_cast<float>(-dtSec) / tauSec);
+        g_visErrPitch *= decay;
+        g_visErrYaw *= decay;
+        if (std::fabs(g_visErrPitch) < 0.003f) g_visErrPitch = 0.0f;
+        if (std::fabs(g_visErrYaw) < 0.003f) g_visErrYaw = 0.0f;
+        if (g_visErrPitch == 0.0f && g_visErrYaw == 0.0f) return;
+    }
+
+    void* localPlayer = getLocalHumanPlayerNet();
+    if (!localPlayer || !isPlayerAliveNet(localPlayer)) {
+        clearVisualSnapError();
+        return;
+    }
+    void* vehicle = getPlayerVehicleNet(localPlayer);
+    void* defVeh = getPlayerDefaultVehicleNet(localPlayer);
+    if (!vehicle || vehicle != defVeh || vehicle != g_visLastSoldier) {
+        clearVisualSnapError();
+        return;
+    }
+    const auto* sb = static_cast<const uint8_t*>(vehicle);
+    if (*reinterpret_cast<void* const*>(sb + 0x28) != nullptr ||
+        *reinterpret_cast<void* const*>(sb + 0x254) != nullptr) {
+        clearVisualSnapError();
+        return;
+    }
+
+    void* camObj = getPlayerCameraObjNet(localPlayer);
+    if (!camObj) return;
+    if (*reinterpret_cast<void* const*>(static_cast<const uint8_t*>(camObj) + 0x28) != vehicle) {
+        clearVisualSnapError();
+        return;
+    }
+
+    // Read Soldier's current camera angles (matching Soldier::updateCameraTransformation 0x005A8630)
+    float pitchLim = 85.0f;
+    const float* limits = *reinterpret_cast<const float* const*>(
+        g_exeBase + proffsets::exe::kGlobal_LookAngleLimits);
+    if (limits && isReadable(limits, 2 * sizeof(float)) &&
+        std::isfinite(limits[1]) && limits[1] > 1.0f && limits[1] <= 90.0f) {
+        pitchLim = limits[1];
+    }
+
+    const float basePitch =
+        *reinterpret_cast<const float*>(sb + 0x238) +
+        *reinterpret_cast<const float*>(sb + 0x23C);
+    if (!std::isfinite(basePitch)) {
+        clearVisualSnapError();
+        return;
+    }
+    const float clampedPitch = std::clamp(basePitch + g_visErrPitch, -pitchLim, pitchLim);
+    const float effErrPitch = clampedPitch - basePitch;
+    const float effErrYaw = g_visErrYaw;
+
+    auto** camVt = *reinterpret_cast<void***>(camObj);
+    using FnGetMat = const float*(__thiscall*)(void*);
+    using FnSetMat = void(__thiscall*)(void*, const float*);
+    const float* origRel = reinterpret_cast<FnGetMat>(camVt[0xE4 / 4])(camObj);
+    if (!origRel) return;
+
+    struct NetFiEntry {
+        void* object;
+        float transform[16];
+    };
+    static_assert(sizeof(NetFiEntry) == 68, "BF2FrameInterpolator::Entry must be 68 bytes");
+
+    NetFiEntry entry{};
+    entry.object = camObj;
+    std::memcpy(entry.transform, origRel, sizeof(entry.transform));
+    reinterpret_cast<FnFiPushEntryNet>(pushEntryFn)(
+        static_cast<uint8_t*>(frameInterpThis) + 0x1C, &entry);
+
+    // Compose Rx(effErrPitch) * origRel_3x3 * Ry(effErrYaw) in BF2 row-major convention.
+    // Algebraically equals Rx(pitch + errP) * Ry(yaw + errY) for standard camera matrices while
+    // preserving BF2FrameInterpolator sub-tick slerp and any lean/roll in origRel.
+    constexpr float kDegToRad = 0.017453292519943295f;
+    const float pRad = effErrPitch * kDegToRad;
+    const float yRad = effErrYaw * kDegToRad;
+    const float cp = std::cos(pRad);
+    const float sp = std::sin(pRad);
+    const float cy = std::cos(yRad);
+    const float sy = std::sin(yRad);
+
+    // Step 1: tmp = Rx(effErrPitch) * origRel_3x3
+    float t00 = origRel[0],  t01 = origRel[1],  t02 = origRel[2];
+    float t10 = cp * origRel[4] + sp * origRel[8];
+    float t11 = cp * origRel[5] + sp * origRel[9];
+    float t12 = cp * origRel[6] + sp * origRel[10];
+    float t20 = -sp * origRel[4] + cp * origRel[8];
+    float t21 = -sp * origRel[5] + cp * origRel[9];
+    float t22 = -sp * origRel[6] + cp * origRel[10];
+
+    // Step 2: smoothed = tmp * Ry(effErrYaw)
+    float smoothed[16];
+    smoothed[0]  = t00 * cy + t02 * sy;  smoothed[1]  = t01;  smoothed[2]  = -t00 * sy + t02 * cy;  smoothed[3]  = 0.0f;
+    smoothed[4]  = t10 * cy + t12 * sy;  smoothed[5]  = t11;  smoothed[6]  = -t10 * sy + t12 * cy;  smoothed[7]  = 0.0f;
+    smoothed[8]  = t20 * cy + t22 * sy;  smoothed[9]  = t21;  smoothed[10] = -t20 * sy + t22 * cy;  smoothed[11] = 0.0f;
+    smoothed[12] = origRel[12];
+    smoothed[13] = origRel[13];
+    smoothed[14] = origRel[14];
+    smoothed[15] = 1.0f;
+
+    reinterpret_cast<FnSetMat>(camVt[0xE8 / 4])(camObj, smoothed);
+    g_recoilSmoothFrames.fetch_add(1, std::memory_order_relaxed);
+}
 
 void installNetQol(uintptr_t exeBase, const QolConfig& cfg, LogFn logFn) {
     g_exeBase = exeBase;
@@ -1542,9 +2256,58 @@ void installNetQol(uintptr_t exeBase, const QolConfig& cfg, LogFn logFn) {
             if (logFn) logFn("fix_remote_projectile_interp: prologue mismatch at %p", target);
         }
     }
+
+    if (cfg.fixRecoilReplay) {
+        // SoldierBasedRecoilComp::postFire (0x006092B0): 55 8B EC 83 EC 10
+        static const uint8_t kPostFireExpected[6] = {0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x10};
+        void* pfTarget = reinterpret_cast<void*>(exeBase + proffsets::exe::kFn_SoldierRecoil_PostFire);
+        void* pfTramp = installDetour(pfTarget, reinterpret_cast<const void*>(&hookRecoilPostFire),
+                                      kPostFireExpected, sizeof(kPostFireExpected),
+                                      reinterpret_cast<void**>(&g_origRecoilPostFire));
+
+        // GameClient::handleControlObjectState (0x004D4B30): 55 8B EC 81 EC 3C 01 00 00
+        static const uint8_t kCtrlExpected[9] = {0x55, 0x8B, 0xEC, 0x81, 0xEC, 0x3C, 0x01, 0x00, 0x00};
+        void* ctrlTarget = reinterpret_cast<void*>(exeBase + proffsets::exe::kFn_GameClient_HandleCtrlState);
+        void* ctrlTramp = installDetour(ctrlTarget, reinterpret_cast<const void*>(&hookHandleControlObjectState),
+                                        kCtrlExpected, sizeof(kCtrlExpected),
+                                        reinterpret_cast<void**>(&g_origHandleCtrlObjState));
+
+        // Vanilla BF2 fallback (no conflict with rhooks.dll, which bypasses 0x00609170 via 0x006096DB/EB):
+        // SoldierBasedRecoilComp::getRecoil (0x00609170): 55 8B EC 83 EC 08
+        static const uint8_t kGetRecoilExpected[6] = {0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x08};
+        void* grTarget = reinterpret_cast<void*>(exeBase + proffsets::exe::kFn_SoldierRecoil_GetRecoil);
+        void* grTramp = installDetour(grTarget, reinterpret_cast<const void*>(&hookRecoilGetRecoil),
+                                      kGetRecoilExpected, sizeof(kGetRecoilExpected),
+                                      reinterpret_cast<void**>(&g_origRecoilGetRecoil));
+
+        if (logFn) {
+            logFn("fix_recoil_replay: postFire=%d(%p) handleCtrlObjState=%d(%p) vanillaGetRecoil=%d(%p)",
+                  pfTramp ? 1 : 0, pfTarget, ctrlTramp ? 1 : 0, ctrlTarget, grTramp ? 1 : 0, grTarget);
+        }
+        resolveRhooksRecoilCacheOnce(false);
+    }
+
+    if (cfg.recoilSnapSmoothMs > 0) {
+        // GhostManager::readControlObjectState (0x005B9860): 55 8B EC 81 EC 44 01 00 00
+        static const uint8_t kReadCtrlExpected[9] = {0x55, 0x8B, 0xEC, 0x81, 0xEC, 0x44, 0x01, 0x00, 0x00};
+        void* rcTarget = reinterpret_cast<void*>(exeBase + proffsets::exe::kFn_GhostMgr_ReadCtrlObjState);
+        void* rcTramp = installDetour(rcTarget, reinterpret_cast<const void*>(&hookGhostReadControlObjectState),
+                                      kReadCtrlExpected, sizeof(kReadCtrlExpected),
+                                      reinterpret_cast<void**>(&g_origGhostReadCtrlState));
+        if (rcTramp) {
+            if (logFn) {
+                logFn("recoil_snap_smooth: installed at %p (tau=%dms)", rcTarget, cfg.recoilSnapSmoothMs);
+            }
+        } else {
+            if (logFn) logFn("recoil_snap_smooth: prologue mismatch at %p", rcTarget);
+        }
+    }
 }
 
 void shutdownNetQol(bool underLoaderLock) {
+    clearVisualSnapError();
+    resetRecoilShotHistory(nullptr);
+
     AcquireSRWLockExclusive(&g_qosLock);
     g_qosShutDown = true;
     HANDLE handle = g_qosHandle;
@@ -1585,7 +2348,7 @@ void shutdownNetQol(bool underLoaderLock) {
 
 void logNetQolStats(LogFn logFn) {
     if (!logFn) return;
-    logFn("net_stats: setConnectionType_calls=%u last_type=%d interp=%ums extrap=%ums tuned_sockets=%u qos_flows=%u qos_failures=%u tos_tagged=%u remote_soldier_interps=%llu soldier_wraps=%llu soldier_extraps=%llu soldier_sink_clamps=%llu soldier_underflows=%llu soldier_yaw_clamps=%llu remote_turret_interps=%llu turret_extraps=%llu turret_wraps=%llu veh_interps=%llu veh_extraps=%llu veh_rot_extraps=%llu veh_underflows=%llu veh_vel_clamps=%llu veh_settles=%llu proj_underflows=%llu proj_vel_clamps=%llu",
+    logFn("net_stats: setConnectionType_calls=%u last_type=%d interp=%ums extrap=%ums tuned_sockets=%u qos_flows=%u qos_failures=%u tos_tagged=%u remote_soldier_interps=%llu soldier_wraps=%llu soldier_extraps=%llu soldier_sink_clamps=%llu soldier_underflows=%llu soldier_yaw_clamps=%llu remote_turret_interps=%llu turret_extraps=%llu turret_wraps=%llu veh_interps=%llu veh_extraps=%llu veh_rot_extraps=%llu veh_underflows=%llu veh_vel_clamps=%llu veh_settles=%llu proj_underflows=%llu proj_vel_clamps=%llu recoil_shots=%llu recoil_tick_remaps=%llu recoil_cache_syncs=%llu recoil_vanilla_overrides=%llu recoil_snaps_smoothed=%llu recoil_smooth_frames=%llu recoil_max_snap_deg=%.2f",
           g_setConnCalls.load(std::memory_order_relaxed),
           g_lastAppliedType.load(std::memory_order_relaxed),
           g_lastAppliedInterp.load(std::memory_order_relaxed),
@@ -1610,7 +2373,14 @@ void logNetQolStats(LogFn logFn) {
           static_cast<unsigned long long>(g_vehicleVelClamps.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(g_vehicleSettles.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(g_projUnderflows.load(std::memory_order_relaxed)),
-          static_cast<unsigned long long>(g_projVelClamps.load(std::memory_order_relaxed)));
+          static_cast<unsigned long long>(g_projVelClamps.load(std::memory_order_relaxed)),
+          static_cast<unsigned long long>(g_recoilShotsRecorded.load(std::memory_order_relaxed)),
+          static_cast<unsigned long long>(g_recoilTickRemaps.load(std::memory_order_relaxed)),
+          static_cast<unsigned long long>(g_recoilCacheSyncs.load(std::memory_order_relaxed)),
+          static_cast<unsigned long long>(g_recoilVanillaOverrides.load(std::memory_order_relaxed)),
+          static_cast<unsigned long long>(g_recoilSnapsSmoothed.load(std::memory_order_relaxed)),
+          static_cast<unsigned long long>(g_recoilSmoothFrames.load(std::memory_order_relaxed)),
+          static_cast<double>(g_recoilMaxSnapMdeg.load(std::memory_order_relaxed)) / 1000.0);
 }
 
 } // namespace prqol

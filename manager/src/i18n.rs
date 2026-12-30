@@ -277,7 +277,7 @@ pub struct Strings {
 
     pub qol_sec_net: &'static str,
     pub qol_sec_net_sub: &'static str,
-    pub qol_net: [SettingText; 10],
+    pub qol_net: [SettingText; 12],
 
     pub qol_sec_bugs: &'static str,
     pub qol_sec_bugs_sub: &'static str,
@@ -747,7 +747,7 @@ pub const EN: Strings = Strings {
     ],
 
     qol_sec_net: "Network Compensation, Socket & Remote Interpolation",
-    qol_sec_net_sub: "Remote soldier smoothing ON by default; remaining options opt-in",
+    qol_sec_net_sub: "Remote infantry/turret & high-ping recoil smoothing ON by default; remaining options opt-in",
     qol_net: [
         SettingText { title: "Protect GSInterpolationTime from setConnectionType", desc: "Prevents server join scripts from clobbering your interpolation settings." },
         SettingText { title: "Promote connection tier to Tier 5 / LAN rates", desc: "Uses highest client network update tier regardless of legacy connection preset." },
@@ -759,6 +759,8 @@ pub const EN: Strings = Strings {
         SettingText { title: "Fix remote turret & emplacement extrapolation & wrap", desc: "Fixes remote vehicle turret and fixed-weapon freeze-snaps under jitter and 360-degree seam jumps." },
         SettingText { title: "Smooth remote vehicle extrapolation & warp-snap fix", desc: "Fixes vehicle ring-underflow forward warps, rotational extrapolation, velocity spikes, and overshoot settle." },
         SettingText { title: "Fix remote projectile warp snaps & bracket rejection", desc: "Clamps projectile ring underflow, fixes lag-spike bracket rejection, and guards bunched-packet spikes." },
+        SettingText { title: "High-ping recoil prediction replay alignment", desc: "Aligns replayed shot ticks and rhooks recoil cache to server-acked inputs to prevent high-ping recoil snaps." },
+        SettingText { title: "Visual aim reconciliation smoothing", desc: "Render-only camera smoothing for remaining high-ping aim corrections without altering recoil or sim angles (0 = off, default 35 ms)." },
     ],
 
     qol_sec_bugs: "Verified Retail PR Bugfixes & Window",
@@ -1133,7 +1135,7 @@ pub const PT: Strings = Strings {
     ],
 
     qol_sec_net: "Compensação de Rede, Socket e Interpolação Remota",
-    qol_sec_net_sub: "Suavização de infantaria remota ligada por padrão; demais opções opcionais",
+    qol_sec_net_sub: "Suavização de infantaria/torres e recuo em ping alto ligadas por padrão; demais opções opcionais",
     qol_net: [
         SettingText { title: "Proteger GSInterpolationTime contra setConnectionType", desc: "Impede que scripts de entrada do servidor sobrescrevam sua interpolação." },
         SettingText { title: "Promover perfil de conexão para Nível 5 / LAN", desc: "Usa a taxa máxima de atualização de rede do cliente independente do perfil legado." },
@@ -1145,6 +1147,8 @@ pub const PT: Strings = Strings {
         SettingText { title: "Corrigir extrapolação e salto 360° de torres e armas fixas", desc: "Corrige travamentos sob jitter e saltos na emenda de 360° em torres remotas." },
         SettingText { title: "Suavizar extrapolação e warps de veículos remotos", desc: "Corrige saltos para frente, picos de velocidade e correção brusca em veículos remotos." },
         SettingText { title: "Corrigir saltos e rejeição de pacotes em projéteis remotos", desc: "Limita underflow do buffer de projéteis e corrige rejeição em picos de latência." },
+        SettingText { title: "Alinhamento de replay de recuo em ping alto", desc: "Alinha os ticks de disparo e o cache de recuo do rhooks aos inputs confirmados pelo servidor para evitar saltos de mira." },
+        SettingText { title: "Suavização visual de correção de mira", desc: "Suaviza apenas a câmera de renderização em correções de ping alto sem alterar recuo ou simulação (0 = desligado, padrão 35 ms)." },
     ],
 
     qol_sec_bugs: "Correções Verificadas do PR Original e Janela",
@@ -1519,7 +1523,7 @@ pub const RU: Strings = Strings {
     ],
 
     qol_sec_net: "Сетевая компенсация, сокеты и интерполяция",
-    qol_sec_net_sub: "Сглаживание пехоты включено по умолчанию; остальное опционально",
+    qol_sec_net_sub: "Сглаживание пехоты, турелей и отдачи при высоком пинге включены по умолчанию; остальное опционально",
     qol_net: [
         SettingText { title: "Защитить GSInterpolationTime от setConnectionType", desc: "Не даёт скриптам подключения к серверу сбрасывать ваши настройки интерполяции." },
         SettingText { title: "Повысить профиль сети до Tier 5 / LAN", desc: "Использует максимальный клиентский профиль обновления независимо от устаревших настроек." },
@@ -1531,6 +1535,8 @@ pub const RU: Strings = Strings {
         SettingText { title: "Фикс экстраполяции и скачка 360° турелей и станков", desc: "Убирает залипания башен и станкового оружия при джиттере и переходе через 360°." },
         SettingText { title: "Сглаживание экстраполяции и рывков техники", desc: "Исправляет рывки вперёд, скачки скорости и перелёты удалённой техники." },
         SettingText { title: "Фикс рывков и сброса кадров удалённых снарядов", desc: "Ограничивает андерфлоу буфера снарядов и устраняет откаты при лаг-спайках." },
+        SettingText { title: "Выравнивание реплея отдачи при высоком пинге", desc: "Синхронизирует тики выстрелов и кэш отдачи rhooks с подтверждёнными сервером вводами, убирая рывки прицела." },
+        SettingText { title: "Визуальное сглаживание коррекции прицела", desc: "Сглаживает только рендер-камеру при остаточных сетевых коррекциях без изменения отдачи и симуляции (0 = выкл, стандарт 35 мс)." },
     ],
 
     qol_sec_bugs: "Проверенные фиксы багов PR и окна",

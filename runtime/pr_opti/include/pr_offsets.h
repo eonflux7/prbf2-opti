@@ -407,6 +407,19 @@ constexpr uintptr_t kFn_ProjNet_Predict            = 0x237120; // 0x00637120 (__
 constexpr uintptr_t kPatch_ProjNet_PreBracketDt    = 0x237691; // 0x00637691 (0f 8a 14 01 00 00 -> nop bogus newest-prev<500 check)
 constexpr uintptr_t kPatch_GameCtrl_AcquireLoop    = 0x2D6DE9; // 0x006D6DE9 (3d 1e 00 07 80 74 f0 -> nop je at +5)
 
+// Recoil prediction alignment & visual reconciliation smoothing RVAs (verified in retail PRBF2.exe v1.9.0.1)
+constexpr uintptr_t kGlobal_WorldPrefTickCount     = 0x5A7428; // 0x009A7428 (uint32_t WorldPref::mTickCount)
+constexpr uintptr_t kGlobal_IID_ISoldier           = 0x51C45C; // 0x0091C45C (IID_ISoldier)
+constexpr uintptr_t kGlobal_LookAngleLimits        = 0x5EC2A8; // 0x009EC2A8 (float* -> [yawLimit, pitchLimit])
+constexpr uintptr_t kFn_GameClient_HandleCtrlState = 0x0D4B30; // 0x004D4B30 (__thiscall bool(IGameClient*, BitStream*, uint16_t, int, uint32_t, float))
+constexpr uintptr_t kFn_GhostMgr_ReadCtrlObjState  = 0x1B9860; // 0x005B9860 (__thiscall bool(GhostManager*, BitStream*))
+constexpr uintptr_t kFn_SoldierRecoil_CalcRecoil   = 0x209000; // 0x00609000 (__thiscall void(SoldierBasedRecoilComp*))
+constexpr uintptr_t kFn_SoldierRecoil_UpdateComp   = 0x209100; // 0x00609100 (__thiscall void(IWeaponRecoilComp*, float, uint32_t))
+constexpr uintptr_t kFn_SoldierRecoil_GetRecoil    = 0x209170; // 0x00609170 (__thiscall float(SoldierBasedRecoilComp*, float))
+constexpr uintptr_t kFn_SoldierRecoil_PostFire     = 0x2092B0; // 0x006092B0 (__thiscall void(IWeaponRecoilComp*, WeaponFireEvent&))
+constexpr uintptr_t kCallSite_Recoil_PitchCall     = 0x2096DA; // 0x006096DA (E8 rel32 -> getRecoil; patched by rhooks.dll)
+constexpr uintptr_t kCallSite_Recoil_YawCall       = 0x2096EA; // 0x006096EA (E8 rel32 -> getRecoil; patched by rhooks.dll)
+
 } // namespace exe
 
 // ---------------------------------------------------------------------------

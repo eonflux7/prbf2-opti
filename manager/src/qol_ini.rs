@@ -30,6 +30,8 @@ pub struct PrQolConfig {
     pub fix_remote_turret_interp: bool,
     pub fix_remote_vehicle_interp: bool,
     pub fix_remote_projectile_interp: bool,
+    pub fix_recoil_replay: bool,
+    pub recoil_snap_smooth_ms: i32, // 0 = off, else 10..=150 ms visual camera reconciliation tau
 
     // Phase 3: Hybrid frame pacer & display latency
     pub frame_pacer: bool,
@@ -119,6 +121,8 @@ impl PrQolConfig {
             fix_remote_turret_interp: true,
             fix_remote_vehicle_interp: false,
             fix_remote_projectile_interp: false,
+            fix_recoil_replay: true,
+            recoil_snap_smooth_ms: 35,
             frame_pacer: true,
             pacer_mode: 0,
             fps_cap_game: 0,
@@ -174,6 +178,8 @@ impl PrQolConfig {
         c.fix_remote_turret_interp = false;
         c.fix_remote_vehicle_interp = false;
         c.fix_remote_projectile_interp = false;
+        c.fix_recoil_replay = false;
+        c.recoil_snap_smooth_ms = 0;
         c.frame_pacer = false;
         c.pacer_mode = 0;
         c.render_ahead_limit = 0;
@@ -283,6 +289,12 @@ impl PrQolConfig {
                 "fix_remote_turret_interp" => cfg.fix_remote_turret_interp = parse_bool(v),
                 "fix_remote_vehicle_interp" => cfg.fix_remote_vehicle_interp = parse_bool(v),
                 "fix_remote_projectile_interp" => cfg.fix_remote_projectile_interp = parse_bool(v),
+                "fix_recoil_replay" => cfg.fix_recoil_replay = parse_bool(v),
+                "recoil_snap_smooth_ms" => {
+                    if let Ok(n) = v.parse::<i32>() {
+                        cfg.recoil_snap_smooth_ms = if n <= 0 { 0 } else { n.clamp(10, 150) };
+                    }
+                }
                 "frame_pacer" => cfg.frame_pacer = parse_bool(v),
                 "pacer_mode" => {
                     cfg.pacer_mode = parse_pacer_mode(v, cfg.pacer_mode);
@@ -413,6 +425,11 @@ impl PrQolConfig {
         } else {
             self.extrap_ms.clamp(50, 1200)
         };
+        let recoil_smooth = if self.recoil_snap_smooth_ms <= 0 {
+            0
+        } else {
+            self.recoil_snap_smooth_ms.clamp(10, 150)
+        };
         let mut out = String::new();
         out.push_str("[pr_qol]\n");
         out.push_str("# PR:BF2 Client QoL & Retail Bugfix Configuration (managed by PR Opti Manager)\n");
@@ -464,9 +481,14 @@ impl PrQolConfig {
             b(self.fix_remote_vehicle_interp)
         ));
         out.push_str(&format!(
-            "fix_remote_projectile_interp = {}\n\n",
+            "fix_remote_projectile_interp = {}\n",
             b(self.fix_remote_projectile_interp)
         ));
+        out.push_str(&format!(
+            "fix_recoil_replay = {}\n",
+            b(self.fix_recoil_replay)
+        ));
+        out.push_str(&format!("recoil_snap_smooth_ms = {}\n\n", recoil_smooth));
 
         out.push_str("; Phase 3: Hybrid frame pacer & display latency\n");
         out.push_str(&format!("frame_pacer = {}\n", b(self.frame_pacer)));
@@ -671,6 +693,8 @@ mod tests {
         cfg.fix_remote_turret_interp = true;
         cfg.fix_remote_vehicle_interp = true;
         cfg.fix_remote_projectile_interp = true;
+        cfg.fix_recoil_replay = true;
+        cfg.recoil_snap_smooth_ms = 50;
         cfg.fix_interp_time_precision = false;
         cfg.fix_frame_interp_guards = false;
         cfg.fix_joystick_freeze = false;
@@ -706,9 +730,14 @@ mod tests {
 
     #[test]
     fn qol_clamps_interp_and_volume() {
-        let parsed = PrQolConfig::parse("interp_ms = 10\nextrap_ms = 5000\nunfocused_volume = 2.5\n");
+        let parsed = PrQolConfig::parse(
+            "interp_ms = 10\nextrap_ms = 5000\nunfocused_volume = 2.5\nrecoil_snap_smooth_ms = 5\n",
+        );
         assert_eq!(parsed.interp_ms, 50);
         assert_eq!(parsed.extrap_ms, 1200);
+        assert_eq!(parsed.recoil_snap_smooth_ms, 10);
+        assert_eq!(PrQolConfig::parse("recoil_snap_smooth_ms = 500\n").recoil_snap_smooth_ms, 150);
+        assert_eq!(PrQolConfig::parse("recoil_snap_smooth_ms = 0\n").recoil_snap_smooth_ms, 0);
         assert!((parsed.unfocused_volume - 1.0).abs() < 1e-6);
         let preserve = PrQolConfig::parse("interp_ms = 0\nextrap_ms = 0\npacer_mode = latent_vsync\nhardware_cursor = on\n");
         assert_eq!(preserve.interp_ms, 0);
@@ -723,8 +752,12 @@ mod tests {
     fn qol_network_options_default_off() {
         assert!(PrQolConfig::recommended().fix_remote_soldier_interp);
         assert!(PrQolConfig::recommended().fix_remote_turret_interp);
+        assert!(PrQolConfig::recommended().fix_recoil_replay);
+        assert_eq!(PrQolConfig::recommended().recoil_snap_smooth_ms, 35);
         assert!(!PrQolConfig::bugfixes_only().fix_remote_soldier_interp);
         assert!(!PrQolConfig::bugfixes_only().fix_remote_turret_interp);
+        assert!(!PrQolConfig::bugfixes_only().fix_recoil_replay);
+        assert_eq!(PrQolConfig::bugfixes_only().recoil_snap_smooth_ms, 0);
         for cfg in [PrQolConfig::recommended(), PrQolConfig::bugfixes_only(), PrQolConfig::disabled()] {
             assert!(!cfg.borderless);
             assert!(!cfg.net_interp_fix);

@@ -32,6 +32,8 @@ struct QolConfig {
     bool fixRemoteTurretInterp = true;      // fix RotationalBundleNetworkable::predict off-by-one extrap + 360-deg wrap
     bool fixRemoteVehicleInterp = false;    // SimpleObjectNetworkable::predict ring-underflow clamp, rot extrap, vel guard & settle
     bool fixRemoteProjectileInterp = false; // GenericProjectileNetworkable::predict ring-underflow clamp, bracket & vel guard
+    bool fixRecoilReplay = true;            // align SoldierBasedRecoilComp m_recoilTicks & rhooks replay cache by inputIndex across clock shifts
+    int recoilSnapSmoothMs = 35;            // 0 = off; 10..150ms render-only exponential decay on server aim reconciliation snaps
 
     // Phase 3: Frame pacer & display latency
     bool framePacer = true;

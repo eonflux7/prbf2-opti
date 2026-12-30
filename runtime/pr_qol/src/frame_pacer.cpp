@@ -11,6 +11,7 @@
 #include <cstring>
 #include <vector>
 
+#include "net_qol.h"
 #include "pr_offsets.h"
 #include "window_hook.h"
 
@@ -699,6 +700,11 @@ void __fastcall hookFrameInterpolate(void* thisPtr, void* /*edx*/, float exactF,
             }
         }
     }
+
+    if (g_cfg.recoilSnapSmoothMs > 0 && thisPtr && *static_cast<const uint8_t*>(thisPtr) != 0 &&
+        g_fnFiPushEntry) {
+        applyRecoilSnapSmoothing(thisPtr, reinterpret_cast<void*>(g_fnFiPushEntry));
+    }
 }
 
 struct FiMat4 {
@@ -1095,7 +1101,10 @@ void installFramePacer(uintptr_t exeBase, uintptr_t rendBase, const QolConfig& c
         }
     }
 
-    if (exeBase && (cfg.fixInterpTimePrecision || cfg.fixFrameInterpGuards)) {
+    if (exeBase && (cfg.fixInterpTimePrecision || cfg.fixFrameInterpGuards || cfg.recoilSnapSmoothMs > 0)) {
+        if (!g_fnFiPushEntry) {
+            g_fnFiPushEntry = reinterpret_cast<FnFiPushEntry>(exeBase + proffsets::exe::kFn_FrameInterp_PushEntry);
+        }
         // BF2FrameInterpolator::interpolate (0x0045C190): 55 8B EC 83 EC 70
         static const uint8_t kInterpExpected[6] = {0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x70};
         void* target = reinterpret_cast<void*>(exeBase + proffsets::exe::kFn_FrameInterpApply);
@@ -1104,8 +1113,9 @@ void installFramePacer(uintptr_t exeBase, uintptr_t rendBase, const QolConfig& c
                                     reinterpret_cast<void**>(&g_origFrameInterpolate));
         if (tramp) {
             if (logFn) {
-                logFn("fix_interp_time_precision: installed at %p (time_prec=%d stationary_pcos=%d)",
-                      target, cfg.fixInterpTimePrecision ? 1 : 0, cfg.fixFrameInterpGuards ? 1 : 0);
+                logFn("fix_interp_time_precision: installed at %p (time_prec=%d stationary_pcos=%d recoil_smooth=%dms)",
+                      target, cfg.fixInterpTimePrecision ? 1 : 0, cfg.fixFrameInterpGuards ? 1 : 0,
+                      cfg.recoilSnapSmoothMs);
             }
         } else {
             if (logFn) logFn("fix_interp_time_precision: prologue mismatch at %p", target);
