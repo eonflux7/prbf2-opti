@@ -34,6 +34,27 @@ using FnSoundUpdateDemo   = void (__attribute__((thiscall)) *)(void*, int, const
 using FnCalcRoomRatio     = float (__attribute__((thiscall)) *)(void*, const Vec3*);
 using FnBfSoundEvaluate   = float (__attribute__((thiscall)) *)(void*, void*, const Vec3*);
 
+// WindManager vtable RVAs (verified in retail PRBF2.exe v1.9.0.1 at 0x00920470).
+constexpr uintptr_t kVtable_WindManager         = 0x520470; // 0x00920470
+constexpr size_t    kSlot_WindMgr_GetWind       = 0x3C / 4; // slot 15
+constexpr size_t    kSlot_WindMgr_AddAffector   = 0x40 / 4; // slot 16
+constexpr size_t    kSlot_WindMgr_RemAffector   = 0x44 / 4; // slot 17
+constexpr uintptr_t kFn_WindMgr_GetWind         = 0x329720; // 0x00729720 (Vec3* __thiscall(this, Vec3* sret, const Vec3* pos), ret 8)
+constexpr uintptr_t kFn_WindMgr_AddAffector     = 0x329CB0; // 0x00729CB0 (void __thiscall(this, void* affector), ret 4)
+constexpr uintptr_t kFn_WindMgr_RemAffector     = 0x329FB0; // 0x00729FB0 (void __thiscall(this, void* affector), ret 4)
+
+using FnWindMgrGetWind    = Vec3* (__attribute__((thiscall)) *)(void*, Vec3*, const Vec3*);
+using FnWindMgrMutateAff  = void (__attribute__((thiscall)) *)(void*, void*);
+
+struct WindAffectorTreeNode {
+    WindAffectorTreeNode* left;   // +0x00
+    WindAffectorTreeNode* parent; // +0x04
+    WindAffectorTreeNode* right;  // +0x08
+    void* affector;               // +0x0C
+    uint8_t color;                // +0x10
+    uint8_t isNil;                // +0x11
+};
+
 // ObjectManager spatial-query vtable slots sharing non-thread-safe scratch std::vector at [this+0x60].
 // Verified in retail PRBF2.exe (vtable 0x009202E0): all 6 return integer/bool in EAX/AL (never ST0).
 using FnObjMgrQuery4  = uint32_t (__attribute__((thiscall)) *)(
@@ -76,6 +97,14 @@ constexpr size_t    kNumSoundGuards = 19u;
 void*               g_origSoundGuards[kNumSoundGuards] = {};
 FnCalcRoomRatio     g_origCalcRoomRatio = nullptr;
 bool                g_roomRatioHooked = false;
+
+FnWindMgrGetWind    g_origWindMgrGetWind = nullptr;
+FnWindMgrMutateAff  g_origWindMgrAddAffector = nullptr;
+FnWindMgrMutateAff  g_origWindMgrRemAffector = nullptr;
+bool                g_psmDeferredJoinActive = false;
+
+CRITICAL_SECTION    g_objMgrLock{};
+bool                g_objMgrLockInit = false;
 
 struct RoomRatioCache {
     void* lastSelf = nullptr;
@@ -128,22 +157,21 @@ const int* const*   g_occDisableSlot = nullptr;
 const int* const*   g_occCacheOnSlot = nullptr;
 const float* const* g_occOffsetSlot  = nullptr;
 
-constexpr uint32_t kOccCacheSets = 256u; // 2-way set-associative => 512 entries (8 KB)
+constexpr uint32_t kOccCacheSets = 256u; // 2-way set-associative => 512 entries
 constexpr uint32_t kOccCacheWays = 2u;
-constexpr uint32_t kOccCacheTtlTicks = 6u;     // ~200 ms at 30 Hz
-constexpr uint32_t kMaxFreshEvalsPerTick = 12u;
+constexpr uint32_t kMaxFreshEvalsPerTick = 4u;
 
 struct OccCacheEntry {
     uint64_t key;
-    uint32_t tick;
+    int64_t  qpc; // 0 = empty/invalid
     float    obstruction;
 };
 
 OccCacheEntry g_occCache[kOccCacheSets][kOccCacheWays] = {};
-uint32_t g_sndEvalTick = 1u;
 uint32_t g_sndEvalBudgetUsed = 0u;
 int64_t  g_sndEvalLastTickQpc = 0;
 int64_t  g_sndEvalAutoRollQpc = 0;
+int64_t  g_occTtlTicks200ms = 0;
 
 std::atomic<uint64_t> g_statOccHit{0};
 std::atomic<uint64_t> g_statOccMiss{0};
@@ -171,12 +199,6 @@ inline uint64_t mixOccKey(int32_t lx, int32_t ly, int32_t lz,
 }
 
 inline void bumpSoundEvalTick(int64_t now) noexcept {
-    ++g_sndEvalTick;
-    if (g_sndEvalTick == 0u) {
-        // Wrap safety: invalidate entries rather than colliding with tick 0 sentinel.
-        std::memset(g_occCache, 0, sizeof(g_occCache));
-        g_sndEvalTick = 1u;
-    }
     g_sndEvalBudgetUsed = 0u;
     g_sndEvalLastTickQpc = now;
 }
@@ -257,11 +279,11 @@ PR_HOOK_ALIGN float __attribute__((thiscall)) hookBfSoundEvaluate(
         }
     }
 
+    const int64_t nowQpc = qpcNow();
     // Automatic QPC tick rollover ONLY when BfSound::updateDemo hook isn't driving ticks (mtOverlap=0).
     if (!g_enabled) {
-        const int64_t now = qpcNow();
-        if (g_sndEvalLastTickQpc == 0 || (now - g_sndEvalLastTickQpc) >= g_sndEvalAutoRollQpc) {
-            bumpSoundEvalTick(now);
+        if (g_sndEvalLastTickQpc == 0 || (nowQpc - g_sndEvalLastTickQpc) >= g_sndEvalAutoRollQpc) {
+            bumpSoundEvalTick(nowQpc);
         }
     }
 
@@ -279,15 +301,20 @@ PR_HOOK_ALIGN float __attribute__((thiscall)) hookBfSoundEvaluate(
 
     OccCacheEntry* set = g_occCache[setIdx];
     for (uint32_t w = 0u; w < kOccCacheWays; ++w) {
-        if (set[w].tick != 0u &&
-            (g_sndEvalTick - set[w].tick) <= kOccCacheTtlTicks &&
+        if (set[w].qpc != 0 &&
+            (nowQpc - set[w].qpc) <= g_occTtlTicks200ms &&
             set[w].key == key) {
             g_statOccHit.fetch_add(1u, std::memory_order_relaxed);
             const float occ = set[w].obstruction;
             if (retailCacheOn) {
+                const float dist = std::sqrt(distSq);
+                const uint32_t reuse = (dist >= 175.0f)
+                    ? 15u
+                    : static_cast<uint32_t>(std::clamp(
+                          static_cast<int>(std::expf(dist * 0.01f + 1.0f)), 3, 15));
                 const uint32_t occU16 = static_cast<uint32_t>(std::clamp(occ, 0.0f, 1.0f) * 65535.0f);
                 using FnSetUserData = void(__attribute__((thiscall)) *)(void*, int, uint32_t);
-                reinterpret_cast<FnSetUserData>(sndVtbl[0x64 / 4])(sound, 2, (3u << 16) | (occU16 & 0xFFFFu));
+                reinterpret_cast<FnSetUserData>(sndVtbl[0x64 / 4])(sound, 2, (reuse << 16) | (occU16 & 0xFFFFu));
             }
             return occ;
         }
@@ -302,18 +329,18 @@ PR_HOOK_ALIGN float __attribute__((thiscall)) hookBfSoundEvaluate(
         // retailCacheOn is false so `ud` was not read; preserve a stale cached value for this key
         // if available, otherwise fall back to retail rather than returning 0.0f (unobstructed).
         for (uint32_t w = 0u; w < kOccCacheWays; ++w) {
-            if (set[w].tick != 0u && set[w].key == key) {
+            if (set[w].qpc != 0 && set[w].key == key) {
                 g_statOccBudgetDefer.fetch_add(1u, std::memory_order_relaxed);
                 return set[w].obstruction;
             }
         }
         const float occ = g_origBfSoundEvaluate(selfPlus0x10, sound, argPos);
         uint32_t victim = 0u;
-        if (set[0].tick != 0u && (set[1].tick == 0u || set[1].tick < set[0].tick)) {
+        if (set[0].qpc != 0 && (set[1].qpc == 0 || set[1].qpc < set[0].qpc)) {
             victim = 1u;
         }
         set[victim].key = key;
-        set[victim].tick = g_sndEvalTick;
+        set[victim].qpc = nowQpc;
         set[victim].obstruction = occ;
         return occ;
     }
@@ -322,11 +349,11 @@ PR_HOOK_ALIGN float __attribute__((thiscall)) hookBfSoundEvaluate(
     const float occ = g_origBfSoundEvaluate(selfPlus0x10, sound, argPos);
 
     uint32_t victim = 0u;
-    if (set[0].tick != 0u && (set[1].tick == 0u || set[1].tick < set[0].tick)) {
+    if (set[0].qpc != 0 && (set[1].qpc == 0 || set[1].qpc < set[0].qpc)) {
         victim = 1u;
     }
     set[victim].key = key;
-    set[victim].tick = g_sndEvalTick;
+    set[victim].qpc = nowQpc;
     set[victim].obstruction = occ;
     return occ;
 }
@@ -372,10 +399,7 @@ std::atomic<int64_t>  g_maxTicksPsmWorker{0};
 uint64_t g_statSoundAsync = 0;
 uint64_t g_statSoundSync = 0;
 std::atomic<uint64_t> g_statSoundJoinWaits{0};
-uint64_t g_statSoundDrawBypass = 0;
-uint64_t g_statSoundDrawJoin = 0;
-std::atomic<uint64_t> g_statOmSoundJoins{0};
-std::atomic<uint64_t> g_statOmPsmJoins{0};
+std::atomic<uint64_t> g_statOmLockContend{0};
 std::atomic<int64_t>  g_ticksSoundJoinWait{0};
 std::atomic<int64_t>  g_maxTicksSoundJoinWait{0};
 std::atomic<int64_t>  g_ticksSoundWorker{0};
@@ -442,37 +466,38 @@ inline int64_t joinSoundIfNeeded() {
                             g_ticksSoundJoinWait, g_maxTicksSoundJoinWait);
 }
 
-// Centralized barrier for ObjectManager's non-thread-safe embedded scratch std::vector at [this+0x60].
-// Prevents any main-thread spatial query (LightManager::gatherLightsForSphere, RendDX9 height/LOS
-// probes, ParticleMgr, etc.) from racing with g_soundLane's BF2Audio occlusion raycasts (PRBF2.exe
-// 0x007DF5F7) or g_psmLane's particle queries. Lane worker threads pass through via isSameThread().
-inline void guardObjectManagerScratch() noexcept {
-    if (__builtin_expect(g_soundLane.isBusy(), 0)) {
-        if (!g_soundLane.isSameThread()) {
-            if (joinSoundIfNeeded() > 0 && g_logEnabled) {
-                g_statOmSoundJoins.fetch_add(1u, std::memory_order_relaxed);
+// Centralized lock for ObjectManager's non-thread-safe embedded scratch std::vector at [this+0x60].
+// Serializes concurrent spatial queries across main thread, g_psmLane, and g_soundLane without
+// stalling entire worker lanes or risking AB-BA deadlocks when g_psmLane & g_soundLane overlap.
+struct ObjMgrScratchGuard {
+    bool locked;
+    ObjMgrScratchGuard() noexcept : locked(g_objMgrLockInit) {
+        if (locked) {
+            if (!TryEnterCriticalSection(&g_objMgrLock)) {
+                if (g_logEnabled) {
+                    g_statOmLockContend.fetch_add(1u, std::memory_order_relaxed);
+                }
+                EnterCriticalSection(&g_objMgrLock);
             }
         }
     }
-    if (__builtin_expect(g_psmLane.isBusy(), 0)) {
-        if (!g_psmLane.isSameThread()) {
-            if (joinPsmIfNeeded() > 0 && g_logEnabled) {
-                g_statOmPsmJoins.fetch_add(1u, std::memory_order_relaxed);
-            }
+    ~ObjMgrScratchGuard() noexcept {
+        if (locked) {
+            LeaveCriticalSection(&g_objMgrLock);
         }
     }
-}
+};
 
 PR_HOOK_ALIGN uint32_t __attribute__((thiscall)) hookObjMgrQuery3C(
     void* self, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4,
     uint32_t a5, uint32_t a6, uint32_t a7) {
-    guardObjectManagerScratch();
+    ObjMgrScratchGuard guard;
     return g_origObjMgrQuery3C(self, a1, a2, a3, a4, a5, a6, a7);
 }
 
 PR_HOOK_ALIGN uint32_t __attribute__((thiscall)) hookObjMgrQuery64(
     void* self, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4) {
-    guardObjectManagerScratch();
+    ObjMgrScratchGuard guard;
     return g_origObjMgrQuery64(self, a1, a2, a3, a4);
 }
 
@@ -480,28 +505,158 @@ PR_HOOK_ALIGN uint32_t __attribute__((thiscall)) hookObjMgrTestRay(
     void* self, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4,
     uint32_t a5, uint32_t a6, uint32_t a7, uint32_t a8,
     uint32_t a9, uint32_t a10, uint32_t a11, uint32_t a12) {
-    guardObjectManagerScratch();
+    ObjMgrScratchGuard guard;
     return g_origObjMgrTestRay(self, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12);
 }
 
 PR_HOOK_ALIGN uint32_t __attribute__((thiscall)) hookObjMgrQuery6C(
     void* self, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4,
     uint32_t a5, uint32_t a6, uint32_t a7) {
-    guardObjectManagerScratch();
+    ObjMgrScratchGuard guard;
     return g_origObjMgrQuery6C(self, a1, a2, a3, a4, a5, a6, a7);
 }
 
 PR_HOOK_ALIGN uint32_t __attribute__((thiscall)) hookObjMgrQuery70(
     void* self, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4,
     uint32_t a5, uint32_t a6, uint32_t a7, uint32_t a8, uint32_t a9) {
-    guardObjectManagerScratch();
+    ObjMgrScratchGuard guard;
     return g_origObjMgrQuery70(self, a1, a2, a3, a4, a5, a6, a7, a8, a9);
 }
 
 PR_HOOK_ALIGN uint32_t __attribute__((thiscall)) hookObjMgrQuery74(
     void* self, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4, uint32_t a5) {
-    guardObjectManagerScratch();
+    ObjMgrScratchGuard guard;
     return g_origObjMgrQuery74(self, a1, a2, a3, a4, a5);
+}
+
+// ---------------------------------------------------------------------------
+// WindManager read-only getWind hook + affector mutator barriers (Wave A1)
+// ---------------------------------------------------------------------------
+// Retail WindManager::getWind (PRBF2.exe 0x00729720) calls getWindAffectors(pos, 0.0f),
+// which mutates scratch std::set m_affectorsInRange (+0x20). Computing wind directly
+// from m_windAffectors (+0x08) is 100% read-only so g_psmLane can run concurrently
+// with ObjectDrawer::enqueue / WindManager readers without joining PSM early.
+PR_HOOK_ALIGN Vec3* __attribute__((thiscall)) hookWindMgrGetWind(
+    void* rawSelf, Vec3* sret, const Vec3* pos) {
+    if (!rawSelf || !sret || !pos) {
+        return g_origWindMgrGetWind ? g_origWindMgrGetWind(rawSelf, sret, pos) : sret;
+    }
+    const auto* self = static_cast<const uint8_t*>(rawSelf);
+    const float speed = *reinterpret_cast<const float*>(self + 0x2C);
+    float rx = *reinterpret_cast<const float*>(self + 0x30) * speed;
+    float ry = *reinterpret_cast<const float*>(self + 0x34) * speed;
+    float rz = *reinterpret_cast<const float*>(self + 0x38) * speed;
+
+    const uint32_t affCount = *reinterpret_cast<const uint32_t*>(self + 0x10);
+    if (affCount != 0u) {
+        const auto* head = *reinterpret_cast<const WindAffectorTreeNode* const*>(self + 0x0C);
+        if (head) {
+            using FnAffGetBool = uint8_t (__attribute__((thiscall)) *)(void*);
+            using FnAffGetPos  = const Vec3* (__attribute__((thiscall)) *)(void*);
+            using FnAffGetRad  = float (__attribute__((thiscall)) *)(void*);
+            using FnAffGetWind = Vec3* (__attribute__((thiscall)) *)(void*, Vec3*, const Vec3*);
+
+            const WindAffectorTreeNode* cur = head->left;
+            uint32_t guardCount = 0u;
+            while (cur && cur != head && !cur->isNil && guardCount++ < affCount) {
+                void* aff = cur->affector;
+                if (aff) {
+                    void** affVtbl = vtblOf(aff);
+                    if (reinterpret_cast<FnAffGetBool>(affVtbl[0x3C / 4])(aff) != 0u) {
+                        const Vec3* centre = reinterpret_cast<FnAffGetPos>(affVtbl[0x48 / 4])(aff);
+                        const float dx = centre->x - pos->x;
+                        const float dy = centre->y - pos->y;
+                        const float dz = centre->z - pos->z;
+                        const float range = reinterpret_cast<FnAffGetRad>(affVtbl[0x44 / 4])(aff);
+                        if (range * range > dx * dx + dy * dy + dz * dz) {
+                            Vec3 localWind{};
+                            Vec3* lw = reinterpret_cast<FnAffGetWind>(affVtbl[0x50 / 4])(aff, &localWind, pos);
+                            rx += lw->x;
+                            ry += lw->y;
+                            rz += lw->z;
+                        }
+                    }
+                }
+                cur = vc71NextNode<WindAffectorTreeNode, &WindAffectorTreeNode::isNil>(cur);
+            }
+        }
+    }
+
+    sret->x = rx;
+    sret->y = ry;
+    sret->z = rz;
+    return sret;
+}
+
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookWindMgrAddAffector(void* self, void* affector) {
+    joinPsmIfNeeded();
+    g_origWindMgrAddAffector(self, affector);
+}
+
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookWindMgrRemAffector(void* self, void* affector) {
+    joinPsmIfNeeded();
+    g_origWindMgrRemAffector(self, affector);
+}
+
+// Pre-refresh any dirty Object transforms (OFTransformDirty = 0x00080000) and visual
+// bounding radii (OFVisualBoundRadiusDirty = 0x00040000) referenced by live particle system
+// instances (Types 0..4 all store owner at inst+0x10) AND active WindAffectors on the main
+// thread before g_psmLane runs, so g_psmLane never races on Object::m_flags or transforms.
+void preRefreshDirtyEmitterOwners(void* psmSelf) noexcept {
+    using FnGetVisAbsTrans = const Mat4* (__attribute__((thiscall)) *)(void*);
+    using FnGetVisRad      = float (__attribute__((thiscall)) *)(void*);
+
+    if (psmSelf) {
+        const auto* instances = reinterpret_cast<const VC71Vector<uint8_t*>*>(
+            static_cast<const uint8_t*>(psmSelf) + 0x10);
+        if (instances->first && instances->last > instances->first) {
+            uint8_t* const* cur = instances->first;
+            uint8_t* const* end = instances->last;
+            for (; cur != end; ++cur) {
+                uint8_t* inst = *cur;
+                if (!inst) continue;
+                uint8_t* owner = *reinterpret_cast<uint8_t**>(inst + 0x10);
+                if (!owner) continue;
+                const uint32_t flags = *reinterpret_cast<const uint32_t*>(owner + 0x04);
+                if ((flags & 0x00080000u) != 0u) {
+                    void** ownerVtbl = vtblOf(owner);
+                    reinterpret_cast<FnGetVisAbsTrans>(ownerVtbl[0x8C / 4])(owner);
+                }
+                if ((flags & 0x00040000u) != 0u) {
+                    void** ownerVtbl = vtblOf(owner);
+                    reinterpret_cast<FnGetVisRad>(ownerVtbl[0x90 / 4])(owner);
+                }
+            }
+        }
+    }
+
+    // Also pre-refresh WindAffector owners (WindAffector::getAbsolutePosition calls
+    // m_object->getAbsoluteTransformation()) before g_psmLane reads them concurrently.
+    if (g_exeBase) {
+        void* windMgr = *reinterpret_cast<void* const*>(
+            g_exeBase + proffsets::exe::kGlobal_WindManager);
+        if (windMgr) {
+            const auto* wb = static_cast<const uint8_t*>(windMgr);
+            const uint32_t count = *reinterpret_cast<const uint32_t*>(wb + 0x10);
+            const auto* head = *reinterpret_cast<const WindAffectorTreeNode* const*>(wb + 0x0C);
+            if (count > 0u && head) {
+                using FnAffBool = uint8_t (__attribute__((thiscall)) *)(void*);
+                using FnAffPos  = const Vec3* (__attribute__((thiscall)) *)(void*);
+                const WindAffectorTreeNode* cur = head->left;
+                uint32_t guard = 0u;
+                while (cur && cur != head && !cur->isNil && guard++ < count) {
+                    void* aff = cur->affector;
+                    if (aff) {
+                        void** avt = vtblOf(aff);
+                        if (reinterpret_cast<FnAffBool>(avt[0x3C / 4])(aff) != 0u) {
+                            reinterpret_cast<FnAffPos>(avt[0x48 / 4])(aff);
+                        }
+                    }
+                    cur = vc71NextNode<WindAffectorTreeNode, &WindAffectorTreeNode::isNil>(cur);
+                }
+            }
+        }
+    }
 }
 
 void launchPendingSoundAsync() {
@@ -532,12 +687,13 @@ void flushPendingSoundSync() {
 // ---------------------------------------------------------------------------
 
 PR_HOOK_ALIGN void __attribute__((thiscall)) hookTerrainWorldBegin(void* self) {
-    // Safety fallback when mt_enqueue=0: ensures PSM is joined and BfSound::update is launched
-    // right after Terrain::worldBegin (when mt_enqueue=1, PSM was already joined at enqueue begin
-    // and sound was already launched at enqueue end, so both calls here are O(1) no-ops).
+    // Safety fallback when mt_enqueue=0: ensures PSM is joined (when deferred mode is inactive)
+    // and BfSound::update is launched right after Terrain::worldBegin.
     g_origTerrainWorldBegin(self);
     if (!g_enabled) return;
-    joinPsmIfNeeded();
+    if (!g_psmDeferredJoinActive) {
+        joinPsmIfNeeded();
+    }
     launchPendingSoundAsync();
 }
 
@@ -585,12 +741,16 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookPsmUpdate(void* self, float dt)
     g_stage2LaunchedThisFrame = false;
 
     joinPsmIfNeeded();
-    // Enforce strict mutual exclusion between g_psmLane and g_soundLane (prevents AB-BA deadlocks).
+    // Always join any prior-frame g_soundLane before preRefreshDirtyEmitterOwners runs on main
+    // thread (1-cycle acquire load when idle; safety barrier if geomStreamTick was skipped).
     joinSoundIfNeeded();
-    // Only run PSM::update asynchronously when both ObjectDrawer::enqueue (pre-enqueue) AND
-    // GeomStreamTick (end-of-renderFrame, covering beginScene failure / Alt-Tab early exits)
+    // Only run PSM::update asynchronously when both ObjectDrawer::enqueue (or deferred WindMgr+Type3)
+    // AND GeomStreamTick (end-of-renderFrame, covering beginScene failure / Alt-Tab early exits)
     // guarantee join barriers.
     if (g_psmLane.active() && g_enqueueBarrierActive && g_renderEndBarrierActive) {
+        if (g_psmDeferredJoinActive) {
+            preRefreshDirtyEmitterOwners(self);
+        }
         g_psmJob.self = self;
         g_psmJob.dt = dt;
         g_psmLane.submit(&runPsmJob, &g_psmJob);
@@ -602,29 +762,10 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookPsmUpdate(void* self, float dt)
 
 PR_HOOK_ALIGN void __attribute__((thiscall)) hookPsmOnPathDraw(void* self, bool firstPerson, bool secondPass) {
     // Stage 1 (ParticleMgr::update) must complete before particles draw.
+    // Stage 2 (BfSound::update) does NOT need a join here: PSM::onPathDraw has zero
+    // LightManager::gatherLightsForSphere calls, and any ObjectManager spatial query is
+    // serialized by g_objMgrLock.
     joinPsmIfNeeded();
-    // Stage 2 (BfSound::update) only needs to complete before ParticleMgr::draw when
-    // LightManager::visibleLights (+0x1D0) is non-empty. Retail gatherLightsForSphere
-    // (RendDX9+0x0F3FF0) exits immediately when [mgr+0x1D4] == [mgr+0x1D8] with zero
-    // CollisionManager/ObjectManager+0x60 raycasts.
-    bool needSoundJoin = true;
-    if (g_rendBase) {
-        const auto* mgr = *reinterpret_cast<const uint8_t* const*>(
-            g_rendBase + proffsets::renddx9::kGlobal_LightManager);
-        if (mgr) {
-            const auto* first = *reinterpret_cast<void* const* const*>(mgr + 0x1D4);
-            const auto* last  = *reinterpret_cast<void* const* const*>(mgr + 0x1D8);
-            if (first == last) {
-                needSoundJoin = false;
-            }
-        }
-    }
-    if (needSoundJoin) {
-        if (g_logEnabled) ++g_statSoundDrawJoin;
-        joinSoundIfNeeded();
-    } else if (g_logEnabled) {
-        ++g_statSoundDrawBypass;
-    }
     g_origPsmOnPathDraw(self, firstPerson, secondPass);
 }
 
@@ -730,6 +871,7 @@ bool installOverlapHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Log
     g_logEnabled = cfg.logEnabled;
     const int64_t freq = qpcFreq();
     g_sndEvalAutoRollQpc = std::max<int64_t>(1, (freq * 25) / 1000);
+    g_occTtlTicks200ms = std::max<int64_t>(1, (freq * 200) / 1000);
     g_exeBase = reinterpret_cast<uint8_t*>(exeMod);
     g_rendBase = reinterpret_cast<uint8_t*>(rendMod);
     g_logFn = logFn;
@@ -739,6 +881,11 @@ bool installOverlapHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Log
     g_roomRatioCache = RoomRatioCache{};
     g_occEvalHooked = false;
     g_origBfSoundEvaluate = nullptr;
+    g_psmDeferredJoinActive = false;
+    if (!g_objMgrLockInit) {
+        InitializeCriticalSectionAndSpinCount(&g_objMgrLock, 2000u);
+        g_objMgrLockInit = true;
+    }
 
     void* orig = nullptr;
     if (wantOccCache) {
@@ -756,7 +903,6 @@ bool installOverlapHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Log
             g_occCacheOnSlot = isReadable(cacheSlot, sizeof(void*)) ? cacheSlot : nullptr;
             g_occOffsetSlot  = isReadable(offSlot, sizeof(void*)) ? offSlot : nullptr;
             std::memset(g_occCache, 0, sizeof(g_occCache));
-            g_sndEvalTick = 1u;
             g_sndEvalBudgetUsed = 0u;
             g_sndEvalLastTickQpc = 0;
         }
@@ -932,10 +1078,34 @@ bool installOverlapHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Log
         }
     }
 
+    int windMgrOk = 0;
+    if (exeBase && g_psmLane.active()) {
+        auto* windVtbl = reinterpret_cast<void**>(exeBase + kVtable_WindManager);
+        if (patchVtableSlotRva(windVtbl, kSlot_WindMgr_GetWind, exeBase, kFn_WindMgr_GetWind,
+                               reinterpret_cast<const void*>(&hookWindMgrGetWind), &orig, logFn, "WindMgr::getWind")) {
+            g_origWindMgrGetWind = reinterpret_cast<FnWindMgrGetWind>(orig);
+            ++windMgrOk;
+        }
+        if (patchVtableSlotRva(windVtbl, kSlot_WindMgr_AddAffector, exeBase, kFn_WindMgr_AddAffector,
+                               reinterpret_cast<const void*>(&hookWindMgrAddAffector), &orig, logFn, "WindMgr::addAff")) {
+            g_origWindMgrAddAffector = reinterpret_cast<FnWindMgrMutateAff>(orig);
+            ++windMgrOk;
+        }
+        if (patchVtableSlotRva(windVtbl, kSlot_WindMgr_RemAffector, exeBase, kFn_WindMgr_RemAffector,
+                               reinterpret_cast<const void*>(&hookWindMgrRemAffector), &orig, logFn, "WindMgr::remAff")) {
+            g_origWindMgrRemAffector = reinterpret_cast<FnWindMgrMutateAff>(orig);
+            ++windMgrOk;
+        }
+        if (windMgrOk == 3 && objMgrOk == 6) {
+            g_psmDeferredJoinActive = true;
+        }
+    }
+
     const int psmTarget = patchPsmGuards ? 8 : 2;
     g_enabled = (psmOk == psmTarget) || (soundOk == 1);
-    logFn("overlap hooks installed: psm=%d/%d reclass=%d/5 (lane=%d) sound=%d/1 guards=%d/19 (lane=%d) objMgr=%d/6 occEval=%d/1",
-          psmOk, psmTarget, psmReclassOk, g_psmLane.active() ? 1 : 0, soundOk, soundGuardsOk,
+    logFn("overlap hooks installed: psm=%d/%d reclass=%d/5 (lane=%d defer=%d wind=%d/3) sound=%d/1 guards=%d/19 (lane=%d) objMgr=%d/6 occEval=%d/1",
+          psmOk, psmTarget, psmReclassOk, g_psmLane.active() ? 1 : 0,
+          g_psmDeferredJoinActive ? 1 : 0, windMgrOk, soundOk, soundGuardsOk,
           g_soundLane.active() ? 1 : 0, objMgrOk, g_occEvalHooked ? 1 : 0);
     return g_enabled || g_occEvalHooked;
 }
@@ -946,17 +1116,26 @@ void setEnqueueBarrierActive(bool active) {
 
 void onEnqueueBeginOverlapHook() {
     if (!g_enabled) return;
-    // Strictly join Stage 1 (ParticleMgr::update) before ObjectDrawer::enqueue runs
-    // SkinnedMesh/BundledMesh height probes (ObjectManager+0x60 scratch std::vector),
-    // walks WindManager::m_windAffectors, or snapshots LightManager::visibleLights.
-    joinPsmIfNeeded();
+    // When WindManager read-only getWind + dirty-owner pre-refresh + ObjectManager lock are active,
+    // defer PSM join all the way to ParticleMgr::onPathDraw (eliminating the ~0.35-0.43 ms/f stall).
+    if (!g_psmDeferredJoinActive) {
+        joinPsmIfNeeded();
+    }
+}
+
+void onEnqueuePostClassifyOverlapHook() {
+    if (!g_enabled) return;
+    if (!g_psmDeferredJoinActive) {
+        joinPsmIfNeeded();
+    }
+    launchPendingSoundAsync();
 }
 
 void onEnqueueEndOverlapHook() {
     if (!g_enabled) return;
-    // Stage 1 (ParticleMgr::update) was already joined at enqueue begin; launch Stage 2
-    // (BfSound::update) immediately so it overlaps Terrain::worldBegin + OverGrowth + flushWorld.
-    joinPsmIfNeeded();
+    if (!g_psmDeferredJoinActive) {
+        joinPsmIfNeeded();
+    }
     launchPendingSoundAsync();
 }
 
@@ -993,7 +1172,6 @@ void resetOverlapCaches() {
     joinSoundIfNeeded();
     g_roomRatioCache = RoomRatioCache{};
     std::memset(g_occCache, 0, sizeof(g_occCache));
-    g_sndEvalTick = 1u;
     g_sndEvalBudgetUsed = 0u;
     g_sndEvalLastTickQpc = 0;
     g_terrainHooked = false;
@@ -1030,10 +1208,11 @@ void logOverlapStats(LogFn logFn) {
         const double sndAvgWait   = sndWaits
             ? (static_cast<double>(sndWaitTicks) * toMs / static_cast<double>(sndWaits)) : 0.0;
 
-        logFn("overlap stats: psmAsync=%llu (worker=%.3fms maxW=%.2fms wait=%.3fms/w maxWait=%.2fms waits=%llu) "
+        logFn("overlap stats: psmAsync=%llu (defer=%d worker=%.3fms maxW=%.2fms wait=%.3fms/w maxWait=%.2fms waits=%llu) "
               "soundAsync=%llu sync=%llu (worker=%.3fms maxW=%.2fms wait=%.3fms/w maxWait=%.2fms waits=%llu "
-              "drawBypass=%llu drawJoin=%llu omJoin[snd=%llu psm=%llu] roomHook=%d(hit=%llu miss=%llu))",
-              static_cast<unsigned long long>(g_statPsmAsync), psmAvgWorker, psmMaxWorker,
+              "omLockContend=%llu roomHook=%d(hit=%llu miss=%llu))",
+              static_cast<unsigned long long>(g_statPsmAsync), g_psmDeferredJoinActive ? 1 : 0,
+              psmAvgWorker, psmMaxWorker,
               psmAvgWait, static_cast<double>(psmMaxWaitTicks) * toMs,
               static_cast<unsigned long long>(psmWaits),
               static_cast<unsigned long long>(g_statSoundAsync),
@@ -1041,10 +1220,7 @@ void logOverlapStats(LogFn logFn) {
               sndAvgWorker, sndMaxWorker,
               sndAvgWait, static_cast<double>(sndMaxWaitTicks) * toMs,
               static_cast<unsigned long long>(sndWaits),
-              static_cast<unsigned long long>(g_statSoundDrawBypass),
-              static_cast<unsigned long long>(g_statSoundDrawJoin),
-              static_cast<unsigned long long>(g_statOmSoundJoins.load(std::memory_order_relaxed)),
-              static_cast<unsigned long long>(g_statOmPsmJoins.load(std::memory_order_relaxed)),
+              static_cast<unsigned long long>(g_statOmLockContend.load(std::memory_order_relaxed)),
               g_roomRatioHooked ? 1 : 0,
               static_cast<unsigned long long>(g_statRoomHit),
               static_cast<unsigned long long>(g_statRoomMiss));

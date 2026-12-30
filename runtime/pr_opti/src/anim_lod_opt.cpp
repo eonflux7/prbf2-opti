@@ -14,44 +14,166 @@ namespace propti::frame {
 
 namespace {
 
-template <typename Slot, size_t Sets, size_t Ways, uint32_t KeyShift = 0u>
-struct ThrottleCache {
-    static_assert((Sets & (Sets - 1u)) == 0u, "Sets must be a power of 2");
-    static_assert(Sets > 0u && Ways > 0u, "Sets and Ways must be positive");
-    static constexpr uint32_t kHashShift = []() constexpr noexcept -> uint32_t {
-        uint32_t bits = 0u;
-        for (size_t s = Sets; s > 1u; s >>= 1u) ++bits;
-        return 32u - bits;
-    }();
+template <typename Slot, typename KeyPtr, KeyPtr Slot::*KeyMember, size_t Cap = 512u, uint32_t MaxProbe = 16u>
+struct OpenAddrCache {
+    static_assert((Cap & (Cap - 1u)) == 0u && Cap > 0u, "Cap must be a power of 2");
+    static constexpr uint32_t kMask = static_cast<uint32_t>(Cap - 1u);
+    static constexpr uint32_t kMaxLoad = static_cast<uint32_t>((Cap * 3u) / 4u);
 
-    Slot slots[Sets * Ways]{};
+    struct LookupResult {
+        Slot* slot;
+        bool hit;
+    };
 
-    template <typename KeyPtr, KeyPtr Slot::*KeyMember>
-    inline Slot& lookup(KeyPtr key, uint32_t frame) noexcept {
-        const uint32_t setIdx =
-            ((static_cast<uint32_t>(reinterpret_cast<uintptr_t>(key) >> KeyShift) * 2654435761u) >> kHashShift) &
-            static_cast<uint32_t>(Sets - 1u);
-        Slot* base = &slots[setIdx * Ways];
-        uint32_t victim = 0u;
-        uint32_t oldestAge = 0u;
-        for (uint32_t w = 0u; w < Ways; ++w) {
-            if (base[w].*KeyMember == key) return base[w];
-            if (base[w].*KeyMember == nullptr) {
-                victim = w;
-                oldestAge = 0xFFFFFFFFu;
-            } else if (oldestAge != 0xFFFFFFFFu) {
-                const uint32_t age = frame - base[w].seenFrame;
-                if (age >= oldestAge) {
-                    oldestAge = age;
-                    victim = w;
+    Slot slots[Cap]{};
+    uint32_t count = 0u;
+    uint32_t lastFrameSeen = 0u;
+
+    static inline uint32_t hashIdx(KeyPtr key) noexcept {
+        // Shift out 64B alignment zeros and avalanche so 0x400-aligned pointers spread evenly.
+        uint32_t x = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(key) >> 6);
+        x = (x ^ (x >> 16)) * 0x45D9F3Bu;
+        x = (x ^ (x >> 16)) * 0x45D9F3Bu;
+        x = x ^ (x >> 16);
+        return x & kMask;
+    }
+
+    inline Slot* find(KeyPtr key) noexcept {
+        if (!key) return nullptr;
+        const uint32_t start = hashIdx(key);
+        for (uint32_t p = 0u; p < MaxProbe; ++p) {
+            Slot& s = slots[(start + p) & kMask];
+            if (s.*KeyMember == key) return &s;
+            if (s.*KeyMember == nullptr) return nullptr;
+        }
+        return nullptr;
+    }
+
+    void reinsertKept(const Slot* kept, uint32_t keptCount) noexcept {
+        std::fill(std::begin(slots), std::end(slots), Slot{});
+        count = 0u;
+        for (uint32_t i = 0u; i < keptCount; ++i) {
+            const KeyPtr key = kept[i].*KeyMember;
+            const uint32_t start = hashIdx(key);
+            for (uint32_t p = 0u; p < MaxProbe; ++p) {
+                Slot& dst = slots[(start + p) & kMask];
+                if (dst.*KeyMember == nullptr) {
+                    dst = kept[i];
+                    ++count;
+                    break;
                 }
             }
         }
-        return base[victim];
+    }
+
+    [[gnu::noinline]] void prune(uint32_t frame) noexcept {
+        if (frame < lastFrameSeen) {
+            reset();
+            lastFrameSeen = frame;
+            return;
+        }
+        static Slot kept[Cap];
+        uint32_t keptCount = 0u;
+        for (size_t i = 0u; i < Cap; ++i) {
+            if (slots[i].*KeyMember != nullptr && (frame - slots[i].seenFrame) <= 120u) {
+                kept[keptCount++] = slots[i];
+            }
+        }
+        if (keptCount >= kMaxLoad) {
+            keptCount = 0u;
+            for (size_t i = 0u; i < Cap; ++i) {
+                if (slots[i].*KeyMember != nullptr && (frame - slots[i].seenFrame) <= 8u) {
+                    kept[keptCount++] = slots[i];
+                }
+            }
+        }
+        if (keptCount >= kMaxLoad) {
+            reset();
+            lastFrameSeen = frame;
+            return;
+        }
+        reinsertKept(kept, keptCount);
+        lastFrameSeen = frame;
+    }
+
+    inline LookupResult lookup(KeyPtr key, uint32_t frame) noexcept {
+        if (!key) return LookupResult{nullptr, false};
+        const uint32_t start = hashIdx(key);
+        uint32_t victim = start;
+        uint32_t oldestAge = 0u;
+        bool hasEmpty = false;
+        uint32_t emptyIdx = start;
+
+        for (uint32_t p = 0u; p < MaxProbe; ++p) {
+            const uint32_t idx = (start + p) & kMask;
+            Slot& s = slots[idx];
+            if (s.*KeyMember == key) {
+                lastFrameSeen = frame;
+                return LookupResult{&s, true};
+            }
+            if (s.*KeyMember == nullptr) {
+                hasEmpty = true;
+                emptyIdx = idx;
+                break;
+            }
+            const uint32_t age = frame - s.seenFrame;
+            if (p == 0u || age >= oldestAge) {
+                oldestAge = age;
+                victim = idx;
+            }
+        }
+
+        if (hasEmpty) {
+            if (count >= kMaxLoad) {
+                prune(frame);
+                const uint32_t rStart = hashIdx(key);
+                uint32_t rVictim = rStart;
+                uint32_t rOldest = 0u;
+                for (uint32_t p = 0u; p < MaxProbe; ++p) {
+                    const uint32_t idx = (rStart + p) & kMask;
+                    Slot& s = slots[idx];
+                    if (s.*KeyMember == nullptr) {
+                        s = Slot{};
+                        s.*KeyMember = key;
+                        s.seenFrame = frame;
+                        ++count;
+                        lastFrameSeen = frame;
+                        return LookupResult{&s, false};
+                    }
+                    const uint32_t age = frame - s.seenFrame;
+                    if (p == 0u || age >= rOldest) {
+                        rOldest = age;
+                        rVictim = idx;
+                    }
+                }
+                Slot& v = slots[rVictim];
+                v = Slot{};
+                v.*KeyMember = key;
+                v.seenFrame = frame;
+                lastFrameSeen = frame;
+                return LookupResult{&v, false};
+            }
+            Slot& s = slots[emptyIdx];
+            s = Slot{};
+            s.*KeyMember = key;
+            s.seenFrame = frame;
+            ++count;
+            lastFrameSeen = frame;
+            return LookupResult{&s, false};
+        }
+
+        Slot& v = slots[victim];
+        v = Slot{};
+        v.*KeyMember = key;
+        v.seenFrame = frame;
+        lastFrameSeen = frame;
+        return LookupResult{&v, false};
     }
 
     inline void reset() noexcept {
         std::fill(std::begin(slots), std::end(slots), Slot{});
+        count = 0u;
+        lastFrameSeen = 0u;
     }
 };
 
@@ -73,7 +195,7 @@ struct SoldierFrameAnimSlot {
     uint32_t seenFrame = 0;
     float accumDt = 0.0f;
 };
-ThrottleCache<SoldierFrameAnimSlot, 64u, 4u, 0u> g_soldierFrameAnimCache;
+OpenAddrCache<SoldierFrameAnimSlot, void*, &SoldierFrameAnimSlot::soldier, 512u, 16u> g_soldierFrameAnimCache;
 
 uint32_t g_soldFrameAnimCachedVisFrame = 0xFFFFFFFFu;
 void* g_soldFrameAnimLocalSoldier = nullptr;
@@ -84,10 +206,6 @@ float g_soldFrameAnimCamZ = 0.0f;
 uint64_t g_statSoldAnimRun = 0;
 uint64_t g_statSoldAnimSkip = 0;
 uint64_t g_statSoldAnimRagSkip = 0;
-
-inline SoldierFrameAnimSlot& lookupSoldierFrameAnimSlot(void* obj, uint32_t frame) {
-    return g_soldierFrameAnimCache.lookup<void*, &SoldierFrameAnimSlot::soldier>(obj, frame);
-}
 
 // ---------------------------------------------------------------------------
 // 7. Wave 4A: Zero-alloc RagDollTemplate::updateInstances + distance throttle
@@ -123,11 +241,7 @@ struct RagThrottleSlot {
     uint32_t seenFrame = 0;
     float accumDt = 0.0f;
 };
-ThrottleCache<RagThrottleSlot, 64u, 4u, 4u> g_ragThrottleCache;
-
-inline RagThrottleSlot& lookupRagThrottleSlot(uint8_t* rag, uint32_t frame) {
-    return g_ragThrottleCache.lookup<uint8_t*, &RagThrottleSlot::rag>(rag, frame);
-}
+OpenAddrCache<RagThrottleSlot, uint8_t*, &RagThrottleSlot::rag, 512u, 16u> g_ragThrottleCache;
 
 using FnRagDollUpdate    = const Vec3& (__attribute__((thiscall)) *)(void*, float);
 using FnRagDollApplySkel = void (__attribute__((thiscall)) *)(void*);
@@ -256,27 +370,36 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookSoldierUpdateAnimSystems(void* 
     }
 
     if (stride <= 1u) {
-        SoldierFrameAnimSlot& slot = lookupSoldierFrameAnimSlot(soldier, visFrame);
         float effDt = dt;
-        if (slot.soldier == soldier && slot.accumDt > 0.0f) {
-            effDt += slot.accumDt;
-            slot.accumDt = 0.0f;
+        if (SoldierFrameAnimSlot* slot = g_soldierFrameAnimCache.find(soldier)) {
+            if (slot->accumDt > 0.0f) {
+                effDt += slot->accumDt;
+                slot->accumDt = 0.0f;
+            }
+            slot->lastFrame = visFrame;
+            slot->seenFrame = visFrame;
         }
         if (effDt < 0.0f) effDt = 0.0f;
         if (effDt > 0.5f) effDt = 0.5f;
-        slot.soldier = soldier;
-        slot.lastFrame = visFrame;
-        slot.seenFrame = visFrame;
         ++g_statSoldAnimRun;
         g_origSoldierUpdAnim(soldier, effDt);
         return;
     }
 
-    SoldierFrameAnimSlot& slot = lookupSoldierFrameAnimSlot(soldier, visFrame);
+    auto res = g_soldierFrameAnimCache.lookup(soldier, visFrame);
+    SoldierFrameAnimSlot& slot = *res.slot;
     slot.seenFrame = visFrame;
-    if (slot.soldier != soldier || visFrame < slot.lastFrame) {
-        slot.soldier = soldier;
-        slot.lastFrame = visFrame;
+    const uint32_t phase = static_cast<uint32_t>((reinterpret_cast<uintptr_t>(soldier) >> 6) % stride);
+    if (!res.hit || visFrame < slot.lastFrame) {
+        // Stagger cache misses across [0..stride-1] instead of unconditionally forcing
+        // updateAnimationSystems (eliminates Belady thrashing spikes during L4 fast-forward ticks).
+        const uint32_t rem = (visFrame % stride + stride - phase) % stride;
+        slot.lastFrame = (visFrame > rem) ? (visFrame - rem) : visFrame;
+        if (rem != 0u && visFrame > rem) {
+            slot.accumDt = dt;
+            ++g_statSoldAnimSkip;
+            return;
+        }
         slot.accumDt = 0.0f;
         ++g_statSoldAnimRun;
         g_origSoldierUpdAnim(soldier, dt);
@@ -284,7 +407,6 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookSoldierUpdateAnimSystems(void* 
     }
 
     const uint32_t age = visFrame - slot.lastFrame;
-    const uint32_t phase = static_cast<uint32_t>((reinterpret_cast<uintptr_t>(soldier) >> 6) % stride);
     if (age >= stride || (age >= stride - 1u && (visFrame % stride) == phase)) {
         float effDt = slot.accumDt + dt;
         if (effDt < 0.0f) effDt = 0.0f;
@@ -391,24 +513,23 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookRagDollUpdateInstances(
         }
 
         float effDt = dt;
-        RagThrottleSlot& slot = lookupRagThrottleSlot(rag, frame);
-        const uint32_t prevLastFrame = slot.lastFrame;
-        const bool wasSameRag = (slot.rag == rag);
+        auto rRes = g_ragThrottleCache.lookup(rag, frame);
+        RagThrottleSlot& slot = *rRes.slot;
+        const bool wasSameRag = rRes.hit;
+        const uint32_t prevLastFrame = wasSameRag ? slot.lastFrame : 0u;
         const uint32_t prevAge = (wasSameRag && frame >= prevLastFrame) ? (frame - prevLastFrame) : stride;
         slot.seenFrame = frame;
         if (stride <= 1u) {
-            if (slot.rag == rag && slot.accumDt > 0.0f) {
+            if (wasSameRag && slot.accumDt > 0.0f) {
                 effDt += slot.accumDt;
                 slot.accumDt = 0.0f;
             }
-            slot.rag = rag;
             slot.lastFrame = frame;
         } else {
             const uint32_t phase = static_cast<uint32_t>((reinterpret_cast<uintptr_t>(rag) >> 6) % stride);
-            if (slot.rag != rag || frame < slot.lastFrame) {
-                slot.rag = rag;
+            if (!wasSameRag || frame < slot.lastFrame) {
                 slot.accumDt = 0.0f;
-                const uint32_t rem = (frame + stride - phase) % stride;
+                const uint32_t rem = (frame % stride + stride - phase) % stride;
                 if (rem != 0u) {
                     // Seed corpses staggered across [0..stride-1] on first sight
                     // so existing herds never phase-lock. Safe: frame >= 1025 > stride (<= 30).

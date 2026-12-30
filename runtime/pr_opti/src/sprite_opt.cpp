@@ -27,6 +27,9 @@ using FnEmitVecInsert     = void (__attribute__((thiscall)) *)(VC71Vector<void*>
 using FnSpritePrepareEmit = void (__attribute__((thiscall)) *)(void*, void*, void*, void*);
 using FnSpritePrep        = void (__attribute__((thiscall)) *)(void*, void*, VC71Vector<void*>*, float, uint32_t);
 
+// Retail RendDX9.dll RVA for SpriteParticleRenderer::prepareAdditiveEmitter (verified at 0x10171000).
+constexpr uintptr_t kFn_PSM_SpritePrepareAdditive = 0x171000;
+
 FnSpritePrep g_origSpritePrep = nullptr;
 void** g_rendBaseGlobalPtr = nullptr;
 const uint32_t* g_spriteScalarPtr = nullptr;
@@ -35,6 +38,7 @@ FnMat4MultF g_fnSpriteMat4Mult = nullptr;
 FnRendSafeAcos g_fnRendSafeAcos = nullptr;
 FnEmitVecInsert g_fnSpriteEmitInsert = nullptr;
 void* g_fnSpritePrepareEmitAddr = nullptr;
+void* g_fnSpritePrepareAddAddr = nullptr;
 
 std::vector<KeyPtrEntry<uint8_t>> g_partSortA;
 std::vector<KeyPtrEntry<uint8_t>> g_partSortB;
@@ -66,6 +70,138 @@ void fastSpriteRadixSort(uint8_t** arr, uint32_t n) {
     }
 }
 
+struct SpriteAnimParams {
+    float frameDt;
+    const uint32_t* sinCosTable;
+    const Mat4* vp;
+    float cFC, c100, c104, c108;
+    uint8_t alignedToVel;
+    uint32_t numUvFrames;
+    float uvSpeed;
+    uint32_t uvCols;
+    float uvBaseU, uvBaseV, uvStepU, uvStepV;
+};
+
+inline SpriteAnimParams loadSpriteAnimParams(const uint8_t* self, const uint8_t* tmpl) noexcept {
+    SpriteAnimParams a{};
+    a.frameDt     = *reinterpret_cast<const float*>(self + 0x1C3C);
+    a.sinCosTable = reinterpret_cast<const uint32_t*>(self + 0x1E14);
+    a.vp          = reinterpret_cast<const Mat4*>(self + 0x1C98);
+    a.cFC         = *reinterpret_cast<const float*>(tmpl + 0xFC);
+    a.c100        = *reinterpret_cast<const float*>(tmpl + 0x100);
+    a.c104        = *reinterpret_cast<const float*>(tmpl + 0x104);
+    a.c108        = *reinterpret_cast<const float*>(tmpl + 0x108);
+    a.alignedToVel = tmpl[0x21C];
+    const uint8_t hasUvAnim = tmpl[0xD4];
+    a.numUvFrames = hasUvAnim ? *reinterpret_cast<const uint32_t*>(tmpl + 0xE0) : 0u;
+    a.uvSpeed     = hasUvAnim ? *reinterpret_cast<const float*>(tmpl + 0xD0) : 0.0f;
+    a.uvCols      = hasUvAnim ? *reinterpret_cast<const uint32_t*>(tmpl + 0xE4) : 1u;
+    a.uvBaseU     = hasUvAnim ? (static_cast<float>(*reinterpret_cast<const int16_t*>(tmpl + 0x21E)) * 3.0518509447574615e-05f) : 0.0f;
+    a.uvBaseV     = hasUvAnim ? (static_cast<float>(*reinterpret_cast<const int16_t*>(tmpl + 0x220)) * 3.0518509447574615e-05f) : 0.0f;
+    a.uvStepU     = hasUvAnim ? *reinterpret_cast<const float*>(tmpl + 0x13C) : 0.0f;
+    a.uvStepV     = hasUvAnim ? *reinterpret_cast<const float*>(tmpl + 0x140) : 0.0f;
+    return a;
+}
+
+inline void updateSpriteParticleAnim(uint8_t* p, float px, float py, float pz,
+                                     const SpriteAnimParams& a) noexcept {
+    uint32_t pFlags = *reinterpret_cast<uint32_t*>(p + 0x54);
+    if ((pFlags & 0x80u) == 0u) return;
+
+    pFlags &= ~0x80u;
+    *reinterpret_cast<uint32_t*>(p + 0x54) = pFlags;
+
+    constexpr float kTwoPi = 6.2831854820251465f;
+    constexpr float kInvTwoPi = 1.0f / kTwoPi;
+    constexpr float kRadToLut = 651.8986206054688f;
+
+    const float age = *reinterpret_cast<const float*>(p + 0x24);
+    float poly = ((a.cFC * age + a.c100) * age + a.c104) * age + a.c108;
+    if (poly < 0.0f) poly = 0.0f;
+    else if (poly > 1.0f) poly = 1.0f;
+    const float effDt = poly * a.frameDt;
+
+    float rot = *reinterpret_cast<float*>(p + 0x80);
+    if (!a.alignedToVel) {
+        rot += effDt * (*reinterpret_cast<const float*>(p + 0x7C));
+        if (rot >= kTwoPi || rot <= -kTwoPi) {
+            const float q = static_cast<float>(_mm_cvttss_si32(_mm_set_ss(rot * kInvTwoPi)));
+            rot -= q * kTwoPi;
+        }
+    } else {
+        const float vx = *reinterpret_cast<const float*>(p + 0x60) * 0.0010000000474974513f;
+        const float vy = *reinterpret_cast<const float*>(p + 0x64) * 0.0010000000474974513f;
+        const float vz = *reinterpret_cast<const float*>(p + 0x68) * 0.0010000000474974513f;
+        const float qx = px - vx, qy = py - vy, qz = pz - vz;
+
+        const Mat4* vp = a.vp;
+        const float w0 = pz * vp->m[10] + py * vp->m[6] + px * vp->m[2] + vp->m[14];
+        const float y0 = pz * vp->m[9]  + py * vp->m[5] + px * vp->m[1] + vp->m[13];
+        const float x0 = pz * vp->m[8]  + py * vp->m[4] + px * vp->m[0] + vp->m[12];
+
+        const float w1 = qz * vp->m[10] + qy * vp->m[6] + qx * vp->m[2] + vp->m[14];
+        const float y1 = qz * vp->m[9]  + qy * vp->m[5] + qx * vp->m[1] + vp->m[13];
+        const float x1 = qz * vp->m[8]  + qy * vp->m[4] + qx * vp->m[0] + vp->m[12];
+
+        constexpr float kEps = 2.384185791015625e-07f;
+        float sx0 = 0.0f, sy0 = 0.0f, sx1 = 0.0f, sy1 = 0.0f;
+        if (std::fabs(w0) > kEps) { const float iw = 1.0f / w0; sx0 = x0 * iw; sy0 = y0 * iw; }
+        if (std::fabs(w1) > kEps) { const float iw = 1.0f / w1; sx1 = x1 * iw; sy1 = y1 * iw; }
+        const float ddx = sx0 - sx1;
+        const float ddy = sy0 - sy1;
+        const float len = std::sqrt(ddx * ddx + ddy * ddy);
+        if (len > kEps && g_fnRendSafeAcos) {
+            const float ang = g_fnRendSafeAcos(ddy / len);
+            rot = (ddx <= 0.0f) ? (kTwoPi - ang) : ang;
+        } else {
+            rot = 0.0f;
+        }
+    }
+    *reinterpret_cast<float*>(p + 0x80) = rot;
+
+    const int32_t lutIdx = _mm_cvtss_si32(_mm_set_ss(rot * kRadToLut)) & 0xFFF;
+    *reinterpret_cast<uint32_t*>(p + 0x88) = static_cast<uint32_t>(lutIdx);
+    *reinterpret_cast<uint32_t*>(p + 0x3C) = a.sinCosTable[lutIdx];
+
+    if (a.numUvFrames > 0u && a.uvCols > 0u) {
+        const float frameF = *reinterpret_cast<float*>(p + 0x78) + effDt * a.uvSpeed;
+        *reinterpret_cast<float*>(p + 0x78) = frameF;
+        const int32_t frameI = fastFloorIntGuarded(frameF);
+        *reinterpret_cast<float*>(p + 0x30) = frameF - static_cast<float>(frameI);
+        uint32_t curFrame = 0u;
+        if (a.numUvFrames > 1u) {
+            int32_t wrapped = frameI % static_cast<int32_t>(a.numUvFrames);
+            if (wrapped < 0) wrapped += static_cast<int32_t>(a.numUvFrames);
+            curFrame = static_cast<uint32_t>(wrapped);
+        }
+        if (curFrame != (pFlags & 0xFu)) {
+            *reinterpret_cast<uint32_t*>(p + 0x54) = (pFlags & ~0xFu) | (curFrame & 0xFu);
+            const uint32_t nextFrame = (curFrame + 1u >= a.numUvFrames) ? 0u : (curFrame + 1u);
+            uint32_t col0 = 0u, rowIdx0 = 0u, col1 = 0u, rowIdx1 = 0u;
+            if (a.numUvFrames > 1u) {
+                rowIdx0 = curFrame / a.uvCols;
+                col0 = curFrame - rowIdx0 * a.uvCols;
+                if (nextFrame != 0u) {
+                    col1 = col0 + 1u;
+                    rowIdx1 = rowIdx0;
+                    if (col1 >= a.uvCols) {
+                        col1 = 0u;
+                        ++rowIdx1;
+                    }
+                }
+            }
+            *reinterpret_cast<int16_t*>(p + 0x40) = static_cast<int16_t>(
+                static_cast<int32_t>((a.uvBaseU + static_cast<float>(col0) * a.uvStepU) * 32767.0f));
+            *reinterpret_cast<int16_t*>(p + 0x42) = static_cast<int16_t>(
+                static_cast<int32_t>((a.uvBaseV + static_cast<float>(rowIdx0) * a.uvStepV) * 32767.0f));
+            *reinterpret_cast<int16_t*>(p + 0x44) = static_cast<int16_t>(
+                static_cast<int32_t>((a.uvBaseU + static_cast<float>(col1) * a.uvStepU) * 32767.0f));
+            *reinterpret_cast<int16_t*>(p + 0x46) = static_cast<int16_t>(
+                static_cast<int32_t>((a.uvBaseV + static_cast<float>(rowIdx1) * a.uvStepV) * 32767.0f));
+        }
+    }
+}
+
 void fastPrepareSpriteEmitter(uint8_t* self, uint8_t* emit, uint8_t* tmpl,
                               const Vec3& camPos, float nearPlane, const uint8_t* psm) {
     const uint32_t count = *reinterpret_cast<const uint32_t*>(emit + 0x28);
@@ -91,33 +227,11 @@ void fastPrepareSpriteEmitter(uint8_t* self, uint8_t* emit, uint8_t* tmpl,
     const float zy = *reinterpret_cast<const float*>(self + 0x1C44);
     const float zz = *reinterpret_cast<const float*>(self + 0x1C48);
     const float zw = *reinterpret_cast<const float*>(self + 0x1C4C);
-    const float frameDt = *reinterpret_cast<const float*>(self + 0x1C3C);
-    const uint32_t* sinCosTable = reinterpret_cast<const uint32_t*>(self + 0x1E14);
+    const SpriteAnimParams anim = loadSpriteAnimParams(self, tmpl);
 
-    const float cFC  = *reinterpret_cast<const float*>(tmpl + 0xFC);
-    const float c100 = *reinterpret_cast<const float*>(tmpl + 0x100);
-    const float c104 = *reinterpret_cast<const float*>(tmpl + 0x104);
-    const float c108 = *reinterpret_cast<const float*>(tmpl + 0x108);
-    const uint8_t alignedToVel = tmpl[0x21C];
-    const uint8_t hasUvAnim = tmpl[0xD4];
-    const uint32_t numUvFrames = hasUvAnim ? *reinterpret_cast<const uint32_t*>(tmpl + 0xE0) : 0u;
-    const float uvSpeed = hasUvAnim ? *reinterpret_cast<const float*>(tmpl + 0xD0) : 0.0f;
-    const uint32_t uvCols = hasUvAnim ? *reinterpret_cast<const uint32_t*>(tmpl + 0xE4) : 1u;
-    const float uvBaseU = hasUvAnim ? (static_cast<float>(*reinterpret_cast<const int16_t*>(tmpl + 0x21E)) * 3.0518509447574615e-05f) : 0.0f;
-    const float uvBaseV = hasUvAnim ? (static_cast<float>(*reinterpret_cast<const int16_t*>(tmpl + 0x220)) * 3.0518509447574615e-05f) : 0.0f;
-    const float uvStepU = hasUvAnim ? *reinterpret_cast<const float*>(tmpl + 0x13C) : 0.0f;
-    const float uvStepV = hasUvAnim ? *reinterpret_cast<const float*>(tmpl + 0x140) : 0.0f;
-
-    const Mat4* vp = reinterpret_cast<const Mat4*>(self + 0x1C98);
     uint8_t** particles = *reinterpret_cast<uint8_t***>(emit + 0x24);
-    // Note: self + 0x18 is a raw uint8_t** (visVec spans +0x08..+0x17); its capacity field
-    // offset is not present in shared headers and cannot be re-verified without RendDX9.dll.
     uint8_t** outArr = *reinterpret_cast<uint8_t***>(self + 0x18);
     uint32_t outCount = *reinterpret_cast<uint32_t*>(self + 0x1C38);
-
-    constexpr float kTwoPi = 6.2831854820251465f;
-    constexpr float kInvTwoPi = 1.0f / kTwoPi;
-    constexpr float kRadToLut = 651.8986206054688f;
 
     for (uint32_t i = 0; i < count; ++i) {
         if (i + 4u < count) {
@@ -160,98 +274,7 @@ void fastPrepareSpriteEmitter(uint8_t* self, uint8_t* emit, uint8_t* tmpl,
         const float dz = camPos.z - pz;
         *reinterpret_cast<float*>(p + 0x14) = dx * dx + dy * dy + dz * dz;
 
-        uint32_t pFlags = *reinterpret_cast<uint32_t*>(p + 0x54);
-        if ((pFlags & 0x80u) != 0u) {
-            pFlags &= ~0x80u;
-            *reinterpret_cast<uint32_t*>(p + 0x54) = pFlags;
-
-            const float age = *reinterpret_cast<const float*>(p + 0x24);
-            float poly = ((cFC * age + c100) * age + c104) * age + c108;
-            if (poly < 0.0f) poly = 0.0f;
-            else if (poly > 1.0f) poly = 1.0f;
-            const float effDt = poly * frameDt;
-
-            float rot = *reinterpret_cast<float*>(p + 0x80);
-            if (!alignedToVel) {
-                rot += effDt * (*reinterpret_cast<const float*>(p + 0x7C));
-                // Branchless fmod(rot, 2*pi) preserving IEEE sign of rot
-                if (rot >= kTwoPi || rot <= -kTwoPi) {
-                    const float q = static_cast<float>(_mm_cvttss_si32(_mm_set_ss(rot * kInvTwoPi)));
-                    rot -= q * kTwoPi;
-                }
-            } else {
-                const float vx = *reinterpret_cast<const float*>(p + 0x60) * 0.0010000000474974513f;
-                const float vy = *reinterpret_cast<const float*>(p + 0x64) * 0.0010000000474974513f;
-                const float vz = *reinterpret_cast<const float*>(p + 0x68) * 0.0010000000474974513f;
-                const float qx = px - vx, qy = py - vy, qz = pz - vz;
-
-                const float w0 = pz * vp->m[10] + py * vp->m[6] + px * vp->m[2] + vp->m[14];
-                const float y0 = pz * vp->m[9]  + py * vp->m[5] + px * vp->m[1] + vp->m[13];
-                const float x0 = pz * vp->m[8]  + py * vp->m[4] + px * vp->m[0] + vp->m[12];
-
-                const float w1 = qz * vp->m[10] + qy * vp->m[6] + qx * vp->m[2] + vp->m[14];
-                const float y1 = qz * vp->m[9]  + qy * vp->m[5] + qx * vp->m[1] + vp->m[13];
-                const float x1 = qz * vp->m[8]  + qy * vp->m[4] + qx * vp->m[0] + vp->m[12];
-
-                constexpr float kEps = 2.384185791015625e-07f;
-                float sx0 = 0.0f, sy0 = 0.0f, sx1 = 0.0f, sy1 = 0.0f;
-                if (std::fabs(w0) > kEps) { const float iw = 1.0f / w0; sx0 = x0 * iw; sy0 = y0 * iw; }
-                if (std::fabs(w1) > kEps) { const float iw = 1.0f / w1; sx1 = x1 * iw; sy1 = y1 * iw; }
-                const float ddx = sx0 - sx1;
-                const float ddy = sy0 - sy1;
-                const float len = std::sqrt(ddx * ddx + ddy * ddy);
-                if (len > kEps && g_fnRendSafeAcos) {
-                    const float ang = g_fnRendSafeAcos(ddy / len);
-                    rot = (ddx <= 0.0f) ? (kTwoPi - ang) : ang;
-                } else {
-                    rot = 0.0f;
-                }
-            }
-            *reinterpret_cast<float*>(p + 0x80) = rot;
-
-            const int32_t lutIdx = _mm_cvtss_si32(_mm_set_ss(rot * kRadToLut)) & 0xFFF;
-            *reinterpret_cast<uint32_t*>(p + 0x88) = static_cast<uint32_t>(lutIdx);
-            *reinterpret_cast<uint32_t*>(p + 0x3C) = sinCosTable[lutIdx];
-
-            if (numUvFrames > 0u && uvCols > 0u) {
-                const float frameF = *reinterpret_cast<float*>(p + 0x78) + effDt * uvSpeed;
-                *reinterpret_cast<float*>(p + 0x78) = frameF;
-                const int32_t frameI = fastFloorIntGuarded(frameF);
-                *reinterpret_cast<float*>(p + 0x30) = frameF - static_cast<float>(frameI);
-                uint32_t curFrame = 0u;
-                if (numUvFrames > 1u) {
-                    int32_t wrapped = frameI % static_cast<int32_t>(numUvFrames);
-                    if (wrapped < 0) wrapped += static_cast<int32_t>(numUvFrames);
-                    curFrame = static_cast<uint32_t>(wrapped);
-                }
-                if (curFrame != (pFlags & 0xFu)) {
-                    *reinterpret_cast<uint32_t*>(p + 0x54) = (pFlags & ~0xFu) | (curFrame & 0xFu);
-                    const uint32_t nextFrame = (curFrame + 1u >= numUvFrames) ? 0u : (curFrame + 1u);
-                    uint32_t col0 = 0u, rowIdx0 = 0u, col1 = 0u, rowIdx1 = 0u;
-                    if (numUvFrames > 1u) {
-                        rowIdx0 = curFrame / uvCols;
-                        col0 = curFrame - rowIdx0 * uvCols;
-                        if (nextFrame != 0u) {
-                            col1 = col0 + 1u;
-                            rowIdx1 = rowIdx0;
-                            if (col1 >= uvCols) {
-                                col1 = 0u;
-                                ++rowIdx1;
-                            }
-                        }
-                    }
-                    *reinterpret_cast<int16_t*>(p + 0x40) = static_cast<int16_t>(
-                        static_cast<int32_t>((uvBaseU + static_cast<float>(col0) * uvStepU) * 32767.0f));
-                    *reinterpret_cast<int16_t*>(p + 0x42) = static_cast<int16_t>(
-                        static_cast<int32_t>((uvBaseV + static_cast<float>(rowIdx0) * uvStepV) * 32767.0f));
-                    *reinterpret_cast<int16_t*>(p + 0x44) = static_cast<int16_t>(
-                        static_cast<int32_t>((uvBaseU + static_cast<float>(col1) * uvStepU) * 32767.0f));
-                    *reinterpret_cast<int16_t*>(p + 0x46) = static_cast<int16_t>(
-                        static_cast<int32_t>((uvBaseV + static_cast<float>(rowIdx1) * uvStepV) * 32767.0f));
-                }
-            }
-        }
-
+        updateSpriteParticleAnim(p, px, py, pz, anim);
         outArr[outCount++] = p;
     }
 
@@ -266,6 +289,95 @@ void fastPrepareSpriteEmitter(uint8_t* self, uint8_t* emit, uint8_t* tmpl,
     }
 }
 
+// Fast SSE2 collector + flat radix sort for additive sprite emitters (RendDX9+0x171000).
+// Matches retail 0x10171000 exactly: template ID counter at self+0x1D74, output pointer
+// array at self+0x1C (base index self+0x1820), 256-entry batch tables at self+0x20 (count
+// self+0x1824) and self+0xC20 (count self+0x1828) selected by tmpl+0x7C.
+void fastPrepareAdditiveEmitter(uint8_t* self, uint8_t* emit, uint8_t* tmpl,
+                                const Vec3& camPos, float nearPlane, const uint8_t* psm) {
+    const uint32_t count = *reinterpret_cast<const uint32_t*>(emit + 0x28);
+    if (*reinterpret_cast<int32_t*>(tmpl + 0x08) == -1) {
+        const uint32_t nextId = *reinterpret_cast<uint32_t*>(self + 0x1D74);
+        *reinterpret_cast<uint32_t*>(tmpl + 0x08) = nextId;
+        *reinterpret_cast<uint32_t*>(self + 0x1D74) = nextId + 1u;
+    }
+    if (count == 0u) return;
+
+    const uint32_t lodBucket = *reinterpret_cast<const uint32_t*>(tmpl + 0x64);
+    const float fadeStart    = *reinterpret_cast<const float*>(psm + lodBucket * 4u + 0x8BEC);
+    const float fadeInvRange = *reinterpret_cast<const float*>(psm + lodBucket * 4u + 0x8BE0);
+    const float minAlpha     = *reinterpret_cast<const float*>(tmpl + 0x9C);
+    const uint16_t tmplId    = *reinterpret_cast<const uint16_t*>(tmpl + 0x04);
+
+    const float zx = *reinterpret_cast<const float*>(self + 0x1C40);
+    const float zy = *reinterpret_cast<const float*>(self + 0x1C44);
+    const float zz = *reinterpret_cast<const float*>(self + 0x1C48);
+    const float zw = *reinterpret_cast<const float*>(self + 0x1C4C);
+    const SpriteAnimParams anim = loadSpriteAnimParams(self, tmpl);
+
+    uint8_t** particles = *reinterpret_cast<uint8_t***>(emit + 0x24);
+    uint8_t** addArr    = *reinterpret_cast<uint8_t***>(self + 0x1C);
+    const uint32_t baseIdx = *reinterpret_cast<const uint32_t*>(self + 0x1820);
+    uint32_t emitted = 0u;
+
+    for (uint32_t i = 0; i < count; ++i) {
+        if (i + 4u < count) {
+            __builtin_prefetch(particles[i + 4u], 0, 1);
+        }
+        uint8_t* p = particles[i];
+
+        if (*reinterpret_cast<const float*>(p + 0x2C) < minAlpha) continue;
+
+        const float px = *reinterpret_cast<const float*>(p + 0x18);
+        const float py = *reinterpret_cast<const float*>(p + 0x1C);
+        const float pz = *reinterpret_cast<const float*>(p + 0x20);
+        const float z = py * zy + pz * zz + px * zx + zw;
+        if (z < nearPlane) continue;
+
+        float alpha = *reinterpret_cast<const float*>(p + 0x58);
+        if (z > fadeStart) {
+            float t = (z - fadeStart) * fadeInvRange;
+            if (t > 1.0f) t = 1.0f;
+            const float s = 1.0f - t;
+            alpha = s * s * alpha;
+        }
+        *reinterpret_cast<float*>(p + 0x2C) = alpha;
+
+        const float dx = camPos.x - px;
+        const float dy = camPos.y - py;
+        const float dz = camPos.z - pz;
+        *reinterpret_cast<float*>(p + 0x14) = dx * dx + dy * dy + dz * dz;
+        *reinterpret_cast<uint16_t*>(p + 0x04) = tmplId;
+
+        updateSpriteParticleAnim(p, px, py, pz, anim);
+        addArr[baseIdx + emitted] = p;
+        ++emitted;
+    }
+
+    if (emitted == 0u) return;
+
+    if (*reinterpret_cast<const uint32_t*>(tmpl + 0x7C) == 0u) {
+        const uint32_t idx = *reinterpret_cast<const uint32_t*>(self + 0x1824);
+        if (idx >= 0x100u) return;
+        uint8_t* rec = self + 0x20 + idx * 12u;
+        *reinterpret_cast<void**>(rec + 0x00) = emit;
+        *reinterpret_cast<uint32_t*>(rec + 0x04) = baseIdx + emitted - 1u;
+        *reinterpret_cast<uint32_t*>(rec + 0x08) = emitted;
+        *reinterpret_cast<uint32_t*>(self + 0x1824) = idx + 1u;
+    } else {
+        const uint32_t idx = *reinterpret_cast<const uint32_t*>(self + 0x1828);
+        if (idx >= 0x100u) return;
+        uint8_t* rec = self + 0xC20 + idx * 12u;
+        *reinterpret_cast<void**>(rec + 0x00) = emit;
+        *reinterpret_cast<uint32_t*>(rec + 0x04) = baseIdx + emitted - 1u;
+        *reinterpret_cast<uint32_t*>(rec + 0x08) = emitted;
+        *reinterpret_cast<uint32_t*>(self + 0x1828) = idx + 1u;
+    }
+
+    fastSpriteRadixSort(addArr + baseIdx, emitted);
+    *reinterpret_cast<uint32_t*>(self + 0x1820) = baseIdx + emitted;
+}
+
 } // namespace
 
 void initSpriteOpt(uint8_t* rendBase) {
@@ -277,6 +389,7 @@ void initSpriteOpt(uint8_t* rendBase) {
     g_fnRendSafeAcos          = reinterpret_cast<FnRendSafeAcos>(rendBase + proffsets::renddx9::kFn_Rend_SafeAcos);
     g_fnSpriteEmitInsert      = reinterpret_cast<FnEmitVecInsert>(rendBase + proffsets::renddx9::kFn_PSM_SpriteEmitVecInsert);
     g_fnSpritePrepareEmitAddr = rendBase + proffsets::renddx9::kFn_PSM_SpritePrepareEmit;
+    g_fnSpritePrepareAddAddr  = rendBase + kFn_PSM_SpritePrepareAdditive;
     g_partSortA.reserve(16384);
     g_partSortB.reserve(16384);
 }
@@ -415,6 +528,8 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookSpriteParticlePrep(
         void* prepFn = *reinterpret_cast<void**>(tmpl + 0x2A0);
         if (prepFn == g_fnSpritePrepareEmitAddr && psm) {
             fastPrepareSpriteEmitter(self, emit, tmpl, camPos, nearPlane, psm);
+        } else if (prepFn == g_fnSpritePrepareAddAddr && psm) {
+            fastPrepareAdditiveEmitter(self, emit, tmpl, camPos, nearPlane, psm);
         } else if (prepFn) {
             reinterpret_cast<FnSpritePrepareEmit>(prepFn)(self, view, emit, tmpl);
         }
@@ -426,6 +541,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookSpriteParticlePrep(
         fastSpriteRadixSort(*reinterpret_cast<uint8_t***>(self + 0x18), nPart);
         *reinterpret_cast<uint32_t*>(self + 0x04) = nPart - 1u;
     }
+    g_statSpriteParticles += *reinterpret_cast<const uint32_t*>(self + 0x1820);
 
     if (g_logEnabled) g_ticksSpritePrep += (qpcNow() - t0);
 }

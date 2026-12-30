@@ -1,5 +1,4 @@
 #include "od_internal.h"
-#include "overlap_opt.h"
 
 namespace propti::od {
 
@@ -20,6 +19,46 @@ constexpr uint32_t kMaxQuadMirrors   = 4u;
 
 FlatBinCache g_flatBinCaches[kMaxFlatBinCaches];
 QuadMirror g_quadMirrors[kMaxQuadMirrors];
+bool g_flatCacheOverflow = false;
+bool g_quadMirrorOverflow = false;
+
+inline bool geomHasOccluders(void* geom) {
+    if (!geom) return false;
+    if (!g_vtableStaticMesh) return false;
+    if (*reinterpret_cast<void**>(geom) != g_vtableStaticMesh) return false;
+    // Verified against RendDX9+0x0FC120 & +0x0FF750 (StaticMesh::setGeometryTransformation):
+    // world-space occluder records vector at +0x33C/+0x340 is populated lazily on first
+    // updateGeometry() when byte +0x348 (m_hasOccludersPending) != 0 using template vtbl[0xF0/4].
+    const auto* gb = static_cast<const uint8_t*>(geom);
+    const uint8_t* rFirst = *reinterpret_cast<const uint8_t* const*>(gb + 0x33C);
+    const uint8_t* rLast = *reinterpret_cast<const uint8_t* const*>(gb + 0x340);
+    if (rFirst && rLast > rFirst) return true;
+    if (gb[0x348] != 0u) {
+        void* tmpl = *reinterpret_cast<void* const*>(gb + 0x280);
+        if (tmpl) {
+            using FnGetOccCount = int (__attribute__((thiscall)) *)(void*);
+            if (reinterpret_cast<FnGetOccCount>(vtblOf(tmpl)[0xF0 / 4])(tmpl) > 0) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+inline bool objSubtreeHasOccluders(void* obj, uint32_t depth = 0u) {
+    if (!obj) return false;
+    if (depth > 8u) return true; // conservative on unexpectedly deep hierarchies
+    if (geomHasOccluders(objectGeometry(obj))) return true;
+    if ((objectFlags(obj) & 0x00800000u) != 0u) {
+        uint32_t guard = 0u;
+        void* ch = fastObjectChild(obj);
+        for (; ch && guard < 64u; ch = objectSibling(ch), ++guard) {
+            if (objSubtreeHasOccluders(ch, depth + 1u)) return true;
+        }
+        if (ch != nullptr) return true; // conservative if sibling chain exceeded guard
+    }
+    return false;
+}
 
 FnQuadTreeCreate  g_origQuadCreate  = nullptr;
 FnQuadTreeDestroy g_origQuadDestroy = nullptr;
@@ -54,10 +93,12 @@ inline QuadMirror* findOrAllocQuadMirrorLocked(void* culler) {
         emptySlot->culler = culler;
         emptySlot->entries.clear();
         emptySlot->objToIdx.clear();
+        emptySlot->occluderCount = 0u;
         if (emptySlot->entries.capacity() < 256) emptySlot->entries.reserve(256);
         if (emptySlot->objToIdx.capacity() < 256) emptySlot->objToIdx.reserve(256);
         return emptySlot;
     }
+    g_quadMirrorOverflow = true;
     return nullptr;
 }
 
@@ -85,8 +126,10 @@ inline FlatBinCache* findOrAllocFlatCache(void* culler) {
         emptySlot->extraLeaves.clear();
         emptySlot->cullerObjToLeaf.clear();
         emptySlot->tombstones = 0;
+        emptySlot->occluderLeafCount = 0;
         return emptySlot;
     }
+    g_flatCacheOverflow = true;
     return nullptr;
 }
 
@@ -99,6 +142,7 @@ inline void invalidateFlatCache(void* culler, bool remove) {
             g_flatBinCaches[i].extraLeaves.clear();
             g_flatBinCaches[i].cullerObjToLeaf.clear();
             g_flatBinCaches[i].tombstones = 0;
+            g_flatBinCaches[i].occluderLeafCount = 0;
             if (remove) {
                 g_flatBinCaches[i].nodes.clear();
                 g_flatBinCaches[i].leaves.clear();
@@ -181,6 +225,9 @@ bool buildFlatBinRec(BinTreeNodeRaw* raw, FlatBinCache& cache, uint32_t depth, u
     } else {
         const uint32_t leafIdx = static_cast<uint32_t>(cache.leaves.size());
         cache.leaves.push_back(makeFlatBinLeaf(raw->object, raw->radius));
+        if (objSubtreeHasOccluders(raw->object)) {
+            ++cache.occluderLeafCount;
+        }
         cache.cullerObjToLeaf.insertOrAssign(raw, leafIdx);
         cache.nodes[idx].leafEnd = static_cast<uint32_t>(cache.leaves.size());
     }
@@ -195,8 +242,11 @@ bool buildFlatBinRec(BinTreeNodeRaw* raw, FlatBinCache& cache, uint32_t depth, u
 PR_HOOK_ALIGN void* __attribute__((thiscall)) hookQuadTreeCreateObject(void* self, const Vec3* pos, float radius, void* obj) {
     void* ret = g_origQuadCreate(self, pos, radius, obj);
     if (ret && self) {
+        // Probe occluders BEFORE acquiring the non-recursive SRWLOCK.
+        const bool hasOcc = objSubtreeHasOccluders(obj);
         SrwExclusiveGuard lk(g_quadMirrorLock);
         if (QuadMirror* m = findOrAllocQuadMirrorLocked(self)) {
+            if (hasOcc) ++m->occluderCount;
             if (uint32_t* existing = m->objToIdx.find(ret)) {
                 m->entries[*existing].obj = obj;
             } else {
@@ -235,6 +285,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookQuadTreeClear(void* self) {
         if (QuadMirror* m = findQuadMirrorLocked(self)) {
             m->entries.clear();
             m->objToIdx.clear();
+            m->occluderCount = 0u;
         }
     }
 }
@@ -245,6 +296,7 @@ PR_HOOK_ALIGN void* __attribute__((thiscall)) hookQuadTreeDtor(void* self, uint3
         if (QuadMirror* m = findQuadMirrorLocked(self)) {
             m->entries.clear();
             m->objToIdx.clear();
+            m->occluderCount = 0u;
             m->culler = nullptr;
         }
     }
@@ -272,6 +324,9 @@ PR_HOOK_ALIGN void* __attribute__((thiscall)) hookBinTreeCreateObject(void* self
                     const float cullerRad = node ? node->radius : radius;
                     const uint32_t eIdx = static_cast<uint32_t>(cache->extraLeaves.size());
                     cache->extraLeaves.push_back(makeFlatBinLeaf(obj, cullerRad));
+                    if (objSubtreeHasOccluders(obj)) {
+                        ++cache->occluderLeafCount;
+                    }
                     if (uint32_t* existing = cache->cullerObjToLeaf.find(ret)) {
                         markLeafTombstone(*cache, *existing);
                         *existing = kExtraLeafBit | eIdx;
@@ -359,6 +414,9 @@ PR_HOOK_ALIGN void* __attribute__((thiscall)) hookBinTreeUpdateObject(void* self
                     const float cullerRad = !(node->radius <= radius) ? node->radius : radius;
                     const uint32_t eIdx = static_cast<uint32_t>(cache->extraLeaves.size());
                     cache->extraLeaves.push_back(makeFlatBinLeaf(obj, cullerRad));
+                    if (objSubtreeHasOccluders(obj)) {
+                        ++cache->occluderLeafCount;
+                    }
                     cache->cullerObjToLeaf.insertOrAssign(ret, kExtraLeafBit | eIdx);
                 }
             }
@@ -386,7 +444,6 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookBinTreeGetObjectsFrustum(void* 
                                                                           VC71Vector<void*>* visible,
                                                                           VC71Vector<void*>* allVisible,
                                                                           void* predicator) {
-    propti::joinOverlapPsm();
     if (!self || !frustum || !g_ptrVecResize || g_btFrustInUse) {
         g_origBinTreeGetFrust(self, frustum, visible, allVisible, predicator);
         return;
@@ -475,6 +532,9 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookBinTreeGetObjectsFrustum(void* 
 } // namespace
 
 void markFlatBinCachesDirty() {
+    g_flatCacheOverflow = false;
+    g_quadMirrorOverflow = false;
+    g_collGridCullerPtr = nullptr;
     for (uint32_t i = 0; i < kMaxFlatBinCaches; ++i) {
         if (g_flatBinCaches[i].culler) {
             g_flatBinCaches[i].dirty = true;
@@ -483,8 +543,37 @@ void markFlatBinCachesDirty() {
             g_flatBinCaches[i].extraLeaves.clear();
             g_flatBinCaches[i].cullerObjToLeaf.clear();
             g_flatBinCaches[i].tombstones = 0;
+            g_flatBinCaches[i].occluderLeafCount = 0;
         }
     }
+}
+
+bool anyActiveOccluderLeaves() {
+    // Conservative: only allow O(1) skip when all spatial hooks are active,
+    // StaticMesh vtable is known, no cache slot overflowed, and the collision
+    // BinTreeCuller (g_collGridCullerPtr) has been built cleanly with zero occluders.
+    if (!g_binTreeHooksInstalled || !g_quadTreeHooksInstalled || !g_vtableStaticMesh ||
+        g_flatCacheOverflow || g_quadMirrorOverflow || !g_collGridCullerPtr) {
+        return true;
+    }
+    bool sawCollGridBuilt = false;
+    for (uint32_t i = 0; i < kMaxFlatBinCaches; ++i) {
+        const FlatBinCache& c = g_flatBinCaches[i];
+        if (!c.culler) continue;
+        if (c.dirty || c.occluderLeafCount > 0u) return true;
+        if (c.culler == g_collGridCullerPtr) {
+            sawCollGridBuilt = true;
+        }
+    }
+    if (!sawCollGridBuilt) return true;
+    {
+        SharedSRWGuard lockGuard(&g_quadMirrorLock);
+        for (uint32_t i = 0; i < kMaxQuadMirrors; ++i) {
+            const QuadMirror& m = g_quadMirrors[i];
+            if (m.culler && m.occluderCount > 0u) return true;
+        }
+    }
+    return false;
 }
 
 void reserveSpatialCacheArenas() {
@@ -511,6 +600,7 @@ FlatBinCache* ensureFlatBinTree(void* culler) {
         cache->extraLeaves.clear();
         cache->cullerObjToLeaf.clear();
         cache->tombstones = 0;
+        cache->occluderLeafCount = 0;
         cache->cachedRoot = nullptr;
         cache->dirty = false;
         return cache;
@@ -529,6 +619,7 @@ FlatBinCache* ensureFlatBinTree(void* culler) {
     cache->extraLeaves.clear();
     cache->cullerObjToLeaf.clear();
     cache->tombstones = 0;
+    cache->occluderLeafCount = 0;
     if (cache->nodes.capacity() < 4096) cache->nodes.reserve(16384);
     if (cache->leaves.capacity() < 2048) cache->leaves.reserve(8192);
     if (cache->cullerObjToLeaf.capacity() < 4096) cache->cullerObjToLeaf.reserve(8192);

@@ -282,6 +282,7 @@ struct MatBucket {
     void* material;
     uint32_t head;
     uint32_t tail;
+    float minDist;
 };
 
 // ---------------------------------------------------------------------------

@@ -388,6 +388,11 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookBuildOccluders(ObjectDrawerRaw*
         return;
     }
 
+    if (!anyActiveOccluderLeaves()) {
+        if (g_logEnabled) g_ticksBuildOcc += (qpcNow() - t0);
+        return;
+    }
+
     const Mat4* viewMat = viewGetMatrixPtr(self->renderView);
     if (!viewMat) return;
 

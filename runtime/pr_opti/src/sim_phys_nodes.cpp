@@ -1,6 +1,7 @@
 #include "sim_opt_internal.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <vector>
 
@@ -908,6 +909,223 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookPhysUpdate(void* mgr, float dt,
     if (g_logEnabled) g_ticksPhysTotal += (qpcNow() - t0);
 }
 
+// ===========================================================================
+// 3. Wave A3: PlayerManager::getPlayersSortedByScore / getPlayersSortedByRank
+//    O(N^3) linked-list selection sort -> O(N log N) flat sort with in-place
+//    VC7.1 std::list node overwrite (zero heap allocations on steady state).
+// ===========================================================================
+
+// Verified against PRBF2.exe v1.9.0.1:
+// - ctor 0x004D9399 / dtor 0x004D922B store vtable 0x008AA5A8 (RVA 0x4AA5A8)
+// - slot +0x48 (idx 18): 0x004D8EF0 getPlayersSortedByScore() -> calls sortByScore (0x004D8CB0)
+// - slot +0x50 (idx 20): 0x004D8F10 getPlayersSortedByRank()  -> calls sortByRank  (0x004D8A30)
+// - Both helpers clear/refill & return this + 0x24 (m_playersByRank), NOT this + 0x18.
+constexpr uintptr_t kVtable_PlayerManagerRva      = 0x4AA5A8u;
+constexpr int       kSlot_Pm_GetSortedByScore     = 0x48 / 4;
+constexpr int       kSlot_Pm_GetSortedByRank      = 0x50 / 4;
+constexpr uintptr_t kFn_Pm_GetSortedByScoreRva    = 0x0D8EF0u;
+constexpr uintptr_t kFn_Pm_GetSortedByRankRva     = 0x0D8F10u;
+constexpr uintptr_t kPm_PlayersOff                = 0x0Cu;
+constexpr uintptr_t kPm_PlayersByRankOff          = 0x24u;
+constexpr int       kPlayer_Vtbl_GetScoreData     = 0x170 / 4;
+constexpr int       kPlayer_Vtbl_GetTimeConnected = 0x188 / 4;
+
+struct VC71PlayerList {
+    uint32_t allocPad; // +0x00
+    ListNode* head;    // +0x04
+    uint32_t size;     // +0x08
+};
+static_assert(sizeof(VC71PlayerList) == 0x0C, "VC7.1 std::list must be 12 bytes on x86-32");
+
+struct PlayerSortEntry {
+    void* player;
+    double timeConnected;
+    uint32_t rank;
+    int32_t score;
+    int32_t field08;
+    int32_t field10;
+    uint32_t origIdx;
+};
+
+using FnPmGetSortedList = VC71PlayerList* (__attribute__((thiscall)) *)(void*);
+using FnPlayerGetScoreData = const uint8_t* (__attribute__((thiscall)) *)(void*);
+using FnPlayerGetTimeConn  = double (__attribute__((thiscall)) *)(void*);
+
+FnPmGetSortedList g_origPmGetSortedByScore = nullptr;
+FnPmGetSortedList g_origPmGetSortedByRank  = nullptr;
+
+std::vector<PlayerSortEntry> g_playerSortBuf;
+uint64_t g_statSortByScoreFast = 0;
+uint64_t g_statSortByScoreFb   = 0;
+uint64_t g_statSortByRankFast  = 0;
+uint64_t g_statSortByRankFb    = 0;
+
+inline bool beatsRankSentinel(const PlayerSortEntry& e) noexcept {
+    if (e.rank > 0u) return true;
+    if (e.score > -999999) return true;
+    if (e.score != -999999) return false;
+    if (e.field08 < -999999) return true;
+    if (e.field08 != -999999) return false;
+    if (e.field10 < 999999) return true;
+    if (e.field10 != 999999) return false;
+    return e.timeConnected > 999999.0;
+}
+
+inline bool beatsScoreSentinel(const PlayerSortEntry& e) noexcept {
+    if (e.score > -999999) return true;
+    if (e.score != -999999) return false;
+    if (e.field08 > -999999) return true;
+    if (e.field08 != -999999) return false;
+    if (e.field10 < 999999) return true;
+    if (e.field10 != 999999) return false;
+    return e.timeConnected > 999999.0;
+}
+
+template <bool ByRank>
+VC71PlayerList* sortPlayersFast(void* pm, FnPmGetSortedList origFn,
+                                uint64_t& statFast, uint64_t& statFb) {
+    auto* pmBytes = static_cast<uint8_t*>(pm);
+    const auto* inList = reinterpret_cast<const VC71PlayerList*>(pmBytes + kPm_PlayersOff);
+    auto* outList = reinterpret_cast<VC71PlayerList*>(pmBytes + kPm_PlayersByRankOff);
+
+    const uint32_t inSize = inList->size;
+    const uint32_t outSize = outList->size;
+    ListNode* inHead = inList->head;
+    ListNode* outHead = outList->head;
+
+    if (!inHead || !outHead || inSize != outSize) {
+        ++statFb;
+        return origFn(pm);
+    }
+    if (inSize == 0u) {
+        ++statFast;
+        return outList;
+    }
+
+    g_playerSortBuf.clear();
+    if (g_playerSortBuf.capacity() < inSize) {
+        g_playerSortBuf.reserve(std::max<size_t>(inSize, 128u));
+    }
+
+    uint32_t idx = 0u;
+    for (ListNode* cur = inHead->next; cur != inHead; cur = cur->next, ++idx) {
+        if (!cur || idx >= inSize) {
+            ++statFb;
+            return origFn(pm);
+        }
+        void* player = cur->value;
+        if (!player) {
+            ++statFb;
+            return origFn(pm);
+        }
+        void** pVt = vtblOf(player);
+        const uint8_t* sd = reinterpret_cast<FnPlayerGetScoreData>(pVt[kPlayer_Vtbl_GetScoreData])(player);
+        if (!sd) {
+            ++statFb;
+            return origFn(pm);
+        }
+        const double tc = reinterpret_cast<FnPlayerGetTimeConn>(pVt[kPlayer_Vtbl_GetTimeConnected])(player);
+        if (!std::isfinite(tc)) {
+            ++statFb;
+            return origFn(pm);
+        }
+        PlayerSortEntry e{};
+        e.player = player;
+        e.timeConnected = tc;
+        e.rank = *reinterpret_cast<const uint32_t*>(sd + 0x20);
+        e.score = *reinterpret_cast<const int32_t*>(sd + 0x00);
+        e.field08 = *reinterpret_cast<const int32_t*>(sd + 0x08);
+        e.field10 = *reinterpret_cast<const int32_t*>(sd + 0x10);
+        e.origIdx = idx;
+
+        // Fall back if any player cannot beat retail's initial selection-sort sentinel.
+        const bool eligible = ByRank ? beatsRankSentinel(e) : beatsScoreSentinel(e);
+        if (!eligible) {
+            ++statFb;
+            return origFn(pm);
+        }
+        g_playerSortBuf.push_back(e);
+    }
+    if (idx != inSize) {
+        ++statFb;
+        return origFn(pm);
+    }
+
+    if constexpr (ByRank) {
+        // sortByRank: rank desc (u32), score desc (i32), field08 asc (i32), field10 asc (i32), timeConnected desc (f64)
+        std::sort(g_playerSortBuf.begin(), g_playerSortBuf.end(),
+                  [](const PlayerSortEntry& a, const PlayerSortEntry& b) {
+                      if (a.rank != b.rank) return a.rank > b.rank;
+                      if (a.score != b.score) return a.score > b.score;
+                      if (a.field08 != b.field08) return a.field08 < b.field08;
+                      if (a.field10 != b.field10) return a.field10 < b.field10;
+                      if (a.timeConnected != b.timeConnected) return a.timeConnected > b.timeConnected;
+                      return a.origIdx < b.origIdx;
+                  });
+    } else {
+        // sortByScore: score desc (i32), field08 desc (i32), field10 asc (i32), timeConnected desc (f64)
+        std::sort(g_playerSortBuf.begin(), g_playerSortBuf.end(),
+                  [](const PlayerSortEntry& a, const PlayerSortEntry& b) {
+                      if (a.score != b.score) return a.score > b.score;
+                      if (a.field08 != b.field08) return a.field08 > b.field08;
+                      if (a.field10 != b.field10) return a.field10 < b.field10;
+                      if (a.timeConnected != b.timeConnected) return a.timeConnected > b.timeConnected;
+                      return a.origIdx < b.origIdx;
+                  });
+    }
+
+    // Retail deduplicates matching IPlayer* entries; identical pointers share identical keys so they are adjacent.
+    for (size_t i = 1u; i < g_playerSortBuf.size(); ++i) {
+        if (g_playerSortBuf[i].player == g_playerSortBuf[i - 1u].player) {
+            ++statFb;
+            return origFn(pm);
+        }
+    }
+
+    ListNode* dst = outHead->next;
+    for (size_t i = 0u; i < g_playerSortBuf.size(); ++i) {
+        if (!dst || dst == outHead) {
+            ++statFb;
+            return origFn(pm);
+        }
+        dst->value = g_playerSortBuf[i].player;
+        dst = dst->next;
+    }
+
+    ++statFast;
+    return outList;
+}
+
+PR_HOOK_ALIGN VC71PlayerList* __attribute__((thiscall)) hookPmGetPlayersSortedByScore(void* pm) {
+    return sortPlayersFast<false>(pm, g_origPmGetSortedByScore, g_statSortByScoreFast, g_statSortByScoreFb);
+}
+
+PR_HOOK_ALIGN VC71PlayerList* __attribute__((thiscall)) hookPmGetPlayersSortedByRank(void* pm) {
+    return sortPlayersFast<true>(pm, g_origPmGetSortedByRank, g_statSortByRankFast, g_statSortByRankFb);
+}
+
+void installPlayerMgrSortHooks(uint8_t* exeBase, SimOptLogFn logFn) {
+    int scoreOk = 0;
+    int rankOk = 0;
+    void* orig = nullptr;
+    void** vtPm = reinterpret_cast<void**>(exeBase + kVtable_PlayerManagerRva);
+    if (patchVtableSlotRva(vtPm, kSlot_Pm_GetSortedByScore, exeBase, kFn_Pm_GetSortedByScoreRva,
+                           reinterpret_cast<const void*>(&hookPmGetPlayersSortedByScore),
+                           &orig, logFn, "PlayerMgr::getPlayersSortedByScore")) {
+        g_origPmGetSortedByScore = reinterpret_cast<FnPmGetSortedList>(orig);
+        scoreOk = 1;
+    }
+    if (patchVtableSlotRva(vtPm, kSlot_Pm_GetSortedByRank, exeBase, kFn_Pm_GetSortedByRankRva,
+                           reinterpret_cast<const void*>(&hookPmGetPlayersSortedByRank),
+                           &orig, logFn, "PlayerMgr::getPlayersSortedByRank")) {
+        g_origPmGetSortedByRank = reinterpret_cast<FnPmGetSortedList>(orig);
+        rankOk = 1;
+    }
+    if (logFn) {
+        logFn("sim_opt PlayerManager sort hooks installed: score=%d/1 rank=%d/1", scoreOk, rankOk);
+    }
+}
+
 } // namespace
 
 void initSimPhysNodes(uint8_t* exeBase) {
@@ -982,6 +1200,7 @@ int installPhysNodeMgrHooks(uint8_t* exeBase, SimOptLogFn logFn) {
         g_origPhysUpdate = reinterpret_cast<FnPhysNodeUpdate>(orig);
         ++pnOk;
     }
+    installPlayerMgrSortHooks(exeBase, logFn);
     return pnOk;
 }
 
@@ -1004,10 +1223,13 @@ void resetSimPhysNodeCaches() {
     g_physDirty = true;
     g_trackedPhysMgr = nullptr;
     g_trackedObjMgr = nullptr;
+    g_playerSortBuf.clear();
 }
 
 bool hasSimPhysNodeStats() noexcept {
-    return g_statUpdTicks != 0 || g_statPhysTicks != 0;
+    return g_statUpdTicks != 0 || g_statPhysTicks != 0 ||
+           g_statSortByScoreFast != 0 || g_statSortByScoreFb != 0 ||
+           g_statSortByRankFast != 0 || g_statSortByRankFb != 0;
 }
 
 void logSimPhysNodeStats(SimOptLogFn logFn, double toMs) {
@@ -1028,6 +1250,14 @@ void logSimPhysNodeStats(SimOptLogFn logFn, double toMs) {
           g_statUpdTicks ? (static_cast<double>(g_statUpdOtherCall) / g_statUpdTicks) : 0.0,
           g_statUpdTicks ? (static_cast<double>(g_statUpdDistSkip) / g_statUpdTicks) : 0.0,
           g_statUpdTicks ? (static_cast<double>(g_statUpdFlag1Skip) / g_statUpdTicks) : 0.0);
+
+    if (g_statSortByScoreFast || g_statSortByScoreFb || g_statSortByRankFast || g_statSortByRankFb) {
+        logFn("sim_opt playerSort: sortByScoreFast=%llu sortByScoreFb=%llu sortByRankFast=%llu sortByRankFb=%llu",
+              static_cast<unsigned long long>(g_statSortByScoreFast),
+              static_cast<unsigned long long>(g_statSortByScoreFb),
+              static_cast<unsigned long long>(g_statSortByRankFast),
+              static_cast<unsigned long long>(g_statSortByRankFb));
+    }
 }
 
 void logSimPhysNodeAndFiStats(SimOptLogFn logFn, double toMs,

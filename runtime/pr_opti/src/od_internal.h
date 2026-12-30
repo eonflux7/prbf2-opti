@@ -328,6 +328,7 @@ struct FlatBinCache {
     std::vector<FlatBinLeaf> extraLeaves;
     FlatPtrMap cullerObjToLeaf; // bit 31 => extraLeaves index
     uint32_t tombstones = 0;
+    uint32_t occluderLeafCount = 0;
 };
 
 struct QuadMirrorEntry {
@@ -339,6 +340,7 @@ struct QuadMirror {
     void* culler = nullptr;
     std::vector<QuadMirrorEntry> entries;
     FlatPtrMap objToIdx;
+    uint32_t occluderCount = 0;
 };
 
 using SharedSRWGuard = propti::SrwSharedGuard;
@@ -455,6 +457,7 @@ void walkFlatBinNodes(uint32_t startIdx,
 void reserveSpatialCacheArenas();
 void markFlatBinCachesDirty();
 void installSpatialCacheHooks(uint8_t* exeBase, LogFn logFn);
+bool anyActiveOccluderLeaves();
 QuadMirror* findQuadMirrorLocked(void* culler);
 FlatBinCache* ensureFlatBinTree(void* culler);
 void traverseFlatBinRootOnly(const FlatBinCache& cache, const FrustumSSE& frustumSse,
@@ -511,6 +514,7 @@ extern uint64_t g_statGridFusedCalls;
 extern uint64_t g_statGridRootMobileCalls;
 extern uint64_t g_statGridRootFullCalls;
 extern uint64_t g_statGridFallbackCalls;
+extern void* g_collGridCullerPtr;
 
 void reserveGridCullArenas();
 int installGridCullHooks(uint8_t* exeBase, LogFn logFn);

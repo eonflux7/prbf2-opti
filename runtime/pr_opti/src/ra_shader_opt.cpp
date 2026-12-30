@@ -97,6 +97,79 @@ uint64_t g_statWalkDefTmplSkipped = 0;
 int64_t  g_ticksWalkDef = 0;
 std::vector<std::string> g_compiledPlanSummary;
 
+// Local verified retail RendDX9.dll RVAs/offsets for RenderQueue::flushWithArg (Wave A2)
+constexpr uintptr_t kRenderQueue_DrawModeOff      = 0x08;
+constexpr uintptr_t kRenderQueue_SortModeOff      = 0x0C;
+constexpr int       kSlot_Renderer_IsExpansionPack = 0xAC / 4;
+constexpr uintptr_t kFn_QueueProfiler_Begin       = 0x0479F0; // mov [g_currentQueueProfiler], ecx; ret
+constexpr uintptr_t kFn_QueueProfiler_End         = 0x047A00; // mov eax, [g_defaultQueueProfiler]; mov [g_currentQueueProfiler], eax; ret
+
+using FnFlushWithArg       = void (__attribute__((thiscall)) *)(void*, uint8_t);
+using FnQueueProfilerBegin = void (__attribute__((thiscall)) *)(void*);
+using FnQueueProfilerEnd   = void (__attribute__((thiscall)) *)(void*);
+
+static void** g_rendererPtr = nullptr;
+static FnFlushWithArg g_origFlushWithArg = nullptr;
+static FnQueueProfilerBegin g_queueProfilerBegin = nullptr;
+static FnQueueProfilerEnd g_queueProfilerEnd = nullptr;
+static uint8_t* g_flushStubPage = nullptr;
+static size_t g_flushStubUsed = 0;
+
+static uint64_t g_statFlushSkipSort = 0;
+static uint64_t g_statFlushFastSort = 0;
+static uint64_t g_statFlushFallback = 0;
+
+struct FlushSortKey {
+    float dist;
+    RenderQueueEntryRaw* entry;
+};
+static std::vector<FlushSortKey> g_flushSortBuf;
+
+static inline float safeEntryDist(const RenderQueueEntryRaw* e) noexcept {
+    if (__builtin_expect(!e || !e->objectParameters, 0)) return 0.0f;
+    const float d = *reinterpret_cast<const float*>(
+        static_cast<const uint8_t*>(e->objectParameters) + proffsets::renddx9::kObjParams_DistanceOff);
+    return (d == d) ? d : 0.0f; // sanitize NaN -> 0.0f for strict weak ordering
+}
+
+static inline void insertionSortAscending(RenderQueueEntryRaw** items, uint32_t count) noexcept {
+    float dists[8];
+    for (uint32_t i = 0; i < count; ++i) {
+        dists[i] = safeEntryDist(items[i]);
+    }
+    for (uint32_t i = 1; i < count; ++i) {
+        const float kd = dists[i];
+        RenderQueueEntryRaw* const ke = items[i];
+        uint32_t j = i;
+        while (j > 0 && kd < dists[j - 1]) {
+            dists[j] = dists[j - 1];
+            items[j] = items[j - 1];
+            --j;
+        }
+        dists[j] = kd;
+        items[j] = ke;
+    }
+}
+
+static inline void insertionSortDescending(RenderQueueEntryRaw** items, uint32_t count) noexcept {
+    float dists[8];
+    for (uint32_t i = 0; i < count; ++i) {
+        dists[i] = safeEntryDist(items[i]);
+    }
+    for (uint32_t i = 1; i < count; ++i) {
+        const float kd = dists[i];
+        RenderQueueEntryRaw* const ke = items[i];
+        uint32_t j = i;
+        while (j > 0 && kd > dists[j - 1]) {
+            dists[j] = dists[j - 1];
+            items[j] = items[j - 1];
+            --j;
+        }
+        dists[j] = kd;
+        items[j] = ke;
+    }
+}
+
 // Walk-near hash/bucket scratch buffers
 struct MatHashSlot {
     void* material;
@@ -558,6 +631,7 @@ static PR_HOOK_ALIGN void __attribute__((thiscall)) hookRenderQueueDrawWalkNear(
         }
         RenderQueueEntryRaw* e = items[i];
         if (!e || !e->material) continue;
+        const float dist = safeEntryDist(e);
         void* mat = e->material;
         uint32_t slot = walkNearMatSlot(mat, hashShift, hashMask);
         for (;;) {
@@ -582,13 +656,14 @@ static PR_HOOK_ALIGN void __attribute__((thiscall)) hookRenderQueueDrawWalkNear(
                     hs.material = mat;
                     hs.bucketIdx = bIdx;
                 }
-                g_walkNearBuckets.push_back(MatBucket{mat, i, i});
+                g_walkNearBuckets.push_back(MatBucket{mat, i, i, dist});
                 break;
             }
             if (hs.material == mat) {
                 MatBucket& b = g_walkNearBuckets[hs.bucketIdx];
                 nextArr[b.tail] = i;
                 b.tail = i;
+                if (dist < b.minDist) b.minDist = dist;
                 break;
             }
             slot = (slot + 1u) & hashMask;
@@ -605,6 +680,16 @@ static PR_HOOK_ALIGN void __attribute__((thiscall)) hookRenderQueueDrawWalkNear(
         nextArr[b.tail] = 0xFFFFFFFFu;
     }
 
+    const uint32_t numBuckets = static_cast<uint32_t>(g_walkNearBuckets.size());
+    const uint32_t sortMode = *reinterpret_cast<const uint32_t*>(q + kRenderQueue_SortModeOff);
+    if (sortMode == 1u && numBuckets > 1u) {
+        // Preserve front-to-back material order for GPU Early-Z (~21 buckets vs ~N entries).
+        std::sort(g_walkNearBuckets.begin(), g_walkNearBuckets.end(),
+                  [](const MatBucket& a, const MatBucket& b) noexcept {
+                      return a.minDist < b.minDist;
+                  });
+    }
+
     *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(shader) + kRaShader_QueueProfilerOff) = q + kRenderQueue_ProfilerOff;
     void** shVtbl = *reinterpret_cast<void***>(shader);
     if (!reinterpret_cast<FnBegin>(shVtbl[kSlot_RaShader_Begin])(shader, firstNonNull)) {
@@ -613,7 +698,6 @@ static PR_HOOK_ALIGN void __attribute__((thiscall)) hookRenderQueueDrawWalkNear(
     }
     g_raBeginPass(shader, 0);
 
-    const uint32_t numBuckets = static_cast<uint32_t>(g_walkNearBuckets.size());
     if (g_profileEnabled) g_statWalkNearGroups += numBuckets;
 
     const bool fastRaSlotsOk =
@@ -1035,6 +1119,108 @@ static PR_HOOK_ALIGN void __attribute__((thiscall)) hookRenderQueueDrawWalkDefau
     if (g_profileEnabled) g_ticksWalkDef += (qpcNowRa() - t0);
 }
 
+// ---------------------------------------------------------------------------
+// RenderQueue::flushWithArg replacement (Wave A2: x87 std::sort elimination)
+// ---------------------------------------------------------------------------
+
+static PR_HOOK_ALIGN void __attribute__((thiscall)) hookRenderQueueFlushWithArg(void* rawSelf, uint8_t runDraws) {
+    using namespace proffsets::renddx9;
+    auto* q = static_cast<uint8_t*>(rawSelf);
+    if (!q || q[kRenderQueue_EnabledOff] == 0) return;
+
+    auto& vec = *reinterpret_cast<VC71Vector<RenderQueueEntryRaw*>*>(q + kRenderQueue_EntriesOff);
+    if (!vec.first) return;
+    const uint32_t count = static_cast<uint32_t>(vec.size());
+    if (count == 0) return;
+
+    if (!runDraws) {
+        vec.last = vec.first;
+        return;
+    }
+
+    const uint32_t drawMode = *reinterpret_cast<const uint32_t*>(q + kRenderQueue_DrawModeOff);
+    const uint32_t sortMode = *reinterpret_cast<const uint32_t*>(q + kRenderQueue_SortModeOff);
+    if ((sortMode != 1u && sortMode != 2u) || drawMode > 1u ||
+        !g_queueProfilerBegin || !g_queueProfilerEnd) {
+        if (g_profileEnabled) ++g_statFlushFallback;
+        g_origFlushWithArg(rawSelf, runDraws);
+        return;
+    }
+
+    bool useWalkNear = false;
+    if (drawMode == 1u) {
+        void* rend = g_rendererPtr ? *g_rendererPtr : nullptr;
+        if (rend) {
+            using FnIsExp = uint8_t (__attribute__((thiscall)) *)(void*);
+            void** rVtbl = *reinterpret_cast<void***>(rend);
+            useWalkNear = (reinterpret_cast<FnIsExp>(rVtbl[kSlot_Renderer_IsExpansionPack])(rend) == 0);
+        } else {
+            useWalkNear = true;
+        }
+    }
+
+    void* const profiler = q + kRenderQueue_ProfilerOff;
+    g_queueProfilerBegin(profiler);
+
+    RenderQueueEntryRaw** const items = vec.first;
+    if (sortMode == 1u && useWalkNear) {
+        if (count > 8u || count <= 1u) {
+            // Skip per-entry sort completely; hookRenderQueueDrawWalkNear sorts material buckets by minDist.
+            if (g_profileEnabled) ++g_statFlushSkipSort;
+        } else {
+            insertionSortAscending(items, count);
+            if (g_profileEnabled) ++g_statFlushFastSort;
+        }
+    } else {
+        if (count <= 1u) {
+            if (g_profileEnabled) ++g_statFlushSkipSort;
+        } else if (count <= 8u) {
+            if (sortMode == 1u) insertionSortAscending(items, count);
+            else                insertionSortDescending(items, count);
+            if (g_profileEnabled) ++g_statFlushFastSort;
+        } else {
+            g_flushSortBuf.resize(count);
+            FlushSortKey* const buf = g_flushSortBuf.data();
+            for (uint32_t i = 0; i < count; ++i) {
+                if (i + 4u < count) {
+                    RenderQueueEntryRaw* pe = items[i + 4u];
+                    if (pe) {
+                        __builtin_prefetch(pe, 0, 1);
+                        if (pe->objectParameters) {
+                            __builtin_prefetch(static_cast<const uint8_t*>(pe->objectParameters) + kObjParams_DistanceOff, 0, 1);
+                        }
+                    }
+                }
+                RenderQueueEntryRaw* e = items[i];
+                buf[i] = FlushSortKey{safeEntryDist(e), e};
+            }
+            if (sortMode == 1u) {
+                std::sort(buf, buf + count, [](const FlushSortKey& a, const FlushSortKey& b) noexcept {
+                    return a.dist < b.dist;
+                });
+            } else {
+                std::sort(buf, buf + count, [](const FlushSortKey& a, const FlushSortKey& b) noexcept {
+                    return a.dist > b.dist;
+                });
+            }
+            for (uint32_t i = 0; i < count; ++i) {
+                items[i] = buf[i].entry;
+            }
+            if (g_profileEnabled) ++g_statFlushFastSort;
+        }
+    }
+
+    void** const qVtbl = *reinterpret_cast<void***>(rawSelf);
+    if (useWalkNear) {
+        reinterpret_cast<FnDrawWalkNear>(qVtbl[kSlot_RenderQueue_DrawWalkNear])(rawSelf);
+    } else {
+        reinterpret_cast<FnDrawWalkDefault>(qVtbl[kSlot_RenderQueue_DrawWalkDefault])(rawSelf);
+    }
+
+    vec.last = vec.first;
+    g_queueProfilerEnd(profiler);
+}
+
 } // namespace ra
 
 // ---------------------------------------------------------------------------
@@ -1051,9 +1237,12 @@ bool installRaShaderHooks(HMODULE rendMod, const Config& cfg, LogFn logFn) {
     g_raShaderConstantsPtr = reinterpret_cast<void**>(base + kGlobal_RaShaderConstants);
     g_stateManagerPtr = reinterpret_cast<void**>(base + kGlobal_StateManager);
     g_effectManagerPtr = reinterpret_cast<void**>(base + kGlobal_EffectManager);
+    g_rendererPtr = reinterpret_cast<void**>(base + kGlobal_Renderer);
     g_stateMgrPreDraw = reinterpret_cast<FnStateMgrPreDraw>(base + kFn_StateManagerPreDraw);
     g_raBeginPass = reinterpret_cast<FnBeginPass>(base + kFn_RaShader_BeginPass);
     g_raEndPass = reinterpret_cast<FnEndPass>(base + kFn_RaShader_EndPass);
+    g_queueProfilerBegin = reinterpret_cast<FnQueueProfilerBegin>(base + kFn_QueueProfiler_Begin);
+    g_queueProfilerEnd = reinterpret_cast<FnQueueProfilerEnd>(base + kFn_QueueProfiler_End);
     g_walkNearBuckets.reserve(512);
     g_walkNearNext.reserve(4096);
     if (g_walkNearHash.empty()) {
@@ -1137,6 +1326,7 @@ bool installRaShaderHooks(HMODULE rendMod, const Config& cfg, LogFn logFn) {
 
     bool okWalk = false;
     bool okDef = false;
+    bool okFlush = false;
     if (ok == 5) {
         void** rqVtbl = reinterpret_cast<void**>(base + kVtable_RenderQueue);
         void* origWalkNear = nullptr;
@@ -1156,14 +1346,29 @@ bool installRaShaderHooks(HMODULE rendMod, const Config& cfg, LogFn logFn) {
         if (okDef) {
             g_origDrawWalkDefault = reinterpret_cast<FnDrawWalkDefault>(origWalkDef);
         }
+
+        if (okWalk && okDef) {
+            // Detour RenderQueue::flushWithArg at its function entry (leaving vtable slot +0x08
+            // intact at RendDX9+0x03BF40 so bench/hook cpu_profiler's vtable check chains cleanly).
+            static constexpr uint8_t kFlushWithArgPrologue[5] = {0x55, 0x8B, 0xEC, 0x51, 0x56};
+            okFlush = patchDetourWithTrampoline(
+                base + kFn_RenderQueue_FlushWithArg,
+                kFlushWithArgPrologue, sizeof(kFlushWithArgPrologue),
+                reinterpret_cast<const void*>(&hookRenderQueueFlushWithArg),
+                reinterpret_cast<void**>(&g_origFlushWithArg), g_flushStubPage, g_flushStubUsed,
+                logFn, "RenderQueue::flushWithArg");
+            if (okFlush) {
+                protectExecStubReadOnly(g_flushStubPage);
+            }
+        }
     }
 
     g_optInstancing = cfg.optInstancing;
     initInstProbe();
 
     if (logFn) {
-        logFn("RaShader Phase 1C/1D/1E/1F hooks installed: %d/5 vtable slots, walkNear=%d walkDef=%d instancing=%d instProbe=%d",
-              ok, okWalk ? 1 : 0, okDef ? 1 : 0, g_optInstancing ? 1 : 0, isInstProbeEnabled() ? 1 : 0);
+        logFn("RaShader Phase 1C/1D/1E/1F hooks installed: %d/5 vtable slots, walkNear=%d walkDef=%d flushWithArg=%d instancing=%d instProbe=%d",
+              ok, okWalk ? 1 : 0, okDef ? 1 : 0, okFlush ? 1 : 0, g_optInstancing ? 1 : 0, isInstProbeEnabled() ? 1 : 0);
     }
     return ok == 5;
 }
@@ -1211,6 +1416,11 @@ void resetRaShaderCaches() {
     } else {
         g_walkDefSortBuf.clear();
     }
+    if (g_flushSortBuf.capacity() > 4096u) {
+        std::vector<FlushSortKey>().swap(g_flushSortBuf);
+    } else {
+        g_flushSortBuf.clear();
+    }
     shrinkInstancingScratch();
     resetAllPassCaches();
 }
@@ -1257,6 +1467,12 @@ void logRaShaderStats(LogFn logFn) {
               static_cast<double>(g_statWalkDefEntries) / static_cast<double>(g_statWalkDefCalls),
               static_cast<double>(g_statWalkDefShaderSwitches) / static_cast<double>(g_statWalkDefCalls),
               static_cast<double>(g_ticksWalkDef) * tickToMs);
+    }
+    if (g_statFlushSkipSort > 0 || g_statFlushFastSort > 0 || g_statFlushFallback > 0) {
+        logFn("RenderQueue::flushWithArg stats: flushSkipSort=%llu flushFastSort=%llu flushFallback=%llu",
+              static_cast<unsigned long long>(g_statFlushSkipSort),
+              static_cast<unsigned long long>(g_statFlushFastSort),
+              static_cast<unsigned long long>(g_statFlushFallback));
     }
     if (g_statInstShadersBuilt > 0 || g_statInstShadersFailed > 0 || g_statInstBatches > 0) {
         logFn("RaShader Phase 1F instancing stats: vsBuilt=%llu vsFail=%llu batches=%llu instances=%llu drawsSaved=%llu fallbacks=%llu vbLocks=%llu vbDiscards=%llu",

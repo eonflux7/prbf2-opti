@@ -1,5 +1,4 @@
 #include "od_internal.h"
-#include "overlap_opt.h"
 
 #include <algorithm>
 
@@ -13,6 +12,7 @@ uint64_t g_statGridFusedCalls = 0;
 uint64_t g_statGridRootMobileCalls = 0;
 uint64_t g_statGridRootFullCalls = 0;
 uint64_t g_statGridFallbackCalls = 0;
+void* g_collGridCullerPtr = nullptr;
 
 namespace {
 
@@ -385,9 +385,6 @@ void fusedGridWorkerSlice(uint32_t begin, uint32_t end, uint32_t workerIdx, void
 void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const void* frustum,
                                VC71Vector<void*>* out, void* predicator,
                                uint32_t frustumTestEachObject, float unused, float fadeStep) {
-    // Join any in-flight PSM::update before reading/mutating ObjectManager grids & objects
-    // (e.g. when LightManager::shadowMaps calls getObjectsFromGrid before ObjectDrawer::enqueue).
-    propti::joinOverlapPsm();
     if (!self || !frustum || !out || !g_mtCullPrep ||
         !g_ptrVecResize || !g_exeRendererPtr || !*g_exeRendererPtr) {
         ++g_statGridFallbackCalls;
@@ -403,6 +400,9 @@ void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const voi
 
     void* cullerA = collision ? self->gridCuller : self->noCollisionGridCuller;
     void* cullerB = collision ? self->quadTreeCuller : self->noCollisionQuadTreeCuller;
+    if (collision && cullerA) {
+        g_collGridCullerPtr = cullerA;
+    }
 
     if (cullerA && (!g_binTreeHooksInstalled || !g_vtableBinTreeCuller || *reinterpret_cast<void**>(cullerA) != g_vtableBinTreeCuller)) {
         ++g_statGridFallbackCalls;
@@ -653,7 +653,7 @@ void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const voi
         g_gridDeferMain[w].v.clear();
     }
 
-    const bool runParallel = poolActive && (totalTasks >= 2u) && (!predicator || predIsFlag);
+    const bool runParallel = poolActive && (totalTasks >= 4u) && (!predicator || predIsFlag);
 
     FusedGridCullCtx ctx{};
     ctx.frustumSse = frustumSse;

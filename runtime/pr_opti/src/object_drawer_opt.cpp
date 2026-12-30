@@ -79,6 +79,169 @@ inline SoldierAnimCacheSlot& lookupSoldierAnimSlot(void* obj, uint32_t frame) {
     return base[victim];
 }
 
+template <typename Slot, typename KeyPtr, KeyPtr Slot::*KeyMember, size_t Cap = 512u, uint32_t MaxProbe = 16u>
+struct OpenAddrCache {
+    static_assert((Cap & (Cap - 1u)) == 0u && Cap > 0u, "Cap must be a power of 2");
+    static constexpr uint32_t kMask = static_cast<uint32_t>(Cap - 1u);
+    static constexpr uint32_t kMaxLoad = static_cast<uint32_t>((Cap * 3u) / 4u);
+
+    struct LookupResult {
+        Slot* slot;
+        bool hit;
+    };
+
+    Slot slots[Cap]{};
+    uint32_t count = 0u;
+    uint32_t lastFrameSeen = 0u;
+
+    static inline uint32_t hashIdx(KeyPtr key) noexcept {
+        // Shift out 64B alignment zeros and avalanche so 0x400-aligned pointers spread evenly.
+        uint32_t x = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(key) >> 6);
+        x = (x ^ (x >> 16)) * 0x45D9F3Bu;
+        x = (x ^ (x >> 16)) * 0x45D9F3Bu;
+        x = x ^ (x >> 16);
+        return x & kMask;
+    }
+
+    inline const Slot* find(KeyPtr key) const noexcept {
+        if (!key) return nullptr;
+        const uint32_t start = hashIdx(key);
+        for (uint32_t p = 0u; p < MaxProbe; ++p) {
+            const Slot& s = slots[(start + p) & kMask];
+            if (s.*KeyMember == key) return &s;
+            if (s.*KeyMember == nullptr) return nullptr;
+        }
+        return nullptr;
+    }
+
+    void reinsertKept(const Slot* kept, uint32_t keptCount) noexcept {
+        std::fill(std::begin(slots), std::end(slots), Slot{});
+        count = 0u;
+        for (uint32_t i = 0u; i < keptCount; ++i) {
+            const KeyPtr key = kept[i].*KeyMember;
+            const uint32_t start = hashIdx(key);
+            for (uint32_t p = 0u; p < MaxProbe; ++p) {
+                Slot& dst = slots[(start + p) & kMask];
+                if (dst.*KeyMember == nullptr) {
+                    dst = kept[i];
+                    ++count;
+                    break;
+                }
+            }
+        }
+    }
+
+    [[gnu::noinline]] void prune(uint32_t frame) noexcept {
+        if (frame < lastFrameSeen) {
+            reset();
+            lastFrameSeen = frame;
+            return;
+        }
+        static Slot kept[Cap];
+        uint32_t keptCount = 0u;
+        for (size_t i = 0u; i < Cap; ++i) {
+            if (slots[i].*KeyMember != nullptr && (frame - slots[i].seenFrame) <= 120u) {
+                kept[keptCount++] = slots[i];
+            }
+        }
+        if (keptCount >= kMaxLoad) {
+            keptCount = 0u;
+            for (size_t i = 0u; i < Cap; ++i) {
+                if (slots[i].*KeyMember != nullptr && (frame - slots[i].seenFrame) <= 8u) {
+                    kept[keptCount++] = slots[i];
+                }
+            }
+        }
+        if (keptCount >= kMaxLoad) {
+            reset();
+            lastFrameSeen = frame;
+            return;
+        }
+        reinsertKept(kept, keptCount);
+        lastFrameSeen = frame;
+    }
+
+    inline LookupResult lookup(KeyPtr key, uint32_t frame) noexcept {
+        if (!key) return LookupResult{nullptr, false};
+        const uint32_t start = hashIdx(key);
+        uint32_t victim = start;
+        uint32_t oldestAge = 0u;
+        bool hasEmpty = false;
+        uint32_t emptyIdx = start;
+
+        for (uint32_t p = 0u; p < MaxProbe; ++p) {
+            const uint32_t idx = (start + p) & kMask;
+            Slot& s = slots[idx];
+            if (s.*KeyMember == key) {
+                lastFrameSeen = frame;
+                return LookupResult{&s, true};
+            }
+            if (s.*KeyMember == nullptr) {
+                hasEmpty = true;
+                emptyIdx = idx;
+                break;
+            }
+            const uint32_t age = frame - s.seenFrame;
+            if (p == 0u || age >= oldestAge) {
+                oldestAge = age;
+                victim = idx;
+            }
+        }
+
+        if (hasEmpty) {
+            if (count >= kMaxLoad) {
+                prune(frame);
+                const uint32_t rStart = hashIdx(key);
+                uint32_t rVictim = rStart;
+                uint32_t rOldest = 0u;
+                for (uint32_t p = 0u; p < MaxProbe; ++p) {
+                    const uint32_t idx = (rStart + p) & kMask;
+                    Slot& s = slots[idx];
+                    if (s.*KeyMember == nullptr) {
+                        s = Slot{};
+                        s.*KeyMember = key;
+                        s.seenFrame = frame;
+                        ++count;
+                        lastFrameSeen = frame;
+                        return LookupResult{&s, false};
+                    }
+                    const uint32_t age = frame - s.seenFrame;
+                    if (p == 0u || age >= rOldest) {
+                        rOldest = age;
+                        rVictim = idx;
+                    }
+                }
+                Slot& v = slots[rVictim];
+                v = Slot{};
+                v.*KeyMember = key;
+                v.seenFrame = frame;
+                lastFrameSeen = frame;
+                return LookupResult{&v, false};
+            }
+            Slot& s = slots[emptyIdx];
+            s = Slot{};
+            s.*KeyMember = key;
+            s.seenFrame = frame;
+            ++count;
+            lastFrameSeen = frame;
+            return LookupResult{&s, false};
+        }
+
+        Slot& v = slots[victim];
+        v = Slot{};
+        v.*KeyMember = key;
+        v.seenFrame = frame;
+        lastFrameSeen = frame;
+        return LookupResult{&v, false};
+    }
+
+    inline void reset() noexcept {
+        std::fill(std::begin(slots), std::end(slots), Slot{});
+        count = 0u;
+        lastFrameSeen = 0u;
+    }
+};
+
 struct RagDollVisCacheSlot {
     void* soldier = nullptr;
     void* ragDoll = nullptr;
@@ -92,19 +255,7 @@ struct RagDollVisCacheSlot {
     float accumDt = 0.0f;
     uint8_t appliedAsleep = 0;
 };
-constexpr uint32_t kRagDollCacheSets = 128u;
-constexpr uint32_t kRagDollCacheWays = 2u;
-RagDollVisCacheSlot g_ragDollVisCache[kRagDollCacheSets * kRagDollCacheWays];
-
-inline RagDollVisCacheSlot& lookupRagDollVisSlot(void* obj, uint32_t frame) {
-    const uint32_t setIdx = (static_cast<uint32_t>(reinterpret_cast<uintptr_t>(obj) * 2654435761u) >> 25) & (kRagDollCacheSets - 1u);
-    RagDollVisCacheSlot* base = &g_ragDollVisCache[setIdx * kRagDollCacheWays];
-    if (base[0].soldier == obj) return base[0];
-    if (base[1].soldier == obj) return base[1];
-    if (base[0].soldier == nullptr) return base[0];
-    if (base[1].soldier == nullptr) return base[1];
-    return ((frame - base[0].seenFrame) >= (frame - base[1].seenFrame)) ? base[0] : base[1];
-}
+OpenAddrCache<RagDollVisCacheSlot, void*, &RagDollVisCacheSlot::soldier, 512u, 16u> g_ragDollVisCache;
 
 uint32_t g_visFrameCounter = 0;
 float g_lastCamX = 0.0f;
@@ -116,22 +267,11 @@ struct SoldierVisSeenSlot {
     void* soldier = nullptr;
     uint32_t seenFrame = 0;
 };
-constexpr uint32_t kSoldierVisSeenSets = 128u;
-constexpr uint32_t kSoldierVisSeenWays = 2u;
-SoldierVisSeenSlot g_soldierVisSeen[kSoldierVisSeenSets * kSoldierVisSeenWays];
+OpenAddrCache<SoldierVisSeenSlot, void*, &SoldierVisSeenSlot::soldier, 512u, 16u> g_soldierVisSeen;
 
 inline void markSoldierVisible(void* soldier, uint32_t frame) {
-    const uint32_t setIdx = (static_cast<uint32_t>(reinterpret_cast<uintptr_t>(soldier) * 2654435761u) >> 25) & (kSoldierVisSeenSets - 1u);
-    SoldierVisSeenSlot* base = &g_soldierVisSeen[setIdx * kSoldierVisSeenWays];
-    if (base[0].soldier == soldier) { base[0].seenFrame = frame; return; }
-    if (base[1].soldier == soldier) { base[1].seenFrame = frame; return; }
-    if (base[0].soldier == nullptr) { base[0] = {soldier, frame}; return; }
-    if (base[1].soldier == nullptr) { base[1] = {soldier, frame}; return; }
-    if ((frame - base[0].seenFrame) >= (frame - base[1].seenFrame)) {
-        base[0] = {soldier, frame};
-    } else {
-        base[1] = {soldier, frame};
-    }
+    auto res = g_soldierVisSeen.lookup(soldier, frame);
+    res.slot->seenFrame = frame;
 }
 
 uint64_t g_statVisSoldiersRun = 0;
@@ -372,8 +512,9 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookVisualDistanceUpdate(ObjectDraw
                 const float ry = *reinterpret_cast<const float*>(ragDoll + 0x24);
                 const float rz = *reinterpret_cast<const float*>(ragDoll + 0x28);
                 void* const geom = objectGeometry(obj);
-                RagDollVisCacheSlot& rslot = lookupRagDollVisSlot(obj, frame);
-                const uint32_t prevSeen = rslot.seenFrame;
+                auto rRes = g_ragDollVisCache.lookup(obj, frame);
+                RagDollVisCacheSlot& rslot = *rRes.slot;
+                const uint32_t prevSeen = rRes.hit ? rslot.seenFrame : 0xFFFFFFFFu;
                 rslot.seenFrame = frame;
                 if (awake == 0 &&
                     rslot.appliedAsleep != 0 &&
@@ -562,19 +703,16 @@ void getLastCameraImpl(float& x, float& y, float& z, uint32_t& visFrame) {
 
 bool wasSoldierVisibleRecentlyImpl(void* soldier) {
     if (!soldier || g_visFrameCounter == 0) return true;
-    const uint32_t setIdx = (static_cast<uint32_t>(reinterpret_cast<uintptr_t>(soldier) * 2654435761u) >> 25) & (kSoldierVisSeenSets - 1u);
-    const SoldierVisSeenSlot* base = &g_soldierVisSeen[setIdx * kSoldierVisSeenWays];
-    if (base[0].soldier == soldier) return (g_visFrameCounter - base[0].seenFrame) <= 1u;
-    if (base[1].soldier == soldier) return (g_visFrameCounter - base[1].seenFrame) <= 1u;
-    return false;
+    const SoldierVisSeenSlot* slot = g_soldierVisSeen.find(soldier);
+    return slot != nullptr && (g_visFrameCounter - slot->seenFrame) <= 1u;
 }
 
 void resetObjectDrawerCachesImpl() {
     resetOdOccluders();
     markFlatBinCachesDirty();
     std::fill(std::begin(g_soldierAnimCache), std::end(g_soldierAnimCache), SoldierAnimCacheSlot{});
-    std::fill(std::begin(g_ragDollVisCache), std::end(g_ragDollVisCache), RagDollVisCacheSlot{});
-    std::fill(std::begin(g_soldierVisSeen), std::end(g_soldierVisSeen), SoldierVisSeenSlot{});
+    g_ragDollVisCache.reset();
+    g_soldierVisSeen.reset();
     g_visDistCandidates.clear();
     g_visDistCandValid = false;
     g_visDistCandFirst = nullptr;
