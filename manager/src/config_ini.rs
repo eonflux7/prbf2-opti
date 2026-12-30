@@ -1,7 +1,7 @@
 use std::path::Path;
 
 /// 1:1 mirror of `propti::Config` in `runtime/common/config.h` and `config.cpp`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrOptiConfig {
     pub enabled: bool,
     pub log: bool,
@@ -47,11 +47,10 @@ pub struct PrOptiConfig {
     pub reclaim_memory: bool,
     pub default_pool_textures: bool,
 
-    // Visual polish (opt-in / neutral by default)
+    // Visual polish (opt-in by default)
     pub smooth_lod: bool,
     pub smooth_lod_ms: i32, // range 50..=2000, default 250
     pub terrain_detail_lod: bool,
-    pub lod_scale: f32, // range 0.5..=4.0, default 1.0
 
     /// Extra unrecognized `key=value` lines preserved on round-trip save.
     pub extra_lines: Vec<String>,
@@ -112,7 +111,6 @@ impl PrOptiConfig {
             smooth_lod: false,
             smooth_lod_ms: 250,
             terrain_detail_lod: false,
-            lod_scale: 1.0,
             extra_lines: Vec::new(),
         }
     }
@@ -238,13 +236,6 @@ impl PrOptiConfig {
                 "terrain_detail_lod" | "smooth_terrain_lod" => {
                     cfg.terrain_detail_lod = parse_bool(v)
                 }
-                "lod_scale" | "lod_dist_scale" => {
-                    if let Ok(f) = v.parse::<f32>() {
-                        if f.is_finite() && f > 0.0 {
-                            cfg.lod_scale = f.clamp(0.5, 4.0);
-                        }
-                    }
-                }
                 "threads" | "workers" => {
                     if let Ok(n) = v.parse::<i32>() {
                         cfg.threads = n.clamp(0, 16);
@@ -324,7 +315,7 @@ impl PrOptiConfig {
             b(self.default_pool_textures)
         ));
 
-        out.push_str("# Visual polish (opt-in / neutral by default)\n");
+        out.push_str("# Visual polish (opt-in by default)\n");
         out.push_str(&format!("smooth_lod={}\n", b(self.smooth_lod)));
         out.push_str(&format!(
             "smooth_lod_ms={}\n",
@@ -334,7 +325,6 @@ impl PrOptiConfig {
             "terrain_detail_lod={}\n",
             b(self.terrain_detail_lod)
         ));
-        out.push_str(&format!("lod_scale={:.2}\n", self.lod_scale.clamp(0.5, 4.0)));
 
         if !self.extra_lines.is_empty() {
             out.push_str("\n# Custom / preserved keys\n");
@@ -379,7 +369,6 @@ mod tests {
         cfg.smooth_lod = true;
         cfg.smooth_lod_ms = 300;
         cfg.terrain_detail_lod = true;
-        cfg.lod_scale = 1.5;
         cfg.extra_lines.push("custom_flag=42".to_string());
         let text = cfg.serialize();
         let parsed = PrOptiConfig::parse(&text);
@@ -405,7 +394,7 @@ mod tests {
     #[test]
     fn parses_cpp_aliases() {
         let parsed = PrOptiConfig::parse(
-            "\u{FEFF}enable=1 # master switch\n1a=0 ; disable cull\n1f=0 ; disable instancing\nw8_terrain=0 # off\nfast_hud_render=no ; off\n2b=0\nl2c=yes\nl9=0\nl10=no\nl11=false\nl12=0\nd1=0\ngeom_preload_skip=0\nsnd_occ_cache=0\nva_reclaim=0\nva_default_pool=0\nlod_fade=1\nlod_fade_ms=350\nsmooth_terrain_lod=1\nlod_dist_scale=1.75\nworkers=20\n",
+            "\u{FEFF}enable=1 # master switch\n1a=0 ; disable cull\n1f=0 ; disable instancing\nw8_terrain=0 # off\nfast_hud_render=no ; off\n2b=0\nl2c=yes\nl9=0\nl10=no\nl11=false\nl12=0\nd1=0\ngeom_preload_skip=0\nsnd_occ_cache=0\nva_reclaim=0\nva_default_pool=0\nlod_fade=1\nlod_fade_ms=350\nsmooth_terrain_lod=1\nworkers=20\n",
         );
         assert!(parsed.enabled);
         assert!(!parsed.cull);
@@ -426,7 +415,6 @@ mod tests {
         assert!(parsed.smooth_lod);
         assert_eq!(parsed.smooth_lod_ms, 350);
         assert!(parsed.terrain_detail_lod);
-        assert!((parsed.lod_scale - 1.75).abs() < 1e-5);
         assert_eq!(parsed.threads, 16);
         assert!(parsed.extra_lines.is_empty());
     }

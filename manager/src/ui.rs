@@ -3455,8 +3455,7 @@ impl ManagerApp {
                     EN.opti_visual[2],
                     "terrain_detail_lod",
                 );
-                let s_scale = matches_setting(&q, s.opti_visual[3], EN.opti_visual[3], "lod_scale");
-                if s_smooth || s_ms || s_terr || s_scale {
+                if s_smooth || s_ms || s_terr {
                     any_shown = true;
                     section_box(
                         ui,
@@ -3500,20 +3499,6 @@ impl ManagerApp {
                                     s.opti_visual[2].title,
                                     s.opti_visual[2].desc,
                                     "terrain_detail_lod",
-                                );
-                                n += 1;
-                            }
-                            if s_scale {
-                                if n > 0 {
-                                    row_spacer(ui);
-                                }
-                                changed |= setting_slider_f32(
-                                    ui,
-                                    &mut self.ini_cfg.lod_scale,
-                                    0.5..=3.0,
-                                    s.opti_visual[3].title,
-                                    s.opti_visual[3].desc,
-                                    "lod_scale",
                                 );
                             }
                         },

@@ -220,7 +220,7 @@ pub struct Strings {
     pub opti_tier2_bools: [SettingText; 4],
     pub opti_threads: SettingText,
     pub opti_load: [SettingText; 13],
-    pub opti_visual: [SettingText; 4],
+    pub opti_visual: [SettingText; 3],
 
     // QoL sections & warnings
     pub qol_master_disabled: &'static str,
@@ -651,7 +651,6 @@ pub const EN: Strings = Strings {
         SettingText { title: "Smooth dithered LOD & cull-in transitions", desc: "Complementary IGN screen-door cross-fades for StaticMesh/BundledMesh LOD switches and distant tree/prop cull-in (negligible GPU cost)." },
         SettingText { title: "Smooth LOD transition duration (ms)", desc: "Length of each IGN LOD cross-fade / cull-in dissolve in milliseconds (default 250ms)." },
         SettingText { title: "Extended terrain full-detail range (320m, dGPU)", desc: "Raises TerrainCuller lod0 floor from ~75m to 320m to match the 300m shader fade and eliminate terrain texture patch pops (heavier GPU fillrate — keep off on iGPUs)." },
-        SettingText { title: "Static & Bundled mesh LOD distance scale", desc: "Optional distance multiplier for building/prop/vehicle LOD switches (1.00 = stock retail; higher values increase GPU load)." },
     ],
 
     qol_master_disabled: "PR QoL master switch is disabled — enable it in [ ALL ] -> General for changes to take effect.",
@@ -1047,7 +1046,6 @@ pub const PT: Strings = Strings {
         SettingText { title: "Transições suaves de LOD e fade-in (IGN)", desc: "Cross-fade complementar por dithering IGN em StaticMesh/BundledMesh e fade-in de árvores/objetos distantes (custo mínimo de GPU)." },
         SettingText { title: "Duração da transição de LOD (ms)", desc: "Tempo em milissegundos de cada transição suave de LOD / fade-in (padrão 250ms)." },
         SettingText { title: "Detalhe completo do terreno até 320m (GPU dedicada)", desc: "Eleva o limite lod0 do terreno de ~75m para 320m para eliminar o pop-in de textura do solo (maior uso de GPU — deixe desligado em iGPUs)." },
-        SettingText { title: "Multiplicador de distância de LOD (estáticos/veículos)", desc: "Escala opcional da distância de troca de LOD (1.00 = padrão original; valores maiores exigem mais da GPU)." },
     ],
 
     qol_master_disabled: "A chave geral do PR QoL está desativada — ative-a em [ TODOS ] -> Geral para aplicar alterações.",
@@ -1443,7 +1441,6 @@ pub const RU: Strings = Strings {
         SettingText { title: "Плавные переходы LOD и появление объектов (IGN)", desc: "Комплементарный IGN-дизеринг переходов LOD для зданий/техники и плавное появление дальних деревьев (минимальная нагрузка на GPU)." },
         SettingText { title: "Длительность перехода LOD (мс)", desc: "Время плавного растворения при смене LOD / появлении объекта в миллисекундах (по умолчанию 250 мс)." },
         SettingText { title: "Детальный ландшафт до 320 м (для дискретных GPU)", desc: "Поднимает порог lod0 ландшафта с ~75 м до 320 м под 300-метровый шейдер, убирая скачки текстур земли (повышенная нагрузка на GPU — не для iGPU)." },
-        SettingText { title: "Множитель дистанции LOD статики и техники", desc: "Опциональный множитель дистанции переключения LOD (1.00 = оригинал; значения выше увеличивают нагрузку на GPU)." },
     ],
 
     qol_master_disabled: "Главный переключатель PR QoL отключён — включите его в [ ВСЕ ] -> Общие для применения настроек.",
