@@ -28,11 +28,12 @@ std::string g_outDir;
 // Configurable burst parameters (env overrides)
 int g_targetTeam = 2;
 int g_targetSpawnGroup = 1;
-int g_burstShots = 6;
+int g_burstShots = 2;
 int g_fireOnTicks = 2;
-int g_fireOffTicks = 4;   // 6 ticks = 200ms between rapid semi-auto shots
-int g_preRollFrames = 36; // 0.3s @ 120fps before shot #1
-int g_tailFrames = 96;    // 0.8s @ 120fps after last shot
+int g_fireOffTicks = 20;  // 22 ticks = 733ms between spaced single shots
+int g_tailFrames = 120;   // ~1.0s @ 120fps after last shot
+int32_t g_fireStartInputIndex = 270;
+bool g_prerollFlagWritten = false;
 float g_targetYaw = 90.0f;
 float g_targetPitch = 0.0f;
 DWORD g_spawnedAtMs = 0;
@@ -59,9 +60,7 @@ bool g_exitRequested = false;
 
 // Sim-tick driven input script state (runs inside PlayerAction::set at 30 Hz)
 int g_adsTicksLeft = 0;
-int g_burstTick = 0;
 bool g_burstDone = false;
-int g_preRollWritten = 0;
 int g_tailWritten = 0;
 int g_videoFramesWritten = 0;
 
@@ -111,9 +110,11 @@ void ensureEnv() {
     if (const char* s = std::getenv("PRBENCH_SHOWCASE_TEAM")) g_targetTeam = std::atoi(s);
     if (const char* s = std::getenv("PRBENCH_SHOWCASE_SPAWN_GROUP")) g_targetSpawnGroup = std::atoi(s);
     if (const char* s = std::getenv("PRBENCH_SHOWCASE_SHOTS")) g_burstShots = std::clamp(std::atoi(s), 1, 20);
-    if (const char* s = std::getenv("PRBENCH_SHOWCASE_OFF_TICKS")) g_fireOffTicks = std::clamp(std::atoi(s), 1, 30);
+    if (const char* s = std::getenv("PRBENCH_SHOWCASE_OFF_TICKS")) g_fireOffTicks = std::clamp(std::atoi(s), 1, 90);
     if (const char* s = std::getenv("PRBENCH_SHOWCASE_ON_TICKS")) g_fireOnTicks = std::clamp(std::atoi(s), 1, 30);
-    if (const char* s = std::getenv("PRBENCH_SHOWCASE_PREROLL")) g_preRollFrames = std::clamp(std::atoi(s), 10, 300);
+    if (const char* s = std::getenv("PRBENCH_SHOWCASE_FIRE_INPUT_IDX")) {
+        g_fireStartInputIndex = std::clamp(std::atoi(s), 60, 2000);
+    }
     if (const char* s = std::getenv("PRBENCH_SHOWCASE_TAIL")) g_tailFrames = std::clamp(std::atoi(s), 20, 600);
     if (const char* s = std::getenv("PRBENCH_SHOWCASE_YAW")) g_targetYaw = static_cast<float>(std::atof(s));
     if (const char* s = std::getenv("PRBENCH_SHOWCASE_PITCH")) g_targetPitch = static_cast<float>(std::atof(s));
@@ -180,6 +181,15 @@ int getGameStatus() {
     auto** vt = *reinterpret_cast<void***>(gl);
     using FnGetStatus = int32_t(__thiscall*)(void*);
     return reinterpret_cast<FnGetStatus>(vt[0x158 / 4])(gl);
+}
+
+int32_t getCurrentInputIndex() {
+    if (!g_exeBase) return -1;
+    void* game = *reinterpret_cast<void* const*>(g_exeBase + proffsets::exe::kGlobal_GameClient);
+    if (!game) return -1;
+    auto** vt = *reinterpret_cast<void***>(game);
+    using FnGetIdx = int32_t(__thiscall*)(void*);
+    return reinterpret_cast<FnGetIdx>(vt[0x68 / 4])(game);
 }
 
 void* getLocalPlayer() {
@@ -372,16 +382,19 @@ void __fastcall hookShowcasePlayerActionSet(void* actionThis, void* /*edx*/, voi
                 --g_adsTicksLeft;
             }
         } else if (g_stage == Stage::Firing && !g_burstDone) {
-            const int cycle = g_fireOnTicks + g_fireOffTicks;
-            const int shotIdx = g_burstTick / cycle;
-            const int inCycle = g_burstTick % cycle;
-            if (shotIdx < g_burstShots) {
-                if (inCycle < g_fireOnTicks) {
-                    inputs[8] = 1.0f; // PIFire
+            const int32_t curIdx = getCurrentInputIndex();
+            if (curIdx >= g_fireStartInputIndex) {
+                const int32_t rel = curIdx - g_fireStartInputIndex;
+                const int cycle = g_fireOnTicks + g_fireOffTicks;
+                const int shotIdx = rel / cycle;
+                const int inCycle = rel % cycle;
+                if (shotIdx < g_burstShots) {
+                    if (inCycle < g_fireOnTicks) {
+                        inputs[8] = 1.0f; // PIFire (exact deterministic inputIndex!)
+                    }
+                } else {
+                    g_burstDone = true;
                 }
-                ++g_burstTick;
-            } else {
-                g_burstDone = true;
             }
         }
     }
@@ -424,13 +437,23 @@ void writeSpawnedFlag() {
     }
 }
 
+void writePrerollFlag() {
+    if (g_prerollFlagWritten || g_outDir.empty()) return;
+    g_prerollFlagWritten = true;
+    std::string p = g_outDir + "\\preroll.flag";
+    if (std::FILE* fp = std::fopen(p.c_str(), "wb")) {
+        std::fprintf(fp, "preroll\n");
+        std::fclose(fp);
+    }
+}
+
 void openTraceCsv() {
     if (g_csvFp || g_outDir.empty()) return;
     std::string p = g_outDir + "\\recoil_trace.csv";
     g_csvFp = std::fopen(p.c_str(), "wb");
     if (g_csvFp) {
         std::fprintf(g_csvFp,
-            "video_frame,time_ms,sim_tick,render_pitch,render_yaw,sim_pitch,sim_yaw,"
+            "video_frame,time_ms,sim_tick,input_idx,render_pitch,render_yaw,sim_pitch,sim_yaw,"
             "shot_count,reconcile_count,rec_events,rec_snap_deg,rec_dpitch,rec_dyaw,stage\n");
     }
     LARGE_INTEGER fq{}, now{};
@@ -576,24 +599,36 @@ void recoilShowcaseTickFrame(void* /*realDev*/, int /*frameIdx*/) {
             break;
         }
         case Stage::AdsSettle: {
-            if (now - g_stageStartMs >= 1200) {
-                openTraceCsv();
-                g_captureActive = true;
-                g_preRollWritten = 0;
-                g_stage = Stage::PreRoll;
-                g_stageStartMs = now;
-                logLine("[showcase] stage -> PreRoll (capturing %d frames before shot #1)", g_preRollFrames);
+            if (now - g_stageStartMs >= 900) {
+                const int32_t curIdx = getCurrentInputIndex();
+                // Wait until exact deterministic inputIndex window (10 ticks = 333ms before Shot #1)
+                // so SoldierBasedRecoilComp::calcRecoil() uses the identical inputIndex RNG seed!
+                if (curIdx > g_fireStartInputIndex - 8) {
+                    const int32_t nextIdx = ((curIdx + 39) / 30) * 30;
+                    logLine("[showcase] WARN: curIdx=%d already near target %d; bumping fireStartInputIndex -> %d",
+                            curIdx, g_fireStartInputIndex, nextIdx);
+                    g_fireStartInputIndex = nextIdx;
+                }
+                if (curIdx >= g_fireStartInputIndex - 10) {
+                    writePrerollFlag();
+                    openTraceCsv();
+                    g_captureActive = true;
+                    g_stage = Stage::PreRoll;
+                    g_stageStartMs = now;
+                    logLine("[showcase] stage -> PreRoll (curIdx=%d -> fireStartInputIndex=%d)",
+                            curIdx, g_fireStartInputIndex);
+                }
             }
             break;
         }
         case Stage::PreRoll: {
-            if (g_preRollWritten >= g_preRollFrames) {
-                g_burstTick = 0;
+            const int32_t curIdx = getCurrentInputIndex();
+            if (curIdx >= g_fireStartInputIndex - 2) {
                 g_burstDone = false;
                 g_stage = Stage::Firing;
                 g_stageStartMs = now;
-                logLine("[showcase] stage -> Firing (%d shots, on=%d off=%d ticks)",
-                        g_burstShots, g_fireOnTicks, g_fireOffTicks);
+                logLine("[showcase] stage -> Firing (%d shots, on=%d off=%d ticks, startIdx=%d curIdx=%d)",
+                        g_burstShots, g_fireOnTicks, g_fireOffTicks, g_fireStartInputIndex, curIdx);
             }
             break;
         }
@@ -642,7 +677,6 @@ void recoilShowcaseOnVideoFrameWritten() {
     if (!g_enabled || !g_captureActive) return;
 
     const int fIdx = g_videoFramesWritten++;
-    if (g_stage == Stage::PreRoll) ++g_preRollWritten;
     if (g_stage == Stage::Tail) ++g_tailWritten;
 
     LARGE_INTEGER now{};
@@ -652,6 +686,7 @@ void recoilShowcaseOnVideoFrameWritten() {
     const uint32_t simTick = g_exeBase
         ? *reinterpret_cast<const uint32_t*>(g_exeBase + proffsets::exe::kGlobal_WorldPrefTickCount)
         : 0u;
+    const int32_t inputIdx = getCurrentInputIndex();
 
     float simP = 0.0f, simY = 0.0f;
     readSimAngles(getLocalOnFootSoldier(), simP, simY);
@@ -660,8 +695,8 @@ void recoilShowcaseOnVideoFrameWritten() {
 
     if (g_csvFp) {
         std::fprintf(g_csvFp,
-            "%d,%.3f,%u,%.5f,%.5f,%.5f,%.5f,%u,%u,%d,%.5f,%.5f,%.5f,%d\n",
-            fIdx, tMs, simTick,
+            "%d,%.3f,%u,%d,%.5f,%.5f,%.5f,%.5f,%u,%u,%d,%.5f,%.5f,%.5f,%d\n",
+            fIdx, tMs, simTick, inputIdx,
             renP, renY, simP, simY,
             g_shotCount,
             g_reconcileCount.load(std::memory_order_relaxed),

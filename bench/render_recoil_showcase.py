@@ -253,7 +253,7 @@ def find_reconcile_events(trace: RunTrace, t_min: float, t_max: float) -> list[d
         if t < t_min or t > t_max:
             continue
         if trace.rec_events[i] > 0 and trace.rec_snap_deg[i] >= 0.03:
-            # Measure actual rendered pitch jump on this frame
+            # Measure actual rendered pitch jump on this frame (positive = upward, negative = downward)
             dp_render = float(trace.render_pitch[i] - trace.render_pitch[max(0, i - 1)])
             events.append(
                 {
@@ -262,10 +262,21 @@ def find_reconcile_events(trace: RunTrace, t_min: float, t_max: float) -> list[d
                     "count": float(trace.rec_events[i]),
                     "snap_deg": float(trace.rec_snap_deg[i]),
                     "dp_render": dp_render,
+                    "up_dp": -dp_render,
                     "rp": float(trace.render_pitch[i]),
                 }
             )
     return events
+
+
+def group_reconcile_clusters(events: list[dict[str, float]], gap_ms: float = 240.0) -> list[list[dict[str, float]]]:
+    clusters: list[list[dict[str, float]]] = []
+    for ev in events:
+        if not clusters or (ev["t_ms"] - clusters[-1][-1]["t_ms"]) > gap_ms:
+            clusters.append([ev])
+        else:
+            clusters[-1].append(ev)
+    return clusters
 
 
 def render_frame_overlay(
@@ -279,6 +290,7 @@ def render_frame_overlay(
     segment_title: str,
     zoom_note: str,
     stock_events: list[dict[str, float]],
+    stock_clusters: list[list[dict[str, float]]],
     summary_alpha: float = 0.0,
 ) -> np.ndarray:
     """Render full 1920x1080 BGRA Cairo HUD layer (top bar, side badges, bottom telemetry)."""
@@ -454,17 +466,18 @@ def render_frame_overlay(
         frac = (up_deg - y_min) / (y_max - y_min)
         return py0 + ph * (1.0 - max(0.0, min(1.0, frac)))
 
-    # Highlight the reconcile snap window with a soft red vertical band
-    if stock_events:
-        e_t0 = stock_events[0]["t_ms"] - 15.0
-        e_t1 = stock_events[-1]["t_ms"] + 25.0
+    # Highlight each reconcile snap window with a soft red vertical band
+    for c_idx, cluster in enumerate(stock_clusters, 1):
+        e_t0 = cluster[0]["t_ms"] - 15.0
+        e_t1 = cluster[-1]["t_ms"] + 25.0
         bx0 = max(px0, tx(e_t0))
         bx1 = min(px0 + pw, tx(e_t1))
         if bx1 > bx0:
             ctx.rectangle(bx0, py0, bx1 - bx0, ph)
-            ctx.set_source_rgba(C_STOCK_RED[0], C_STOCK_RED[1], C_STOCK_RED[2], 0.10)
+            ctx.set_source_rgba(C_STOCK_RED[0], C_STOCK_RED[1], C_STOCK_RED[2], 0.11)
             ctx.fill()
-            draw_text(ctx, "RECONCILE SNAP WINDOW", (bx0 + bx1) * 0.5, py0 + 15, 11.5, C_STOCK_RED, alpha=0.92, bold=True, align="center")
+            lbl = f"RECONCILE #{c_idx}" if len(stock_clusters) > 1 else "RECONCILE SNAP WINDOW"
+            draw_text(ctx, lbl, (bx0 + bx1) * 0.5, py0 + 15, 11.5, C_STOCK_RED, alpha=0.92, bold=True, align="center")
 
     # Horizontal grid lines (0°, 1°, 2°, 3°, 4°, 5°, 6°)
     for deg in (0, 1, 2, 3, 4, 5, 6):
@@ -552,27 +565,39 @@ def render_frame_overlay(
     draw_series(qol, C_PR_BLUE)
     draw_series(stock, C_STOCK_RED)
 
-    # Annotate the two giant Stock snap cliffs once playhead passes them (zero curve overlap)
-    if len(stock_events) >= 2:
-        ev1, ev2 = stock_events[0], stock_events[1]
-        if t_rel_ms >= ev1["t_ms"]:
-            ex1, ey1 = tx(ev1["t_ms"]), ty(-ev1["rp"])
+    # Annotate each Stock reconcile cluster's initial drop & climb once playhead crosses it
+    for c_idx, cluster in enumerate(stock_clusters, 1):
+        ev_drop = cluster[0]
+        if t_rel_ms >= ev_drop["t_ms"]:
+            ex1, ey1 = tx(ev_drop["t_ms"]), ty(-ev_drop["rp"])
             ctx.arc(ex1, ey1, 5.0, 0, 2.0 * math.pi)
-            ctx.set_source_rgba(*C_STOCK_RED, 0.95)
+            ctx.set_source_rgba(*C_STOCK_RED, 0.96)
             ctx.fill()
-            draw_text(ctx, f"▼ SNAP {-ev1['dp_render']:+.2f}°", ex1 - 8, ey1 + 19, 12.0, C_STOCK_RED, bold=True, align="right")
-        if t_rel_ms >= ev2["t_ms"]:
-            ex2, ey2 = tx(ev2["t_ms"]), ty(-ev2["rp"])
-            ctx.arc(ex2, ey2, 5.0, 0, 2.0 * math.pi)
-            ctx.set_source_rgba(*C_STOCK_RED, 0.95)
+            draw_text(
+                ctx,
+                f"▼ SNAP #{c_idx}: {ev_drop['up_dp']:+.2f}°",
+                ex1 - 8,
+                ey1 + 19,
+                11.8,
+                C_STOCK_RED,
+                bold=True,
+                align="right",
+            )
+        if len(cluster) >= 2 and t_rel_ms >= cluster[-1]["t_ms"]:
+            ev_end = cluster[-1]
+            ex2, ey2 = tx(ev_end["t_ms"]), ty(-ev_end["rp"])
+            ctx.arc(ex2, ey2, 4.0, 0, 2.0 * math.pi)
+            ctx.set_source_rgba(*C_STOCK_RED, 0.92)
             ctx.fill()
-            lbl_y = ty(3.55)
-            ctx.set_source_rgba(*C_STOCK_RED, 0.65)
+            rat_cnt = sum(int(e["count"]) for e in cluster[1:])
+            lbl_up = min(5.55, (-ev_end["rp"]) + 0.95)
+            lbl_y = ty(lbl_up)
+            ctx.set_source_rgba(*C_STOCK_RED, 0.60)
             ctx.set_line_width(1.0)
-            ctx.move_to(ex2, ey2 - 5.0)
-            ctx.line_to(ex2 + 12.0, lbl_y + 4.0)
+            ctx.move_to(ex2, ey2 - 4.0)
+            ctx.line_to(ex2 + 8.0, lbl_y + 4.0)
             ctx.stroke()
-            draw_text(ctx, f"▲ SNAP {-ev2['dp_render']:+.2f}° + 3× RATCHET", ex2 + 16, lbl_y + 4, 12.0, C_STOCK_RED, bold=True)
+            draw_text(ctx, f"+{rat_cnt}× RATCHET", ex2 + 12, lbl_y + 4, 11.2, C_STOCK_RED, bold=True)
 
     # Vertical playhead cursor
     if win_start_ms <= t_rel_ms <= win_end_ms:
@@ -598,10 +623,11 @@ def render_frame_overlay(
 
     # Compact test condition key-values
     init_p_disp = 0.0 if abs(stock.init_pitch) < 1e-4 else -stock.init_pitch
+    end_delta = abs(stock.render_pitch[-1] - qol.render_pitch[-1])
     meta_rows = [
-        ("NETWORK", "200 ms RTT ± 55 ms jitter (deterministic UDP)"),
+        ("NETWORK", "180 → 265 → 363 ms RTT (2-step jitter ramp)"),
         ("SETUP", "PRBF2 v1.9.0.1 · test_bootcamp · M4A1 4× ACOG"),
-        ("START AIM", f"Pitch {init_p_disp:+.3f}° / Yaw {stock.init_yaw:.3f}° (0.000° delta)"),
+        ("RNG LOCK", f"Same inputIndex (270/292) · {end_delta:.3f}° end delta"),
     ]
     my = iy + 55.0
     for k, v in meta_rows:
@@ -614,16 +640,23 @@ def render_frame_overlay(
     ctx.line_to(ix + iw - 16, my - 4.5)
     ctx.stroke()
 
-    # Live synchronized timeline events
-    ev_t1 = stock_events[0]["t_ms"] if len(stock_events) >= 1 else 258.0
-    ev_t2 = stock_events[1]["t_ms"] if len(stock_events) >= 2 else 327.0
-    shot2_t = stock.shot_times_rel[1] if len(stock.shot_times_rel) >= 2 else 667.0
+    # Live synchronized timeline events (derived directly from recorded clusters)
+    shot2_t = stock.shot_times_rel[1] if len(stock.shot_times_rel) >= 2 else 728.0
+    c1 = stock_clusters[0] if len(stock_clusters) >= 1 else None
+    c2 = stock_clusters[1] if len(stock_clusters) >= 2 else None
+    c1_t = c1[0]["t_ms"] if c1 else 293.0
+    c1_dp = c1[0]["up_dp"] if c1 else -1.03
+    c1_rats = sum(int(e["count"]) for e in c1[1:]) if c1 and len(c1) > 1 else 4
+    c2_t = c2[0]["t_ms"] if c2 else 1097.0
+    c2_dp = c2[0]["up_dp"] if c2 else -1.01
+    c2_rats = sum(int(e["count"]) for e in c2[1:]) if c2 and len(c2) > 1 else 4
+
     timeline_items = [
-        (0.0,     "SHOT #1",     "Both fire identically (frame-locked)", C_AMBER),
-        (ev_t1,   "STOCK SNAP",  "Server rollback drops sight -0.93°",   C_STOCK_RED),
-        (ev_t2,   "STOCK SNAP",  "Re-apply jumps +1.17° + 3× ratchet",   C_STOCK_RED),
-        (ev_t1,   "PR QoL",      "Layer 1 remaps tick → 0.00° snap",     C_PR_BLUE),
-        (shot2_t, "SHOT #2",     "Second shot fires cleanly on target",  C_AMBER),
+        (0.0,     "SHOT #1",     "Identical recoil RNG (+2.27° pitch)",            C_AMBER),
+        (c1_t,    "STOCK #1",    f"Drops {c1_dp:+.2f}° → +{c1_rats}× ratchet climb", C_STOCK_RED),
+        (shot2_t, "SHOT #2",     "Identical recoil RNG (+4.49° pitch)",            C_AMBER),
+        (c2_t,    "STOCK #2",    f"Drops {c2_dp:+.2f}° → +{c2_rats}× ratchet climb", C_STOCK_RED),
+        (c1_t,    "PR QoL",      "Both ticks remapped → 0.00° snaps",              C_PR_BLUE),
     ]
     ey = my + 16.0
     for t_ev, tag, desc, col in timeline_items:
@@ -656,29 +689,30 @@ def render_frame_overlay(
     # ------------------------------------------------------------------
     if summary_alpha > 0.01:
         a = min(1.0, summary_alpha)
-        cw, ch = 1080, 310
+        cw, ch = 1100, 316
         cx, cy = (W - cw) * 0.5, VID_Y + (VID_H - ch) * 0.5
+        total_snaps = sum(int(e["count"]) for e in stock_events)
         draw_panel(ctx, cx, cy, cw, ch, bg_alpha=0.90 * a, border_alpha=0.45 * a, top_accent=C_PR_BLUE)
         draw_text(ctx, "HIGH-PING RECOIL RECONCILE FIX · LIVE RESULT", W * 0.5, cy + 44, 24, C_TEXT_HI, alpha=a, bold=True, align="center")
-        draw_text(ctx, "PR:BF2 v1.9.0.1 · 200 ms ± 55 ms RTT · M4A1 4× ACOG · 100% Client-Side", W * 0.5, cy + 70, 14.5, C_TEXT_MID, alpha=a, align="center")
+        draw_text(ctx, "PR:BF2 v1.9.0.1 · Identical Recoil RNG (inputIndex 270 / 292) · M4A1 4× ACOG · 100% Client-Side", W * 0.5, cy + 70, 14.0, C_TEXT_MID, alpha=a, align="center")
 
         # Two side-by-side result boxes
-        box_w, box_h = 490, 152
+        box_w, box_h = 500, 156
         lx_b = cx + 36
         rx_b = cx + cw - 36 - box_w
         by_b = cy + 94
 
         draw_panel(ctx, lx_b, by_b, box_w, box_h, bg_alpha=0.72 * a, border_alpha=0.35 * a, left_accent=C_STOCK_RED)
         draw_text(ctx, "STOCK PR:BF2", lx_b + 18, by_b + 30, 18, C_STOCK_RED, alpha=a, bold=True)
-        draw_text(ctx, "6 server reconcile snaps on Shot #1", lx_b + 18, by_b + 62, 15, C_TEXT_HI, alpha=a)
-        draw_text(ctx, "-0.93° drop  →  +1.17° snapback  +  3× ratchet", lx_b + 18, by_b + 90, 14.5, C_STOCK_RED, alpha=a, bold=True)
-        draw_text(ctx, "Crosshair teleports off-target between shots", lx_b + 18, by_b + 124, 13.5, C_TEXT_MID, alpha=a)
+        draw_text(ctx, f"{total_snaps} server reconcile snaps across 2 shots", lx_b + 18, by_b + 62, 15, C_TEXT_HI, alpha=a)
+        draw_text(ctx, f"Shot #1: {c1_dp:+.2f}° drop + ratchet  |  Shot #2: {c2_dp:+.2f}° drop + ratchet", lx_b + 18, by_b + 90, 13.5, C_STOCK_RED, alpha=a, bold=True)
+        draw_text(ctx, "Crosshair teleports off-target after every shot", lx_b + 18, by_b + 126, 13.5, C_TEXT_MID, alpha=a)
 
         draw_panel(ctx, rx_b, by_b, box_w, box_h, bg_alpha=0.72 * a, border_alpha=0.35 * a, left_accent=C_PR_BLUE)
         draw_text(ctx, "PR QoL  (LAYER 1 + LAYER 2)", rx_b + 18, by_b + 30, 18, C_PR_BLUE, alpha=a, bold=True)
         draw_text(ctx, "0 server reconcile snaps  ·  0.00° peak error", rx_b + 18, by_b + 62, 15, C_TEXT_HI, alpha=a, bold=True)
-        draw_text(ctx, "fix_recoil_replay=1  ·  recoil_snap_smooth_ms=35", rx_b + 18, by_b + 90, 14.0, C_PR_BLUE, alpha=a, bold=True)
-        draw_text(ctx, "Zero gameplay, ballistic, or netcode drift", rx_b + 18, by_b + 124, 13.5, C_TEXT_MID, alpha=a)
+        draw_text(ctx, f"fix_recoil_replay=1 ({q_remaps} remaps)  ·  recoil_snap_smooth_ms=35", rx_b + 18, by_b + 90, 13.5, C_PR_BLUE, alpha=a, bold=True)
+        draw_text(ctx, f"Identical settled aim ({-qol.render_pitch[-1]:+.3f}°, 0.000° drift)", rx_b + 18, by_b + 126, 13.5, C_TEXT_MID, alpha=a)
 
         draw_text(
             ctx,
@@ -718,8 +752,8 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Render 1080p60 side-by-side high-ping recoil showcase video")
     ap.add_argument("--data-dir", type=Path, default=BENCH_DIR / "results" / "recoil_showcase")
     ap.add_argument("--out", type=Path, default=BENCH_DIR / "videos" / "prbf2_recoil_fix_showcase_1080p60.mp4")
-    ap.add_argument("--win-start-ms", type=float, default=-320.0, help="Window start relative to Shot #1 (ms)")
-    ap.add_argument("--win-end-ms", type=float, default=1120.0, help="Window end relative to Shot #1 (ms)")
+    ap.add_argument("--win-start-ms", type=float, default=-300.0, help="Window start relative to Shot #1 (ms)")
+    ap.add_argument("--win-end-ms", type=float, default=1500.0, help="Window end relative to Shot #1 (ms)")
     args = ap.parse_args()
 
     stock = load_run(args.data_dir / "stock", args.data_dir / "stock_raw.mp4", "stock")
@@ -727,7 +761,8 @@ def main() -> int:
 
     win_s, win_e = args.win_start_ms, args.win_end_ms
     stock_events = find_reconcile_events(stock, win_s, win_e)
-    print(f"Loaded stock ({len(stock.frames_rgb)} frames, shots={stock.shot_times_rel[:2]}, rec_events={len(stock_events)})")
+    stock_clusters = group_reconcile_clusters(stock_events)
+    print(f"Loaded stock ({len(stock.frames_rgb)} frames, shots={stock.shot_times_rel[:2]}, rec_events={len(stock_events)}, clusters={len(stock_clusters)})")
     print(f"Loaded qol   ({len(qol.frames_rgb)} frames, shots={qol.shot_times_rel[:2]})")
 
     # Build timeline schedule: list of (t_rel_ms, speed_label, seg_title, zoom, zoom_note, summary_alpha)
@@ -746,28 +781,29 @@ def main() -> int:
             u = i / float(n - 1)
             schedule.append((t0 + u * (t1 - t0), speed_lbl, title, zoom, znote, 0.0))
 
-    # Segment 1: 1.0x Real-Time
-    add_hold(win_s, 0.45, "1.0× REAL-TIME", "200ms ± 55ms RTT · SHOT #1 → PAUSE → SHOT #2")
-    add_sweep(win_s, win_e, 1.0, "1.0× REAL-TIME", "200ms ± 55ms RTT · SHOT #1 → PAUSE → SHOT #2")
-    add_hold(win_e, 0.50, "1.0× REAL-TIME", "200ms ± 55ms RTT · SHOT #1 → PAUSE → SHOT #2")
+    # Segment 1: 1.0x Real-Time (both shots + both reconciles!)
+    add_hold(win_s, 0.45, "1.0× REAL-TIME", "2 BACK-TO-BACK RECONCILES · IDENTICAL RECOIL RNG")
+    add_sweep(win_s, win_e, 1.0, "1.0× REAL-TIME", "2 BACK-TO-BACK RECONCILES · IDENTICAL RECOIL RNG")
+    add_hold(win_e, 0.45, "1.0× REAL-TIME", "2 BACK-TO-BACK RECONCILES · IDENTICAL RECOIL RNG")
 
-    # Segment 2: 0.25x Slow Motion (4x slow-mo)
-    add_hold(win_s, 0.35, "0.25× SLOW MOTION", "4× SLOW-MO · FRAME-LOCKED AT SHOT #1")
-    add_sweep(win_s, win_e, 0.25, "0.25× SLOW MOTION", "4× SLOW-MO · FRAME-LOCKED AT SHOT #1")
-    add_hold(win_e, 0.55, "0.25× SLOW MOTION", "4× SLOW-MO · FRAME-LOCKED AT SHOT #1")
+    # Segment 2: 0.25x Slow Motion (4x slow-mo across both shots & both reconciles)
+    add_hold(win_s, 0.30, "0.25× SLOW MOTION", "4× SLOW-MO · EXACT INPUTINDEX & RNG LOCK")
+    add_sweep(win_s, win_e, 0.25, "0.25× SLOW MOTION", "4× SLOW-MO · EXACT INPUTINDEX & RNG LOCK")
+    add_hold(win_e, 0.50, "0.25× SLOW MOTION", "4× SLOW-MO · EXACT INPUTINDEX & RNG LOCK")
 
-    # Segment 3: 0.10x Ultra Slow-Mo Replay zoomed 1.45x onto the ACOG reconcile window
-    z_t0 = (stock_events[0]["t_ms"] - 95.0) if stock_events else 160.0
-    z_t1 = (stock_events[-1]["t_ms"] + 90.0) if stock_events else 520.0
-    add_hold(z_t0, 0.45, "0.10× ULTRA SLOW-MO", "RECONCILE WINDOW", zoom=1.45, znote="1.45× ACOG ZOOM")
-    add_sweep(z_t0, z_t1, 0.10, "0.10× ULTRA SLOW-MO", "RECONCILE WINDOW", zoom=1.45, znote="1.45× ACOG ZOOM")
-    add_hold(z_t1, 0.55, "0.10× ULTRA SLOW-MO", "RECONCILE WINDOW", zoom=1.45, znote="1.45× ACOG ZOOM")
+    # Segment 3: 0.12x Ultra Slow-Mo Replay zoomed 1.45x onto Reconcile #1 (target + 100 sign dead center)
+    c1 = stock_clusters[0] if stock_clusters else stock_events
+    z_t0 = (c1[0]["t_ms"] - 85.0) if c1 else 210.0
+    z_t1 = (c1[-1]["t_ms"] + 85.0) if c1 else 545.0
+    add_hold(z_t0, 0.35, "0.12× ULTRA SLOW-MO", "RECONCILE #1 CLOSE-UP", zoom=1.45, znote="1.45× ACOG ZOOM")
+    add_sweep(z_t0, z_t1, 0.12, "0.12× ULTRA SLOW-MO", "RECONCILE #1 CLOSE-UP", zoom=1.45, znote="1.45× ACOG ZOOM")
+    add_hold(z_t1, 0.45, "0.12× ULTRA SLOW-MO", "RECONCILE #1 CLOSE-UP", zoom=1.45, znote="1.45× ACOG ZOOM")
 
-    # Segment 4: Smooth fade-in Summary Card (2.6s)
+    # Segment 4: Smooth fade-in Summary Card (2.6s) over the identical settled end frame
     fade_n = 18
     for i in range(fade_n):
-        schedule.append((z_t1, "SUMMARY", "STOCK PR vs PR QoL (L1 + L2)", 1.0, "", (i + 1) / float(fade_n)))
-    add_hold(z_t1, 2.5, "SUMMARY", "STOCK PR vs PR QoL (L1 + L2)", zoom=1.0, sa=1.0)
+        schedule.append((win_e, "SUMMARY", "STOCK PR vs PR QoL (L1 + L2)", 1.0, "", (i + 1) / float(fade_n)))
+    add_hold(win_e, 2.5, "SUMMARY", "STOCK PR vs PR QoL (L1 + L2)", zoom=1.0, sa=1.0)
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     ffmpeg_cmd = [
@@ -806,6 +842,7 @@ def main() -> int:
             segment_title=seg_title,
             zoom_note=znote,
             stock_events=stock_events,
+            stock_clusters=stock_clusters,
             summary_alpha=sa,
         )
         proc.stdin.write(composite_frame(panel_cache[lk], panel_cache[rk], hud))

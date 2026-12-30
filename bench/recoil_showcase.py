@@ -241,17 +241,21 @@ class DeterministicUdpProxy:
         self,
         listen_port: int,
         target_port: int,
-        rtt_ms: float = 190.0,
-        jitter_ms: float = 35.0,
+        rtt_ms: float = 210.0,
+        jitter_ms: float = 85.0,
+        shot_cycle_sec: float = 22.0 / 30.0,
         verbose: bool = False,
     ) -> None:
         self.listen_port = listen_port
         self.target_port = target_port
         self.rtt_ms = rtt_ms
         self.jitter_ms = jitter_ms
+        self.shot_cycle_sec = max(0.25, shot_cycle_sec)
         self.verbose = verbose
         self._delay_active = False
+        self._jitter_active = False
         self._delay_t0 = 0.0
+        self._jitter_t0 = 0.0
         self._delay_pkt_c2s = 0
         self._delay_pkt_s2c = 0
         self._stop = threading.Event()
@@ -260,34 +264,44 @@ class DeterministicUdpProxy:
         self.s2c_count = 0
 
     def activate_delay(self) -> None:
-        """Start the deterministic RTT + jitter waveform from phase t=0."""
+        """Start base RTT right after spawn/ADS so client clock settles cleanly."""
         self._delay_t0 = time.monotonic()
         self._delay_pkt_c2s = 0
         self._delay_pkt_s2c = 0
         self._delay_active = True
-        print(f"[proxy] Activated deterministic latency: RTT={self.rtt_ms:.0f}ms +/- {self.jitter_ms:.0f}ms", flush=True)
+        print(f"[proxy] Activated base RTT={self.rtt_ms:.0f}ms (jitter armed for preroll)", flush=True)
+
+    def activate_jitter(self) -> None:
+        """Phase-lock periodic jitter swells to the exact shot cadence (1 swell per shot)."""
+        self._jitter_t0 = time.monotonic()
+        self._jitter_active = True
+        print(f"[proxy] Activated shot-synced jitter: +/-{self.jitter_ms:.0f}ms (period={self.shot_cycle_sec*1000:.0f}ms)", flush=True)
 
     def _one_way_delay_sec(self, is_s2c: bool) -> float:
         if not self._delay_active or self.rtt_ms <= 0.0:
             return 0.0
         if is_s2c:
             self._delay_pkt_s2c += 1
-            idx = self._delay_pkt_s2c
         else:
             self._delay_pkt_c2s += 1
-            idx = self._delay_pkt_c2s
         base = (self.rtt_ms * 0.5) / 1000.0
-        if self.jitter_ms <= 0.0:
+        if not self._jitter_active or self.jitter_ms <= 0.0:
             return base
-        t = time.monotonic() - self._delay_t0
-        # Deterministic realistic high-ping Wi-Fi / intercontinental jitter profile:
-        # stepped latency swells (+0..+jitter_ms) every ~0.35s so WorldPref::mTickCount
-        # shifts 1-2 ticks across server reconciliations identically on every run.
-        step_idx = int(t / 0.22) % 4
-        step_pattern = (0.0, 0.95, 0.15, 1.0)
-        swell = step_pattern[step_idx] * (self.jitter_ms * 0.5 / 1000.0)
-        micro = 0.008 * math.sin(2.0 * math.pi * 2.1 * t + (1.4 if is_s2c else 0.0))
-        return max(0.015, base + swell + micro)
+        # Realistic 2-step bufferbloat / congested-route latency ramp synchronized to the 2 shots:
+        # BF2's client clock ratchets up quickly on each new RTT peak and decays slowly, so stepping
+        # base -> base + jitter (after Shot #1) -> base + 2.1*jitter (after Shot #2) triggers a
+        # fresh 1-2 tick client clock shift (and server reconcile) cleanly on BOTH Shot #1 and Shot #2.
+        t = time.monotonic() - self._jitter_t0
+        # PreRoll starts 10 ticks (~333ms) before Shot #1; Shot #2 is +shot_cycle_sec (~733ms) later.
+        # Shot #1 fires at t~0.37s; Shot #2 fires at t~1.10s.
+        if t < 0.36:
+            swell_mult = 0.0
+        elif t < 0.36 + self.shot_cycle_sec:
+            swell_mult = 1.0
+        else:
+            swell_mult = 2.15
+        swell = swell_mult * (self.jitter_ms * 0.5 / 1000.0)
+        return max(0.015, base + swell)
 
     def start(self) -> None:
         self._thread = threading.Thread(target=self._run, daemon=True)
@@ -403,6 +417,7 @@ def run_single_capture(
     jitter_ms: float,
     shots: int,
     off_ticks: int,
+    fire_input_idx: int,
     team: int,
     spawn_group: int,
     hide_hud: bool,
@@ -420,7 +435,14 @@ def run_single_capture(
         cwd=str(DED_DIR), env=senv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
 
-    proxy = DeterministicUdpProxy(16568, 16567, rtt_ms=rtt_ms, jitter_ms=jitter_ms, verbose=False)
+    shot_cycle_sec = (2 + off_ticks) / 30.0
+    proxy = DeterministicUdpProxy(
+        16568, 16567,
+        rtt_ms=rtt_ms,
+        jitter_ms=jitter_ms,
+        shot_cycle_sec=shot_cycle_sec,
+        verbose=False,
+    )
     fifo_path = out_dir / "recoil_video.raw.fifo"
     if fifo_path.exists():
         fifo_path.unlink()
@@ -455,6 +477,7 @@ def run_single_capture(
         cenv["PRBENCH_SHOWCASE_SPAWN_GROUP"] = str(spawn_group)
         cenv["PRBENCH_SHOWCASE_SHOTS"] = str(shots)
         cenv["PRBENCH_SHOWCASE_OFF_TICKS"] = str(off_ticks)
+        cenv["PRBENCH_SHOWCASE_FIRE_INPUT_IDX"] = str(fire_input_idx)
         cenv["PRBENCH_OUT_DIR"] = prbench.to_wine_path(out_dir)
         cenv["PRBENCH_LABEL"] = label
         cenv["PRBENCH_AUTO_JOIN"] = "1"
@@ -483,8 +506,10 @@ def run_single_capture(
         )
 
         spawn_flag = out_dir / "spawned.flag"
+        preroll_flag = out_dir / "preroll.flag"
         t1 = time.monotonic()
         delay_started = False
+        jitter_started = False
         last_log = -5.0
         while time.monotonic() - t1 < 90.0:
             if cli.poll() is not None:
@@ -493,6 +518,9 @@ def run_single_capture(
             if not delay_started and spawn_flag.is_file():
                 proxy.activate_delay()
                 delay_started = True
+            if not jitter_started and preroll_flag.is_file():
+                proxy.activate_jitter()
+                jitter_started = True
             if dt >= 10.0 and proxy.s2c_count < 5:
                 print(f"[{label}] ABORT: handshake stalled (c2s={proxy.c2s_count} s2c={proxy.s2c_count})", flush=True)
                 break
@@ -502,7 +530,7 @@ def run_single_capture(
             if dt - last_log >= 5.0:
                 last_log = dt
                 print(f"[{label}] t={dt:.1f}s c2s={proxy.c2s_count} s2c={proxy.s2c_count} delay={'ON' if delay_started else 'off'}", flush=True)
-            time.sleep(0.1)
+            time.sleep(0.01)
 
         rc = cli.poll()
         print(f"[{label}] Client exited rc={rc} c2s={proxy.c2s_count} s2c={proxy.s2c_count}", flush=True)
@@ -539,10 +567,11 @@ def main() -> int:
     ap.add_argument("--width", type=int, default=1280)
     ap.add_argument("--height", type=int, default=720)
     ap.add_argument("--fps", type=int, default=120)
-    ap.add_argument("--rtt-ms", type=float, default=200.0)
-    ap.add_argument("--jitter-ms", type=float, default=55.0)
-    ap.add_argument("--shots", type=int, default=3)
-    ap.add_argument("--off-ticks", type=int, default=18)
+    ap.add_argument("--rtt-ms", type=float, default=180.0)
+    ap.add_argument("--jitter-ms", type=float, default=85.0)
+    ap.add_argument("--shots", type=int, default=2)
+    ap.add_argument("--off-ticks", type=int, default=20)
+    ap.add_argument("--fire-input-idx", type=int, default=270)
     ap.add_argument("--hide-hud", action="store_true")
     ap.add_argument("--single-test", action="store_true", help="Run a single Stock capture to verify spawn/ADS/burst")
     ap.add_argument("--capture-pair", action="store_true", help="Capture Stock (OFF) + PR QoL (Layer 1+2) pair")
@@ -589,6 +618,7 @@ def main() -> int:
             jitter_ms=args.jitter_ms,
             shots=args.shots,
             off_ticks=args.off_ticks,
+            fire_input_idx=args.fire_input_idx,
             team=args.team,
             spawn_group=args.spawn_group,
             hide_hud=args.hide_hud,
