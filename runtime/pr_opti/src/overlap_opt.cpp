@@ -314,7 +314,7 @@ PR_HOOK_ALIGN float __attribute__((thiscall)) hookBfSoundEvaluate(
                 const uint32_t reuse = (dist >= 175.0f)
                     ? 15u
                     : static_cast<uint32_t>(std::clamp(
-                          static_cast<int>(std::expf(dist * 0.01f + 1.0f)), 3, 15));
+                          static_cast<int>(std::exp(dist * 0.01f + 1.0f)), 3, 15));
                 const uint32_t occU16 = static_cast<uint32_t>(std::clamp(occ, 0.0f, 1.0f) * 65535.0f);
                 using FnSetUserData = void(__attribute__((thiscall)) *)(void*, int, uint32_t);
                 reinterpret_cast<FnSetUserData>(sndVtbl[0x64 / 4])(sound, 2, (reuse << 16) | (occU16 & 0xFFFFu));
