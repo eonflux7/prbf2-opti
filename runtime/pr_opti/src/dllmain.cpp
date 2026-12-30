@@ -19,6 +19,7 @@
 #include "lifecycle.h"
 #include "light_mgr_opt.h"
 #include "load_opt.h"
+#include "lod_fade_opt.h"
 #include "memory_opt.h"
 #include "object_drawer_opt.h"
 #include "overgrowth_opt.h"
@@ -101,6 +102,7 @@ void logAllStatsOnce() {
     propti::logOverlapStats(&logLine);
     propti::logLightManagerStats(&logLine);
     propti::logRaShaderStats(&logLine);
+    propti::lodfade::logStats(&logLine);
     propti::logTerrainOptStats(&logLine);
 }
 
@@ -123,7 +125,7 @@ PR_HOOK_ALIGN BOOL CALLBACK initOnceCallback(PINIT_ONCE, PVOID, PVOID*) {
 #define PR_OPTI_GIT_SHA_STR "unknown"
 #endif
 
-    logLine("loaded: version=%s git=%s enabled=%d profile=%d shader_diag=%d crash_dumps=%d allow_unverified=%d cull=%d sim=%d light_fast=%d rashader=%d instancing=%d terrain=%d hud_render=%d mt_cull=%d mt_enq=%d mt_ovl=%d mt_og=%d l1_gsi=%d l2a=%d l2b=%d l2c=%d l5=%d l6=%d l7=%d l8=%d l9=%d l10=%d l11=%d l12=%d fast_disc=%d skip_geom_pre=%d snd_occ=%d reclaim_mem=%d def_pool_tex=%d threads=%d",
+    logLine("loaded: version=%s git=%s enabled=%d profile=%d shader_diag=%d crash_dumps=%d allow_unverified=%d cull=%d sim=%d light_fast=%d rashader=%d instancing=%d terrain=%d hud_render=%d mt_cull=%d mt_enq=%d mt_ovl=%d mt_og=%d l1_gsi=%d l2a=%d l2b=%d l2c=%d l5=%d l6=%d l7=%d l8=%d l9=%d l10=%d l11=%d l12=%d fast_disc=%d skip_geom_pre=%d snd_occ=%d reclaim_mem=%d def_pool_tex=%d smooth_lod=%d smooth_lod_ms=%d lod_scale=%.2f threads=%d",
             PR_OPTI_VERSION_STR,
             PR_OPTI_GIT_SHA_STR,
             g_cfg.enabled ? 1 : 0,
@@ -159,6 +161,9 @@ PR_HOOK_ALIGN BOOL CALLBACK initOnceCallback(PINIT_ONCE, PVOID, PVOID*) {
             g_cfg.optSoundObstructionCache ? 1 : 0,
             g_cfg.optReclaimMemory ? 1 : 0,
             g_cfg.optDefaultPoolTextures ? 1 : 0,
+            g_cfg.optSmoothLod ? 1 : 0,
+            g_cfg.smoothLodMs,
+            static_cast<double>(g_cfg.lodScale),
             g_cfg.workerThreads);
     if (g_log.fallbackUsed) {
         logLine("WARN: game folder (%s) not writable; writing logs to fallback %s",
@@ -273,6 +278,7 @@ PR_HOOK_ALIGN BOOL CALLBACK initOnceCallback(PINIT_ONCE, PVOID, PVOID*) {
         if (g_cfg.mtEnqueue) {
             propti::installEnqueueHooks(exeMod, rendMod, g_cfg, &g_pool, &logLine);
         }
+        propti::lodfade::init(g_cfg, &logLine);
         if (g_cfg.mtOverGrowth) {
             propti::installOverGrowthHooks(rendMod, g_cfg, &g_pool, &logLine);
         }
@@ -373,6 +379,7 @@ void shutdownOnce(bool inDllMain) {
     propti::shutdownTexPrefetch();
     propti::resetTexVaOptCaches();
     propti::resetRaShaderCaches();
+    propti::lodfade::resetDeviceCaches();
     propti::resetHudOptCaches();
     propti::drainMemoryOptDeferredFrees();
     logAllStatsOnce();
@@ -391,6 +398,7 @@ void notifyLevelReset() {
     // Always join async overlap lanes FIRST before clearing any engine/hook caches.
     resetOverlapCaches();
     resetRaShaderCaches();
+    lodfade::resetLevelCaches();
     resetTerrainCaches();
     resetEnqueueCaches();
     resetHudOptCaches();
@@ -437,6 +445,7 @@ void notifyDeviceLost() {
     unbindDirectDeviceResources();
     resetOverlapCaches();
     resetRaShaderCaches();
+    lodfade::resetDeviceCaches();
     resetTerrainCaches();
     resetEnqueueCaches();
     resetOverGrowthCaches();
@@ -455,6 +464,7 @@ void notifyDeviceReset() {
     }
     resetOverlapCaches();
     resetRaShaderCaches();
+    lodfade::resetDeviceCaches();
     resetTerrainCaches();
     resetEnqueueCaches();
     resetObjectDrawerCaches();

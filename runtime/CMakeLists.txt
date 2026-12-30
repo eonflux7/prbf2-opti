@@ -204,6 +204,7 @@ set(PR_OPTI_SRCS
   pr_opti/src/hud_opt.cpp
   pr_opti/src/light_mgr_opt.cpp
   pr_opti/src/load_opt.cpp
+  pr_opti/src/lod_fade_opt.cpp
   pr_opti/src/memory_opt.cpp
   pr_opti/src/object_drawer_opt.cpp
   pr_opti/src/od_grid_cull.cpp

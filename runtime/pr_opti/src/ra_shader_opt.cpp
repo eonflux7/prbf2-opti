@@ -5,6 +5,7 @@
 #include <cstring>
 
 #include "light_mgr_opt.h"
+#include "lod_fade_opt.h"
 #include "pr_patch.h"
 #include "ra_internal.h"
 
@@ -662,9 +663,28 @@ static PR_HOOK_ALIGN void __attribute__((thiscall)) hookRaShaderDraw(RaShaderRaw
     }
 
     const int startIndex = dip.startIndexBase + static_cast<int>(entry->tail10C);
+    IDirect3DPixelShader9* savedPs = nullptr;
+    if (__builtin_expect(lodfade::hasTaggedEntriesThisFrame(), 0)) {
+        const float signedFade = lodfade::lookupEntryFade(entry);
+        if (signedFade != 0.0f) {
+            auto* smBase = static_cast<uint8_t*>(*g_stateManagerPtr);
+            auto* origPs = *reinterpret_cast<IDirect3DPixelShader9**>(
+                smBase + proffsets::renddx9::kStateMgr_CurPsOff);
+            lodfade::DitherPsInfo info{};
+            if (origPs && lodfade::getOrCreateDitherPs(self->device, origPs, info)) {
+                const float c[4] = { (signedFade < 0.0f) ? 1.0f : -1.0f, signedFade, 0.0f, 0.0f };
+                self->device->SetPixelShader(info.ditherPs);
+                self->device->SetPixelShaderConstantF(info.paramReg, c, 1);
+                savedPs = origPs;
+            }
+        }
+    }
     self->device->DrawIndexedPrimitive(dip.primType, dip.baseVertex,
                                        static_cast<UINT>(dip.minIndex), static_cast<UINT>(dip.numVertices),
                                        static_cast<UINT>(startIndex), static_cast<UINT>(dip.primitiveCount));
+    if (__builtin_expect(savedPs != nullptr, 0)) {
+        self->device->SetPixelShader(savedPs);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -687,6 +707,33 @@ void emitNonInstancedDirectLoop(IDirect3DDevice9* dev,
     const DirectOpMeta* const constMetas = plan->directConstMetas.data();
     const bool hasConstBytes = plan->hasConstBytesOp;
     void* const sm = *g_stateManagerPtr;
+    auto* const smBase = static_cast<uint8_t*>(sm);
+    const bool anyLodFades = lodfade::hasTaggedEntriesThisFrame();
+    IDirect3DPixelShader9* boundDitherPs = nullptr;
+    IDirect3DPixelShader9* savedOrigPs = nullptr;
+
+    auto applyEntryLodFade = [&](const RenderQueueEntryRaw* e) {
+        const float signedFade = lodfade::lookupEntryFade(e);
+        if (signedFade != 0.0f) {
+            auto* origPs = *reinterpret_cast<IDirect3DPixelShader9**>(
+                smBase + proffsets::renddx9::kStateMgr_CurPsOff);
+            lodfade::DitherPsInfo info{};
+            if (origPs && lodfade::getOrCreateDitherPs(dev, origPs, info)) {
+                if (boundDitherPs != info.ditherPs) {
+                    dev->SetPixelShader(info.ditherPs);
+                    boundDitherPs = info.ditherPs;
+                    savedOrigPs = origPs;
+                }
+                const float c[4] = { (signedFade < 0.0f) ? 1.0f : -1.0f, signedFade, 0.0f, 0.0f };
+                dev->SetPixelShaderConstantF(info.paramReg, c, 1);
+                return;
+            }
+        }
+        if (boundDitherPs != nullptr) {
+            dev->SetPixelShader(savedOrigPs);
+            boundDitherPs = nullptr;
+        }
+    };
 
     uint32_t idx = headIdx;
     uint64_t bucketCount = 0;
@@ -707,6 +754,9 @@ void emitNonInstancedDirectLoop(IDirect3DDevice9* dev,
         }
         if (__builtin_expect(hasConstBytes && g_templateDirectDirty, 0)) {
             reapplyTemplateDirectOps(dev, eff, plan, e, globalConstBlk);
+        }
+        if (__builtin_expect(anyLodFades, 0)) {
+            applyEntryLodFade(e);
         }
 
         const int startIndex = dip.startIndexBase + static_cast<int>(e->tail10C);
@@ -732,6 +782,7 @@ void emitNonInstancedDirectLoop(IDirect3DDevice9* dev,
             if (g_materialStateDirty) {
                 if (flushPreDrawApply(sm, eff)) {
                     flushTemplateDirectOps(dev, eff, plan, e, globalConstBlk);
+                    boundDitherPs = nullptr;
                 }
             }
         }
@@ -742,6 +793,9 @@ void emitNonInstancedDirectLoop(IDirect3DDevice9* dev,
         if (__builtin_expect(hasConstBytes && g_templateDirectDirty, 0)) {
             reapplyTemplateDirectOps(dev, eff, plan, e, globalConstBlk);
         }
+        if (__builtin_expect(anyLodFades, 0)) {
+            applyEntryLodFade(e);
+        }
 
         const int startIndex = dip.startIndexBase + static_cast<int>(e->tail10C);
         dev->DrawIndexedPrimitive(dip.primType, dip.baseVertex,
@@ -749,6 +803,11 @@ void emitNonInstancedDirectLoop(IDirect3DDevice9* dev,
                                   static_cast<UINT>(startIndex), static_cast<UINT>(dip.primitiveCount));
         ++bucketCount;
         idx = nextIdx;
+    }
+
+    if (__builtin_expect(boundDitherPs != nullptr, 0)) {
+        dev->SetPixelShader(savedOrigPs);
+        boundDitherPs = nullptr;
     }
 
     if (g_profileEnabled) {

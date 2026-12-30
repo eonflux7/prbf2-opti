@@ -50,6 +50,11 @@ struct Config {
     bool optReclaimMemory = true;         // Empty-slab VirtualFree reclamation + psmPreLoadLevel map-change leak guard
     bool optDefaultPoolTextures = true;   // Selective D3DPOOL_DEFAULT upload for static 2D .dds textures (eliminates 32-bit VA mirrors)
 
+    // Visual polish prototypes (100% client-side, opt-in / neutral by default)
+    bool optSmoothLod = false;            // Complementary screen-door dithered LOD transitions on StaticMesh & opaque BundledMesh
+    int smoothLodMs = 250;                // Transition duration in ms [50, 2000]
+    float lodScale = 1.0f;                // Optional StaticMesh/BundledMesh LOD distance multiplier [0.5, 4.0] (1.0 = retail)
+
     int workerThreads = 0;       // 0 = auto (physical-core-aware, max 4)
 };
 

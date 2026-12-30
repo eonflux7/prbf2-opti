@@ -2,6 +2,7 @@
 
 #include <algorithm>
 
+#include "lod_fade_opt.h"
 #include "overlap_opt.h"
 
 namespace propti::enq {
@@ -155,6 +156,277 @@ inline bool markBatchGeomUnique(void* g, uint32_t seenGen, size_t activeCount) {
     }
 }
 
+struct ScopedLodScaleOverride {
+    uint8_t* renderer = nullptr;
+    float origSm = 1.0f;
+    float origBm = 1.0f;
+    bool active = false;
+
+    explicit ScopedLodScaleOverride(uint8_t* r) noexcept {
+        const float s = lodfade::getLodScale();
+        if (r && std::fabs(s - 1.0f) > 1e-4f) {
+            renderer = r;
+            origSm = cfieldAt<float>(r, 0x8B0);
+            origBm = cfieldAt<float>(r, 0x8B4);
+            fieldAt<float>(r, 0x8B0) = origSm * s;
+            fieldAt<float>(r, 0x8B4) = origBm * s;
+            active = true;
+        }
+    }
+
+    ~ScopedLodScaleOverride() noexcept {
+        if (active) {
+            fieldAt<float>(renderer, 0x8B0) = origSm;
+            fieldAt<float>(renderer, 0x8B4) = origBm;
+        }
+    }
+};
+
+inline VC71Vector<void*>* getTransQueueVec(void* transQueue) noexcept {
+    if (!transQueue) return nullptr;
+    return reinterpret_cast<VC71Vector<void*>*>(
+        static_cast<uint8_t*>(transQueue) + proffsets::renddx9::kRenderQueue_EntriesOff);
+}
+
+inline bool isEntryInTransSlice(const void* entry, const VC71Vector<void*>* tvec,
+                                size_t beginIdx, size_t endIdx) noexcept {
+    if (!tvec || !tvec->first || endIdx <= beginIdx) return false;
+    for (size_t i = beginIdx; i < endIdx; ++i) {
+        if (tvec->first[i] == entry) return true;
+    }
+    return false;
+}
+
+inline void trimTransQueue(VC71Vector<void*>* tvec, size_t targetSize) noexcept {
+    if (!tvec || !tvec->first) return;
+    if (tvec->size() > targetSize) {
+        tvec->last = tvec->first + targetSize;
+    }
+}
+
+bool tryDrawSmoothStaticMesh(uint8_t* sm, void* renderView, void* occluder,
+                             const FrameSnapshot& snap, RenderEntryPoolRaw* pool) {
+    if (!lodfade::isEnabled() || !sm || !pool) return false;
+    if (snap.smrForceLod0) return false;
+    if (cfieldAt<uint8_t>(sm, 0x357) != 0) return false; // explicit LOD
+    if (cfieldAt<float>(sm, 0x1E8) < 1.0f) return false; // already transparent
+
+    const uint8_t* tmpl = cfieldAt<const uint8_t*>(sm, 0x280);
+    if (!tmpl || !cfieldAt<void*>(tmpl, 0x154)) return false;
+    // Skip roads (+0x29C), vegetation/Overgrowth (+0x29E), water (+0x2A4), glowing (+0x2A5)
+    if (cfieldAt<uint8_t>(tmpl, 0x29C) != 0 ||
+        cfieldAt<uint8_t>(tmpl, 0x29E) != 0 ||
+        cfieldAt<uint8_t>(tmpl, 0x2A4) != 0 ||
+        cfieldAt<uint8_t>(tmpl, 0x2A5) != 0) {
+        return false;
+    }
+
+    const Mat4* transform = cfieldAt<const Mat4*>(sm, 0x284);
+    const float* radii = cfieldAt<const float*>(sm, 0x360);
+    if (!transform || !radii) return false;
+
+    const uint32_t geomIdx = cfieldAt<uint32_t>(sm, 0x314);
+    const uint32_t curLod  = cfieldAt<uint32_t>(sm, 0x318);
+    const uint32_t lastFrameDrawn = cfieldAt<uint32_t>(sm, 0x20);
+
+    const float dx = snap.camMat.m[12] - transform->m[12];
+    const float dy = snap.camMat.m[13] - transform->m[13];
+    const float dz = snap.camMat.m[14] - transform->m[14];
+    const float distance = std::sqrt(dx * dx + dy * dy + dz * dz);
+    const float lodDistance = snap.invZoom * distance - radii[geomIdx];
+
+    const bool isActive = lodfade::isMeshTransitionActive(sm);
+    uint32_t desiredLod = curLod;
+    if (!lodfade::computeStaticMeshDesiredLod(sm, tmpl, lodDistance, snap.lodScale,
+                                              geomIdx, curLod, isActive, desiredLod)) {
+        return false;
+    }
+
+    uint32_t fromLod = 0;
+    uint32_t toLod = 0;
+    float progress = 0.0f;
+    if (!lodfade::evaluateTransition(sm, geomIdx, curLod, desiredLod, lastFrameDrawn,
+                                     /*isBundledMesh=*/false, fromLod, toLod, progress)) {
+        return false;
+    }
+
+    using FnSetLod = void (__attribute__((thiscall)) *)(void*, int);
+    auto fnSetLod = reinterpret_cast<FnSetLod>(vtblOf(sm)[0x78 / 4]);
+    auto fnDraw   = reinterpret_cast<FnGeomDraw>(vtblOf(sm)[0x18 / 4]);
+    VC71Vector<void*>* tvec = getTransQueueVec(snap.transparencyQueue);
+
+    // Pass 1: Outgoing LOD (fromLod) -> signedFade = -progress
+    const uint32_t poolBefore1 = pool->next;
+    const size_t transBefore1 = tvec ? tvec->size() : 0u;
+    fnSetLod(sm, static_cast<int>(fromLod));
+    fnDraw(sm, renderView, occluder, 1);
+    const uint32_t poolAfter1 = pool->next;
+    const size_t transAfter1 = tvec ? tvec->size() : 0u;
+
+    if (pool->entries.first) {
+        for (uint32_t s = poolBefore1; s < poolAfter1; ++s) {
+            uint8_t* entry = pool->entries.first[s];
+            if (!entry) continue;
+            if (isEntryInTransSlice(entry, tvec, transBefore1, transAfter1)) continue;
+            if (cfieldAt<void*>(entry, 0x000) && cfieldAt<void*>(entry, 0x138) &&
+                cfieldAt<uint32_t>(entry, 0x13C) == 0u) {
+                lodfade::tagEntryFade(entry, -progress);
+            }
+        }
+    }
+    if (progress >= 0.5f && transAfter1 > transBefore1) {
+        trimTransQueue(tvec, transBefore1);
+    }
+
+    // Pass 2: Incoming LOD (toLod) -> signedFade = +progress
+    const uint32_t poolBefore2 = pool->next;
+    const size_t transBefore2 = tvec ? tvec->size() : 0u;
+    fnSetLod(sm, static_cast<int>(toLod));
+    fnDraw(sm, renderView, occluder, 1);
+    const uint32_t poolAfter2 = pool->next;
+    const size_t transAfter2 = tvec ? tvec->size() : 0u;
+
+    if (pool->entries.first) {
+        for (uint32_t s = poolBefore2; s < poolAfter2; ++s) {
+            uint8_t* entry = pool->entries.first[s];
+            if (!entry) continue;
+            if (isEntryInTransSlice(entry, tvec, transBefore2, transAfter2)) continue;
+            if (cfieldAt<void*>(entry, 0x000) && cfieldAt<void*>(entry, 0x138) &&
+                cfieldAt<uint32_t>(entry, 0x13C) == 0u) {
+                lodfade::tagEntryFade(entry, progress);
+            }
+        }
+    }
+    if (progress < 0.5f && transAfter2 > transBefore2) {
+        trimTransQueue(tvec, transBefore2);
+    }
+
+    // Restore automatic LOD selection (mesh remains cleanly at toLod)
+    fieldAt<uint8_t>(sm, 0x357) = 0u;
+    return true;
+}
+
+bool tryDrawSmoothBundledMesh(uint8_t* bm, void* renderView, void* occluder,
+                              uint8_t* renderer, const FrameSnapshot& snap, RenderEntryPoolRaw* pool) {
+    if (!lodfade::isEnabled() || !bm || !renderer || !pool) return false;
+    if (cfieldAt<uint8_t>(bm, 0x2DE) != 0) return false;       // explicit LOD
+    if (cfieldAt<float>(bm, 0x1E4) < 1.0f) return false;       // mesh-wide transparent
+    if (cfieldAt<uint32_t>(bm, 0x268) != 0xBF800000u) return false; // 1P custom FOV
+
+    const uint8_t* tmpl = cfieldAt<const uint8_t*>(bm, 0x258);
+    if (!tmpl || cfieldAt<uint8_t>(tmpl, 0x4C) == 0) return false;
+    const Mat4* const* parts = cfieldAt<const Mat4* const*>(bm, 0x25C);
+    if (!parts || !parts[0]) return false;
+
+    // Exclude local player's 1P vehicle/weapon root
+    if (snap.localPlayer1PRoot) {
+        void* owner = cfieldAt<void*>(bm, 0x2AC);
+        if (owner) {
+            void* root = ((cfieldAt<uint8_t>(owner, 0x07) & 1u) != 0)
+                ? owner
+                : (cfieldAt<void*>(owner, 0x0C) ? cfieldAt<void*>(owner, 0x0C) : walkRootParent(owner));
+            if (root == snap.localPlayer1PRoot) return false;
+        }
+    }
+
+    const Mat4* rootMat = parts[0];
+    const float dx = snap.camMat.m[12] - rootMat->m[12];
+    const float dy = snap.camMat.m[13] - rootMat->m[13];
+    const float dz = snap.camMat.m[14] - rootMat->m[14];
+    const float distance = std::sqrt(dx * dx + dy * dy + dz * dz);
+
+    const float bmLodScale = cfieldAt<float>(renderer, 0x84C) * cfieldAt<float>(renderer, 0x8B4);
+    const uint32_t geomIdx = cfieldAt<uint32_t>(bm, 0x28C);
+    const uint32_t curLod  = cfieldAt<uint32_t>(bm, 0x290);
+    const uint32_t lastFrameDrawn = cfieldAt<uint32_t>(bm, 0x20);
+
+    const bool isActive = lodfade::isMeshTransitionActive(bm);
+    uint32_t desiredLod = curLod;
+    if (!lodfade::computeBundledMeshDesiredLod(bm, tmpl, distance, snap.invZoom, bmLodScale,
+                                               geomIdx, curLod, isActive, desiredLod)) {
+        return false;
+    }
+
+    uint32_t fromLod = 0;
+    uint32_t toLod = 0;
+    float progress = 0.0f;
+    if (!lodfade::evaluateTransition(bm, geomIdx, curLod, desiredLod, lastFrameDrawn,
+                                     /*isBundledMesh=*/true, fromLod, toLod, progress)) {
+        return false;
+    }
+
+    using FnSetLod = void (__attribute__((thiscall)) *)(void*, int);
+    auto fnSetLod = reinterpret_cast<FnSetLod>(vtblOf(bm)[0x78 / 4]);
+    auto fnDraw   = reinterpret_cast<FnGeomDraw>(vtblOf(bm)[0x18 / 4]);
+    VC71Vector<void*>* tvec = getTransQueueVec(snap.transparencyQueue);
+
+    // Pass 1: Outgoing LOD (fromLod) -> signedFade = -progress
+    const uint32_t poolBefore1 = pool->next;
+    const size_t transBefore1 = tvec ? tvec->size() : 0u;
+    fnSetLod(bm, static_cast<int>(fromLod));
+    fnDraw(bm, renderView, occluder, 1);
+    const uint32_t poolAfter1 = pool->next;
+    const size_t transAfter1 = tvec ? tvec->size() : 0u;
+
+    // Preserve Pass 1's RaObjectParameters (+0x34, including geomBones.b = fromLod partCount)
+    void* objCopy = lodfade::allocBundledObjParamCopy(bm + 0x34);
+    if (!objCopy) {
+        fieldAt<uint8_t>(bm, 0x2DE) = 0u;
+        fieldAt<uint32_t>(bm, 0x2E0) = snap.frameOrdinal;
+        return true; // Pass 1 already rendered cleanly without dither
+    }
+
+    if (pool->entries.first) {
+        for (uint32_t s = poolBefore1; s < poolAfter1; ++s) {
+            uint8_t* entry = pool->entries.first[s];
+            if (!entry) continue;
+            if (cfieldAt<void*>(entry, 0x118) == bm + 0x34) {
+                fieldAt<void*>(entry, 0x118) = objCopy;
+            }
+            if (isEntryInTransSlice(entry, tvec, transBefore1, transAfter1)) continue;
+            void* mat = cfieldAt<void*>(entry, 0x000);
+            if (mat && cfieldAt<void*>(entry, 0x138) &&
+                cfieldAt<uint32_t>(entry, 0x13C) == 0u &&
+                cfieldAt<uint32_t>(mat, 0x160) != 1u) {
+                lodfade::tagEntryFade(entry, -progress);
+            }
+        }
+    }
+    if (progress >= 0.5f && transAfter1 > transBefore1) {
+        trimTransQueue(tvec, transBefore1);
+    }
+
+    // Pass 2: Incoming LOD (toLod) -> signedFade = +progress
+    const uint32_t poolBefore2 = pool->next;
+    const size_t transBefore2 = tvec ? tvec->size() : 0u;
+    fnSetLod(bm, static_cast<int>(toLod));
+    fnDraw(bm, renderView, occluder, 1);
+    const uint32_t poolAfter2 = pool->next;
+    const size_t transAfter2 = tvec ? tvec->size() : 0u;
+
+    if (pool->entries.first) {
+        for (uint32_t s = poolBefore2; s < poolAfter2; ++s) {
+            uint8_t* entry = pool->entries.first[s];
+            if (!entry) continue;
+            if (isEntryInTransSlice(entry, tvec, transBefore2, transAfter2)) continue;
+            void* mat = cfieldAt<void*>(entry, 0x000);
+            if (mat && cfieldAt<void*>(entry, 0x138) &&
+                cfieldAt<uint32_t>(entry, 0x13C) == 0u &&
+                cfieldAt<uint32_t>(mat, 0x160) != 1u) {
+                lodfade::tagEntryFade(entry, progress);
+            }
+        }
+    }
+    if (progress < 0.5f && transAfter2 > transBefore2) {
+        trimTransQueue(tvec, transBefore2);
+    }
+
+    // Restore automatic LOD selection (mesh remains cleanly at toLod)
+    fieldAt<uint8_t>(bm, 0x2DE) = 0u;
+    fieldAt<uint32_t>(bm, 0x2E0) = snap.frameOrdinal;
+    return true;
+}
+
 } // namespace
 
 PR_HOOK_ALIGN void __attribute__((thiscall)) hookObjectDrawerEnqueue(ObjectDrawerRaw* self, float time) {
@@ -181,6 +453,9 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookObjectDrawerEnqueue(ObjectDrawe
         return;
     }
 
+    // Optional StaticMesh/BundledMesh LOD distance multiplier (RAII-restored on exit)
+    ScopedLodScaleOverride lodScaleGuard(renderer);
+
     FrameSnapshot& snap = g_cachedSnap;
     bool noDynamicLights = false;
     if (!captureFrameSnapshot(snap, rendererBase, renderer, rqTable, smr, lightMgr, noDynamicLights)) {
@@ -188,6 +463,10 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookObjectDrawerEnqueue(ObjectDrawe
         g_origEnqueue(self, time);
         onEnqueueEndOverlapHook();
         return;
+    }
+
+    if (lodfade::isEnabled()) {
+        lodfade::beginFrame(snap.frameOrdinal, snap.invZoom);
     }
 
     // Consume completion flags exactly as retail slot_0x18 does.
@@ -250,7 +529,11 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookObjectDrawerEnqueue(ObjectDrawe
 
                 if (vptr == g_vtableStaticMesh) {
                     uint8_t* sm = static_cast<uint8_t*>(geom);
-                    if (markBatchGeomUnique(sm, seenGen, g_staticBatch.size() + g_skinnedBatch.size())) {
+                    if (lodfade::hasActiveMeshTransitions() && lodfade::isMeshTransitionActive(sm)) {
+                        if (markBatchGeomUnique(sm, seenGen, g_staticBatch.size() + g_skinnedBatch.size())) {
+                            g_mainFallback.push_back(FallbackItem{geom, 1});
+                        }
+                    } else if (markBatchGeomUnique(sm, seenGen, g_staticBatch.size() + g_skinnedBatch.size())) {
                         g_staticBatch.push_back(sm);
                     } else {
                         g_mainFallback.push_back(FallbackItem{geom, 1});
@@ -383,7 +666,9 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookObjectDrawerEnqueue(ObjectDrawe
     const int64_t tFb0 = tMerge;
     for (uint32_t w = 0; w < numSlots; ++w) {
         for (uint8_t* fb : g_workerScratch[w].fallbackStatic) {
-            reinterpret_cast<FnGeomDraw>(vtblOf(fb)[0x18 / 4])(fb, renderView, occluder, 1);
+            if (!tryDrawSmoothStaticMesh(fb, renderView, occluder, snap, pool)) {
+                reinterpret_cast<FnGeomDraw>(vtblOf(fb)[0x18 / 4])(fb, renderView, occluder, 1);
+            }
             ++g_statStaticFallback;
         }
     }
@@ -395,7 +680,9 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookObjectDrawerEnqueue(ObjectDrawe
         const uint8_t kind = fbItem.kind;
         if (kind == 2) {
             auto* bm = static_cast<uint8_t*>(geom);
-            if (tryFastBundledMeshDraw(bm, snap, pool, probesThisFrame)) {
+            if (tryDrawSmoothBundledMesh(bm, renderView, occluder, renderer, snap, pool)) {
+                ++g_statBmFallback;
+            } else if (tryFastBundledMeshDraw(bm, snap, pool, probesThisFrame)) {
                 ++g_statBmFast;
             } else {
                 const Mat4* const* parts = cfieldAt<const Mat4* const*>(bm, 0x25C);
@@ -435,10 +722,14 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookObjectDrawerEnqueue(ObjectDrawe
             }
             ++g_statSkinnedCount;
         } else {
-            reinterpret_cast<FnGeomDraw>(vtblOf(geom)[0x18 / 4])(geom, renderView, occluder, 1);
             if (kind == 1) {
+                auto* sm = static_cast<uint8_t*>(geom);
+                if (!tryDrawSmoothStaticMesh(sm, renderView, occluder, snap, pool)) {
+                    reinterpret_cast<FnGeomDraw>(vtblOf(geom)[0x18 / 4])(geom, renderView, occluder, 1);
+                }
                 ++g_statStaticFallback;
             } else {
+                reinterpret_cast<FnGeomDraw>(vtblOf(geom)[0x18 / 4])(geom, renderView, occluder, 1);
                 ++g_statOtherCount;
             }
         }

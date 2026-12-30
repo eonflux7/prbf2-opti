@@ -1,5 +1,6 @@
 #include "ra_instancing.h"
 #include "ra_internal.h"
+#include "lod_fade_opt.h"
 
 #include <algorithm>
 #include <cstring>
@@ -1153,7 +1154,8 @@ bool tryPrepareInstancedWalkNear(RaShaderRaw* shader,
         }
         if (nextArr[head] == 0xFFFFFFFFu) {
             RenderQueueEntryRaw* e = items[head];
-            if (!e->clipPlanes.empty() || e->tail10C != 0) {
+            if (!e->clipPlanes.empty() || e->tail10C != 0 ||
+                (lodfade::hasTaggedEntriesThisFrame() && lodfade::lookupEntryFade(e) != 0.0f)) {
                 g_instBucketRanges[b] = InstBucketRange{startOff, 0, false, true};
             } else {
                 g_instBucketBuf.push_back(InstSortEntry{0ULL, 0u, e});
@@ -1174,7 +1176,8 @@ bool tryPrepareInstancedWalkNear(RaShaderRaw* shader,
                 if (hasBatchKey && ne->objectParameters) __builtin_prefetch(ne->objectParameters, 0, 1);
             }
             RenderQueueEntryRaw* e = items[k];
-            if (!e->clipPlanes.empty() || e->tail10C != 0) {
+            if (!e->clipPlanes.empty() || e->tail10C != 0 ||
+                (lodfade::hasTaggedEntriesThisFrame() && lodfade::lookupEntryFade(e) != 0.0f)) {
                 clipOrTail = true;
                 break;
             }

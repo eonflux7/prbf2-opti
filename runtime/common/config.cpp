@@ -89,6 +89,23 @@ void applyKeyValue(Config& cfg, const std::string& rawKey, const std::string& ra
     else if (k == "sound_obstruction_cache" || k == "snd_occ_cache") cfg.optSoundObstructionCache = parseBool(v);
     else if (k == "reclaim_memory" || k == "va_reclaim") cfg.optReclaimMemory = parseBool(v);
     else if (k == "default_pool_textures" || k == "va_default_pool") cfg.optDefaultPoolTextures = parseBool(v);
+    else if (k == "smooth_lod" || k == "lod_fade") cfg.optSmoothLod = parseBool(v);
+    else if (k == "smooth_lod_ms" || k == "lod_fade_ms") {
+        errno = 0;
+        char* end = nullptr;
+        long n = std::strtol(v.c_str(), &end, 10);
+        if (end != v.c_str() && *end == '\0' && errno == 0) {
+            cfg.smoothLodMs = static_cast<int>(std::clamp(n, 50L, 2000L));
+        }
+    }
+    else if (k == "lod_scale" || k == "lod_dist_scale") {
+        errno = 0;
+        char* end = nullptr;
+        float f = std::strtof(v.c_str(), &end);
+        if (end != v.c_str() && *end == '\0' && errno == 0 && f > 0.0f) {
+            cfg.lodScale = std::clamp(f, 0.5f, 4.0f);
+        }
+    }
     else if (k == "threads" || k == "workers") {
         errno = 0;
         char* end = nullptr;
