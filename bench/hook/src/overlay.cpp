@@ -1,4 +1,5 @@
 #include "overlay.h"
+#include "deviation_showcase.h"
 #include "infantry_showcase.h"
 #include "recoil_showcase.h"
 #include "pr_offsets.h"
@@ -47,7 +48,7 @@ bool __fastcall hookLoadGameLogicIsDone(void* self, void* /*edx*/) {
             if (loading1 || loading2) {
                 s_sawLoadingFlag = true;
             } else {
-                const bool oneShot = prbench::recoilShowcaseEnabled() || prbench::infantryShowcaseEnabled();
+                const bool oneShot = prbench::recoilShowcaseEnabled() || prbench::infantryShowcaseEnabled() || prbench::deviationShowcaseEnabled();
                 if (oneShot && !s_sawLoadingFlag) {
                     return g_origLoadLogicIsDone ? g_origLoadLogicIsDone(self) : false;
                 }
@@ -391,7 +392,7 @@ void Overlay::render(IDirect3DDevice9* realDev) {
         if (metrics_->is3dActive()) {
             removeDirectAutoReadyHook();
             autoJoin_ = false;
-        } else if (prbench::recoilShowcaseEnabled() || prbench::infantryShowcaseEnabled()) {
+        } else if (prbench::recoilShowcaseEnabled() || prbench::infantryShowcaseEnabled() || prbench::deviationShowcaseEnabled()) {
             // In live multiplayer showcases, hookLoadGameLogicIsDone fires MenuEvent(15)
             // once after loading flags clear; avoid duplicate pushEvent(15) retries.
         } else if (!autoJoinLoadReady_) {
@@ -497,16 +498,23 @@ void Overlay::render(IDirect3DDevice9* realDev) {
 
     const bool showcaseMode = prbench::recoilShowcaseEnabled();
     const bool infantryMode = prbench::infantryShowcaseEnabled();
+    const bool deviationMode = prbench::deviationShowcaseEnabled();
     if (showcaseMode) {
         prbench::recoilShowcaseTickFrame(realDev, metrics_->lastFrame().frameIndex);
     }
     if (infantryMode) {
         prbench::infantryShowcaseTickFrame(realDev, metrics_->lastFrame().frameIndex);
     }
+    if (deviationMode) {
+        prbench::deviationShowcaseTickFrame(realDev, metrics_->lastFrame().frameIndex);
+    }
 
-    // In infantry showcase mode, render the 3D client-vs-server debug hitbox overlay
-    // BEFORE video capture so the wireframes and HUD are baked into the captured video.
-    if (infantryMode && prbench::infantryShowcaseWantsOverlay()) {
+    // In infantry or deviation showcase mode, render the 3D/cone overlay
+    // BEFORE video capture so the wireframes/cones are baked into the captured video.
+    const bool wantsBakedOverlay =
+        (infantryMode && prbench::infantryShowcaseWantsOverlay()) ||
+        (deviationMode && prbench::deviationShowcaseWantsOverlay());
+    if (wantsBakedOverlay) {
         if (stateBlock_) stateBlock_->Capture();
 
         IDirect3DSurface9* savedRt = nullptr;
@@ -537,7 +545,12 @@ void Overlay::render(IDirect3DDevice9* realDev) {
         ImGui_ImplDX9_NewFrame();
         ImGui_ImplWin32_NewFrame();
         ImGui::NewFrame();
-        prbench::infantryShowcaseDrawOverlay();
+        if (infantryMode && prbench::infantryShowcaseWantsOverlay()) {
+            prbench::infantryShowcaseDrawOverlay();
+        }
+        if (deviationMode && prbench::deviationShowcaseWantsOverlay()) {
+            prbench::deviationShowcaseDrawOverlay();
+        }
         ImGui::EndFrame();
         if (SUCCEEDED(realDev->BeginScene())) {
             ImGui::Render();
@@ -558,15 +571,19 @@ void Overlay::render(IDirect3DDevice9* realDev) {
         ? prbench::recoilShowcaseShouldCaptureFrame()
         : (infantryMode
             ? prbench::infantryShowcaseShouldCaptureFrame()
-            : (metrics_->isRecording() && metrics_->is3dActive() && metrics_->warmupRemaining() == 0));
+            : (deviationMode
+                ? prbench::deviationShowcaseShouldCaptureFrame()
+                : (metrics_->isRecording() && metrics_->is3dActive() && metrics_->warmupRemaining() == 0)));
     if (!videoFailed_ && !metrics_->config().videoOutPath.empty() && captureThisFrame) {
         if (captureVideoFrame(realDev)) {
             if (showcaseMode) prbench::recoilShowcaseOnVideoFrameWritten();
             if (infantryMode) prbench::infantryShowcaseOnVideoFrameWritten();
+            if (deviationMode) prbench::deviationShowcaseOnVideoFrameWritten();
         }
     }
     if ((showcaseMode && prbench::recoilShowcaseWantsExit()) ||
-        (infantryMode && prbench::infantryShowcaseWantsExit())) {
+        (infantryMode && prbench::infantryShowcaseWantsExit()) ||
+        (deviationMode && prbench::deviationShowcaseWantsExit())) {
         closeVideo();
         ExitProcess(0);
     }

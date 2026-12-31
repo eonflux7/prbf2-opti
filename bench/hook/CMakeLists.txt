@@ -19,6 +19,7 @@ endif()
 
 add_library(bench_d3d9 SHARED
   src/cpu_profiler.cpp
+  src/deviation_showcase.cpp
   src/dllmain.cpp
   src/fast_forward.cpp
   src/infantry_showcase.cpp
