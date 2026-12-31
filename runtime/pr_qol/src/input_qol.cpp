@@ -45,6 +45,7 @@ uintptr_t g_exeBase = 0;
 uintptr_t g_rendBase = 0;
 bool g_kbdOverflowFix = false;
 bool g_fixDroppedTaps = false;
+bool g_fixAxisQuantization = false;
 bool g_zoomSensScale = false;
 float g_zoomSensCoeff = 0.0f;
 float g_adsSensScale = 1.0f;
@@ -431,27 +432,40 @@ void onFocusChanged(bool focused, HWND) {
     }
 }
 
+void pruneConsumedPeakLocked() {
+    size_t drop = 0;
+    while (drop < g_peakQueue.size() && g_peakQueue[drop].seq <= g_lastConsumedSeq) {
+        ++drop;
+    }
+    if (drop > 0) {
+        g_peakQueue.erase(g_peakQueue.begin(),
+                          g_peakQueue.begin() + static_cast<ptrdiff_t>(drop));
+    }
+}
+
 void transferIncomingRawEventsLocked() {
     if (g_incomingEvents.empty()) return;
     const bool mouseActive = g_mouseDeviceActive.load(std::memory_order_relaxed);
-    if (mouseActive && g_sampleQueue.size() > 1024) {
+    if (!mouseActive) {
+        g_incomingEvents.clear();
+        return;
+    }
+    if (g_sampleQueue.size() > 1024) {
         compactQueuePreserveButtons(g_sampleQueue);
     }
-    if (g_peakQueue.size() > 1024) {
-        compactQueuePreserveButtons(g_peakQueue);
+    pruneConsumedPeakLocked();
+    // Never compact g_peakQueue across g_lastConsumedSeq: while in a vehicle/chopper or menu,
+    // peakXYAxis is not called, so compacting would merge old already-consumed deltas into a newer
+    // seq and replay a burst of stale mouse motion on the first frame back on foot. Match retail
+    // MouseDevice::update(0)'s 256-entry cap by dropping stale backlog cleanly.
+    if (g_peakQueue.size() > 256) {
+        g_peakQueue.clear();
     }
     for (auto ev : g_incomingEvents) {
         ev.seq = ++g_nextSeq;
-        if (mouseActive) {
-            g_sampleQueue.push_back(ev);
-        }
-        if (g_peakQueue.size() < 4096) {
+        g_sampleQueue.push_back(ev);
+        if (g_peakQueue.size() < 256) {
             g_peakQueue.push_back(ev);
-        } else if (isPureMotion(ev) && !g_peakQueue.empty()) {
-            g_peakQueue.back().dx += ev.dx;
-            g_peakQueue.back().dy += ev.dy;
-            g_peakQueue.back().timeMs = ev.timeMs;
-            g_peakQueue.back().seq = ev.seq;
         }
     }
     g_incomingEvents.clear();
@@ -503,40 +517,60 @@ bool isHudPointerActive() {
     return hudMgr[proffsets::exe::kHudMgr_PointerEnabledOff] != 0;
 }
 
-// Intercepts ONLY the 2 infantry mouse-look call sites to Soldier::getMouseSpeedMod
-// (0x005A99AF increaseSoldierCameraTransformation and 0x005AE27B handlePlayerInput),
-// leaving all 3 crouch movement-speed call sites and vehicle RotationalBundles untouched.
-// Applies opt-in Uniform Soldier Aiming / focal-length optic scaling and/or ADS scalar,
-// strictly clamped <= retailMod so deployed LMGs / heavy AT can never turn faster than retail PR.
-float __fastcall hookSoldierMouseLookMod(void* soldier, void* /*edx*/) {
-    if (!soldier || !g_origSoldierMouseMod) return 1.0f;
-    const float retailMod = g_origSoldierMouseMod(soldier);
-    if (!(retailMod > 0.0f) || isHudPointerActive()) {
-        return retailMod;
-    }
-    if (!g_zoomSensScale && g_adsSensScale >= 0.9999f) {
-        return retailMod;
-    }
+// Computes the pre-wire aim scale ratio (finalMod / retailMod, clamped to [0.04, 1.0]) for the
+// local human infantry soldier. Applying this scalar to PIMouseLookX/Y BEFORE PlayerAction::set
+// (and identically in MouseDevice::peakXYAxis for render-frame interpolation) ensures the dedicated
+// server (PRBF2_w32ded.exe), local 30Hz prediction, and render-frame camera all integrate the exact
+// same rotation — eliminating MP server aim desync while strictly preserving retail's fairness
+// ceiling (finalMod <= retailMod, so deployed LMGs / heavy AT can never turn faster than retail PR).
+float computeLocalInfantryAimScale() {
+    if (!g_exeBase || !g_origSoldierMouseMod) return 1.0f;
+    if (!g_zoomSensScale && g_adsSensScale >= 0.9999f) return 1.0f;
+    if (isHudPointerActive()) return 1.0f;
 
-    auto* s = static_cast<uint8_t*>(soldier);
-    // IPlayerControlObject subobject at Soldier+0x154 -> getOccupingPlayer() (+0x10)
-    uint8_t* pco = s + 0x154;
-    auto** pcoVt = *reinterpret_cast<void***>(pco);
+    void* pm = *reinterpret_cast<void**>(g_exeBase + proffsets::exe::kGlobal_PlayerManager);
+    if (!pm) return 1.0f;
+    auto** pmVt = *reinterpret_cast<void***>(pm);
     using FnGetPtr = void*(__thiscall*)(void*);
-    void* player = reinterpret_cast<FnGetPtr>(pcoVt[0x10 / 4])(pco);
-    if (!player) return retailMod;
+    void* player = reinterpret_cast<FnGetPtr>(pmVt[0x30 / 4])(pm); // getLocalHumanPlayer
+    if (!player) return 1.0f;
 
-    // IPlayer: getCamera() (+0x17C), getFov() (+0x8C)
     auto** plVt = *reinterpret_cast<void***>(player);
-    void* cam = reinterpret_cast<FnGetPtr>(plVt[0x17C / 4])(player);
-    if (!cam) return retailMod;
+    using FnGetBool = uint8_t(__thiscall*)(void*);
+    if (reinterpret_cast<FnGetBool>(plVt[0x68 / 4])(player) == 0) return 1.0f; // !isAlive
+
+    void* cam = reinterpret_cast<FnGetPtr>(plVt[0x17C / 4])(player); // getCamera
+    if (!cam) return 1.0f;
+
+    // Match BF2FrameInterpolator::interpolate: camera parent must be a CID_SoldierTemplate
+    // (covers on-foot infantry and open-seat passengers with hand weapons; excludes vehicle
+    // drivers/pilots/turrets and free camera).
+    const uint32_t iidObj =
+        *reinterpret_cast<const uint32_t*>(g_exeBase + proffsets::exe::kGlobal_IID_IObject);
+    auto** camVt = *reinterpret_cast<void***>(cam);
+    using FnQI = void*(__thiscall*)(void*, uint32_t);
+    void* camObj = reinterpret_cast<FnQI>(camVt[0x0C / 4])(cam, iidObj);
+    if (!camObj) return 1.0f;
+
+    void* soldier = *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(camObj) + 0x28);
+    if (!soldier) return 1.0f;
+    auto* s = static_cast<uint8_t*>(soldier);
+    void* tmpl = *reinterpret_cast<void* const*>(s + 0x14);
+    if (!tmpl) return 1.0f;
+    auto** tVt = *reinterpret_cast<void***>(tmpl);
+    using FnGetCid = uint32_t(__thiscall*)(void*);
+    const uint32_t cidSoldier = *reinterpret_cast<const uint32_t*>(
+        g_exeBase + proffsets::exe::kGlobal_CID_SoldierTemplate);
+    if (reinterpret_cast<FnGetCid>(tVt[0x10 / 4])(tmpl) != cidSoldier) return 1.0f;
+
+    const float retailMod = g_origSoldierMouseMod(soldier);
+    if (!(retailMod > 1e-5f)) return 1.0f;
 
     using FnGetFloat = float(__thiscall*)(void*);
     const float playerFov = reinterpret_cast<FnGetFloat>(plVt[0x8C / 4])(player);
-    auto** camVt = *reinterpret_cast<void***>(cam);
     const float activeFov = reinterpret_cast<FnGetFloat>(camVt[0x58 / 4])(cam);
     if (!(playerFov > 0.01f && playerFov < 3.1f && activeFov > 0.1f && activeFov < 3.1f)) {
-        return retailMod;
+        return 1.0f;
     }
 
     // Detect active weapon zoom state via IItemContainer (+0x158) -> getItem(m_activeItemIndex +0x1E0)
@@ -555,7 +589,6 @@ float __fastcall hookSoldierMouseLookMod(void* soldier, void* /*edx*/) {
             const uint32_t iidWeapon =
                 *reinterpret_cast<uint32_t*>(g_exeBase + proffsets::exe::kGlobal_IID_IWeaponObject);
             auto** objVt = *reinterpret_cast<void***>(item);
-            using FnQI = void*(__thiscall*)(void*, uint32_t);
             void* weapon = reinterpret_cast<FnQI>(objVt[0x0C / 4])(item, iidWeapon);
             if (weapon) {
                 auto** weapVt = *reinterpret_cast<void***>(weapon);
@@ -591,18 +624,17 @@ float __fastcall hookSoldierMouseLookMod(void* soldier, void* /*edx*/) {
 
     // Fairness ceiling: never exceed retail PR turn speed (preserves deployed LMG / heavy AT limits).
     const float finalMod = (desiredMod < retailMod) ? desiredMod : retailMod;
-    if (finalMod < retailMod - 1e-5f) {
-        g_zoomSensScaledCalls.fetch_add(1, std::memory_order_relaxed);
+    if (finalMod >= retailMod - 1e-5f) {
+        return 1.0f;
     }
-    return finalMod;
+    g_zoomSensScaledCalls.fetch_add(1, std::memory_order_relaxed);
+    return std::clamp(finalMod / retailMod, 0.04f, 1.0f);
 }
 
-// Intercepts ONLY the local 30 Hz input packing call in GameClient::sampleInput (0x005C0361 ->
-// PlayerAction::set 0x005BC890). Retail PR scales axes by 2048.0f and truncates toward zero via
-// _ftol2, losing 20%-100% of slow micro-tracking deltas on high-DPI / low-sens / high-zoom optics
-// while peakXYAxis renders unquantized deltas (causing 33ms snap-back). Carrying the exact 1/2048
-// fractional residual across ticks (delta-sigma error diffusion) preserves 100% of slow movement
-// while keeping local prediction and server packets bit-identical via action.get(input) at 0x005C0370.
+// Intercepts local 30 Hz input packing in GameClient::sampleInput (0x005C0361, MP client) and
+// GameServer::processLocalPlayersInputs (0x004C984E, SP/listen server) -> PlayerAction::set (0x005BC890).
+// Applies pre-wire infantry zoom/ADS sensitivity scaling (keeping client & server bit-identical)
+// and optional delta-sigma rounding on PIMouseLookX/Y to eliminate retail _ftol2 truncation loss.
 void __fastcall hookSampleInputActionSet(void* actionPtr, void* /*edx*/, const void* playerInput) {
     if (g_origPlayerActionSet) {
         g_origPlayerActionSet(actionPtr, playerInput);
@@ -612,6 +644,12 @@ void __fastcall hookSampleInputActionSet(void* actionPtr, void* /*edx*/, const v
         g_axisQuantRem[1] = 0.0;
         g_axisIdleTicks[0] = 0;
         g_axisIdleTicks[1] = 0;
+        return;
+    }
+
+    const float aimScale = computeLocalInfantryAimScale();
+    const bool applyAimScale = (aimScale < 0.9999f);
+    if (!g_fixAxisQuantization && !applyAimScale) {
         return;
     }
 
@@ -638,7 +676,12 @@ void __fastcall hookSampleInputActionSet(void* actionPtr, void* /*edx*/, const v
             g_axisIdleTicks[i] = 0;
             continue;
         }
-        const double v = static_cast<double>(rawF);
+        const double v = static_cast<double>(rawF) * static_cast<double>(aimScale);
+        if (!g_fixAxisQuantization) {
+            double scaled = std::clamp(v * kAxisScale, -32767.0, 32767.0);
+            mAxis[axis] = static_cast<int16_t>(scaled);
+            continue;
+        }
         if (std::fabs(v) < 1e-9) {
             if (++g_axisIdleTicks[i] >= 4) {
                 g_axisQuantRem[i] = 0.0;
@@ -674,57 +717,65 @@ void __fastcall hookSampleInputActionSet(void* actionPtr, void* /*edx*/, const v
 }
 
 void __fastcall hookMousePeakXYAxis(void* thisPtr, void* /*edx*/, float* outX, float* outY) {
+    float x = 0.0f;
+    float y = 0.0f;
+
     if (!isRawMouseRegistered()) {
-        if (g_origMousePeakXY) g_origMousePeakXY(thisPtr, outX, outY);
-        return;
-    }
+        if (g_origMousePeakXY) g_origMousePeakXY(thisPtr, &x, &y);
+    } else {
+        // Drain any WM_INPUT reports that arrived during the simulation/object-update phase so the
+        // rendered camera reflects the freshest mouse deltas right before bf2Render->render().
+        const uint32_t fresh = drainPendingRawInputMessages();
+        if (fresh > 0) {
+            g_preRenderDrains.fetch_add(fresh, std::memory_order_relaxed);
+        }
 
-    // Drain any WM_INPUT reports that arrived during the simulation/object-update phase so the
-    // rendered camera reflects the freshest mouse deltas right before bf2Render->render().
-    const uint32_t fresh = drainPendingRawInputMessages();
-    if (fresh > 0) {
-        g_preRenderDrains.fetch_add(fresh, std::memory_order_relaxed);
-    }
+        // Match retail MouseDevice::peakXYAxis (0x006D8200): drain the peak queue and sum ONLY
+        // events whose sequence number is strictly greater than m_lastConsumedSeq (0x100(%esi)).
+        // This prevents double-counting deltas already applied by MouseDevice::update(dt) on
+        // 30Hz simulation tick frames (which otherwise caused snap-back and 1px oscillation).
+        double rx = 0.0;
+        double ry = 0.0;
+        EnterCriticalSection(&g_rawCs);
+        transferIncomingRawEventsLocked();
+        for (const auto& ev : g_peakQueue) {
+            if (ev.seq > g_lastConsumedSeq) {
+                rx += static_cast<double>(ev.dx);
+                ry += static_cast<double>(ev.dy);
+            }
+        }
+        g_peakQueue.clear();
+        LeaveCriticalSection(&g_rawCs);
 
-    // Match retail MouseDevice::peakXYAxis (0x006D8200): drain the peak queue and sum ONLY
-    // events whose sequence number is strictly greater than m_lastConsumedSeq (0x100(%esi)).
-    // This prevents double-counting deltas already applied by MouseDevice::update(dt) on
-    // 30Hz simulation tick frames (which otherwise caused snap-back and 1px oscillation).
-    double rx = 0.0;
-    double ry = 0.0;
-    EnterCriticalSection(&g_rawCs);
-    transferIncomingRawEventsLocked();
-    for (const auto& ev : g_peakQueue) {
-        if (ev.seq > g_lastConsumedSeq) {
-            rx += static_cast<double>(ev.dx);
-            ry += static_cast<double>(ev.dy);
+        x = static_cast<float>(rx);
+        y = static_cast<float>(ry);
+
+        void* map = getActiveControlMap();
+        if (map) {
+            x = controlMapGetAxisScale(map, 0) * x;
+            x = controlMapGetMouseSens(map) * x;
+            y = controlMapGetAxisScale(map, 1) * y;
+            y = controlMapGetMouseSens(map) * y;
+            // Match ControlMap::axisToAxis (0x006AE858) yaw/pitch factor parity so render-frame
+            // interpolation and 30Hz simulation ticks agree when yawFactor != pitchFactor.
+            const float yawF = controlMapGetYawFactor(map);
+            const float pitchF = controlMapGetPitchFactor(map);
+            if (yawF > pitchF && pitchF > 0.0f) {
+                x *= (yawF / pitchF);
+            }
+            if (pitchF > yawF && yawF > 0.0f) {
+                y *= (pitchF / yawF);
+            }
+            if (controlMapGetInvertMouse(map)) {
+                y = -y;
+            }
         }
     }
-    g_peakQueue.clear();
-    LeaveCriticalSection(&g_rawCs);
 
-    float x = static_cast<float>(rx);
-    float y = static_cast<float>(ry);
-
-    void* map = getActiveControlMap();
-    if (map) {
-        x = controlMapGetAxisScale(map, 0) * x;
-        x = controlMapGetMouseSens(map) * x;
-        y = controlMapGetAxisScale(map, 1) * y;
-        y = controlMapGetMouseSens(map) * y;
-        // Match ControlMap::axisToAxis (0x006AE858) yaw/pitch factor parity so render-frame
-        // interpolation and 30Hz simulation ticks agree when yawFactor != pitchFactor.
-        const float yawF = controlMapGetYawFactor(map);
-        const float pitchF = controlMapGetPitchFactor(map);
-        if (yawF > pitchF && pitchF > 0.0f) {
-            x *= (yawF / pitchF);
-        }
-        if (pitchF > yawF && yawF > 0.0f) {
-            y *= (pitchF / yawF);
-        }
-        if (controlMapGetInvertMouse(map)) {
-            y = -y;
-        }
+    const float aimScale = computeLocalInfantryAimScale();
+    if (aimScale < 0.9999f) {
+        x *= aimScale;
+        y *= aimScale;
     }
 
     if (outX) *outX = x;
@@ -754,6 +805,9 @@ void __fastcall hookMouseUpdate(void* thisPtr, void* /*edx*/, float dt) {
     uint8_t curActive = self[0x30];
     const uint32_t coopMode = *reinterpret_cast<const uint32_t*>(self + 0x08); // 0 = IDM_EXCLUSIVE
     g_mouseDeviceActive.store(curActive != 0, std::memory_order_relaxed);
+    if (curActive != 0) {
+        syncFocusFromForeground();
+    }
     updateCursorClip(curActive != 0, coopMode);
     if (curActive != 0 && s_prevActive == 0) {
         s_pendingActiveReclaim = true;
@@ -842,6 +896,7 @@ void __fastcall hookMouseUpdate(void* thisPtr, void* /*edx*/, float dt) {
         if (consumed > 0) {
             g_sampleQueue.erase(g_sampleQueue.begin(),
                                 g_sampleQueue.begin() + static_cast<ptrdiff_t>(consumed));
+            pruneConsumedPeakLocked();
         }
         LeaveCriticalSection(&g_rawCs);
 
@@ -909,8 +964,10 @@ void __fastcall hookMouseUpdate(void* thisPtr, void* /*edx*/, float dt) {
     static uint64_t s_lastLegacyAct = 0;
 
     const uint32_t curEpoch = getFocusGainEpoch();
+    bool reclaimedNow = false;
     if (!s_reclaimedAfterInit || curEpoch != s_seenFocusEpoch || s_pendingActiveReclaim) {
         if (ensureRawMouseRegistered(true)) {
+            reclaimedNow = true;
             s_reclaimedAfterInit = true;
             s_pendingActiveReclaim = false;
             s_seenFocusEpoch = curEpoch;
@@ -922,7 +979,9 @@ void __fastcall hookMouseUpdate(void* thisPtr, void* /*edx*/, float dt) {
         }
     } else if (s_deferredReclaimAtMs > 0.0 && now >= s_deferredReclaimAtMs) {
         s_deferredReclaimAtMs = 0.0;
-        ensureRawMouseRegistered(true);
+        if (!isRawMouseOwnedByGameWindow()) {
+            reclaimedNow = ensureRawMouseRegistered(true);
+        }
     } else if (isAppFocused() && now - s_lastActivityCheckMs >= s_watchdogBackoffMs) {
         s_lastActivityCheckMs = now;
         uint64_t curRaw = g_rawPacketCount.load(std::memory_order_relaxed);
@@ -932,11 +991,14 @@ void __fastcall hookMouseUpdate(void* thisPtr, void* /*edx*/, float dt) {
         } else if (!isRawMouseOwnedByGameWindow() || curLegacy != s_lastLegacyAct) {
             // Raw input ownership lost or legacy mouse messages arriving while WM_INPUT is flat;
             // reclaim with exponential backoff so overlays/Wine never thrash registration.
-            ensureRawMouseRegistered(true);
+            reclaimedNow = ensureRawMouseRegistered(true);
             s_watchdogBackoffMs = std::min(s_watchdogBackoffMs * 2.0, 1000.0);
         }
         s_lastRawPkts = curRaw;
         s_lastLegacyAct = curLegacy;
+    }
+    if (reclaimedNow) {
+        updateCursorClip(true, coopMode);
     }
 
     if (g_pollTimeMs == 0.0) {
@@ -1114,6 +1176,7 @@ void installInputQol(uintptr_t exeBase, uintptr_t rendBase, const QolConfig& cfg
     g_rendBase = rendBase;
     g_kbdOverflowFix = cfg.kbdOverflowFix;
     g_fixDroppedTaps = cfg.fixDroppedTaps;
+    g_fixAxisQuantization = cfg.fixAxisQuantization;
     g_zoomSensScale = cfg.zoomSensScale;
     g_zoomSensCoeff = std::clamp(cfg.zoomSensCoeff, 0.0f, 3.0f);
     g_adsSensScale = std::clamp(cfg.adsSensScale, 0.1f, 1.0f);
@@ -1125,6 +1188,10 @@ void installInputQol(uintptr_t exeBase, uintptr_t rendBase, const QolConfig& cfg
     g_qpcFreqMs = (freq.QuadPart > 0) ? (static_cast<double>(freq.QuadPart) / 1000.0) : 1.0;
 
     bool focusRegistered = false;
+    bool peakHooked = false;
+    static const uint8_t kMousePeakExpected[7] = {0x55, 0x8B, 0xEC, 0x53, 0x8B, 0x5D, 0x08};
+    void* mousePeakTarget = reinterpret_cast<void*>(exeBase + proffsets::exe::kFn_MouseDevice_PeakXYAxis);
+
     if (cfg.rawInput) {
         if (!g_rawCsInit) {
             InitializeCriticalSection(&g_rawCs);
@@ -1132,7 +1199,7 @@ void installInputQol(uintptr_t exeBase, uintptr_t rendBase, const QolConfig& cfg
         }
         g_incomingEvents.reserve(512);
         g_sampleQueue.reserve(512);
-        g_peakQueue.reserve(512);
+        g_peakQueue.reserve(256);
 
         // Belt-and-suspenders: bump MouseDevice::init DIPROP_BUFFERSIZE 0x80 -> 0x400
         static const uint8_t kMouseBufExpected[7] = {0xC7, 0x45, 0xFC, 0x80, 0x00, 0x00, 0x00};
@@ -1146,10 +1213,6 @@ void installInputQol(uintptr_t exeBase, uintptr_t rendBase, const QolConfig& cfg
         static const uint8_t kMouseUpdExpected[6] = {0x55, 0x8B, 0xEC, 0x51, 0x53, 0x56};
         void* mouseUpdTarget = reinterpret_cast<void*>(exeBase + proffsets::exe::kFn_MouseDevice_Update);
 
-        // Hook MouseDevice::peakXYAxis (0x006D8200: 55 8B EC 53 8B 5D 08)
-        static const uint8_t kMousePeakExpected[7] = {0x55, 0x8B, 0xEC, 0x53, 0x8B, 0x5D, 0x08};
-        void* mousePeakTarget = reinterpret_cast<void*>(exeBase + proffsets::exe::kFn_MouseDevice_PeakXYAxis);
-
         if (verifyBytes(mouseUpdTarget, kMouseUpdExpected, sizeof(kMouseUpdExpected)) &&
             verifyBytes(mousePeakTarget, kMousePeakExpected, sizeof(kMousePeakExpected))) {
             void* mouseUpdTramp = installDetour(mouseUpdTarget,
@@ -1162,8 +1225,8 @@ void installInputQol(uintptr_t exeBase, uintptr_t rendBase, const QolConfig& cfg
                                                  reinterpret_cast<void**>(&g_origMousePeakXY));
 
             if (mouseUpdTramp && mousePeakTramp) {
+                peakHooked = true;
                 registerRawInputCallback(&onRawInput);
-                registerRawMouseDataCallback(&processRawMouseData);
                 registerSetCursorGuardCallback(&isRhooksHardwareCursorActive);
                 registerFocusCallback(&onFocusChanged);
                 focusRegistered = true;
@@ -1253,40 +1316,56 @@ void installInputQol(uintptr_t exeBase, uintptr_t rendBase, const QolConfig& cfg
         }
     }
 
-    if (cfg.fixAxisQuantization) {
-        // GameClient::sampleInput (0x005C0361): call 0x005BC890 (PlayerAction::set)
-        g_origPlayerActionSet = reinterpret_cast<FnPlayerActionSet>(
-            exeBase + proffsets::exe::kFn_PlayerAction_Set);
-        static const uint8_t kCallActSetExpected[5] = {0xE8, 0x2A, 0xC5, 0xFF, 0xFF};
-        void* actSetSite = reinterpret_cast<void*>(exeBase + proffsets::exe::kCallSite_SampleInput_ActSet);
-        bool okAct = verifyBytes(actSetSite, kCallActSetExpected, sizeof(kCallActSetExpected)) &&
-                     patchCall(actSetSite, reinterpret_cast<const void*>(&hookSampleInputActionSet));
-        if (okAct && !focusRegistered) {
-            registerFocusCallback(&onFocusChanged);
-            focusRegistered = true;
-        }
-        if (logFn) {
-            logFn("fix_axis_quantization: %s at %p", okAct ? "installed" : "mismatch", actSetSite);
+    const bool wantZoomScaling = (cfg.zoomSensScale || cfg.adsSensScale < 0.9999f);
+    if (wantZoomScaling) {
+        g_origSoldierMouseMod = reinterpret_cast<FnSoldierGetMouseMod>(
+            exeBase + proffsets::exe::kFn_Soldier_GetMouseSpeedMod);
+        if (!peakHooked) {
+            if (verifyBytes(mousePeakTarget, kMousePeakExpected, sizeof(kMousePeakExpected))) {
+                void* mousePeakTramp = installDetour(mousePeakTarget,
+                                                     reinterpret_cast<const void*>(&hookMousePeakXYAxis),
+                                                     kMousePeakExpected, sizeof(kMousePeakExpected),
+                                                     reinterpret_cast<void**>(&g_origMousePeakXY));
+                peakHooked = (mousePeakTramp != nullptr);
+            }
         }
     }
 
-    if (cfg.zoomSensScale || cfg.adsSensScale < 0.9999f) {
-        // Patch ONLY the 2 infantry mouse-look call sites to Soldier::getMouseSpeedMod (0x005A61A0),
-        // keeping crouch movement speed (0x005A69AC/0x005A7CA7/0x005AC13F) and vehicles untouched.
-        g_origSoldierMouseMod = reinterpret_cast<FnSoldierGetMouseMod>(
-            exeBase + proffsets::exe::kFn_Soldier_GetMouseSpeedMod);
-        static const uint8_t kCallIncCamExpected[5] = {0xE8, 0xEC, 0xC7, 0xFF, 0xFF};
-        static const uint8_t kCallInputExpected[5]  = {0xE8, 0x20, 0x7F, 0xFF, 0xFF};
-        void* incCamSite = reinterpret_cast<void*>(exeBase + proffsets::exe::kCallSite_Soldier_IncCam_Mod);
-        void* inputSite  = reinterpret_cast<void*>(exeBase + proffsets::exe::kCallSite_Soldier_Input_Mod);
-        bool okInc = verifyBytes(incCamSite, kCallIncCamExpected, sizeof(kCallIncCamExpected)) &&
-                     patchCall(incCamSite, reinterpret_cast<const void*>(&hookSoldierMouseLookMod));
-        bool okInp = verifyBytes(inputSite, kCallInputExpected, sizeof(kCallInputExpected)) &&
-                     patchCall(inputSite, reinterpret_cast<const void*>(&hookSoldierMouseLookMod));
-        if (logFn) {
-            logFn("zoom_sens_scale: installed incCam=%d input=%d (usa=%d coeff=%.2f ads=%.2f)",
-                  okInc ? 1 : 0, okInp ? 1 : 0, cfg.zoomSensScale ? 1 : 0,
-                  g_zoomSensCoeff, g_adsSensScale);
+    if (cfg.fixAxisQuantization || wantZoomScaling) {
+        // Patch both local-human PlayerAction::set call sites:
+        //   - GameClient::sampleInput (0x005C0361, dedicated MP)
+        //   - GameServer::processLocalPlayersInputs (0x004C984E, SP / listen server)
+        g_origPlayerActionSet = reinterpret_cast<FnPlayerActionSet>(
+            exeBase + proffsets::exe::kFn_PlayerAction_Set);
+        static const uint8_t kCallActSetExpected[5] = {0xE8, 0x2A, 0xC5, 0xFF, 0xFF};
+        static const uint8_t kCallSrvActExpected[5] = {0xE8, 0x3D, 0x30, 0x0F, 0x00};
+        void* actSetSite = reinterpret_cast<void*>(exeBase + proffsets::exe::kCallSite_SampleInput_ActSet);
+        void* srvActSite = reinterpret_cast<void*>(exeBase + proffsets::exe::kCallSite_ServerLocalInput_ActSet);
+        bool okClient = verifyBytes(actSetSite, kCallActSetExpected, sizeof(kCallActSetExpected)) &&
+                        patchCall(actSetSite, reinterpret_cast<const void*>(&hookSampleInputActionSet));
+        bool okServer = verifyBytes(srvActSite, kCallSrvActExpected, sizeof(kCallSrvActExpected)) &&
+                        patchCall(srvActSite, reinterpret_cast<const void*>(&hookSampleInputActionSet));
+        if ((okClient || okServer) && !focusRegistered) {
+            registerFocusCallback(&onFocusChanged);
+            focusRegistered = true;
+        }
+        if (cfg.fixAxisQuantization && logFn) {
+            if (okClient && okServer) {
+                logFn("fix_axis_quantization: installed (client=%p server=%p)", actSetSite, srvActSite);
+            } else {
+                logFn("fix_axis_quantization: mismatch (client=%d server=%d sites=%p,%p)",
+                      okClient ? 1 : 0, okServer ? 1 : 0, actSetSite, srvActSite);
+            }
+        }
+        if (wantZoomScaling && logFn) {
+            if (okClient && okServer && peakHooked) {
+                logFn("zoom_sens_scale: installed pre-wire (usa=%d coeff=%.2f ads=%.2f)",
+                      cfg.zoomSensScale ? 1 : 0, g_zoomSensCoeff, g_adsSensScale);
+            } else {
+                logFn("zoom_sens_scale: mismatch (client=%d server=%d peak=%d usa=%d coeff=%.2f ads=%.2f)",
+                      okClient ? 1 : 0, okServer ? 1 : 0, peakHooked ? 1 : 0,
+                      cfg.zoomSensScale ? 1 : 0, g_zoomSensCoeff, g_adsSensScale);
+            }
         }
     }
 }

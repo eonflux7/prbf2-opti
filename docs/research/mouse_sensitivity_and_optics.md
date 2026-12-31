@@ -104,18 +104,18 @@ Because FOV scaling is patched out in `PRBF2.exe`, **every ADS sensitivity diffe
 
 Because `ObjectTemplate.zoom.mouseSpeedMod 0.2` is a pure linear input multiplier — **not** an angular-velocity clamp like vehicle `RotationalBundle::maxSpeed` — in vanilla PR any player with a higher sensitivity or a mouse hardware DPI clutch button (e.g., 800 → 4000 DPI) can already turn a deployed LMG faster within its prone/deploy yaw-pitch arc.
 
-To keep `pr_qol.dll` **100% fair and faithful to PR's design intent**:
+To keep `pr_qol.dll` **100% fair, MP-server-synchronized, and faithful to PR's design intent**:
 1. **Strict `<= retail` ceiling (`finalMod = min(desiredMod, retailMod)`):** Opt-in zoom/ADS scaling in `pr_qol.dll` may only *reduce* sensitivity on magnified optics or ADS — it can **never** increase turning speed above retail `Soldier::getMouseSpeedMod()` on deployed LMGs, heavy AT, or snipers.
-2. **Mouse-look call sites only (`0x005A99AF`, `0x005AE27B`):** Never hook `Soldier::getMouseSpeedMod` globally so crouch movement speed (`0x005A69AC`, `0x005A7CA7`, `0x005AC13F`) remains 100% identical to retail.
-3. **Zero vehicle interference:** Never alter `RotationalBundle` turret traverse speeds or caps.
+2. **Pre-wire scaling (client == server parity):** Rather than patching `Soldier::getMouseSpeedMod()` downstream (which would cause dedicated `PRBF2_w32ded.exe` servers to integrate unscaled `PIMouseLookX/Y` with retail `mouseSpeedMod` and snap the client's aim forward 1 RTT later), `pr_qol.dll` multiplies `PIMouseLookX/Y` by `scaleRatio = finalMod / retailMod` **before** `PlayerAction::set` (`0x005C0361` in MP `GameClient::sampleInput` and `0x004C984E` in SP `GameServer::processLocalPlayersInputs`) and identically inside `MouseDevice::peakXYAxis` (`0x006D8200`). Dedicated server, local 30 Hz prediction, and render-frame interpolation all compute `delta * scaleRatio * retailMod == delta * finalMod` with zero desync, and crouch movement speed (`0x005A69AC`, `0x005A7CA7`, `0x005AC13F`) remains untouched.
+3. **Zero vehicle interference:** Scaling activates strictly when the local player's active camera parent has template class `CID_SoldierTemplate` (on-foot infantry and open-seat passengers with hand weapons), leaving vehicle pilots, drivers, and `RotationalBundle` turrets completely untouched.
 
 ---
 
 ## 4. `pr_qol.dll` Implementation Design
 
 1. **Opt-in Uniform Soldier Aiming / Focal-Length Scaling (`zoom_sens_scale = 0`, `zoom_sens_coeff = 0.0`):**
-   - Intercepts only the 2 mouse-look `call 0x005A61A0` instructions (`0x005A99AF` and `0x005AE27B`).
-   - Reads `player->getFov()` (`IPlayer +0x8C`) and `camera->getActiveFOV()` (`ICameraObject +0x58`).
+   - Computes `scaleRatio = min(desiredMod, retailMod) / retailMod` in `computeLocalInfantryAimScale()` using retail `Soldier::getMouseSpeedMod` (`0x005A61A0`), `player->getFov()` (`IPlayer +0x8C`), and `camera->getActiveFOV()` (`ICameraObject +0x58`).
+   - Applies `scaleRatio` pre-wire to `PIMouseLookX/Y` in `hookSampleInputActionSet` (`0x005C0361` MP / `0x004C984E` SP) and identically in `hookMousePeakXYAxis` (`0x006D8200`, installed even when `raw_input = 0`).
    - Computes Monitor Distance scaling:
      - `zoom_sens_coeff == 0.0`: true focal-length / 0% Monitor Distance ($\frac{\tan(\theta_{\text{cur}}/2)}{\tan(\theta_{\text{base}}/2)}$).
      - `zoom_sens_coeff > 0.0` (e.g. `1.0` = linear FOV, `1.33` = BF4 133% USA): $\frac{\arctan(c \cdot \tan(\theta_{\text{cur}}/2))}{\arctan(c \cdot \tan(\theta_{\text{base}}/2))}$.

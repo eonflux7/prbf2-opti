@@ -462,6 +462,8 @@ float g_visErrYaw = 0.0f;
 void* g_visLastSoldier = nullptr;
 int64_t g_visLastQpc = 0;
 int64_t g_visQpcFreq = 0;
+int64_t g_lastRecoilShotQpc = 0;
+void* g_lastRecoilShotSoldier = nullptr;
 
 // Layer 2 visual-only 1P positional reconciliation error state (infantry & driven vehicles)
 float g_visPosErr[3] = {0.0f, 0.0f, 0.0f};
@@ -2548,6 +2550,20 @@ void __fastcall hookRecoilPostFire(void* recoilFace, void* /*edx*/, void* event)
     }
     if (!isLocal) return;
 
+    // Record active recoil window so Layer 2 aim snap smoothing only runs on real post-fire
+    // recoil reconciliations (never introducing post-stop aim drift during non-firing mouse look).
+    LARGE_INTEGER shotLi{};
+    QueryPerformanceCounter(&shotLi);
+    if (g_visQpcFreq <= 0) {
+        LARGE_INTEGER freqLi{};
+        QueryPerformanceFrequency(&freqLi);
+        g_visQpcFreq = (freqLi.QuadPart > 0) ? freqLi.QuadPart : 1;
+    }
+    g_lastRecoilShotQpc = shotLi.QuadPart;
+    g_lastRecoilShotSoldier = (localVeh && localVeh == localDefVeh) ? localVeh : localDefVeh;
+
+    if (!g_cfg.fixRecoilReplay) return;
+
     const int32_t fireIdx = getCurrentInputIndexNet();
     const float pitchRecoil = *reinterpret_cast<const float*>(rf + 0x80);
     const float yawRecoil = *reinterpret_cast<const float*>(rf + 0x84);
@@ -2657,8 +2673,9 @@ bool __fastcall hookHandleControlObjectState(void* gameClientIface, void* /*edx*
                         RecoilShotRecord& rec = g_recoilShots[slot];
                         if (!rec.valid) continue;
 
-                        // Retire long-expired shot records (> 64 ticks behind ackIndex)
-                        if (ackIndex - rec.fireInputIndex > 64) {
+                        // Retire long-expired shot records (> 64 ticks behind ackIndex) or stale
+                        // records left over after a map change / reconnect resets ackIndex to 0.
+                        if ((ackIndex - rec.fireInputIndex) > 64 || (rec.fireInputIndex - ackIndex) > 256) {
                             rec.valid = false;
                             continue;
                         }
@@ -2928,6 +2945,29 @@ bool __fastcall hookGhostReadControlObjectState(void* ghostMgr, void* /*edx*/, v
         return ok;
     }
 
+    // Only smooth aim reconciliations inside an active post-fire recoil window (<= 1.5s since
+    // the local soldier's last SoldierBasedRecoilComp::postFire). Non-firing aim corrections
+    // (packet jitter, prone turn clamps, vehicle exit) stay instant 1:1 with zero coasting.
+    bool inRecoilWindow = false;
+    if (g_lastRecoilShotQpc > 0 && g_lastRecoilShotSoldier == post.soldier) {
+        LARGE_INTEGER nowLi{};
+        QueryPerformanceCounter(&nowLi);
+        if (g_visQpcFreq <= 0) {
+            LARGE_INTEGER freqLi{};
+            QueryPerformanceFrequency(&freqLi);
+            g_visQpcFreq = (freqLi.QuadPart > 0) ? freqLi.QuadPart : 1;
+        }
+        const int64_t deltaQpc = nowLi.QuadPart - g_lastRecoilShotQpc;
+        if (deltaQpc >= 0 &&
+            static_cast<double>(deltaQpc) / static_cast<double>(g_visQpcFreq) <= 1.5) {
+            inRecoilWindow = true;
+        }
+    }
+    if (!inRecoilWindow) {
+        g_visLastSoldier = post.soldier;
+        return ok;
+    }
+
     const float dx = post.pos[0] - pre.pos[0];
     const float dy = post.pos[1] - pre.pos[1];
     const float dz = post.pos[2] - pre.pos[2];
@@ -3060,11 +3100,28 @@ void applyRecoilSnapSmoothing(void* frameInterpThis, void* pushEntryFn) {
     };
     static_assert(sizeof(NetFiEntry) == 68, "BF2FrameInterpolator::Entry must be 68 bytes");
 
-    NetFiEntry entry{};
-    entry.object = camObj;
-    std::memcpy(entry.transform, origRel, sizeof(entry.transform));
-    reinterpret_cast<FnFiPushEntryNet>(pushEntryFn)(
-        static_cast<uint8_t*>(frameInterpThis) + 0x1C, &entry);
+    // Avoid double-pushing camObj if it is already queued in BF2FrameInterpolator::m_entries
+    auto* fiBytes = static_cast<uint8_t*>(frameInterpThis);
+    auto* first = *reinterpret_cast<NetFiEntry* const*>(fiBytes + 0x20);
+    auto* last = *reinterpret_cast<NetFiEntry* const*>(fiBytes + 0x24);
+    bool alreadyQueued = false;
+    if (first && last > first) {
+        const size_t nEntries = static_cast<size_t>(last - first);
+        if (nEntries <= 8192u) {
+            for (const NetFiEntry* it = first; it != last; ++it) {
+                if (it->object == camObj) {
+                    alreadyQueued = true;
+                    break;
+                }
+            }
+        }
+    }
+    if (!alreadyQueued) {
+        NetFiEntry entry{};
+        entry.object = camObj;
+        std::memcpy(entry.transform, origRel, sizeof(entry.transform));
+        reinterpret_cast<FnFiPushEntryNet>(pushEntryFn)(fiBytes + 0x1C, &entry);
+    }
 
     // Compose Rx(effErrPitch) * origRel_3x3 * Ry(effErrYaw) in BF2 row-major convention.
     // Algebraically equals Rx(pitch + errP) * Ry(yaw + errY) for standard camera matrices while
@@ -4241,34 +4298,40 @@ void installNetQol(uintptr_t exeBase, const QolConfig& cfg, LogFn logFn) {
         }
     }
 
-    if (cfg.fixRecoilReplay) {
+    if (cfg.fixRecoilReplay || cfg.recoilSnapSmoothMs > 0) {
         // SoldierBasedRecoilComp::postFire (0x006092B0): 55 8B EC 83 EC 10
+        // Always hook when recoil_snap_smooth_ms > 0 too so aim snap smoothing stays strictly
+        // gated to active post-fire recoil windows.
         static const uint8_t kPostFireExpected[6] = {0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x10};
         void* pfTarget = reinterpret_cast<void*>(exeBase + proffsets::exe::kFn_SoldierRecoil_PostFire);
         void* pfTramp = installDetour(pfTarget, reinterpret_cast<const void*>(&hookRecoilPostFire),
                                       kPostFireExpected, sizeof(kPostFireExpected),
                                       reinterpret_cast<void**>(&g_origRecoilPostFire));
 
-        // GameClient::handleControlObjectState (0x004D4B30): 55 8B EC 81 EC 3C 01 00 00
-        static const uint8_t kCtrlExpected[9] = {0x55, 0x8B, 0xEC, 0x81, 0xEC, 0x3C, 0x01, 0x00, 0x00};
-        void* ctrlTarget = reinterpret_cast<void*>(exeBase + proffsets::exe::kFn_GameClient_HandleCtrlState);
-        void* ctrlTramp = installDetour(ctrlTarget, reinterpret_cast<const void*>(&hookHandleControlObjectState),
-                                        kCtrlExpected, sizeof(kCtrlExpected),
-                                        reinterpret_cast<void**>(&g_origHandleCtrlObjState));
+        if (cfg.fixRecoilReplay) {
+            // GameClient::handleControlObjectState (0x004D4B30): 55 8B EC 81 EC 3C 01 00 00
+            static const uint8_t kCtrlExpected[9] = {0x55, 0x8B, 0xEC, 0x81, 0xEC, 0x3C, 0x01, 0x00, 0x00};
+            void* ctrlTarget = reinterpret_cast<void*>(exeBase + proffsets::exe::kFn_GameClient_HandleCtrlState);
+            void* ctrlTramp = installDetour(ctrlTarget, reinterpret_cast<const void*>(&hookHandleControlObjectState),
+                                            kCtrlExpected, sizeof(kCtrlExpected),
+                                            reinterpret_cast<void**>(&g_origHandleCtrlObjState));
 
-        // Vanilla BF2 fallback (no conflict with rhooks.dll, which bypasses 0x00609170 via 0x006096DB/EB):
-        // SoldierBasedRecoilComp::getRecoil (0x00609170): 55 8B EC 83 EC 08
-        static const uint8_t kGetRecoilExpected[6] = {0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x08};
-        void* grTarget = reinterpret_cast<void*>(exeBase + proffsets::exe::kFn_SoldierRecoil_GetRecoil);
-        void* grTramp = installDetour(grTarget, reinterpret_cast<const void*>(&hookRecoilGetRecoil),
-                                      kGetRecoilExpected, sizeof(kGetRecoilExpected),
-                                      reinterpret_cast<void**>(&g_origRecoilGetRecoil));
+            // Vanilla BF2 fallback (no conflict with rhooks.dll, which bypasses 0x00609170 via 0x006096DB/EB):
+            // SoldierBasedRecoilComp::getRecoil (0x00609170): 55 8B EC 83 EC 08
+            static const uint8_t kGetRecoilExpected[6] = {0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x08};
+            void* grTarget = reinterpret_cast<void*>(exeBase + proffsets::exe::kFn_SoldierRecoil_GetRecoil);
+            void* grTramp = installDetour(grTarget, reinterpret_cast<const void*>(&hookRecoilGetRecoil),
+                                          kGetRecoilExpected, sizeof(kGetRecoilExpected),
+                                          reinterpret_cast<void**>(&g_origRecoilGetRecoil));
 
-        if (logFn) {
-            logFn("fix_recoil_replay: postFire=%d(%p) handleCtrlObjState=%d(%p) vanillaGetRecoil=%d(%p)",
-                  pfTramp ? 1 : 0, pfTarget, ctrlTramp ? 1 : 0, ctrlTarget, grTramp ? 1 : 0, grTarget);
+            if (logFn) {
+                logFn("fix_recoil_replay: postFire=%d(%p) handleCtrlObjState=%d(%p) vanillaGetRecoil=%d(%p)",
+                      pfTramp ? 1 : 0, pfTarget, ctrlTramp ? 1 : 0, ctrlTarget, grTramp ? 1 : 0, grTarget);
+            }
+            resolveRhooksRecoilCacheOnce(false);
+        } else if (logFn) {
+            logFn("recoil_snap_smooth: postFire window gate=%d(%p)", pfTramp ? 1 : 0, pfTarget);
         }
-        resolveRhooksRecoilCacheOnce(false);
     }
 
     if (cfg.recoilSnapSmoothMs > 0 || cfg.posSnapSmoothMs > 0) {

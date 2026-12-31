@@ -8,7 +8,6 @@
 namespace prqol {
 
 using RawInputCallback = void (*)(HRAWINPUT hRawInput);
-using RawMouseDataCallback = void (*)(const RAWMOUSE& mouse);
 using FocusCallback = void (*)(bool focused, HWND hwnd);
 using KeyCallback = void (*)(uint32_t vkCode, bool isSysKey, HWND hwnd);
 using SetCursorGuardCallback = bool (*)();
@@ -16,7 +15,6 @@ using MainThreadTickCallback = void (*)();
 
 bool installWindowHook(uintptr_t exeBase, LogFn logFn);
 void registerRawInputCallback(RawInputCallback cb);
-void registerRawMouseDataCallback(RawMouseDataCallback cb);
 void registerFocusCallback(FocusCallback cb);
 void registerKeyCallback(KeyCallback cb);
 void registerSetCursorGuardCallback(SetCursorGuardCallback cb);
@@ -24,6 +22,7 @@ void registerMainThreadTickCallback(MainThreadTickCallback cb);
 
 HWND getGameHwnd();
 bool isAppFocused();
+void syncFocusFromForeground();
 bool isRawMouseRegistered();
 bool isRawMouseOwnedByGameWindow();
 void requestRawMouseRegistration();
