@@ -457,7 +457,24 @@ void driveActorMovement(uint32_t relTick, void* soldier, float* inputs, uint64_t
         }
     };
 
-    if (g_scenario.rfind("closeup", 0) == 0) {
+    if (g_scenario == "closeup_strafe_ads") {
+        // Enemy looks straight at observer while ADS and strafes left/right across center:
+        //   0..1  : toggle ADS (PIAltFire)
+        //   2..20 : strafe right (+1.0) to step off center
+        //  21..58 : strafe left (-1.0) crossing center at steady full ADS strafe speed
+        //  59..96 : strafe right (+1.0) crossing center in opposite direction
+        wantPose(0);
+        if (relTick == 0u || relTick == 1u) {
+            inputs[31] = 1.0f;
+            *mapFlags |= (1ULL << 31);
+        } else if (relTick >= 2u && relTick < 21u) {
+            setStrafe(1.0f);
+        } else if (relTick >= 21u && relTick < 59u) {
+            setStrafe(-1.0f);
+        } else if (relTick >= 59u && relTick < 97u) {
+            setStrafe(1.0f);
+        }
+    } else if (g_scenario.rfind("closeup", 0) == 0) {
         // Stationary full-height hitbox inspection:
         //   0..44  (1.5s): standing still (relaxed / hipfire stance)
         //  45..46        : toggle ADS (PIAltFire) so enemy raises weapon
@@ -903,6 +920,9 @@ void sampleFrameOverlayState(void* realDevPtr) {
             const float dz = s.vel[2] * dtF;
             s.rootPos[0] += dx; s.rootPos[1] += dy; s.rootPos[2] += dz;
             s.headCenter[0] += dx; s.headCenter[1] += dy; s.headCenter[2] += dz;
+            if (s.camValid) {
+                s.camPos[0] += dx; s.camPos[1] += dy; s.camPos[2] += dz;
+            }
             for (uint32_t i = 0; i < s.capsuleCount; ++i) {
                 s.capsules[i].p0[0] += dx; s.capsules[i].p0[1] += dy; s.capsules[i].p0[2] += dz;
                 s.capsules[i].p1[0] += dx; s.capsules[i].p1[1] += dy; s.capsules[i].p1[2] += dz;

@@ -148,6 +148,23 @@ SCENARIOS = {
         "act_pitch": 0.0,
         "frames": 300,
     },
+    "closeup_strafe_ads": {
+        "map": "test_bootcamp",
+        "gamemode": "gpm_cq",
+        "layer": 64,
+        # Observer ADS (4x ACOG) 12.5m away facing +X
+        "obs_pos": (-360.0, 25.05, 25.0),
+        "obs_rot": (90.0, 0.0, 0.0),
+        "obs_yaw": 90.0,
+        "obs_pitch": 3.2,
+        "obs_ads": 1,
+        # Actor 12.5m away looking STRAIGHT AT observer (-X => yaw=-90), strafing left/right in ADS
+        "act_pos": (-347.5, 25.05, 25.0),
+        "act_rot": (-90.0, 0.0, 0.0),
+        "act_yaw": -90.0,
+        "act_pitch": 0.0,
+        "frames": 200,
+    },
 }
 
 # Deterministic network profiles (RTT ms, jitter amplitude ms, deterministic drop period packets)
