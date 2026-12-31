@@ -25,6 +25,7 @@ add_library(bench_d3d9 SHARED
   src/infantry_showcase.cpp
   src/load_profiler.cpp
   src/metrics.cpp
+  src/mouse_showcase.cpp
   src/overlay.cpp
   src/proxy_d3d9.cpp
   src/recoil_showcase.cpp

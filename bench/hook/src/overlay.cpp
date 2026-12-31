@@ -1,6 +1,7 @@
 #include "overlay.h"
 #include "deviation_showcase.h"
 #include "infantry_showcase.h"
+#include "mouse_showcase.h"
 #include "recoil_showcase.h"
 #include "pr_offsets.h"
 
@@ -48,7 +49,7 @@ bool __fastcall hookLoadGameLogicIsDone(void* self, void* /*edx*/) {
             if (loading1 || loading2) {
                 s_sawLoadingFlag = true;
             } else {
-                const bool oneShot = prbench::recoilShowcaseEnabled() || prbench::infantryShowcaseEnabled() || prbench::deviationShowcaseEnabled();
+                const bool oneShot = prbench::recoilShowcaseEnabled() || prbench::infantryShowcaseEnabled() || prbench::deviationShowcaseEnabled() || prbench::mouseShowcaseEnabled();
                 if (oneShot && !s_sawLoadingFlag) {
                     return g_origLoadLogicIsDone ? g_origLoadLogicIsDone(self) : false;
                 }
@@ -392,7 +393,7 @@ void Overlay::render(IDirect3DDevice9* realDev) {
         if (metrics_->is3dActive()) {
             removeDirectAutoReadyHook();
             autoJoin_ = false;
-        } else if (prbench::recoilShowcaseEnabled() || prbench::infantryShowcaseEnabled() || prbench::deviationShowcaseEnabled()) {
+        } else if (prbench::recoilShowcaseEnabled() || prbench::infantryShowcaseEnabled() || prbench::deviationShowcaseEnabled() || prbench::mouseShowcaseEnabled()) {
             // In live multiplayer showcases, hookLoadGameLogicIsDone fires MenuEvent(15)
             // once after loading flags clear; avoid duplicate pushEvent(15) retries.
         } else if (!autoJoinLoadReady_) {
@@ -499,6 +500,7 @@ void Overlay::render(IDirect3DDevice9* realDev) {
     const bool showcaseMode = prbench::recoilShowcaseEnabled();
     const bool infantryMode = prbench::infantryShowcaseEnabled();
     const bool deviationMode = prbench::deviationShowcaseEnabled();
+    const bool mouseMode = prbench::mouseShowcaseEnabled();
     if (showcaseMode) {
         prbench::recoilShowcaseTickFrame(realDev, metrics_->lastFrame().frameIndex);
     }
@@ -507,6 +509,9 @@ void Overlay::render(IDirect3DDevice9* realDev) {
     }
     if (deviationMode) {
         prbench::deviationShowcaseTickFrame(realDev, metrics_->lastFrame().frameIndex);
+    }
+    if (mouseMode) {
+        prbench::mouseShowcaseTickFrame(realDev, metrics_->lastFrame().frameIndex);
     }
 
     // In infantry or deviation showcase mode, render the 3D/cone overlay
@@ -583,7 +588,8 @@ void Overlay::render(IDirect3DDevice9* realDev) {
     }
     if ((showcaseMode && prbench::recoilShowcaseWantsExit()) ||
         (infantryMode && prbench::infantryShowcaseWantsExit()) ||
-        (deviationMode && prbench::deviationShowcaseWantsExit())) {
+        (deviationMode && prbench::deviationShowcaseWantsExit()) ||
+        (mouseMode && prbench::mouseShowcaseWantsExit())) {
         closeVideo();
         ExitProcess(0);
     }

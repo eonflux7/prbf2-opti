@@ -10,6 +10,7 @@
 #include "load_profiler.h"
 #include "deviation_showcase.h"
 #include "infantry_showcase.h"
+#include "mouse_showcase.h"
 #include "recoil_showcase.h"
 #include "win_sandbox.h"
 
@@ -141,6 +142,7 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
         prbench::shutdownRecoilShowcase();
         prbench::shutdownInfantryShowcase();
         prbench::shutdownDeviationShowcase();
+        prbench::shutdownMouseShowcase();
         HMODULE qolMod = g_qolDll ? g_qolDll : g_optDll;
         if (qolMod) {
             using FnVoid = void(WINAPI*)();
@@ -190,6 +192,7 @@ IDirect3D9* WINAPI Direct3DCreate9(UINT SDKVersion) {
     prbench::initRecoilShowcaseAtDirect3DCreate9();
     prbench::initInfantryShowcaseAtDirect3DCreate9();
     prbench::initDeviationShowcaseAtDirect3DCreate9();
+    prbench::initMouseShowcaseAtDirect3DCreate9();
     loadOptDllOnce();
     if (!loadRealD3D9()) return nullptr;
     IDirect3D9* realD3D = pDirect3DCreate9(SDKVersion);
