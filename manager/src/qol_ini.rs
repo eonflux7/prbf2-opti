@@ -30,6 +30,7 @@ pub struct PrQolConfig {
     pub fix_remote_turret_interp: bool,
     pub fix_remote_vehicle_interp: bool,
     pub fix_remote_projectile_interp: bool,
+    pub remote_weapon_deviation: bool,
     pub fix_recoil_replay: bool,
     pub recoil_snap_smooth_ms: i32, // 0 = off, else 10..=150 ms visual camera reconciliation tau
 
@@ -121,6 +122,7 @@ impl PrQolConfig {
             fix_remote_turret_interp: true,
             fix_remote_vehicle_interp: false,
             fix_remote_projectile_interp: false,
+            remote_weapon_deviation: false,
             fix_recoil_replay: true,
             recoil_snap_smooth_ms: 35,
             frame_pacer: true,
@@ -178,6 +180,7 @@ impl PrQolConfig {
         c.fix_remote_turret_interp = false;
         c.fix_remote_vehicle_interp = false;
         c.fix_remote_projectile_interp = false;
+        c.remote_weapon_deviation = false;
         c.fix_recoil_replay = false;
         c.recoil_snap_smooth_ms = 0;
         c.frame_pacer = false;
@@ -289,6 +292,7 @@ impl PrQolConfig {
                 "fix_remote_turret_interp" => cfg.fix_remote_turret_interp = parse_bool(v),
                 "fix_remote_vehicle_interp" => cfg.fix_remote_vehicle_interp = parse_bool(v),
                 "fix_remote_projectile_interp" => cfg.fix_remote_projectile_interp = parse_bool(v),
+                "remote_weapon_deviation" => cfg.remote_weapon_deviation = parse_bool(v),
                 "fix_recoil_replay" => cfg.fix_recoil_replay = parse_bool(v),
                 "recoil_snap_smooth_ms" => {
                     if let Ok(n) = v.parse::<i32>() {
@@ -483,6 +487,10 @@ impl PrQolConfig {
         out.push_str(&format!(
             "fix_remote_projectile_interp = {}\n",
             b(self.fix_remote_projectile_interp)
+        ));
+        out.push_str(&format!(
+            "remote_weapon_deviation = {}\n",
+            b(self.remote_weapon_deviation)
         ));
         out.push_str(&format!(
             "fix_recoil_replay = {}\n",
@@ -693,6 +701,7 @@ mod tests {
         cfg.fix_remote_turret_interp = true;
         cfg.fix_remote_vehicle_interp = true;
         cfg.fix_remote_projectile_interp = true;
+        cfg.remote_weapon_deviation = true;
         cfg.fix_recoil_replay = true;
         cfg.recoil_snap_smooth_ms = 50;
         cfg.fix_interp_time_precision = false;
@@ -766,6 +775,7 @@ mod tests {
             assert!(!cfg.net_qos_priority);
             assert!(!cfg.fix_remote_vehicle_interp);
             assert!(!cfg.fix_remote_projectile_interp);
+            assert!(!cfg.remote_weapon_deviation);
             assert_eq!(cfg.anisotropy, 0);
             assert!(!cfg.msaa_atoc);
             assert_eq!(cfg.shadow_map_size, 0);

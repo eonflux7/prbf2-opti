@@ -78,6 +78,8 @@ using FnHandleCtrlObjState = bool(__thiscall*)(void* gameClientIface, void* stre
                                                uint32_t serverTick, float deltaTime);
 using FnGhostReadCtrlState = bool(__thiscall*)(void* ghostMgr, void* stream);
 using FnFiPushEntryNet = void(__thiscall*)(void* entriesVec, const void* entry);
+using FnGameClientStepWorld = bool(__thiscall*)(void* gameClient, float dt);
+using FnDeviationPostFire = void(__thiscall*)(void* devCompIface, void* event);
 
 FnSetConnectionType g_origSetConnType = nullptr;
 FnUdpSocketCreate g_origUdpCreate = nullptr;
@@ -96,6 +98,8 @@ FnRecoilPostFire g_origRecoilPostFire = nullptr;
 FnRecoilGetRecoil g_origRecoilGetRecoil = nullptr;
 FnHandleCtrlObjState g_origHandleCtrlObjState = nullptr;
 FnGhostReadCtrlState g_origGhostReadCtrlState = nullptr;
+FnGameClientStepWorld g_origStepWorld = nullptr;
+FnDeviationPostFire g_origDeviationPostFire = nullptr;
 
 FnSetSockOpt g_fnSetSockOpt = nullptr;
 FnGetSockOpt g_fnGetSockOpt = nullptr;
@@ -147,6 +151,42 @@ std::atomic<uint64_t> g_recoilVanillaOverrides{0};
 std::atomic<uint64_t> g_recoilSnapsSmoothed{0};
 std::atomic<uint64_t> g_recoilSmoothFrames{0};
 std::atomic<uint32_t> g_recoilMaxSnapMdeg{0};
+std::atomic<uint64_t> g_remoteDevSoldierTicks{0};
+std::atomic<uint64_t> g_remoteDevVehicleTicks{0};
+std::atomic<uint64_t> g_remoteDevShots{0};
+std::atomic<uint64_t> g_remoteDevSpreadShots{0};
+std::atomic<uint32_t> g_remoteDevShotSeq{0};
+
+// ---------------------------------------------------------------------------
+// Opt-in client-side remote weapon deviation prediction (remote_weapon_deviation)
+// ---------------------------------------------------------------------------
+// Exact 0x118-byte PE io::PlayerInput layout (4-byte aligned via lo/hi mappingFlags
+// so Clang/MinGW and MSVC 7.1 pass identical 0x118-byte stack frames to __thiscall
+// IWeaponObject::updateDeviation (+0xC0, ret 0x11C)).
+struct RemotePlayerInput {
+    float inputs[64];
+    uint32_t mappingFlagsLo;
+    uint32_t mappingFlagsHi;
+    uint32_t dword0;
+    uint32_t dword1;
+    uint32_t flag;
+    uint32_t pad;
+};
+static_assert(sizeof(RemotePlayerInput) == 0x118, "RemotePlayerInput must match 0x118-byte io::PlayerInput");
+static_assert(alignof(RemotePlayerInput) == 4, "RemotePlayerInput must remain 4-byte aligned for i386 MSVC ABI");
+
+struct RemoteSoldierDevTrack {
+    void* soldier = nullptr;
+    uint32_t lastTick = 0;
+    float prevYaw = 0.0f;
+    float prevPitch = 0.0f;
+    int32_t prevPose = 0;
+    int32_t prevReqPose = 0;
+    uint8_t prevGrounded = 1;
+};
+
+constexpr size_t kRemoteDevTrackSlots = 256;
+RemoteSoldierDevTrack g_remoteSoldierDevTrack[kRemoteDevTrackSlots] = {};
 
 // ---------------------------------------------------------------------------
 // Layer 1: inputIndex-keyed recoil replay alignment (SoldierBasedRecoilComp + rhooks.dll)
@@ -2114,6 +2154,410 @@ void applyRecoilSnapSmoothing(void* frameInterpThis, void* pushEntryFn) {
     g_recoilSmoothFrames.fetch_add(1, std::memory_order_relaxed);
 }
 
+// ---------------------------------------------------------------------------
+// Opt-in remote weapon deviation prediction (remote_weapon_deviation)
+// ---------------------------------------------------------------------------
+// In retail BF2/PR, SoldierDeviationComp::updateDeviation (0x0060AD60) and
+// SimpleDeviationComp::updateDeviation (0x0060B190) are only invoked from
+// Soldier/PCO::handlePlayerInput (local player on client). Every remote player's
+// weapon therefore keeps m_deviation == 0.0f permanently on the client, causing
+// all remote unnetworked projectiles & tracers to fly as 0-spread lasers.
+//
+// Here we:
+//  1) Run IWeaponObject::updateDeviation (+0xC0) once per 30 Hz GameClient::stepWorld
+//     tick for active ghosted remote soldiers (reconstructing movement, turning, and
+//     jump/prone transitions from SoldierNetworkable replicated fields) and remote
+//     vehicles/emplacements (SimpleDeviationComp needs only firing state + fireDev decay).
+//  2) In DeviationComp::postFire (0x00623770), mix a per-shot remote table index into
+//     GameClient::m_currentInputIndex (+0xCC) strictly for remote shooters (restoring it
+//     immediately), so demo playback (where local m_currentInputIndex stays 0) and
+//     simultaneous remote shooters sample independent g_normalTable[1024] entries while
+//     leaving the local player 100% untouched.
+namespace {
+
+bool isGameLogicServer() {
+    if (!g_exeBase) return true;
+    void* gameLogic = *reinterpret_cast<void**>(g_exeBase + proffsets::exe::kGlobal_GameLogic);
+    if (!gameLogic || !isReadable(gameLogic, 4)) return true;
+    void** vt = *reinterpret_cast<void***>(gameLogic);
+    if (!vt || !isReadable(vt + (0x13C / 4), 4)) return true;
+    using FnIsServer = bool(__thiscall*)(void*);
+    return reinterpret_cast<FnIsServer>(vt[0x13C / 4])(gameLogic);
+}
+
+uint32_t getObjectTemplateClassId(void* obj) {
+    if (!obj || !isReadable(obj, 0x18)) return 0;
+    void* tmpl = *reinterpret_cast<void**>(static_cast<uint8_t*>(obj) + 0x14);
+    if (!tmpl || !isReadable(tmpl, 4)) return 0;
+    void** vt = *reinterpret_cast<void***>(tmpl);
+    if (!vt || !isReadable(vt + (0x10 / 4), 4)) return 0;
+    using FnGetCid = uint32_t(__thiscall*)(void*);
+    return reinterpret_cast<FnGetCid>(vt[0x10 / 4])(tmpl);
+}
+
+void* queryObjectInterface(void* obj, uint32_t iid) {
+    if (!obj || !isReadable(obj, 4)) return nullptr;
+    void** vt = *reinterpret_cast<void***>(obj);
+    if (!vt || !isReadable(vt + (0x0C / 4), 4)) return nullptr;
+    using FnQI = void*(__thiscall*)(void*, uint32_t);
+    return reinterpret_cast<FnQI>(vt[0x0C / 4])(obj, iid);
+}
+
+void callWeaponUpdateDeviation(void* weaponObj, const RemotePlayerInput& input, bool movementState) {
+    if (!weaponObj || !g_exeBase) return;
+    const uint32_t iidWeapon = *reinterpret_cast<const uint32_t*>(
+        g_exeBase + proffsets::exe::kGlobal_IID_IWeaponObject);
+    void* weaponIface = queryObjectInterface(weaponObj, iidWeapon);
+    if (!weaponIface || !isReadable(weaponIface, 4)) return;
+    void** wvt = *reinterpret_cast<void***>(weaponIface);
+    if (!wvt || !isReadable(wvt + (0xC0 / 4), 4)) return;
+    using FnUpdateDev = void(__thiscall*)(void*, RemotePlayerInput, uint32_t);
+    reinterpret_cast<FnUpdateDev>(wvt[0xC0 / 4])(weaponIface, input, movementState ? 1u : 0u);
+}
+
+void updateRemoteSoldierDeviation(void* soldier, int32_t playerId, uint32_t tick) {
+    if (!soldier || !isReadable(soldier, 0x260)) return;
+    auto* sb = static_cast<uint8_t*>(soldier);
+
+    // Skip ragdolling soldiers
+    if (*reinterpret_cast<void* const*>(sb + 0x254) != nullptr) return;
+
+    // Guard SoldierDeviationComp::updateDeviation's unchecked [soldier+0x48]+0xFA read when unparented
+    void* parent = *reinterpret_cast<void* const*>(sb + 0x28);
+    uint8_t* responsePhys = *reinterpret_cast<uint8_t* const*>(sb + 0x48);
+    if (!parent && (!responsePhys || !isReadable(responsePhys + 0xFA, 1))) return;
+
+    // Guard SoldierDeviationComp::updateDeviation's fatal Debug(DEBUGTYPE_6) on pose > 3
+    const int32_t pose = *reinterpret_cast<const int32_t*>(sb + 0x230);
+    if (pose < 0 || pose > 3) return;
+    const int32_t reqPose = *reinterpret_cast<const int32_t*>(sb + 0x234);
+    const uint8_t grounded = (!parent && responsePhys) ? *(responsePhys + 0xFA) : 1u;
+
+    const uint32_t iidPco = *reinterpret_cast<const uint32_t*>(
+        g_exeBase + proffsets::exe::kGlobal_IID_IPlayerControlObject);
+    void* soldierPco = queryObjectInterface(soldier, iidPco);
+    if (!soldierPco || !isReadable(soldierPco, 4)) return;
+    void** pcoVt = *reinterpret_cast<void***>(soldierPco);
+    if (!pcoVt || !isReadable(pcoVt + (0x74 / 4), 4)) return;
+
+    using FnGetActiveWeapon = void*(__thiscall*)(void*, int);
+    void* weaponObj = reinterpret_cast<FnGetActiveWeapon>(pcoVt[0x74 / 4])(soldierPco, 0);
+    if (!weaponObj) return;
+
+    const uint32_t iidWeapon = *reinterpret_cast<const uint32_t*>(
+        g_exeBase + proffsets::exe::kGlobal_IID_IWeaponObject);
+    void* weaponIface = queryObjectInterface(weaponObj, iidWeapon);
+    if (!weaponIface || !isReadable(weaponIface, 4)) return;
+    void** wvt = *reinterpret_cast<void***>(weaponIface);
+    if (!wvt || !isReadable(wvt + (0x10C / 4), 4)) return;
+
+    RemotePlayerInput input{};
+    bool movementState = false;
+
+    // Pull latest SoldierNetworkable UPDATE record (updated on every ghost packet, not just full updates)
+    float smFwd = *reinterpret_cast<const float*>(sb + 0x22C);
+    float smStrafe = *reinterpret_cast<const float*>(sb + 0x228);
+    float vx = 0.0f, vy = 0.0f, vz = 0.0f;
+    bool haveNetVel = false;
+
+    void** sobjVt = *reinterpret_cast<void***>(soldier);
+    if (sobjVt && isReadable(sobjVt + (0xD4 / 4), 4)) {
+        using FnGetNet = void*(__thiscall*)(void*);
+        void* net = reinterpret_cast<FnGetNet>(sobjVt[0xD4 / 4])(soldier);
+        if (net && isReadable(net, 0x20)) {
+            uint8_t* netObj = *reinterpret_cast<uint8_t* const*>(static_cast<uint8_t*>(net) + 0x18);
+            if (netObj && isReadable(netObj - 0x20, 0x40)) {
+                const uint32_t head = *reinterpret_cast<const uint32_t*>(netObj - 0x14);
+                uint8_t* updates = *reinterpret_cast<uint8_t* const*>(netObj + 0x18);
+                if (updates && head < 4u) {
+                    uint8_t* newest = updates + static_cast<size_t>(head) * 0xA0u;
+                    if (isReadable(newest, 0xA0)) {
+                        const float netFwd = *reinterpret_cast<const float*>(newest + 0x64);
+                        const float netStrafe = *reinterpret_cast<const float*>(newest + 0x68);
+                        if (std::isfinite(netFwd)) smFwd = netFwd;
+                        if (std::isfinite(netStrafe)) smStrafe = netStrafe;
+                        const float nvx = *reinterpret_cast<const float*>(newest + 0x14);
+                        const float nvy = *reinterpret_cast<const float*>(newest + 0x18);
+                        const float nvz = *reinterpret_cast<const float*>(newest + 0x1C);
+                        if (std::isfinite(nvx) && std::isfinite(nvy) && std::isfinite(nvz)) {
+                            vx = nvx; vy = nvy; vz = nvz;
+                            haveNetVel = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    const float facing = *reinterpret_cast<const float*>(sb + 0x224);
+    const float lookLR = *reinterpret_cast<const float*>(sb + 0x240);
+    const float pitch = *reinterpret_cast<const float*>(sb + 0x238);
+    const float yaw = (std::isfinite(facing) ? facing : 0.0f) +
+                      (std::isfinite(lookLR) ? lookLR : 0.0f);
+
+    // 1) Movement speed deviation (only when unparented; seated soldiers zero movement axes in retail)
+    if (!parent) {
+        bool movingFwd = std::isfinite(smFwd) && std::fabs(smFwd) > 0.08f;
+        bool movingStrafe = std::isfinite(smStrafe) && std::fabs(smStrafe) > 0.08f;
+        if (!movingFwd && !movingStrafe && haveNetVel) {
+            const float horizSq = vx * vx + vz * vz;
+            if (horizSq > 0.12f) { // > ~0.35 m/s fallback if smoothed axes weren't sent yet
+                constexpr float kDegToRad = 0.017453292519943295f;
+                const float rad = (std::isfinite(facing) ? facing : 0.0f) * kDegToRad;
+                const float fwdX = std::sin(rad);
+                const float fwdZ = std::cos(rad);
+                const float fwdComp = vx * fwdX + vz * fwdZ;
+                const float rightComp = vx * fwdZ - vz * fwdX;
+                if (std::fabs(fwdComp) > 0.25f) movingFwd = true;
+                if (std::fabs(rightComp) > 0.25f) movingStrafe = true;
+            }
+        }
+        if (movingFwd) {
+            input.inputs[3] = 1.0f; // PIThrottle
+            input.mappingFlagsLo |= (1u << 3);
+        }
+        if (movingStrafe) {
+            input.inputs[0] = 1.0f; // PIYaw (strafe)
+            input.mappingFlagsLo |= (1u << 0);
+        }
+    }
+
+    // 2) Turn & jump/prone transition tracking keyed by playerId
+    const size_t slot = static_cast<size_t>(static_cast<uint32_t>(playerId) & (kRemoteDevTrackSlots - 1));
+    RemoteSoldierDevTrack& tr = g_remoteSoldierDevTrack[slot];
+    const uint32_t dtTicks = tick - tr.lastTick;
+
+    if (tr.soldier == soldier && dtTicks >= 1u && dtTicks <= 4u &&
+        std::isfinite(yaw) && std::isfinite(pitch)) {
+        const float invDt = 1.0f / static_cast<float>(dtTicks);
+        const float dYaw = wrapAngle180(yaw - tr.prevYaw) * invDt;
+        const float dPitch = (pitch - tr.prevPitch) * invDt;
+
+        // Ignore teleports / wrap spikes; filter 12-bit ghost angle quantization steps (~0.18 deg yaw, ~0.044 deg pitch)
+        if (std::fabs(dYaw) <= 90.0f && std::fabs(dPitch) <= 60.0f) {
+            using FnGetMouseMod = float(__thiscall*)(void*);
+            float mouseMod = reinterpret_cast<FnGetMouseMod>(wvt[0x10C / 4])(weaponIface);
+            if (!std::isfinite(mouseMod)) mouseMod = 1.0f;
+            mouseMod = std::clamp(mouseMod, 0.15f, 1.0f);
+            const float denom = 5.0f * mouseMod; // g_lookFactorX/Y (5.0f) * weapon mouseSpeedMod
+
+            if (std::fabs(dYaw) > 0.25f) {
+                const float mouseX = std::clamp(std::fabs(dYaw) / denom, 0.0f, 15.0f);
+                if (mouseX > 0.01f) {
+                    input.inputs[4] = mouseX; // PIMouseLookX
+                    input.mappingFlagsLo |= (1u << 4);
+                }
+            }
+            if (std::fabs(dPitch) > 0.15f) {
+                const float mouseY = std::clamp(std::fabs(dPitch) / denom, 0.0f, 15.0f);
+                if (mouseY > 0.01f) {
+                    input.inputs[5] = mouseY; // PIMouseLookY
+                    input.mappingFlagsLo |= (1u << 5);
+                }
+            }
+        }
+
+        if (!parent) {
+            const bool jumpTakeoff = (tr.prevGrounded != 0 && grounded == 0 && vy > 0.5f);
+            const bool proneChange = (pose == 2 && tr.prevPose != 2) ||
+                                     (tr.prevPose == 2 && pose != 2) ||
+                                     (reqPose == 2 && tr.prevReqPose != 2);
+            if (jumpTakeoff || proneChange) {
+                movementState = true;
+            }
+        }
+    }
+
+    tr.soldier = soldier;
+    tr.lastTick = tick;
+    tr.prevYaw = std::isfinite(yaw) ? yaw : 0.0f;
+    tr.prevPitch = std::isfinite(pitch) ? pitch : 0.0f;
+    tr.prevPose = pose;
+    tr.prevReqPose = reqPose;
+    tr.prevGrounded = grounded;
+
+    using FnUpdateDev = void(__thiscall*)(void*, RemotePlayerInput, uint32_t);
+    reinterpret_cast<FnUpdateDev>(wvt[0xC0 / 4])(weaponIface, input, movementState ? 1u : 0u);
+    g_remoteDevSoldierTicks.fetch_add(1, std::memory_order_relaxed);
+}
+
+void updateRemoteVehicleDeviation(void* pco) {
+    if (!pco || !isReadable(pco, 4)) return;
+    void** pcoVt = *reinterpret_cast<void***>(pco);
+    if (!pcoVt || !isReadable(pcoVt + (0x74 / 4), 4)) return;
+
+    using FnGetActiveWeapon = void*(__thiscall*)(void*, int);
+    auto fnGetWeapon = reinterpret_cast<FnGetActiveWeapon>(pcoVt[0x74 / 4]);
+
+    RemotePlayerInput zeroInput{};
+    void* seen[3] = {nullptr, nullptr, nullptr};
+    int seenCount = 0;
+
+    for (int slot = 0; slot < 3; ++slot) {
+        void* w = fnGetWeapon(pco, slot);
+        if (!w) continue;
+        bool dup = false;
+        for (int j = 0; j < seenCount; ++j) {
+            if (seen[j] == w) { dup = true; break; }
+        }
+        if (dup) continue;
+        seen[seenCount++] = w;
+        callWeaponUpdateDeviation(w, zeroInput, false);
+        g_remoteDevVehicleTicks.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void updateRemotePlayersDeviation() {
+    if (!g_exeBase || isGameLogicServer()) return;
+
+    void* playerMgr = *reinterpret_cast<void**>(g_exeBase + proffsets::exe::kGlobal_PlayerManager);
+    if (!playerMgr || !isReadable(playerMgr, 4)) return;
+    void** pmVt = *reinterpret_cast<void***>(playerMgr);
+    if (!pmVt || !isReadable(pmVt + (0x40 / 4), 4)) return;
+
+    using FnGetLocalPlayer = void*(__thiscall*)(void*);
+    using FnGetPlayersList = void*(__thiscall*)(void*);
+    void* localPlayer = reinterpret_cast<FnGetLocalPlayer>(pmVt[0x30 / 4])(playerMgr);
+    void* listObj = reinterpret_cast<FnGetPlayersList>(pmVt[0x40 / 4])(playerMgr);
+    if (!listObj || !isReadable(listObj, 8)) return;
+
+    void* head = *reinterpret_cast<void* const*>(static_cast<uint8_t*>(listObj) + 0x04);
+    if (!head || !isReadable(head, 12)) return;
+
+    const uint32_t tick = *reinterpret_cast<const uint32_t*>(
+        g_exeBase + proffsets::exe::kGlobal_WorldPrefTickCount);
+    const uint32_t cidSoldier = *reinterpret_cast<const uint32_t*>(
+        g_exeBase + proffsets::exe::kGlobal_CID_SoldierTemplate);
+    const uint32_t iidPco = *reinterpret_cast<const uint32_t*>(
+        g_exeBase + proffsets::exe::kGlobal_IID_IPlayerControlObject);
+
+    void* node = *reinterpret_cast<void* const*>(head);
+    for (int guard = 0; node && node != head && guard < 256; ++guard) {
+        if (!isReadable(node, 12)) break;
+        void* player = *reinterpret_cast<void* const*>(static_cast<uint8_t*>(node) + 0x08);
+        node = *reinterpret_cast<void* const*>(node);
+
+        if (!player || player == localPlayer || !isReadable(player, 4)) continue;
+        void** pVt = *reinterpret_cast<void***>(player);
+        if (!pVt || !isReadable(pVt + (0x68 / 4), 4)) continue;
+
+        using FnGetAlive = bool(__thiscall*)(void*);
+        if (!reinterpret_cast<FnGetAlive>(pVt[0x68 / 4])(player)) continue;
+
+        using FnGetVehicle = void*(__thiscall*)(void*);
+        void* vehicle = reinterpret_cast<FnGetVehicle>(pVt[0x44 / 4])(player);
+        if (!vehicle || !isReadable(vehicle, 4)) continue;
+
+        void** vVt = *reinterpret_cast<void***>(vehicle);
+        if (!vVt || !isReadable(vVt + (0xD4 / 4), 4)) continue;
+        using FnGetNet = void*(__thiscall*)(void*);
+        void* net = reinterpret_cast<FnGetNet>(vVt[0xD4 / 4])(vehicle);
+        if (!net || !isReadable(net, 0x10)) continue;
+        if (*(static_cast<const uint8_t*>(net) + 0x0C) == 0) continue; // !m_ghostActive
+
+        using FnGetId = int32_t(__thiscall*)(void*);
+        const int32_t playerId = reinterpret_cast<FnGetId>(pVt[0x50 / 4])(player);
+
+        if (getObjectTemplateClassId(vehicle) == cidSoldier) {
+            updateRemoteSoldierDeviation(vehicle, playerId, tick);
+            continue;
+        }
+
+        // Vehicle / emplacement PCO (or open seat carrying a child soldier)
+        void* pco = nullptr;
+        void* walk = vehicle;
+        for (int hops = 0; walk && hops < 8; ++hops) {
+            pco = queryObjectInterface(walk, iidPco);
+            if (pco) break;
+            if (!isReadable(walk, 0x2C)) break;
+            walk = *reinterpret_cast<void* const*>(static_cast<uint8_t*>(walk) + 0x28);
+        }
+        if (!pco || !isReadable(pco, 4)) continue;
+        void** pcoVt = *reinterpret_cast<void***>(pco);
+        if (!pcoVt || !isReadable(pcoVt + (0x140 / 4), 4)) continue;
+
+        using FnIsChildSoldier = bool(__thiscall*)(void*);
+        using FnGetOccObj = void*(__thiscall*)(void*);
+        if (reinterpret_cast<FnIsChildSoldier>(pcoVt[0x140 / 4])(pco)) {
+            void* occupant = reinterpret_cast<FnGetOccObj>(pcoVt[0x14 / 4])(pco);
+            if (occupant && getObjectTemplateClassId(occupant) == cidSoldier) {
+                updateRemoteSoldierDeviation(occupant, playerId, tick);
+                continue;
+            }
+        }
+        updateRemoteVehicleDeviation(pco);
+    }
+}
+
+bool __fastcall hookGameClientStepWorld(void* thisPtr, void* /*edx*/, float dt) {
+    updateRemotePlayersDeviation();
+    return g_origStepWorld(thisPtr, dt);
+}
+
+void __fastcall hookDeviationCompPostFire(void* devCompIface, void* /*edx*/, void* event) {
+    if (!g_exeBase || !devCompIface || isGameLogicServer()) {
+        g_origDeviationPostFire(devCompIface, event);
+        return;
+    }
+
+    // Resolve firearm owner via GenericFireArm::m_player weak pointer (+0x1E4 -> ctrl+4)
+    auto* dc = static_cast<uint8_t*>(devCompIface);
+    void* firearm = isReadable(dc - 0x04, 8) ? *reinterpret_cast<void* const*>(dc - 0x04) : nullptr;
+    void* owner = nullptr;
+    if (firearm && isReadable(firearm, 0x1E8)) {
+        void* weakCtrl = *reinterpret_cast<void* const*>(static_cast<uint8_t*>(firearm) + 0x1E4);
+        if (weakCtrl && isReadable(weakCtrl, 8)) {
+            owner = *reinterpret_cast<void* const*>(static_cast<uint8_t*>(weakCtrl) + 0x04);
+        }
+    }
+
+    void* localPlayer = nullptr;
+    void* playerMgr = *reinterpret_cast<void**>(g_exeBase + proffsets::exe::kGlobal_PlayerManager);
+    if (playerMgr && isReadable(playerMgr, 4)) {
+        void** pmVt = *reinterpret_cast<void***>(playerMgr);
+        if (pmVt && isReadable(pmVt + (0x30 / 4), 4)) {
+            using FnGetLocalPlayer = void*(__thiscall*)(void*);
+            localPlayer = reinterpret_cast<FnGetLocalPlayer>(pmVt[0x30 / 4])(playerMgr);
+        }
+    }
+
+    // Never touch the local player's deterministic m_currentInputIndex
+    if (localPlayer && owner == localPlayer) {
+        g_origDeviationPostFire(devCompIface, event);
+        return;
+    }
+
+    uint8_t* gameClient = *reinterpret_cast<uint8_t**>(g_exeBase + proffsets::exe::kGlobal_GameClient);
+    if (!gameClient || !isReadable(gameClient + proffsets::exe::kGameClient_CurrentInputIdxOff, 4)) {
+        g_origDeviationPostFire(devCompIface, event);
+        return;
+    }
+
+    const float curDev = isReadable(dc + 0x04, 4) ? *reinterpret_cast<const float*>(dc + 0x04) : 0.0f;
+    g_remoteDevShots.fetch_add(1, std::memory_order_relaxed);
+    if (std::isfinite(curDev) && curDev > 0.01f) {
+        g_remoteDevSpreadShots.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    const uint32_t tick = *reinterpret_cast<const uint32_t*>(
+        g_exeBase + proffsets::exe::kGlobal_WorldPrefTickCount);
+    const uint32_t seq = g_remoteDevShotSeq.fetch_add(1, std::memory_order_relaxed);
+    uint32_t h = (static_cast<uint32_t>(reinterpret_cast<uintptr_t>(firearm)) >> 4) ^
+                 (tick * 2654435761u) ^ (seq * 40503u);
+    h ^= h >> 16;
+    h *= 0x45D9F3Bu;
+    h ^= h >> 16;
+
+    auto* pInputIdx = reinterpret_cast<int32_t*>(
+        gameClient + proffsets::exe::kGameClient_CurrentInputIdxOff);
+    const int32_t savedIdx = *pInputIdx;
+    *pInputIdx = static_cast<int32_t>(h & 0x3FFu);
+    g_origDeviationPostFire(devCompIface, event);
+    *pInputIdx = savedIdx;
+}
+
+} // namespace
+
 void installNetQol(uintptr_t exeBase, const QolConfig& cfg, LogFn logFn) {
     g_exeBase = exeBase;
     g_cfg = cfg;
@@ -2257,6 +2701,28 @@ void installNetQol(uintptr_t exeBase, const QolConfig& cfg, LogFn logFn) {
         }
     }
 
+    if (cfg.remoteWeaponDeviation) {
+        std::memset(g_remoteSoldierDevTrack, 0, sizeof(g_remoteSoldierDevTrack));
+        // GameClient::stepWorld (0x005C0460): 55 8B EC 83 EC 0C
+        static const uint8_t kStepWorldExpected[6] = {0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x0C};
+        void* swTarget = reinterpret_cast<void*>(exeBase + proffsets::exe::kFn_GameStepWorld);
+        void* swTramp = installDetour(swTarget, reinterpret_cast<const void*>(&hookGameClientStepWorld),
+                                      kStepWorldExpected, sizeof(kStepWorldExpected),
+                                      reinterpret_cast<void**>(&g_origStepWorld));
+
+        // DeviationComp::postFire (0x00623770): 55 8B EC 81 EC 98 00 00 00
+        static const uint8_t kDevPfExpected[9] = {0x55, 0x8B, 0xEC, 0x81, 0xEC, 0x98, 0x00, 0x00, 0x00};
+        void* devTarget = reinterpret_cast<void*>(exeBase + proffsets::exe::kFn_DeviationComp_PostFire);
+        void* devTramp = installDetour(devTarget, reinterpret_cast<const void*>(&hookDeviationCompPostFire),
+                                       kDevPfExpected, sizeof(kDevPfExpected),
+                                       reinterpret_cast<void**>(&g_origDeviationPostFire));
+
+        if (logFn) {
+            logFn("remote_weapon_deviation: stepWorld=%d(%p) devPostFire=%d(%p)",
+                  swTramp ? 1 : 0, swTarget, devTramp ? 1 : 0, devTarget);
+        }
+    }
+
     if (cfg.fixRecoilReplay) {
         // SoldierBasedRecoilComp::postFire (0x006092B0): 55 8B EC 83 EC 10
         static const uint8_t kPostFireExpected[6] = {0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x10};
@@ -2307,6 +2773,7 @@ void installNetQol(uintptr_t exeBase, const QolConfig& cfg, LogFn logFn) {
 void shutdownNetQol(bool underLoaderLock) {
     clearVisualSnapError();
     resetRecoilShotHistory(nullptr);
+    std::memset(g_remoteSoldierDevTrack, 0, sizeof(g_remoteSoldierDevTrack));
 
     AcquireSRWLockExclusive(&g_qosLock);
     g_qosShutDown = true;
@@ -2348,7 +2815,7 @@ void shutdownNetQol(bool underLoaderLock) {
 
 void logNetQolStats(LogFn logFn) {
     if (!logFn) return;
-    logFn("net_stats: setConnectionType_calls=%u last_type=%d interp=%ums extrap=%ums tuned_sockets=%u qos_flows=%u qos_failures=%u tos_tagged=%u remote_soldier_interps=%llu soldier_wraps=%llu soldier_extraps=%llu soldier_sink_clamps=%llu soldier_underflows=%llu soldier_yaw_clamps=%llu remote_turret_interps=%llu turret_extraps=%llu turret_wraps=%llu veh_interps=%llu veh_extraps=%llu veh_rot_extraps=%llu veh_underflows=%llu veh_vel_clamps=%llu veh_settles=%llu proj_underflows=%llu proj_vel_clamps=%llu recoil_shots=%llu recoil_tick_remaps=%llu recoil_cache_syncs=%llu recoil_vanilla_overrides=%llu recoil_snaps_smoothed=%llu recoil_smooth_frames=%llu recoil_max_snap_deg=%.2f",
+    logFn("net_stats: setConnectionType_calls=%u last_type=%d interp=%ums extrap=%ums tuned_sockets=%u qos_flows=%u qos_failures=%u tos_tagged=%u remote_soldier_interps=%llu soldier_wraps=%llu soldier_extraps=%llu soldier_sink_clamps=%llu soldier_underflows=%llu soldier_yaw_clamps=%llu remote_turret_interps=%llu turret_extraps=%llu turret_wraps=%llu veh_interps=%llu veh_extraps=%llu veh_rot_extraps=%llu veh_underflows=%llu veh_vel_clamps=%llu veh_settles=%llu proj_underflows=%llu proj_vel_clamps=%llu rem_dev_soldiers=%llu rem_dev_vehs=%llu rem_dev_shots=%llu rem_dev_spread=%llu recoil_shots=%llu recoil_tick_remaps=%llu recoil_cache_syncs=%llu recoil_vanilla_overrides=%llu recoil_snaps_smoothed=%llu recoil_smooth_frames=%llu recoil_max_snap_deg=%.2f",
           g_setConnCalls.load(std::memory_order_relaxed),
           g_lastAppliedType.load(std::memory_order_relaxed),
           g_lastAppliedInterp.load(std::memory_order_relaxed),
@@ -2374,6 +2841,10 @@ void logNetQolStats(LogFn logFn) {
           static_cast<unsigned long long>(g_vehicleSettles.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(g_projUnderflows.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(g_projVelClamps.load(std::memory_order_relaxed)),
+          static_cast<unsigned long long>(g_remoteDevSoldierTicks.load(std::memory_order_relaxed)),
+          static_cast<unsigned long long>(g_remoteDevVehicleTicks.load(std::memory_order_relaxed)),
+          static_cast<unsigned long long>(g_remoteDevShots.load(std::memory_order_relaxed)),
+          static_cast<unsigned long long>(g_remoteDevSpreadShots.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(g_recoilShotsRecorded.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(g_recoilTickRemaps.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(g_recoilCacheSyncs.load(std::memory_order_relaxed)),

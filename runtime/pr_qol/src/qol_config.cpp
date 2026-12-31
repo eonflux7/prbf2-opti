@@ -127,6 +127,7 @@ void applyKeyValue(QolConfig& cfg, const std::string& rawKey, const std::string&
     else if (k == "fix_remote_turret_interp") cfg.fixRemoteTurretInterp = parseBool(v);
     else if (k == "fix_remote_vehicle_interp") cfg.fixRemoteVehicleInterp = parseBool(v);
     else if (k == "fix_remote_projectile_interp") cfg.fixRemoteProjectileInterp = parseBool(v);
+    else if (k == "remote_weapon_deviation") cfg.remoteWeaponDeviation = parseBool(v);
     else if (k == "fix_recoil_replay") cfg.fixRecoilReplay = parseBool(v);
     else if (k == "recoil_snap_smooth_ms") {
         int req = parseInt(v, cfg.recoilSnapSmoothMs);

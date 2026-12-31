@@ -4628,7 +4628,7 @@ impl ManagerApp {
 
             // 4. NETWORK & INTERPOLATION
             if show_all || self.qol_cat == QolCategory::Network {
-                const KEYS: [&str; 12] = [
+                const KEYS: [&str; 13] = [
                     "net_interp_fix",
                     "force_lan_rate",
                     "interp_ms",
@@ -4639,10 +4639,11 @@ impl ManagerApp {
                     "fix_remote_turret_interp",
                     "fix_remote_vehicle_interp",
                     "fix_remote_projectile_interp",
+                    "remote_weapon_deviation",
                     "fix_recoil_replay",
                     "recoil_snap_smooth_ms",
                 ];
-                let vis: Vec<usize> = (0..12)
+                let vis: Vec<usize> = (0..13)
                     .filter(|&i| {
                         let visible_by_dep =
                             (i != 2 && i != 3) || self.qol_cfg.net_interp_fix;
@@ -4759,6 +4760,15 @@ impl ManagerApp {
                                         );
                                     }
                                     10 => {
+                                        changed |= setting_toggle(
+                                            ui,
+                                            &mut self.qol_cfg.remote_weapon_deviation,
+                                            st.title,
+                                            st.desc,
+                                            KEYS[idx],
+                                        );
+                                    }
+                                    11 => {
                                         changed |= setting_toggle(
                                             ui,
                                             &mut self.qol_cfg.fix_recoil_replay,
