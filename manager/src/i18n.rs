@@ -779,8 +779,8 @@ pub const EN: Strings = Strings {
         SettingText { title: "Curb & stair replay fix (experimental)", desc: "Updates m_prevTransformation after each replayed collision tick in handleControlObjectState so multi-tick sweep chords stop catching curb lips and stair risers and pulling soldiers backwards." },
         SettingText { title: "Soldier collision desync fix (experimental)", desc: "Evaluates local vs. remote soldier overlap against server-aligned network snapshots instead of 100 ms-delayed visual ghosts, preventing stale ghost pushes without affecting visual interpolation." },
     ],
-    combo_inf_interp_legacy: "Legacy (4-slot basic)",
-    combo_inf_interp_enhanced: "Enhanced (0 ms delay, rec.)",
+    combo_inf_interp_legacy: "Legacy (4-slot, default)",
+    combo_inf_interp_enhanced: "Enhanced (0 ms delay, exp.)",
     combo_inf_interp_adaptive: "Adaptive (Pure Interp)",
 
     qol_sec_bugs: "Verified Retail PR Bugfixes & Window",
@@ -1182,8 +1182,8 @@ pub const PT: Strings = Strings {
         SettingText { title: "Correção de replay em meios-fios e escadas (experimental)", desc: "Atualiza m_prevTransformation após cada tick de colisão no replay de handleControlObjectState para evitar puxões para trás em meios-fios e escadas." },
         SettingText { title: "Correção de dessincronia em colisão entre soldados (experimental)", desc: "Testa colisão entre o soldado local e remotos usando snapshots alinhados ao servidor em vez de fantasmas visuais com 100 ms de atraso, sem alterar a interpolação visual." },
     ],
-    combo_inf_interp_legacy: "Legado (4 slots básico)",
-    combo_inf_interp_enhanced: "Aprimorado (0 ms, rec.)",
+    combo_inf_interp_legacy: "Legado (4 slots, padrão)",
+    combo_inf_interp_enhanced: "Aprimorado (0 ms, exp.)",
     combo_inf_interp_adaptive: "Adaptativo (Interp. pura)",
 
     qol_sec_bugs: "Correções Verificadas do PR Original e Janela",
@@ -1585,8 +1585,8 @@ pub const RU: Strings = Strings {
         SettingText { title: "Фикс отброса на бордюрах и лестницах в реплее (эксперим.)", desc: "Обновляет m_prevTransformation после каждого тика столкновений в реплее handleControlObjectState, убирая оттягивание назад на бордюрах и ступенях." },
         SettingText { title: "Фикс рассинхрона столкновений между солдатами (эксперим.)", desc: "Проверяет столкновение с удалёнными солдатами по серверным снимкам вместо визуальных призраков с задержкой 100 мс, не затрагивая визуальную интерполяцию." },
     ],
-    combo_inf_interp_legacy: "Базовый (4 слота)",
-    combo_inf_interp_enhanced: "Улучшенный (0 мс, рек.)",
+    combo_inf_interp_legacy: "Базовый (4 слота, по умолч.)",
+    combo_inf_interp_enhanced: "Улучшенный (0 мс, эксп.)",
     combo_inf_interp_adaptive: "Адаптивный (чистая интерп.)",
 
     qol_sec_bugs: "Проверенные фиксы багов PR и окна",

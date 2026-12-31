@@ -4746,9 +4746,9 @@ impl ManagerApp {
                                     }
                                     7 => {
                                         let im_label = match self.qol_cfg.infantry_interp_mode {
-                                            0 => s.combo_inf_interp_legacy,
+                                            1 => s.combo_inf_interp_enhanced,
                                             2 => s.combo_inf_interp_adaptive,
-                                            _ => s.combo_inf_interp_enhanced,
+                                            _ => s.combo_inf_interp_legacy,
                                         };
                                         setting_row_with_control(
                                             ui,
@@ -4766,6 +4766,13 @@ impl ManagerApp {
                                                     changed |= ui
                                                         .selectable_value(
                                                             &mut self.qol_cfg.infantry_interp_mode,
+                                                            0,
+                                                            s.combo_inf_interp_legacy,
+                                                        )
+                                                        .changed();
+                                                    changed |= ui
+                                                        .selectable_value(
+                                                            &mut self.qol_cfg.infantry_interp_mode,
                                                             1,
                                                             s.combo_inf_interp_enhanced,
                                                         )
@@ -4775,13 +4782,6 @@ impl ManagerApp {
                                                             &mut self.qol_cfg.infantry_interp_mode,
                                                             2,
                                                             s.combo_inf_interp_adaptive,
-                                                        )
-                                                        .changed();
-                                                    changed |= ui
-                                                        .selectable_value(
-                                                            &mut self.qol_cfg.infantry_interp_mode,
-                                                            0,
-                                                            s.combo_inf_interp_legacy,
                                                         )
                                                         .changed();
                                                 });

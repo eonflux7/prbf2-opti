@@ -124,7 +124,7 @@ impl PrQolConfig {
             net_socket_tuning: false,
             net_qos_priority: false,
             fix_remote_soldier_interp: true,
-            infantry_interp_mode: 1,
+            infantry_interp_mode: 0,
             infantry_interp_max_ms: 320,
             fix_remote_turret_interp: true,
             fix_remote_vehicle_interp: false,
@@ -833,7 +833,7 @@ mod tests {
     #[test]
     fn qol_network_options_default_off() {
         assert!(PrQolConfig::recommended().fix_remote_soldier_interp);
-        assert_eq!(PrQolConfig::recommended().infantry_interp_mode, 1);
+        assert_eq!(PrQolConfig::recommended().infantry_interp_mode, 0);
         assert_eq!(PrQolConfig::recommended().infantry_interp_max_ms, 320);
         assert!(PrQolConfig::recommended().fix_remote_turret_interp);
         assert!(PrQolConfig::recommended().fix_recoil_replay);
