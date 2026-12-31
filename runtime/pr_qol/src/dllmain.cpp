@@ -61,7 +61,7 @@ void initOnce() {
     HMODULE rhooksMod = GetModuleHandleA("rhooks.dll");
 
 #ifndef PR_QOL_VERSION_STR
-#define PR_QOL_VERSION_STR "0.7.3"
+#define PR_QOL_VERSION_STR "0.7.4"
 #endif
 #ifndef PR_OPTI_GIT_SHA_STR
 #define PR_OPTI_GIT_SHA_STR "unknown"

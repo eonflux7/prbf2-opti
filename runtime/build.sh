@@ -8,13 +8,13 @@ TOOLCHAIN="${PR_TOOLCHAIN:-llvm}"
 
 mkdir -p "$OUT_DIR/symbols"
 
-RUNTIME_VERSION="1.6.5"
+RUNTIME_VERSION="1.6.6"
 if [ -f "$RUNTIME_DIR/VERSION" ]; then
   RUNTIME_VERSION="$(tr -d '[:space:]' < "$RUNTIME_DIR/VERSION")"
 fi
 printf '%s\n' "$RUNTIME_VERSION" > "$OUT_DIR/version.txt"
 
-QOL_VERSION="0.7.3"
+QOL_VERSION="0.7.4"
 if [ -f "$RUNTIME_DIR/pr_qol/VERSION" ]; then
   QOL_VERSION="$(tr -d '[:space:]' < "$RUNTIME_DIR/pr_qol/VERSION")"
 fi
