@@ -148,6 +148,10 @@ void applyKeyValue(QolConfig& cfg, const std::string& rawKey, const std::string&
         int req = parseInt(v, cfg.recoilSnapSmoothMs);
         cfg.recoilSnapSmoothMs = (req <= 0) ? 0 : std::clamp(req, 10, 150);
     }
+    else if (k == "pos_snap_smooth_ms") {
+        int req = parseInt(v, cfg.posSnapSmoothMs);
+        cfg.posSnapSmoothMs = (req <= 0) ? 0 : std::clamp(req, 10, 150);
+    }
     else if (k == "fix_replay_prev_transform") cfg.fixReplayPrevTransform = parseBool(v);
     else if (k == "fix_soldier_collision_sync") cfg.fixSoldierCollisionSync = parseBool(v);
     else if (k == "frame_pacer") cfg.framePacer = parseBool(v);

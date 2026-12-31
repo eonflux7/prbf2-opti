@@ -9,6 +9,7 @@ namespace prqol {
 
 void installNetQol(uintptr_t exeBase, const QolConfig& cfg, LogFn logFn);
 void applyRecoilSnapSmoothing(void* frameInterpThis, void* pushEntryFn);
+void applyPosSnapSmoothing(void* frameInterpThis, void* pushEntryFn);
 void shutdownNetQol(bool underLoaderLock = false);
 void logNetQolStats(LogFn logFn);
 

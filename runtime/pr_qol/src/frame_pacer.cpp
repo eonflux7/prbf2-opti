@@ -705,6 +705,11 @@ void __fastcall hookFrameInterpolate(void* thisPtr, void* /*edx*/, float exactF,
         g_fnFiPushEntry) {
         applyRecoilSnapSmoothing(thisPtr, reinterpret_cast<void*>(g_fnFiPushEntry));
     }
+
+    if (g_cfg.posSnapSmoothMs > 0 && thisPtr && *static_cast<const uint8_t*>(thisPtr) != 0 &&
+        g_fnFiPushEntry) {
+        applyPosSnapSmoothing(thisPtr, reinterpret_cast<void*>(g_fnFiPushEntry));
+    }
 }
 
 struct FiMat4 {
@@ -1101,7 +1106,8 @@ void installFramePacer(uintptr_t exeBase, uintptr_t rendBase, const QolConfig& c
         }
     }
 
-    if (exeBase && (cfg.fixInterpTimePrecision || cfg.fixFrameInterpGuards || cfg.recoilSnapSmoothMs > 0)) {
+    if (exeBase && (cfg.fixInterpTimePrecision || cfg.fixFrameInterpGuards ||
+                    cfg.recoilSnapSmoothMs > 0 || cfg.posSnapSmoothMs > 0)) {
         if (!g_fnFiPushEntry) {
             g_fnFiPushEntry = reinterpret_cast<FnFiPushEntry>(exeBase + proffsets::exe::kFn_FrameInterp_PushEntry);
         }
@@ -1113,9 +1119,9 @@ void installFramePacer(uintptr_t exeBase, uintptr_t rendBase, const QolConfig& c
                                     reinterpret_cast<void**>(&g_origFrameInterpolate));
         if (tramp) {
             if (logFn) {
-                logFn("fix_interp_time_precision: installed at %p (time_prec=%d stationary_pcos=%d recoil_smooth=%dms)",
+                logFn("fix_interp_time_precision: installed at %p (time_prec=%d stationary_pcos=%d recoil_smooth=%dms pos_smooth=%dms)",
                       target, cfg.fixInterpTimePrecision ? 1 : 0, cfg.fixFrameInterpGuards ? 1 : 0,
-                      cfg.recoilSnapSmoothMs);
+                      cfg.recoilSnapSmoothMs, cfg.posSnapSmoothMs);
             }
         } else {
             if (logFn) logFn("fix_interp_time_precision: prologue mismatch at %p", target);
