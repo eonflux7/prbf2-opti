@@ -424,6 +424,17 @@ constexpr uintptr_t kCallSite_Recoil_YawCall       = 0x2096EA; // 0x006096EA (E8
 constexpr uintptr_t kFn_DeviationComp_PostFire     = 0x223770; // 0x00623770 (__thiscall void(IWeaponDeviationComp*, WeaponFireEvent&))
 constexpr uintptr_t kGameClient_CurrentInputIdxOff = 0xCC;     // int32_t GameClient::m_currentInputIndex (0x00615910)
 
+// Opt-in client-side soldier movement & collision prediction fix RVAs (verified in retail PRBF2.exe v1.9.0.1)
+constexpr uintptr_t kCallSite_Replay_MobileColl       = 0x0D4CF2; // 0x004D4CF2 inside GameClient::handleControlObjectState (E8 39 E4 0D 00 -> call 0x005B3130)
+constexpr uintptr_t kFn_PerformMobileCollUpdate       = 0x1B3130; // 0x005B3130 (__fastcall void(IObject*, uint8_t includeControlObjects, float dt), ret 4)
+constexpr uintptr_t kGlobal_CID_ParachuteTemplate     = 0x51C46C; // 0x0091C46C (CID_ParachuteTemplate)
+constexpr uintptr_t kGlobal_WorldTime                 = 0x5A7420; // 0x009A7420 (double WorldPref::mWorldTime, updated by resetTickCount/advanceTickCount)
+constexpr uintptr_t kFn_SoldierResp_InternalImpulseOn = 0x2ED190; // 0x006ED190 (__thiscall void(void* resp, const float* speed, const float* normal, float depth, int ownMat, int otherMat, uint32_t isFirstPoint), ret 0x18)
+constexpr uintptr_t kFn_SoldierResp_CheckVsSoldier    = 0x2ED4C0; // 0x006ED4C0 (__fastcall void(IObject* first, IObject* second, float dt, float scale), ret 8)
+constexpr uintptr_t kGlobal_SoldierPivotHeight        = 0x6086F0; // 0x00A086F0 (float* g_pivotHeight, default 1.0f)
+constexpr uintptr_t kGlobal_SoldierCrouchHeight       = 0x608700; // 0x00A08700 (float* g_crouchHeight, default 1.4f)
+constexpr uintptr_t kGlobal_SoldierProneHeight        = 0x608714; // 0x00A08714 (float* g_proneHeight, default 0.8f)
+
 } // namespace exe
 
 // ---------------------------------------------------------------------------

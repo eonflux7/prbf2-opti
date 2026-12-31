@@ -35,6 +35,8 @@ struct QolConfig {
     bool remoteWeaponDeviation = false;     // opt-in client-side spread cone prediction for remote soldiers & vehicles (BF2142-style visuals)
     bool fixRecoilReplay = true;            // align SoldierBasedRecoilComp m_recoilTicks & rhooks replay cache by inputIndex across clock shifts
     int recoilSnapSmoothMs = 35;            // 0 = off; 10..150ms render-only exponential decay on server aim reconciliation snaps
+    bool fixReplayPrevTransform = false;    // opt-in: sync prevTransformation after replay mobile collision update (fixes curb/stair pull-back)
+    bool fixSoldierCollisionSync = false;   // opt-in: server-aligned local-vs-remote soldier collision without stale ghost push-back
 
     // Phase 3: Frame pacer & display latency
     bool framePacer = true;

@@ -33,6 +33,8 @@ pub struct PrQolConfig {
     pub remote_weapon_deviation: bool,
     pub fix_recoil_replay: bool,
     pub recoil_snap_smooth_ms: i32, // 0 = off, else 10..=150 ms visual camera reconciliation tau
+    pub fix_replay_prev_transform: bool,
+    pub fix_soldier_collision_sync: bool,
 
     // Phase 3: Hybrid frame pacer & display latency
     pub frame_pacer: bool,
@@ -125,6 +127,8 @@ impl PrQolConfig {
             remote_weapon_deviation: false,
             fix_recoil_replay: true,
             recoil_snap_smooth_ms: 35,
+            fix_replay_prev_transform: false,
+            fix_soldier_collision_sync: false,
             frame_pacer: true,
             pacer_mode: 0,
             fps_cap_game: 0,
@@ -183,6 +187,8 @@ impl PrQolConfig {
         c.remote_weapon_deviation = false;
         c.fix_recoil_replay = false;
         c.recoil_snap_smooth_ms = 0;
+        c.fix_replay_prev_transform = false;
+        c.fix_soldier_collision_sync = false;
         c.frame_pacer = false;
         c.pacer_mode = 0;
         c.render_ahead_limit = 0;
@@ -299,6 +305,8 @@ impl PrQolConfig {
                         cfg.recoil_snap_smooth_ms = if n <= 0 { 0 } else { n.clamp(10, 150) };
                     }
                 }
+                "fix_replay_prev_transform" => cfg.fix_replay_prev_transform = parse_bool(v),
+                "fix_soldier_collision_sync" => cfg.fix_soldier_collision_sync = parse_bool(v),
                 "frame_pacer" => cfg.frame_pacer = parse_bool(v),
                 "pacer_mode" => {
                     cfg.pacer_mode = parse_pacer_mode(v, cfg.pacer_mode);
@@ -496,7 +504,15 @@ impl PrQolConfig {
             "fix_recoil_replay = {}\n",
             b(self.fix_recoil_replay)
         ));
-        out.push_str(&format!("recoil_snap_smooth_ms = {}\n\n", recoil_smooth));
+        out.push_str(&format!("recoil_snap_smooth_ms = {}\n", recoil_smooth));
+        out.push_str(&format!(
+            "fix_replay_prev_transform = {}\n",
+            b(self.fix_replay_prev_transform)
+        ));
+        out.push_str(&format!(
+            "fix_soldier_collision_sync = {}\n\n",
+            b(self.fix_soldier_collision_sync)
+        ));
 
         out.push_str("; Phase 3: Hybrid frame pacer & display latency\n");
         out.push_str(&format!("frame_pacer = {}\n", b(self.frame_pacer)));
@@ -704,6 +720,8 @@ mod tests {
         cfg.remote_weapon_deviation = true;
         cfg.fix_recoil_replay = true;
         cfg.recoil_snap_smooth_ms = 50;
+        cfg.fix_replay_prev_transform = true;
+        cfg.fix_soldier_collision_sync = true;
         cfg.fix_interp_time_precision = false;
         cfg.fix_frame_interp_guards = false;
         cfg.fix_joystick_freeze = false;
@@ -776,6 +794,8 @@ mod tests {
             assert!(!cfg.fix_remote_vehicle_interp);
             assert!(!cfg.fix_remote_projectile_interp);
             assert!(!cfg.remote_weapon_deviation);
+            assert!(!cfg.fix_replay_prev_transform);
+            assert!(!cfg.fix_soldier_collision_sync);
             assert_eq!(cfg.anisotropy, 0);
             assert!(!cfg.msaa_atoc);
             assert_eq!(cfg.shadow_map_size, 0);

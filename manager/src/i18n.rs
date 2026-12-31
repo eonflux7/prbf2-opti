@@ -279,7 +279,7 @@ pub struct Strings {
 
     pub qol_sec_net: &'static str,
     pub qol_sec_net_sub: &'static str,
-    pub qol_net: [SettingText; 13],
+    pub qol_net: [SettingText; 15],
 
     pub qol_sec_bugs: &'static str,
     pub qol_sec_bugs_sub: &'static str,
@@ -770,6 +770,8 @@ pub const EN: Strings = Strings {
         SettingText { title: "Remote weapon deviation prediction (BF2142-style visuals)", desc: "Client-side spread cone prediction for other players' infantry & vehicle weapons so shots disperse realistically instead of firing 0-spread lasers (visual cone only; individual bullet rolls remain independent of server)." },
         SettingText { title: "High-ping recoil prediction replay alignment", desc: "Aligns replayed shot ticks and rhooks recoil cache to server-acked inputs to prevent high-ping recoil snaps." },
         SettingText { title: "Visual aim reconciliation smoothing", desc: "Render-only camera smoothing for remaining high-ping aim corrections without altering recoil or sim angles (0 = off, default 35 ms)." },
+        SettingText { title: "Curb & stair replay fix (experimental)", desc: "Updates m_prevTransformation after each replayed collision tick in handleControlObjectState so multi-tick sweep chords stop catching curb lips and stair risers and pulling soldiers backwards." },
+        SettingText { title: "Soldier collision desync fix (experimental)", desc: "Evaluates local vs. remote soldier overlap against server-aligned network snapshots instead of 100 ms-delayed visual ghosts, preventing stale ghost pushes without affecting visual interpolation." },
     ],
 
     qol_sec_bugs: "Verified Retail PR Bugfixes & Window",
@@ -1165,6 +1167,8 @@ pub const PT: Strings = Strings {
         SettingText { title: "Predição de dispersão de armas remotas (visual estilo BF2142)", desc: "Prevê no cliente o cone de dispersão de infantaria e veículos remotos para evitar disparos em laser (apenas cone visual; o desvio exato de cada projétil continua independente do servidor)." },
         SettingText { title: "Alinhamento de replay de recuo em ping alto", desc: "Alinha os ticks de disparo e o cache de recuo do rhooks aos inputs confirmados pelo servidor para evitar saltos de mira." },
         SettingText { title: "Suavização visual de correção de mira", desc: "Suaviza apenas a câmera de renderização em correções de ping alto sem alterar recuo ou simulação (0 = desligado, padrão 35 ms)." },
+        SettingText { title: "Correção de replay em meios-fios e escadas (experimental)", desc: "Atualiza m_prevTransformation após cada tick de colisão no replay de handleControlObjectState para evitar puxões para trás em meios-fios e escadas." },
+        SettingText { title: "Correção de dessincronia em colisão entre soldados (experimental)", desc: "Testa colisão entre o soldado local e remotos usando snapshots alinhados ao servidor em vez de fantasmas visuais com 100 ms de atraso, sem alterar a interpolação visual." },
     ],
 
     qol_sec_bugs: "Correções Verificadas do PR Original e Janela",
@@ -1560,6 +1564,8 @@ pub const RU: Strings = Strings {
         SettingText { title: "Предсказание разброса оружия других игроков (как в BF2142)", desc: "Клиентский расчёт конуса разброса для удалённой пехоты и техники, чтобы выстрелы рассеивались вместо луча-лазера (только визуальный конус; конкретный вектор пули не синхронизирован с сервером)." },
         SettingText { title: "Выравнивание реплея отдачи при высоком пинге", desc: "Синхронизирует тики выстрелов и кэш отдачи rhooks с подтверждёнными сервером вводами, убирая рывки прицела." },
         SettingText { title: "Визуальное сглаживание коррекции прицела", desc: "Сглаживает только рендер-камеру при остаточных сетевых коррекциях без изменения отдачи и симуляции (0 = выкл, стандарт 35 мс)." },
+        SettingText { title: "Фикс отброса на бордюрах и лестницах в реплее (эксперим.)", desc: "Обновляет m_prevTransformation после каждого тика столкновений в реплее handleControlObjectState, убирая оттягивание назад на бордюрах и ступенях." },
+        SettingText { title: "Фикс рассинхрона столкновений между солдатами (эксперим.)", desc: "Проверяет столкновение с удалёнными солдатами по серверным снимкам вместо визуальных призраков с задержкой 100 мс, не затрагивая визуальную интерполяцию." },
     ],
 
     qol_sec_bugs: "Проверенные фиксы багов PR и окна",

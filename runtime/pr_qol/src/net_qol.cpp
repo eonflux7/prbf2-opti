@@ -80,6 +80,10 @@ using FnGhostReadCtrlState = bool(__thiscall*)(void* ghostMgr, void* stream);
 using FnFiPushEntryNet = void(__thiscall*)(void* entriesVec, const void* entry);
 using FnGameClientStepWorld = bool(__thiscall*)(void* gameClient, float dt);
 using FnDeviationPostFire = void(__thiscall*)(void* devCompIface, void* event);
+using FnPerformMobileCollUpdate = void(__fastcall*)(void* obj, uint8_t includeControlObjects, float dt);
+using FnSoldierInternalImpulseOn = void(__thiscall*)(void* resp, const float* speed, const float* normal,
+                                                     float depth, int ownMat, int otherMat, uint32_t isFirstPoint);
+using FnCheckSoldierVsSoldier = void(__fastcall*)(void* first, void* second, float dt, float scale);
 
 FnSetConnectionType g_origSetConnType = nullptr;
 FnUdpSocketCreate g_origUdpCreate = nullptr;
@@ -100,6 +104,9 @@ FnHandleCtrlObjState g_origHandleCtrlObjState = nullptr;
 FnGhostReadCtrlState g_origGhostReadCtrlState = nullptr;
 FnGameClientStepWorld g_origStepWorld = nullptr;
 FnDeviationPostFire g_origDeviationPostFire = nullptr;
+FnPerformMobileCollUpdate g_fnPerformMobileCollUpdate = nullptr;
+FnSoldierInternalImpulseOn g_fnSoldierInternalImpulseOn = nullptr;
+FnCheckSoldierVsSoldier g_origCheckSoldierVsSoldier = nullptr;
 
 FnSetSockOpt g_fnSetSockOpt = nullptr;
 FnGetSockOpt g_fnGetSockOpt = nullptr;
@@ -156,6 +163,10 @@ std::atomic<uint64_t> g_remoteDevVehicleTicks{0};
 std::atomic<uint64_t> g_remoteDevShots{0};
 std::atomic<uint64_t> g_remoteDevSpreadShots{0};
 std::atomic<uint32_t> g_remoteDevShotSeq{0};
+std::atomic<uint64_t> g_replayPrevTransUpdates{0};
+std::atomic<uint64_t> g_soldierCollSkipRemotePush{0};
+std::atomic<uint64_t> g_soldierCollAlignedChecks{0};
+std::atomic<uint64_t> g_soldierCollAlignedHits{0};
 
 // ---------------------------------------------------------------------------
 // Opt-in client-side remote weapon deviation prediction (remote_weapon_deviation)
@@ -2556,6 +2567,452 @@ void __fastcall hookDeviationCompPostFire(void* devCompIface, void* /*edx*/, voi
     *pInputIdx = savedIdx;
 }
 
+// ---------------------------------------------------------------------------
+// Opt-in Feature 1: fix_replay_prev_transform (Curbs & Stairs Replay Pull-Back Fix)
+// ---------------------------------------------------------------------------
+// After GameClient::handleControlObjectState runs performMobileCollisionUpdate on the
+// replayed control object, sync each active response physics node's prevTransformation
+// to its object's current absolute transformation so subsequent replay ticks do not
+// interpolate/snap backward across curb or stair step-ups.
+void updateReplayPrevTransformRec(void* obj, bool includeControlObjects, int depth) {
+    if (!obj || depth >= 16 || !g_exeBase || !isReadable(obj, 0x4C)) return;
+
+    const uint32_t cidPco = *reinterpret_cast<const uint32_t*>(
+        g_exeBase + proffsets::exe::kGlobal_CID_PcoTemplate);
+    const uint32_t cidSoldier = *reinterpret_cast<const uint32_t*>(
+        g_exeBase + proffsets::exe::kGlobal_CID_SoldierTemplate);
+    const uint32_t cidParachute = *reinterpret_cast<const uint32_t*>(
+        g_exeBase + proffsets::exe::kGlobal_CID_ParachuteTemplate);
+
+    auto* ob = static_cast<uint8_t*>(obj);
+    const uint32_t flags = *reinterpret_cast<const uint32_t*>(ob + 0x04);
+    if (!(flags & 1u) && (flags & 0x100u)) {
+        using FnRespGetBool = bool(__thiscall*)(void*);
+        using FnRespGetPtr = void*(__thiscall*)(void*);
+        using FnObjGetMat = const float*(__thiscall*)(void*);
+        using FnNodeSetMat = void(__thiscall*)(void*, const float*);
+
+        void* resp = *reinterpret_cast<void* const*>(ob + 0x48);
+        for (int hop = 0; resp && hop < 32; ++hop) {
+            if (!isReadable(resp, 4)) break;
+            void** respVt = *reinterpret_cast<void***>(resp);
+            if (!respVt || !isReadable(respVt, 0x60)) break;
+
+            void* co = reinterpret_cast<FnRespGetPtr>(respVt[0x3C / 4])(resp);
+            if (co && isReadable(co, 0x48)) {
+                bool allowCo = includeControlObjects || (co == obj);
+                if (!allowCo) {
+                    const uint32_t coCid = getObjectTemplateClassId(co);
+                    allowCo = (coCid != cidPco && coCid != cidSoldier && coCid != cidParachute);
+                }
+                if (allowCo) {
+                    auto* cob = static_cast<uint8_t*>(co);
+                    const uint32_t coFlags = *reinterpret_cast<const uint32_t*>(cob + 0x04);
+                    if (!(coFlags & 1u) && (coFlags & 0x100u) &&
+                        reinterpret_cast<FnRespGetBool>(respVt[0x18 / 4])(resp)) {
+                        void* physNode = *reinterpret_cast<void* const*>(cob + 0x44);
+                        if (physNode && isReadable(physNode, 4)) {
+                            void** coVt = *reinterpret_cast<void***>(co);
+                            if (coVt && isReadable(coVt + (0x80 / 4), sizeof(void*))) {
+                                const float* absMat = reinterpret_cast<FnObjGetMat>(coVt[0x80 / 4])(co);
+                                if (absMat) {
+                                    void** physVt = *reinterpret_cast<void***>(physNode);
+                                    if (physVt && isReadable(physVt + (0x50 / 4), sizeof(void*))) {
+                                        reinterpret_cast<FnNodeSetMat>(physVt[0x50 / 4])(physNode, absMat);
+                                        g_replayPrevTransUpdates.fetch_add(1, std::memory_order_relaxed);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            resp = reinterpret_cast<FnRespGetPtr>(respVt[0x5C / 4])(resp);
+        }
+    }
+
+    // Descend children matching performMobileCollisionUpdate (0x005B3158..0x005B31A1)
+    void** objVt = *reinterpret_cast<void***>(obj);
+    if (!objVt || !isReadable(objVt + (0xEC / 4), sizeof(void*))) return;
+
+    using FnGetChild = void*(__thiscall*)(void*);
+    void* child = reinterpret_cast<FnGetChild>(objVt[0xEC / 4])(obj);
+    for (int sib = 0; child && sib < 128; ++sib) {
+        if (!isReadable(child, 0x30)) break;
+        auto* cb = static_cast<uint8_t*>(child);
+        const uint32_t childFlags = *reinterpret_cast<const uint32_t*>(cb + 0x04);
+        if (!(childFlags & 1u)) {
+            bool descend = includeControlObjects;
+            if (!descend) {
+                const uint32_t cid = getObjectTemplateClassId(child);
+                descend = (cid != cidPco && cid != cidSoldier && cid != cidParachute);
+            }
+            if (descend) {
+                updateReplayPrevTransformRec(child, includeControlObjects, depth + 1);
+            }
+        }
+        child = *reinterpret_cast<void* const*>(cb + 0x2C);
+    }
+}
+
+// Note: retail caller at 0x004D4CEE executes `xor dl, dl`, leaving upper 24 bits of edx
+// undefined. Using uint8_t ensures only the low byte (dl) is inspected and forwarded.
+void __fastcall hookReplayMobileCollision(void* object, uint8_t includeControlObjects, float dt) {
+    if (!g_fnPerformMobileCollUpdate) return;
+    g_fnPerformMobileCollUpdate(object, includeControlObjects, dt);
+    updateReplayPrevTransformRec(object, includeControlObjects != 0, 0);
+}
+
+// ---------------------------------------------------------------------------
+// Opt-in Feature 2: fix_soldier_collision_sync (Server-Aligned Soldier-vs-Soldier Collision)
+// ---------------------------------------------------------------------------
+void* getObjectNetworkableNet(void* obj) {
+    if (!obj || !isReadable(obj, 4)) return nullptr;
+    void** vt = *reinterpret_cast<void***>(obj);
+    if (!vt || !isReadable(vt + (0xD4 / 4), sizeof(void*))) return nullptr;
+    using FnGetNet = void*(__thiscall*)(void*);
+    return reinterpret_cast<FnGetNet>(vt[0xD4 / 4])(obj);
+}
+
+bool isRemoteGhostNet(void* net) {
+    if (!net || !isReadable(net, 0x1C)) return false;
+    const auto* nb = static_cast<const uint8_t*>(net);
+    return nb[0x0C] != 0 && nb[0x14] == 0; // m_ghostActive && !m_isInNetwork
+}
+
+bool isRemoteGhostObject(void* obj) {
+    return isRemoteGhostNet(getObjectNetworkableNet(obj));
+}
+
+void* getLocalFootSoldierForCollision() {
+    if (!g_exeBase) return nullptr;
+    if (*reinterpret_cast<void* const*>(g_exeBase + proffsets::exe::kGlobal_GameClient) == nullptr) {
+        return nullptr;
+    }
+    void* localPlayer = getLocalHumanPlayerNet();
+    if (!localPlayer) return nullptr;
+    void* veh = getPlayerVehicleNet(localPlayer);
+    if (!veh || veh != getPlayerDefaultVehicleNet(localPlayer)) return nullptr;
+    if (!isReadable(veh, 0x258)) return nullptr;
+    const auto* vb = static_cast<const uint8_t*>(veh);
+    if (*reinterpret_cast<void* const*>(vb + 0x28) != nullptr) return nullptr;  // parented
+    if (*reinterpret_cast<void* const*>(vb + 0x254) != nullptr) return nullptr; // ragdoll
+
+    const uint32_t cidSoldier = *reinterpret_cast<const uint32_t*>(
+        g_exeBase + proffsets::exe::kGlobal_CID_SoldierTemplate);
+    if (getObjectTemplateClassId(veh) != cidSoldier) return nullptr;
+    return veh;
+}
+
+bool computeServerAlignedRemoteSoldierPos(void* remoteSoldier, void* remoteNet,
+                                          double targetTimeMs, float outPos[3]) {
+    if (!remoteSoldier || !remoteNet || !g_exeBase || !std::isfinite(targetTimeMs)) return false;
+
+    const uint32_t cidSoldier = *reinterpret_cast<const uint32_t*>(
+        g_exeBase + proffsets::exe::kGlobal_CID_SoldierTemplate);
+    if (getObjectTemplateClassId(remoteSoldier) != cidSoldier) return false;
+    if (!isReadable(remoteSoldier, 0x258)) return false;
+    if (*reinterpret_cast<void* const*>(static_cast<const uint8_t*>(remoteSoldier) + 0x254) != nullptr) {
+        return false; // ragdoll leaves m_updates[head] frozen at death pos/vel
+    }
+
+    const uint8_t* netObj = *reinterpret_cast<const uint8_t* const*>(
+        static_cast<const uint8_t*>(remoteNet) + 0x18);
+    if (!netObj || !isReadable(netObj - 0x20, 0x40)) return false;
+    if (*(netObj - 0x20) != 0) return false; // m_forceFullUpdate
+
+    const uint32_t count = *reinterpret_cast<const uint32_t*>(netObj - 0x18);
+    const uint32_t head = *reinterpret_cast<const uint32_t*>(netObj - 0x14);
+    const uint32_t tail = *reinterpret_cast<const uint32_t*>(netObj - 0x10);
+    const uint8_t* updates = *reinterpret_cast<const uint8_t* const*>(netObj + 0x18);
+    if (!updates || count < 1u || count > 4u || head >= 4u || tail >= 4u ||
+        !isReadable(updates, 4u * 0xA0u)) {
+        return false;
+    }
+
+    auto recPtr = [updates](uint32_t idx) -> const uint8_t* {
+        return updates + static_cast<size_t>(idx & 3u) * 0xA0u;
+    };
+
+    const uint8_t* newest = recPtr(head);
+    if (newest[0x04] == 0) return false; // !used
+    const float newestTime = *reinterpret_cast<const float*>(newest + 0x00);
+    const float* newestPos = reinterpret_cast<const float*>(newest + 0x08);
+    if (!std::isfinite(newestTime) || !isFiniteVec3(newestPos)) return false;
+
+    const double newestTimeD = static_cast<double>(newestTime);
+    if (count >= 2u && targetTimeMs <= newestTimeD) {
+        bool resolved = false;
+        for (uint32_t step = 1u; step < count; ++step) {
+            const uint8_t* loRec = recPtr((tail + step - 1u) & 3u);
+            const uint8_t* hiRec = recPtr((tail + step) & 3u);
+            const float loTimeF = *reinterpret_cast<const float*>(loRec + 0x00);
+            const float hiTimeF = *reinterpret_cast<const float*>(hiRec + 0x00);
+            if (!std::isfinite(loTimeF) || !std::isfinite(hiTimeF)) continue;
+            const double loTime = static_cast<double>(loTimeF);
+            const double hiTime = static_cast<double>(hiTimeF);
+            if (hiTime >= targetTimeMs && loTime <= targetTimeMs) {
+                const float* loPos = reinterpret_cast<const float*>(loRec + 0x08);
+                const float* hiPos = reinterpret_cast<const float*>(hiRec + 0x08);
+                const double span = hiTime - loTime;
+                if (loRec[0x04] != 0 && hiRec[0x04] != 0 &&
+                    isFiniteVec3(loPos) && isFiniteVec3(hiPos) &&
+                    span > 0.0 && span < 500.0) {
+                    const float frac = static_cast<float>(
+                        std::clamp((targetTimeMs - loTime) / span, 0.0, 1.0));
+                    outPos[0] = loPos[0] + (hiPos[0] - loPos[0]) * frac;
+                    outPos[1] = loPos[1] + (hiPos[1] - loPos[1]) * frac;
+                    outPos[2] = loPos[2] + (hiPos[2] - loPos[2]) * frac;
+                    resolved = true;
+                }
+                break;
+            }
+        }
+        if (!resolved) {
+            const uint8_t* tailRec = recPtr(tail);
+            const float tailTime = *reinterpret_cast<const float*>(tailRec + 0x00);
+            const float* tailPos = reinterpret_cast<const float*>(tailRec + 0x08);
+            if (tailRec[0x04] != 0 && std::isfinite(tailTime) &&
+                targetTimeMs < static_cast<double>(tailTime) && isFiniteVec3(tailPos)) {
+                outPos[0] = tailPos[0];
+                outPos[1] = tailPos[1];
+                outPos[2] = tailPos[2];
+            } else {
+                outPos[0] = newestPos[0];
+                outPos[1] = newestPos[1];
+                outPos[2] = newestPos[2];
+            }
+        }
+    } else if (targetTimeMs > newestTimeD) {
+        const double dtSec = std::clamp((targetTimeMs - newestTimeD) * 0.001, 0.0, 0.15);
+        const float* rawVel = reinterpret_cast<const float*>(newest + 0x14);
+        float vel[3] = {0.0f, 0.0f, 0.0f};
+        if (isFiniteVec3(rawVel)) {
+            vel[0] = rawVel[0];
+            vel[1] = rawVel[1];
+            vel[2] = rawVel[2];
+        }
+        if (newest[0x98] != 0 && vel[1] < 0.0f) {
+            vel[1] = 0.0f;
+        }
+        const float speedSq = vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2];
+        if (speedSq > 144.0f) {
+            const float s = 12.0f / std::sqrt(speedSq);
+            vel[0] *= s;
+            vel[1] *= s;
+            vel[2] *= s;
+        }
+        const float dtF = static_cast<float>(dtSec);
+        outPos[0] = newestPos[0] + vel[0] * dtF;
+        outPos[1] = newestPos[1] + vel[1] * dtF;
+        outPos[2] = newestPos[2] + vel[2] * dtF;
+    } else {
+        outPos[0] = newestPos[0];
+        outPos[1] = newestPos[1];
+        outPos[2] = newestPos[2];
+    }
+
+    if (!isFiniteVec3(outPos)) return false;
+
+    void** rVt = *reinterpret_cast<void***>(remoteSoldier);
+    if (!rVt || !isReadable(rVt + (0x80 / 4), sizeof(void*))) return false;
+    using FnObjGetMat = const float*(__thiscall*)(void*);
+    const float* renderMat = reinterpret_cast<FnObjGetMat>(rVt[0x80 / 4])(remoteSoldier);
+    if (!renderMat || !isReadable(renderMat, 16 * sizeof(float)) || !isFiniteVec3(renderMat + 12)) {
+        return false;
+    }
+
+    const float dx = outPos[0] - renderMat[12];
+    const float dy = outPos[1] - renderMat[13];
+    const float dz = outPos[2] - renderMat[14];
+    return (dx * dx + dy * dy + dz * dz) <= 16.0f; // <= 4.0 m sanity bound
+}
+
+float getSoldierCollisionHeight(void* soldier) {
+    if (!soldier || !g_exeBase || !isReadable(static_cast<const uint8_t*>(soldier) + 0x15C, 4)) {
+        return 1.7f;
+    }
+    void* iSol = static_cast<uint8_t*>(soldier) + 0x15C;
+    void** solVt = *reinterpret_cast<void***>(iSol);
+    if (!solVt || !isReadable(solVt, 0x70)) return 1.7f;
+
+    using FnGetPose = int(__thiscall*)(void*);
+    using FnGetHeight = float(__thiscall*)(void*);
+    const int pose = reinterpret_cast<FnGetPose>(solVt[0x38 / 4])(iSol);
+
+    float crouchH = 1.4f;
+    const auto* ppCrouch = reinterpret_cast<float* const*>(
+        g_exeBase + proffsets::exe::kGlobal_SoldierCrouchHeight);
+    if (isReadable(ppCrouch, sizeof(void*)) && *ppCrouch &&
+        isReadable(*ppCrouch, sizeof(float)) && std::isfinite(**ppCrouch)) {
+        crouchH = **ppCrouch;
+    }
+    float proneH = 0.8f;
+    const auto* ppProne = reinterpret_cast<float* const*>(
+        g_exeBase + proffsets::exe::kGlobal_SoldierProneHeight);
+    if (isReadable(ppProne, sizeof(void*)) && *ppProne &&
+        isReadable(*ppProne, sizeof(float)) && std::isfinite(**ppProne)) {
+        proneH = **ppProne;
+    }
+
+    if (pose == 1 || pose == 3) return crouchH;
+    if (pose == 2) return proneH;
+    const float standH = reinterpret_cast<FnGetHeight>(solVt[0x6C / 4])(iSol);
+    return (std::isfinite(standH) && standH > 0.0f) ? standH : 1.7f;
+}
+
+void __fastcall hookCheckSoldierVsSoldier(void* first, void* second, float dt, float scale) {
+    if (!g_origCheckSoldierVsSoldier) return;
+    if (!first || !second || first == second || !std::isfinite(scale) || scale <= 0.0f) {
+        g_origCheckSoldierVsSoldier(first, second, dt, scale);
+        return;
+    }
+
+    void* localSoldier = getLocalFootSoldierForCollision();
+    if (!localSoldier || (first != localSoldier && second != localSoldier)) {
+        g_origCheckSoldierVsSoldier(first, second, dt, scale);
+        return;
+    }
+
+    // Subcase A: remote ghost pushing local soldier during updateAllObjects using stale ghost state
+    if (second == localSoldier) {
+        if (isRemoteGhostObject(first)) {
+            g_soldierCollSkipRemotePush.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        g_origCheckSoldierVsSoldier(first, second, dt, scale);
+        return;
+    }
+
+    // Subcase B: local soldier checked against remote ghost -> resolve using server-aligned position
+    void* secondNet = getObjectNetworkableNet(second);
+    if (isRemoteGhostNet(secondNet)) {
+        if (!isReadable(first, 0x4C) || !isReadable(second, 0x258)) {
+            g_origCheckSoldierVsSoldier(first, second, dt, scale);
+            return;
+        }
+        auto* fb = static_cast<uint8_t*>(first);
+        auto* sb = static_cast<uint8_t*>(second);
+
+        // Remote ragdoll soldiers must not shove the local soldier with frozen death snapshots
+        if (*reinterpret_cast<void* const*>(sb + 0x254) != nullptr) {
+            return;
+        }
+
+        void* firstNode = *reinterpret_cast<void* const*>(fb + 0x44);
+        void* secondNode = *reinterpret_cast<void* const*>(sb + 0x44);
+        if (!firstNode || !secondNode || !isReadable(firstNode, 4) || !isReadable(secondNode, 4)) {
+            return;
+        }
+        void** fnVt = *reinterpret_cast<void***>(firstNode);
+        void** snVt = *reinterpret_cast<void***>(secondNode);
+        if (!fnVt || !snVt ||
+            !isReadable(fnVt + (0x18 / 4), sizeof(void*)) ||
+            !isReadable(snVt + (0x18 / 4), sizeof(void*))) {
+            return;
+        }
+        using FnNodeGetEnabled = bool(__thiscall*)(void*);
+        if (!reinterpret_cast<FnNodeGetEnabled>(fnVt[0x18 / 4])(firstNode) ||
+            !reinterpret_cast<FnNodeGetEnabled>(snVt[0x18 / 4])(secondNode)) {
+            return;
+        }
+        if (*reinterpret_cast<void* const*>(fb + 0x28) != nullptr ||
+            *reinterpret_cast<void* const*>(sb + 0x28) != nullptr) {
+            return;
+        }
+        void* firstResp = *reinterpret_cast<void* const*>(fb + 0x48);
+        if (!firstResp || !g_fnSoldierInternalImpulseOn) {
+            return;
+        }
+
+        const auto* pWorldTime = reinterpret_cast<const double*>(
+            g_exeBase + proffsets::exe::kGlobal_WorldTime);
+        float remotePos[3] = {0.0f, 0.0f, 0.0f};
+        if (!isReadable(pWorldTime, sizeof(double))) {
+            g_origCheckSoldierVsSoldier(first, second, dt, scale);
+            return;
+        }
+        const double targetTimeMs = (*pWorldTime) * 1000.0;
+        if (!std::isfinite(targetTimeMs) ||
+            !computeServerAlignedRemoteSoldierPos(second, secondNet, targetTimeMs, remotePos)) {
+            g_origCheckSoldierVsSoldier(first, second, dt, scale);
+            return;
+        }
+
+        void** firstVt = *reinterpret_cast<void***>(first);
+        if (!firstVt || !isReadable(firstVt + (0x80 / 4), sizeof(void*))) {
+            g_origCheckSoldierVsSoldier(first, second, dt, scale);
+            return;
+        }
+        using FnObjGetMat = const float*(__thiscall*)(void*);
+        const float* firstMat = reinterpret_cast<FnObjGetMat>(firstVt[0x80 / 4])(first);
+        if (!firstMat || !isReadable(firstMat, 16 * sizeof(float)) || !isFiniteVec3(firstMat + 12)) {
+            g_origCheckSoldierVsSoldier(first, second, dt, scale);
+            return;
+        }
+        const float firstPos[3] = {firstMat[12], firstMat[13], firstMat[14]};
+
+        float pivotHeight = 1.0f;
+        const auto* ppPivot = reinterpret_cast<float* const*>(
+            g_exeBase + proffsets::exe::kGlobal_SoldierPivotHeight);
+        if (isReadable(ppPivot, sizeof(void*)) && *ppPivot &&
+            isReadable(*ppPivot, sizeof(float)) && std::isfinite(**ppPivot)) {
+            pivotHeight = **ppPivot;
+        }
+
+        const float firstH = getSoldierCollisionHeight(first);
+        const float secondH = getSoldierCollisionHeight(second);
+        const float firstMin = firstPos[1] - pivotHeight;
+        const float firstMax = firstPos[1] + firstH - pivotHeight;
+        const float secondMin = remotePos[1] - pivotHeight;
+        const float secondMax = remotePos[1] + secondH - pivotHeight;
+
+        g_soldierCollAlignedChecks.fetch_add(1, std::memory_order_relaxed);
+        if (firstMin > secondMax || secondMin > firstMax) {
+            return;
+        }
+
+        const float dx = remotePos[0] - firstPos[0];
+        const float dz = remotePos[2] - firstPos[2];
+        const float distSq = dx * dx + dz * dz;
+
+        if (!isReadable(fb + 0x15C, 4)) return;
+        void* iSol = fb + 0x15C;
+        void** solVt = *reinterpret_cast<void***>(iSol);
+        if (!solVt || !isReadable(solVt + (0x68 / 4), sizeof(void*))) return;
+        using FnGetRadius = float(__thiscall*)(void*);
+        const float radius = reinterpret_cast<FnGetRadius>(solVt[0x68 / 4])(iSol);
+        if (!std::isfinite(radius) || radius <= 0.0f) return;
+
+        const float diameter = radius * scale * 2.0f;
+        if (distSq > diameter * diameter) {
+            return;
+        }
+
+        const float dist = std::sqrt(distSq);
+        float normal[3];
+        if (dist >= 0.0099999998f) {
+            normal[0] = dx / dist;
+            normal[1] = 0.0f;
+            normal[2] = dz / dist;
+        } else {
+            normal[0] = 0.0f;
+            normal[1] = 0.0f;
+            normal[2] = 1.0f;
+        }
+        const float depth = diameter - dist;
+        const float zeroVec[3] = {0.0f, 0.0f, 0.0f};
+        // Apply impulse ONLY to the local soldier response so the remote ghost is never polluted across replays
+        g_fnSoldierInternalImpulseOn(firstResp, zeroVec, normal, depth, 47, 47, 0u);
+        g_soldierCollAlignedHits.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+
+    // Subcase C: any other pair
+    g_origCheckSoldierVsSoldier(first, second, dt, scale);
+}
+
 } // namespace
 
 void installNetQol(uintptr_t exeBase, const QolConfig& cfg, LogFn logFn) {
@@ -2768,6 +3225,39 @@ void installNetQol(uintptr_t exeBase, const QolConfig& cfg, LogFn logFn) {
             if (logFn) logFn("recoil_snap_smooth: prologue mismatch at %p", rcTarget);
         }
     }
+
+    if (cfg.fixReplayPrevTransform) {
+        // Call site inside GameClient::handleControlObjectState (0x004D4CF2): E8 39 E4 0D 00 -> call 0x005B3130
+        static const uint8_t kExpectedCall[5] = {0xE8, 0x39, 0xE4, 0x0D, 0x00};
+        void* site = reinterpret_cast<void*>(exeBase + proffsets::exe::kCallSite_Replay_MobileColl);
+        g_fnPerformMobileCollUpdate = reinterpret_cast<FnPerformMobileCollUpdate>(
+            exeBase + proffsets::exe::kFn_PerformMobileCollUpdate);
+        std::atomic_thread_fence(std::memory_order_release);
+        const bool ok = verifyBytes(site, kExpectedCall, sizeof(kExpectedCall)) &&
+                        patchCall(site, reinterpret_cast<const void*>(&hookReplayMobileCollision));
+        if (logFn) {
+            logFn("fix_replay_prev_transform: call site %p %s",
+                  site, ok ? "patched" : "skipped (bytes mismatch)");
+        }
+    }
+
+    if (cfg.fixSoldierCollisionSync) {
+        // Assign helper pointer BEFORE activating the detour
+        g_fnSoldierInternalImpulseOn = reinterpret_cast<FnSoldierInternalImpulseOn>(
+            exeBase + proffsets::exe::kFn_SoldierResp_InternalImpulseOn);
+        std::atomic_thread_fence(std::memory_order_release);
+        // SoldierResponsePhysics::checkVsSoldier (0x006ED4C0): 55 8B EC 81 EC 38 01 00 00
+        static const uint8_t kSolCollExpected[9] = {0x55, 0x8B, 0xEC, 0x81, 0xEC, 0x38, 0x01, 0x00, 0x00};
+        void* scTarget = reinterpret_cast<void*>(exeBase + proffsets::exe::kFn_SoldierResp_CheckVsSoldier);
+        void* scTramp = installDetour(scTarget, reinterpret_cast<const void*>(&hookCheckSoldierVsSoldier),
+                                      kSolCollExpected, sizeof(kSolCollExpected),
+                                      reinterpret_cast<void**>(&g_origCheckSoldierVsSoldier));
+        if (scTramp) {
+            if (logFn) logFn("fix_soldier_collision_sync: installed at %p", scTarget);
+        } else {
+            if (logFn) logFn("fix_soldier_collision_sync: prologue mismatch at %p", scTarget);
+        }
+    }
 }
 
 void shutdownNetQol(bool underLoaderLock) {
@@ -2815,7 +3305,7 @@ void shutdownNetQol(bool underLoaderLock) {
 
 void logNetQolStats(LogFn logFn) {
     if (!logFn) return;
-    logFn("net_stats: setConnectionType_calls=%u last_type=%d interp=%ums extrap=%ums tuned_sockets=%u qos_flows=%u qos_failures=%u tos_tagged=%u remote_soldier_interps=%llu soldier_wraps=%llu soldier_extraps=%llu soldier_sink_clamps=%llu soldier_underflows=%llu soldier_yaw_clamps=%llu remote_turret_interps=%llu turret_extraps=%llu turret_wraps=%llu veh_interps=%llu veh_extraps=%llu veh_rot_extraps=%llu veh_underflows=%llu veh_vel_clamps=%llu veh_settles=%llu proj_underflows=%llu proj_vel_clamps=%llu rem_dev_soldiers=%llu rem_dev_vehs=%llu rem_dev_shots=%llu rem_dev_spread=%llu recoil_shots=%llu recoil_tick_remaps=%llu recoil_cache_syncs=%llu recoil_vanilla_overrides=%llu recoil_snaps_smoothed=%llu recoil_smooth_frames=%llu recoil_max_snap_deg=%.2f",
+    logFn("net_stats: setConnectionType_calls=%u last_type=%d interp=%ums extrap=%ums tuned_sockets=%u qos_flows=%u qos_failures=%u tos_tagged=%u remote_soldier_interps=%llu soldier_wraps=%llu soldier_extraps=%llu soldier_sink_clamps=%llu soldier_underflows=%llu soldier_yaw_clamps=%llu remote_turret_interps=%llu turret_extraps=%llu turret_wraps=%llu veh_interps=%llu veh_extraps=%llu veh_rot_extraps=%llu veh_underflows=%llu veh_vel_clamps=%llu veh_settles=%llu proj_underflows=%llu proj_vel_clamps=%llu rem_dev_soldiers=%llu rem_dev_vehs=%llu rem_dev_shots=%llu rem_dev_spread=%llu recoil_shots=%llu recoil_tick_remaps=%llu recoil_cache_syncs=%llu recoil_vanilla_overrides=%llu recoil_snaps_smoothed=%llu recoil_smooth_frames=%llu recoil_max_snap_deg=%.2f replay_prev_trans=%llu sol_coll_skip_rem=%llu sol_coll_aligned=%llu sol_coll_hits=%llu",
           g_setConnCalls.load(std::memory_order_relaxed),
           g_lastAppliedType.load(std::memory_order_relaxed),
           g_lastAppliedInterp.load(std::memory_order_relaxed),
@@ -2851,7 +3341,11 @@ void logNetQolStats(LogFn logFn) {
           static_cast<unsigned long long>(g_recoilVanillaOverrides.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(g_recoilSnapsSmoothed.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(g_recoilSmoothFrames.load(std::memory_order_relaxed)),
-          static_cast<double>(g_recoilMaxSnapMdeg.load(std::memory_order_relaxed)) / 1000.0);
+          static_cast<double>(g_recoilMaxSnapMdeg.load(std::memory_order_relaxed)) / 1000.0,
+          static_cast<unsigned long long>(g_replayPrevTransUpdates.load(std::memory_order_relaxed)),
+          static_cast<unsigned long long>(g_soldierCollSkipRemotePush.load(std::memory_order_relaxed)),
+          static_cast<unsigned long long>(g_soldierCollAlignedChecks.load(std::memory_order_relaxed)),
+          static_cast<unsigned long long>(g_soldierCollAlignedHits.load(std::memory_order_relaxed)));
 }
 
 } // namespace prqol

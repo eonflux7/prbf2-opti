@@ -4628,7 +4628,7 @@ impl ManagerApp {
 
             // 4. NETWORK & INTERPOLATION
             if show_all || self.qol_cat == QolCategory::Network {
-                const KEYS: [&str; 13] = [
+                const KEYS: [&str; 15] = [
                     "net_interp_fix",
                     "force_lan_rate",
                     "interp_ms",
@@ -4642,8 +4642,10 @@ impl ManagerApp {
                     "remote_weapon_deviation",
                     "fix_recoil_replay",
                     "recoil_snap_smooth_ms",
+                    "fix_replay_prev_transform",
+                    "fix_soldier_collision_sync",
                 ];
-                let vis: Vec<usize> = (0..13)
+                let vis: Vec<usize> = (0..KEYS.len())
                     .filter(|&i| {
                         let visible_by_dep =
                             (i != 2 && i != 3) || self.qol_cfg.net_interp_fix;
@@ -4777,7 +4779,7 @@ impl ManagerApp {
                                             KEYS[idx],
                                         );
                                     }
-                                    _ => {
+                                    12 => {
                                         changed |= setting_slider_i32(
                                             ui,
                                             &mut self.qol_cfg.recoil_snap_smooth_ms,
@@ -4786,6 +4788,24 @@ impl ManagerApp {
                                             st.desc,
                                             KEYS[idx],
                                             " ms",
+                                        );
+                                    }
+                                    13 => {
+                                        changed |= setting_toggle(
+                                            ui,
+                                            &mut self.qol_cfg.fix_replay_prev_transform,
+                                            st.title,
+                                            st.desc,
+                                            KEYS[idx],
+                                        );
+                                    }
+                                    _ => {
+                                        changed |= setting_toggle(
+                                            ui,
+                                            &mut self.qol_cfg.fix_soldier_collision_sync,
+                                            st.title,
+                                            st.desc,
+                                            KEYS[idx],
                                         );
                                     }
                                 }
