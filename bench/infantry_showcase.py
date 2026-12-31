@@ -80,6 +80,40 @@ SCENARIOS = {
         "act_pitch": 0.0,
         "frames": 720,  # 6.0s @ 120fps
     },
+    "closeup_stand": {
+        "map": "test_bootcamp",
+        "gamemode": "gpm_cq",
+        "layer": 64,
+        # Observer hipfire 3.1m away facing +X, pitched down 11deg to frame full head-to-boots height
+        "obs_pos": (-360.0, 25.05, 25.0),
+        "obs_rot": (90.0, 0.0, 0.0),
+        "obs_yaw": 90.0,
+        "obs_pitch": 11.0,
+        "obs_ads": 0,
+        # Actor standing still 3.1m away, angled 25deg off head-on for clear limb/torso silhouette
+        "act_pos": (-356.9, 25.05, 25.0),
+        "act_rot": (-115.0, 0.0, 0.0),
+        "act_yaw": -115.0,
+        "act_pitch": 0.0,
+        "frames": 300,  # 2.5s @ 120fps (t=0..1.5s hipfire stand, t=1.5..2.5s enemy ADS stand)
+    },
+    "closeup_ads": {
+        "map": "test_bootcamp",
+        "gamemode": "gpm_cq",
+        "layer": 64,
+        # Observer ADS (4x ACOG) 12.5m away facing +X, pitched down 3.2deg for full head-to-boots inside scope
+        "obs_pos": (-360.0, 25.05, 25.0),
+        "obs_rot": (90.0, 0.0, 0.0),
+        "obs_yaw": 90.0,
+        "obs_pitch": 3.2,
+        "obs_ads": 1,
+        # Actor standing still 12.5m away, angled 25deg off head-on
+        "act_pos": (-347.5, 25.05, 25.0),
+        "act_rot": (-115.0, 0.0, 0.0),
+        "act_yaw": -115.0,
+        "act_pitch": 0.0,
+        "frames": 300,  # 2.5s @ 120fps
+    },
 }
 
 # Deterministic network profiles (RTT ms, jitter amplitude ms, deterministic drop period packets)

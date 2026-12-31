@@ -449,7 +449,17 @@ void driveActorMovement(uint32_t relTick, void* soldier, float* inputs, uint64_t
         }
     };
 
-    if (g_scenario == "corner_creep") {
+    if (g_scenario.rfind("closeup", 0) == 0) {
+        // Stationary full-height hitbox inspection:
+        //   0..44  (1.5s): standing still (relaxed / hipfire stance)
+        //  45..46        : toggle ADS (PIAltFire) so enemy raises weapon
+        //  47+           : standing still while ADS
+        wantPose(0);
+        if (relTick == 45u || relTick == 46u) {
+            inputs[31] = 1.0f;
+            *mapFlags |= (1ULL << 31);
+        }
+    } else if (g_scenario == "corner_creep") {
         // Corner Creeper / Peeker scenario (~6.5s = 195 ticks):
         // Actor starts behind corner, facing observer (yaw=270 or configured); strafe right (+1)
         // steps OUT past the corner into observer's line of sight, strafe left (-1) steps BACK.
