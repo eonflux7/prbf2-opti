@@ -313,7 +313,7 @@ QolConfig loadQolConfig(const char* iniPath) {
 
     // Clamp network compensation bounds per safety invariants
     if (cfg.interpMs != 0) {
-        cfg.interpMs = std::clamp(cfg.interpMs, 50, 200);
+        cfg.interpMs = std::clamp(cfg.interpMs, 50, 420);
     }
     if (cfg.extrapMs != 0) {
         cfg.extrapMs = std::clamp(cfg.extrapMs, 50, 1200);

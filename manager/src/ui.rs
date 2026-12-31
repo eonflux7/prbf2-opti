@@ -4628,7 +4628,7 @@ impl ManagerApp {
 
             // 4. NETWORK & INTERPOLATION
             if show_all || self.qol_cat == QolCategory::Network {
-                const KEYS: [&str; 15] = [
+                const KEYS: [&str; 18] = [
                     "net_interp_fix",
                     "force_lan_rate",
                     "interp_ms",
@@ -4636,19 +4636,29 @@ impl ManagerApp {
                     "net_socket_tuning",
                     "net_qos_priority",
                     "fix_remote_soldier_interp",
+                    "infantry_interp_mode",
+                    "infantry_interp_max_ms",
                     "fix_remote_turret_interp",
                     "fix_remote_vehicle_interp",
                     "fix_remote_projectile_interp",
                     "remote_weapon_deviation",
                     "fix_recoil_replay",
                     "recoil_snap_smooth_ms",
+                    "pos_snap_smooth_ms",
                     "fix_replay_prev_transform",
                     "fix_soldier_collision_sync",
                 ];
                 let vis: Vec<usize> = (0..KEYS.len())
                     .filter(|&i| {
-                        let visible_by_dep =
-                            (i != 2 && i != 3) || self.qol_cfg.net_interp_fix;
+                        let visible_by_dep = match i {
+                            2 | 3 => self.qol_cfg.net_interp_fix,
+                            7 => self.qol_cfg.fix_remote_soldier_interp,
+                            8 => {
+                                self.qol_cfg.fix_remote_soldier_interp
+                                    && self.qol_cfg.infantry_interp_mode == 2
+                            }
+                            _ => true,
+                        };
                         visible_by_dep
                             && matches_setting(&q, s.qol_net[i], EN.qol_net[i], KEYS[i])
                     })
@@ -4689,7 +4699,7 @@ impl ManagerApp {
                                         changed |= setting_slider_i32(
                                             ui,
                                             &mut self.qol_cfg.interp_ms,
-                                            50..=200,
+                                            50..=420,
                                             st.title,
                                             st.desc,
                                             KEYS[idx],
@@ -4735,6 +4745,61 @@ impl ManagerApp {
                                         );
                                     }
                                     7 => {
+                                        let im_label = match self.qol_cfg.infantry_interp_mode {
+                                            0 => s.combo_inf_interp_legacy,
+                                            2 => s.combo_inf_interp_adaptive,
+                                            _ => s.combo_inf_interp_enhanced,
+                                        };
+                                        setting_row_with_control(
+                                            ui,
+                                            st.title,
+                                            st.desc,
+                                            KEYS[idx],
+                                            RIGHT_CONTROL_W,
+                                            |ui| {
+                                                egui::ComboBox::from_id_salt(
+                                                    "qol_infantry_interp_mode_combo",
+                                                )
+                                                .width(RIGHT_CONTROL_W)
+                                                .selected_text(im_label)
+                                                .show_ui(ui, |ui| {
+                                                    changed |= ui
+                                                        .selectable_value(
+                                                            &mut self.qol_cfg.infantry_interp_mode,
+                                                            1,
+                                                            s.combo_inf_interp_enhanced,
+                                                        )
+                                                        .changed();
+                                                    changed |= ui
+                                                        .selectable_value(
+                                                            &mut self.qol_cfg.infantry_interp_mode,
+                                                            2,
+                                                            s.combo_inf_interp_adaptive,
+                                                        )
+                                                        .changed();
+                                                    changed |= ui
+                                                        .selectable_value(
+                                                            &mut self.qol_cfg.infantry_interp_mode,
+                                                            0,
+                                                            s.combo_inf_interp_legacy,
+                                                        )
+                                                        .changed();
+                                                });
+                                            },
+                                        );
+                                    }
+                                    8 => {
+                                        changed |= setting_slider_i32(
+                                            ui,
+                                            &mut self.qol_cfg.infantry_interp_max_ms,
+                                            100..=420,
+                                            st.title,
+                                            st.desc,
+                                            KEYS[idx],
+                                            " ms",
+                                        );
+                                    }
+                                    9 => {
                                         changed |= setting_toggle(
                                             ui,
                                             &mut self.qol_cfg.fix_remote_turret_interp,
@@ -4743,7 +4808,7 @@ impl ManagerApp {
                                             KEYS[idx],
                                         );
                                     }
-                                    8 => {
+                                    10 => {
                                         changed |= setting_toggle(
                                             ui,
                                             &mut self.qol_cfg.fix_remote_vehicle_interp,
@@ -4752,7 +4817,7 @@ impl ManagerApp {
                                             KEYS[idx],
                                         );
                                     }
-                                    9 => {
+                                    11 => {
                                         changed |= setting_toggle(
                                             ui,
                                             &mut self.qol_cfg.fix_remote_projectile_interp,
@@ -4761,7 +4826,7 @@ impl ManagerApp {
                                             KEYS[idx],
                                         );
                                     }
-                                    10 => {
+                                    12 => {
                                         changed |= setting_toggle(
                                             ui,
                                             &mut self.qol_cfg.remote_weapon_deviation,
@@ -4770,7 +4835,7 @@ impl ManagerApp {
                                             KEYS[idx],
                                         );
                                     }
-                                    11 => {
+                                    13 => {
                                         changed |= setting_toggle(
                                             ui,
                                             &mut self.qol_cfg.fix_recoil_replay,
@@ -4779,7 +4844,7 @@ impl ManagerApp {
                                             KEYS[idx],
                                         );
                                     }
-                                    12 => {
+                                    14 => {
                                         changed |= setting_slider_i32(
                                             ui,
                                             &mut self.qol_cfg.recoil_snap_smooth_ms,
@@ -4790,7 +4855,18 @@ impl ManagerApp {
                                             " ms",
                                         );
                                     }
-                                    13 => {
+                                    15 => {
+                                        changed |= setting_slider_i32(
+                                            ui,
+                                            &mut self.qol_cfg.pos_snap_smooth_ms,
+                                            0..=150,
+                                            st.title,
+                                            st.desc,
+                                            KEYS[idx],
+                                            " ms",
+                                        );
+                                    }
+                                    16 => {
                                         changed |= setting_toggle(
                                             ui,
                                             &mut self.qol_cfg.fix_replay_prev_transform,

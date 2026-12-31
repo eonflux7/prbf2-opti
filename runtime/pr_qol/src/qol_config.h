@@ -24,7 +24,7 @@ struct QolConfig {
     // Phase 2: Network compensation & socket/interpolation polish (soldier & turret interp on by default; others opt-in pending live MP testing)
     bool netInterpFix = false;
     bool forceLanRate = false;
-    int interpMs = 100;              // 0 = preserve Usersettings.con GSInterpolationTime; else clamped [50, 200]
+    int interpMs = 100;              // 0 = preserve Usersettings.con GSInterpolationTime; else clamped [50, 420]
     int extrapMs = 200;              // 0 = preserve retail m_extrapolationTime; else clamped [50, 1200]
     bool netSocketTuning = false;    // SO_RCVBUF=512KB, SO_SNDBUF=256KB, SIO_UDP_CONNRESET=FALSE
     bool netQosPriority = false;     // opt-in Windows qWave QoS / WMM AudioVideo flow prioritization on UDP socket

@@ -22,17 +22,20 @@ pub struct PrQolConfig {
     // Phase 2: Network compensation, socket tuning & remote interpolation
     pub net_interp_fix: bool,
     pub force_lan_rate: bool,
-    pub interp_ms: i32, // 0 = keep Usersettings.con, else 50..=200
+    pub interp_ms: i32, // 0 = keep Usersettings.con, else 50..=420
     pub extrap_ms: i32, // 0 = preserve retail, else 50..=1200
     pub net_socket_tuning: bool,
     pub net_qos_priority: bool,
     pub fix_remote_soldier_interp: bool,
+    pub infantry_interp_mode: i32, // 0 = legacy 4-slot, 1 = 32-slot Hermite + damped extrap (0ms delay), 2 = adaptive pure-interp
+    pub infantry_interp_max_ms: i32, // max adaptive interp window in mode 2 (100..=420 ms)
     pub fix_remote_turret_interp: bool,
     pub fix_remote_vehicle_interp: bool,
     pub fix_remote_projectile_interp: bool,
     pub remote_weapon_deviation: bool,
     pub fix_recoil_replay: bool,
     pub recoil_snap_smooth_ms: i32, // 0 = off, else 10..=150 ms visual camera reconciliation tau
+    pub pos_snap_smooth_ms: i32, // 0 = off, else 10..=150 ms visual 1P infantry & vehicle pos reconciliation tau
     pub fix_replay_prev_transform: bool,
     pub fix_soldier_collision_sync: bool,
 
@@ -121,12 +124,15 @@ impl PrQolConfig {
             net_socket_tuning: false,
             net_qos_priority: false,
             fix_remote_soldier_interp: true,
+            infantry_interp_mode: 1,
+            infantry_interp_max_ms: 320,
             fix_remote_turret_interp: true,
             fix_remote_vehicle_interp: false,
             fix_remote_projectile_interp: false,
             remote_weapon_deviation: false,
             fix_recoil_replay: true,
             recoil_snap_smooth_ms: 35,
+            pos_snap_smooth_ms: 45,
             fix_replay_prev_transform: false,
             fix_soldier_collision_sync: false,
             frame_pacer: true,
@@ -181,12 +187,15 @@ impl PrQolConfig {
         c.net_socket_tuning = false;
         c.net_qos_priority = false;
         c.fix_remote_soldier_interp = false;
+        c.infantry_interp_mode = 0;
+        c.infantry_interp_max_ms = 320;
         c.fix_remote_turret_interp = false;
         c.fix_remote_vehicle_interp = false;
         c.fix_remote_projectile_interp = false;
         c.remote_weapon_deviation = false;
         c.fix_recoil_replay = false;
         c.recoil_snap_smooth_ms = 0;
+        c.pos_snap_smooth_ms = 0;
         c.fix_replay_prev_transform = false;
         c.fix_soldier_collision_sync = false;
         c.frame_pacer = false;
@@ -284,7 +293,7 @@ impl PrQolConfig {
                 "force_lan_rate" => cfg.force_lan_rate = parse_bool(v),
                 "interp_ms" => {
                     if let Ok(n) = v.parse::<i32>() {
-                        cfg.interp_ms = if n == 0 { 0 } else { n.clamp(50, 200) };
+                        cfg.interp_ms = if n == 0 { 0 } else { n.clamp(50, 420) };
                     }
                 }
                 "extrap_ms" => {
@@ -295,6 +304,23 @@ impl PrQolConfig {
                 "net_socket_tuning" => cfg.net_socket_tuning = parse_bool(v),
                 "net_qos_priority" => cfg.net_qos_priority = parse_bool(v),
                 "fix_remote_soldier_interp" => cfg.fix_remote_soldier_interp = parse_bool(v),
+                "infantry_interp_mode" => {
+                    let lv = v.trim().to_ascii_lowercase();
+                    cfg.infantry_interp_mode = match lv.as_str() {
+                        "0" | "legacy" | "off" => 0,
+                        "1" | "enhanced" | "damped" | "default" => 1,
+                        "2" | "adaptive" | "pure_interp" => 2,
+                        _ => lv
+                            .parse::<i32>()
+                            .map(|n| n.clamp(0, 2))
+                            .unwrap_or(cfg.infantry_interp_mode),
+                    };
+                }
+                "infantry_interp_max_ms" => {
+                    if let Ok(n) = v.parse::<i32>() {
+                        cfg.infantry_interp_max_ms = n.clamp(100, 420);
+                    }
+                }
                 "fix_remote_turret_interp" => cfg.fix_remote_turret_interp = parse_bool(v),
                 "fix_remote_vehicle_interp" => cfg.fix_remote_vehicle_interp = parse_bool(v),
                 "fix_remote_projectile_interp" => cfg.fix_remote_projectile_interp = parse_bool(v),
@@ -303,6 +329,11 @@ impl PrQolConfig {
                 "recoil_snap_smooth_ms" => {
                     if let Ok(n) = v.parse::<i32>() {
                         cfg.recoil_snap_smooth_ms = if n <= 0 { 0 } else { n.clamp(10, 150) };
+                    }
+                }
+                "pos_snap_smooth_ms" => {
+                    if let Ok(n) = v.parse::<i32>() {
+                        cfg.pos_snap_smooth_ms = if n <= 0 { 0 } else { n.clamp(10, 150) };
                     }
                 }
                 "fix_replay_prev_transform" => cfg.fix_replay_prev_transform = parse_bool(v),
@@ -430,7 +461,7 @@ impl PrQolConfig {
         let interp = if self.interp_ms == 0 {
             0
         } else {
-            self.interp_ms.clamp(50, 200)
+            self.interp_ms.clamp(50, 420)
         };
         let extrap = if self.extrap_ms == 0 {
             0
@@ -441,6 +472,11 @@ impl PrQolConfig {
             0
         } else {
             self.recoil_snap_smooth_ms.clamp(10, 150)
+        };
+        let pos_smooth = if self.pos_snap_smooth_ms <= 0 {
+            0
+        } else {
+            self.pos_snap_smooth_ms.clamp(10, 150)
         };
         let mut out = String::new();
         out.push_str("[pr_qol]\n");
@@ -485,6 +521,14 @@ impl PrQolConfig {
             b(self.fix_remote_soldier_interp)
         ));
         out.push_str(&format!(
+            "infantry_interp_mode = {}\n",
+            self.infantry_interp_mode.clamp(0, 2)
+        ));
+        out.push_str(&format!(
+            "infantry_interp_max_ms = {}\n",
+            self.infantry_interp_max_ms.clamp(100, 420)
+        ));
+        out.push_str(&format!(
             "fix_remote_turret_interp = {}\n",
             b(self.fix_remote_turret_interp)
         ));
@@ -505,6 +549,7 @@ impl PrQolConfig {
             b(self.fix_recoil_replay)
         ));
         out.push_str(&format!("recoil_snap_smooth_ms = {}\n", recoil_smooth));
+        out.push_str(&format!("pos_snap_smooth_ms = {}\n", pos_smooth));
         out.push_str(&format!(
             "fix_replay_prev_transform = {}\n",
             b(self.fix_replay_prev_transform)
@@ -704,7 +749,7 @@ mod tests {
     #[test]
     fn qol_round_trip_preserves_values_and_extras() {
         let mut cfg = PrQolConfig::bugfixes_only();
-        cfg.interp_ms = 75;
+        cfg.interp_ms = 280;
         cfg.pacer_mode = 1;
         cfg.render_ahead_limit = 1;
         cfg.fix_dropped_taps = false;
@@ -714,12 +759,15 @@ mod tests {
         cfg.net_socket_tuning = true;
         cfg.net_qos_priority = true;
         cfg.fix_remote_soldier_interp = true;
+        cfg.infantry_interp_mode = 2;
+        cfg.infantry_interp_max_ms = 360;
         cfg.fix_remote_turret_interp = true;
         cfg.fix_remote_vehicle_interp = true;
         cfg.fix_remote_projectile_interp = true;
         cfg.remote_weapon_deviation = true;
         cfg.fix_recoil_replay = true;
         cfg.recoil_snap_smooth_ms = 50;
+        cfg.pos_snap_smooth_ms = 60;
         cfg.fix_replay_prev_transform = true;
         cfg.fix_soldier_collision_sync = true;
         cfg.fix_interp_time_precision = false;
@@ -761,6 +809,13 @@ mod tests {
             "interp_ms = 10\nextrap_ms = 5000\nunfocused_volume = 2.5\nrecoil_snap_smooth_ms = 5\n",
         );
         assert_eq!(parsed.interp_ms, 50);
+        assert_eq!(PrQolConfig::parse("interp_ms = 900\n").interp_ms, 420);
+        assert_eq!(PrQolConfig::parse("infantry_interp_mode = adaptive\n").infantry_interp_mode, 2);
+        assert_eq!(PrQolConfig::parse("infantry_interp_max_ms = 900\n").infantry_interp_max_ms, 420);
+        assert_eq!(PrQolConfig::parse("infantry_interp_max_ms = 50\n").infantry_interp_max_ms, 100);
+        assert_eq!(PrQolConfig::parse("pos_snap_smooth_ms = 5\n").pos_snap_smooth_ms, 10);
+        assert_eq!(PrQolConfig::parse("pos_snap_smooth_ms = 500\n").pos_snap_smooth_ms, 150);
+        assert_eq!(PrQolConfig::parse("pos_snap_smooth_ms = 0\n").pos_snap_smooth_ms, 0);
         assert_eq!(parsed.extrap_ms, 1200);
         assert_eq!(parsed.recoil_snap_smooth_ms, 10);
         assert_eq!(PrQolConfig::parse("recoil_snap_smooth_ms = 500\n").recoil_snap_smooth_ms, 150);
@@ -778,13 +833,18 @@ mod tests {
     #[test]
     fn qol_network_options_default_off() {
         assert!(PrQolConfig::recommended().fix_remote_soldier_interp);
+        assert_eq!(PrQolConfig::recommended().infantry_interp_mode, 1);
+        assert_eq!(PrQolConfig::recommended().infantry_interp_max_ms, 320);
         assert!(PrQolConfig::recommended().fix_remote_turret_interp);
         assert!(PrQolConfig::recommended().fix_recoil_replay);
         assert_eq!(PrQolConfig::recommended().recoil_snap_smooth_ms, 35);
+        assert_eq!(PrQolConfig::recommended().pos_snap_smooth_ms, 45);
         assert!(!PrQolConfig::bugfixes_only().fix_remote_soldier_interp);
+        assert_eq!(PrQolConfig::bugfixes_only().infantry_interp_mode, 0);
         assert!(!PrQolConfig::bugfixes_only().fix_remote_turret_interp);
         assert!(!PrQolConfig::bugfixes_only().fix_recoil_replay);
         assert_eq!(PrQolConfig::bugfixes_only().recoil_snap_smooth_ms, 0);
+        assert_eq!(PrQolConfig::bugfixes_only().pos_snap_smooth_ms, 0);
         for cfg in [PrQolConfig::recommended(), PrQolConfig::bugfixes_only(), PrQolConfig::disabled()] {
             assert!(!cfg.borderless);
             assert!(!cfg.net_interp_fix);

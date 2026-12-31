@@ -506,7 +506,7 @@ void __fastcall hookSetConnectionType(void* thisPtr, void* /*edx*/, int connType
         netMgr = *reinterpret_cast<uint8_t**>(g_exeBase + proffsets::exe::kGlobal_NetworkManager);
         if (netMgr && isReadable(netMgr + proffsets::exe::kNetMgr_InterpTimeOff, 8)) {
             uint32_t curInterp = *reinterpret_cast<uint32_t*>(netMgr + proffsets::exe::kNetMgr_InterpTimeOff);
-            if (curInterp >= 50 && curInterp <= 200) {
+            if (curInterp >= 50 && curInterp <= 420) {
                 prevInterp = curInterp;
                 havePrevInterp = true;
             }
@@ -544,7 +544,7 @@ void __fastcall hookSetConnectionType(void* thisPtr, void* /*edx*/, int connType
             // Both visual interpolation and server-reported m_playerInterpolationTime read
             // NetworkManager::m_interpolationTime (+0x50), keeping client & server strictly matched.
             if (g_cfg.interpMs > 0) {
-                appliedInterp = static_cast<uint32_t>(std::clamp(g_cfg.interpMs, 50, 200));
+                appliedInterp = static_cast<uint32_t>(std::clamp(g_cfg.interpMs, 50, 420));
                 *pInterp = appliedInterp;
             } else if (havePrevInterp) {
                 appliedInterp = prevInterp;
@@ -2220,7 +2220,8 @@ void __fastcall hookProjectilePredict(void* netObjThis, void* /*edx*/, float now
             }
         } else {
             const double over = predictTime - static_cast<double>(newestTime);
-            if (std::isfinite(over) && over <= static_cast<double>(extrapMs)) {
+            const double effectiveExtrapMs = std::max<double>(static_cast<double>(extrapMs), 300.0);
+            if (std::isfinite(over) && over <= effectiveExtrapMs) {
                 uint8_t* prev = recPtr((head + 3u) & 3u);
                 const float prevTime = *reinterpret_cast<const float*>(prev + 0x00);
                 const float rawSpan = newestTime - prevTime;
