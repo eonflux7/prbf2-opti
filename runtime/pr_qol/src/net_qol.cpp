@@ -59,6 +59,7 @@ using FnUdpSocketConnect = bool(__thiscall*)(void* thisPtr, const void* peerAddr
 using FnSoldierSetPredState = void(__thiscall*)(void* thisPtr, void* soldier,
                                                 const void* update1, const void* update2, float fraction);
 using FnSoldierPredict = void(__thiscall*)(void* netObjThis, float now);
+using FnSoldierPredictSetTrans = void(__fastcall*)(void* soldier, const float* mat16);
 using FnSoldierVoid = void(__thiscall*)(void* soldier);
 using FnRotBundlePredict = void(__thiscall*)(void* netObjThis, float now);
 using FnRotBundleSetState = void(__thiscall*)(void* bundle);
@@ -90,6 +91,7 @@ FnUdpSocketCreate g_origUdpCreate = nullptr;
 FnUdpSocketConnect g_origUdpConnect = nullptr;
 FnSoldierSetPredState g_origSoldierSetPred = nullptr;
 FnSoldierPredict g_origSoldierPredict = nullptr;
+FnSoldierPredictSetTrans g_fnSoldierPredictSetTrans = nullptr;
 FnSoldierVoid g_fnSoldierUpdateTrans = nullptr;
 FnSoldierVoid g_fnSoldierUpdateCam = nullptr;
 FnRotBundlePredict g_origRotBundlePredict = nullptr;
@@ -140,6 +142,234 @@ std::atomic<uint64_t> g_remoteSoldierExtraps{0};
 std::atomic<uint64_t> g_remoteSoldierSinkClamps{0};
 std::atomic<uint64_t> g_remoteSoldierUnderflows{0};
 std::atomic<uint64_t> g_remoteSoldierYawClamps{0};
+std::atomic<uint64_t> g_remoteSoldierHermiteInterps{0};
+std::atomic<uint64_t> g_remoteSoldierDampedExtraps{0};
+std::atomic<uint64_t> g_remoteSoldierSmoothSettles{0};
+std::atomic<uint64_t> g_remoteSoldierErrSmooths{0};
+std::atomic<uint32_t> g_adaptiveInterpLastMs{0};
+
+// ---------------------------------------------------------------------------
+// Enhanced Remote Infantry Predictor (32-slot side-table ring, Clamped Cubic
+// Hermite interpolation, Kinematic damped extrapolation, smooth anti-snap
+// settle, and optional Mode 2 Adaptive Matched Interp Window controller)
+// ---------------------------------------------------------------------------
+constexpr size_t kSoldierExtRingSize = 32;
+constexpr size_t kSoldierExtTrackSlots = 128;
+
+struct SoldierUpdateSnapshot {
+    uint8_t raw[0xA0];
+    double recvWallMs = 0.0;
+
+    float timeMs() const { return *reinterpret_cast<const float*>(raw + 0x00); }
+    const float* pos() const { return reinterpret_cast<const float*>(raw + 0x08); }
+    const float* vel() const { return reinterpret_cast<const float*>(raw + 0x14); }
+    const float* accel() const { return reinterpret_cast<const float*>(raw + 0x20); }
+    float facing() const { return *reinterpret_cast<const float*>(raw + 0x44); }
+    float lookLR() const { return *reinterpret_cast<const float*>(raw + 0x48); }
+    float lookUD() const { return *reinterpret_cast<const float*>(raw + 0x50); }
+    int32_t pose() const { return *reinterpret_cast<const int32_t*>(raw + 0x54); }
+    int32_t reqPose() const { return *reinterpret_cast<const int32_t*>(raw + 0x58); }
+    uint8_t grounded() const { return raw[0x98]; }
+};
+
+struct SoldierExtTrack {
+    void* netObjThis = nullptr;
+    void* soldier = nullptr;
+    uint32_t lastUseSeq = 0;
+
+    SoldierUpdateSnapshot ring[kSoldierExtRingSize] = {};
+    uint32_t count = 0;
+    uint32_t head = 0; // index of newest snapshot when count > 0
+    float newestTimeMs = -1e9f;
+    double lastRecvWallMs = 0.0;
+
+    // Visual-only discontinuity smoothing & post-extrap settle state
+    bool hasPrevOut = false;
+    float prevOutPos[3] = {0.0f, 0.0f, 0.0f};
+    float prevPredTimeMs = 0.0f;
+    float errOffset[3] = {0.0f, 0.0f, 0.0f};
+    bool hasExtrapAnchor = false;
+    float extrapAnchorPos[3] = {0.0f, 0.0f, 0.0f};
+    float extrapSettleStartMs = 0.0f;
+};
+
+SoldierExtTrack g_soldierExtTracks[kSoldierExtTrackSlots] = {};
+uint32_t g_soldierExtSeq = 0;
+
+// Adaptive interp controller state (Mode 2, main-thread only)
+bool g_savedAutoPingValid = false;
+uint8_t g_savedAutoPingVal = 1;
+double g_qpcFreqMs = 0.0;
+uint32_t g_adaptLastTick = 0;
+double g_adaptNeedEnvMs = 120.0;
+double g_adaptJitterMs = 0.0;
+double g_adaptLastArrivalWallMs = 0.0;
+float g_adaptLastArrivalSrvMs = -1e9f;
+double g_adaptInterpFloatMs = 100.0;
+bool g_adaptInitialized = false;
+
+double nowWallMs() {
+    if (g_qpcFreqMs <= 0.0) {
+        LARGE_INTEGER fq{};
+        QueryPerformanceFrequency(&fq);
+        g_qpcFreqMs = (fq.QuadPart > 0) ? (static_cast<double>(fq.QuadPart) / 1000.0) : 1.0;
+    }
+    LARGE_INTEGER c{};
+    QueryPerformanceCounter(&c);
+    return static_cast<double>(c.QuadPart) / g_qpcFreqMs;
+}
+
+void resetSoldierExtTrack(SoldierExtTrack& tr, void* netObj, void* soldier) {
+    tr.netObjThis = netObj;
+    tr.soldier = soldier;
+    tr.count = 0;
+    tr.head = 0;
+    tr.newestTimeMs = -1e9f;
+    tr.lastRecvWallMs = 0.0;
+    tr.hasPrevOut = false;
+    tr.errOffset[0] = tr.errOffset[1] = tr.errOffset[2] = 0.0f;
+    tr.hasExtrapAnchor = false;
+}
+
+SoldierExtTrack* findOrAllocSoldierExtTrack(void* netObjThis, void* soldier) {
+    ++g_soldierExtSeq;
+    SoldierExtTrack* freeSlot = nullptr;
+    SoldierExtTrack* oldest = &g_soldierExtTracks[0];
+    for (auto& tr : g_soldierExtTracks) {
+        if (tr.netObjThis == netObjThis) {
+            if (tr.soldier != soldier) {
+                resetSoldierExtTrack(tr, netObjThis, soldier);
+            }
+            tr.lastUseSeq = g_soldierExtSeq;
+            return &tr;
+        }
+        if (!tr.netObjThis && !freeSlot) {
+            freeSlot = &tr;
+        }
+        if (tr.lastUseSeq < oldest->lastUseSeq) {
+            oldest = &tr;
+        }
+    }
+    SoldierExtTrack* chosen = freeSlot ? freeSlot : oldest;
+    resetSoldierExtTrack(*chosen, netObjThis, soldier);
+    chosen->lastUseSeq = g_soldierExtSeq;
+    return chosen;
+}
+
+void pushSoldierExtSnapshot(SoldierExtTrack& tr, const uint8_t* recRaw, double wallMs) {
+    const float t = *reinterpret_cast<const float*>(recRaw + 0x00);
+    if (!std::isfinite(t)) return;
+    // Detect round/map reset (timestamps jump far backwards)
+    if (tr.count > 0 && t < tr.newestTimeMs - 500.0f) {
+        resetSoldierExtTrack(tr, tr.netObjThis, tr.soldier);
+    }
+    if (tr.count > 0 && t <= tr.newestTimeMs + 0.01f) {
+        return; // Already ingested
+    }
+    const uint32_t nextIdx = (tr.count == 0) ? 0u : ((tr.head + 1u) % kSoldierExtRingSize);
+    std::memcpy(tr.ring[nextIdx].raw, recRaw, 0xA0u);
+    tr.ring[nextIdx].recvWallMs = wallMs;
+    tr.head = nextIdx;
+    if (tr.count < kSoldierExtRingSize) {
+        ++tr.count;
+    }
+    tr.newestTimeMs = t;
+    tr.lastRecvWallMs = wallMs;
+}
+
+const SoldierUpdateSnapshot& extRingAtOffset(const SoldierExtTrack& tr, uint32_t ageFromHead) {
+    // ageFromHead = 0 -> newest (head), 1 -> previous, ..., count-1 -> oldest
+    const uint32_t idx = (tr.head + kSoldierExtRingSize - (ageFromHead % kSoldierExtRingSize)) % kSoldierExtRingSize;
+    return tr.ring[idx];
+}
+
+void updateAdaptiveInterpController(uint8_t* netMgr, float worldNowMs, float newestSrvMs,
+                                    double arrivalWallMs, bool freshArrival) {
+    if (!netMgr || !g_exeBase || !std::isfinite(worldNowMs) || !std::isfinite(newestSrvMs)) return;
+
+    const uint32_t curTick = *reinterpret_cast<const uint32_t*>(
+        g_exeBase + proffsets::exe::kGlobal_WorldPrefTickCount);
+
+    // Update RFC 3550 interarrival jitter on fresh snapshot arrivals
+    if (freshArrival) {
+        if (g_adaptLastArrivalWallMs > 0.0 && newestSrvMs > g_adaptLastArrivalSrvMs &&
+            (newestSrvMs - g_adaptLastArrivalSrvMs) < 1000.0f) {
+            const double transitDiff = std::fabs(
+                (arrivalWallMs - g_adaptLastArrivalWallMs) -
+                static_cast<double>(newestSrvMs - g_adaptLastArrivalSrvMs));
+            if (std::isfinite(transitDiff) && transitDiff < 500.0) {
+                g_adaptJitterMs += (transitDiff - g_adaptJitterMs) * (1.0 / 16.0);
+            }
+        }
+        g_adaptLastArrivalWallMs = arrivalWallMs;
+        g_adaptLastArrivalSrvMs = newestSrvMs;
+
+        const double gapRaw = static_cast<double>(worldNowMs) - static_cast<double>(newestSrvMs);
+        if (std::isfinite(gapRaw) && gapRaw >= 0.0 && gapRaw < 600.0) {
+            if (!g_adaptInitialized) {
+                g_adaptNeedEnvMs = gapRaw;
+            } else if (gapRaw > g_adaptNeedEnvMs) {
+                g_adaptNeedEnvMs += (gapRaw - g_adaptNeedEnvMs) * 0.25; // fast attack
+            } else {
+                g_adaptNeedEnvMs += (gapRaw - g_adaptNeedEnvMs) * 0.012; // slow decay
+            }
+        }
+    }
+
+    // Run slew-rate step once per 30 Hz sim tick
+    if (curTick == g_adaptLastTick) return;
+    if (curTick + 30u < g_adaptLastTick) {
+        // Round / map restart
+        g_adaptInitialized = false;
+        g_adaptJitterMs = 0.0;
+        g_adaptLastArrivalWallMs = 0.0;
+        g_adaptLastArrivalSrvMs = -1e9f;
+    }
+    g_adaptLastTick = curTick;
+
+    // Read ClientConnection::m_pingValue (seconds) so adaptive window pre-converges
+    // even while remote infantry are stationary / silent behind cover.
+    double rttFloorMs = 100.0;
+    uint8_t* gc = *reinterpret_cast<uint8_t**>(g_exeBase + proffsets::exe::kGlobal_GameClient);
+    if (gc && isReadable(gc + proffsets::exe::kGameClient_ConnectionOff, 4)) {
+        uint8_t* conn = *reinterpret_cast<uint8_t**>(gc + proffsets::exe::kGameClient_ConnectionOff);
+        if (conn && isReadable(conn + proffsets::exe::kClientConn_PingValueOff, 8)) {
+            const double pingSec = *reinterpret_cast<const double*>(conn + proffsets::exe::kClientConn_PingValueOff);
+            if (std::isfinite(pingSec) && pingSec >= 0.015 && pingSec < 1.0) {
+                // RTT + ~3.9 ticks (ActionBuffer lead + 20Hz ghost cadence + 20ms rewind-parity offset)
+                rttFloorMs = pingSec * 1000.0 + 130.0;
+            }
+        }
+    }
+
+    auto* pInterp = reinterpret_cast<uint32_t*>(netMgr + proffsets::exe::kNetMgr_InterpTimeOff);
+    auto* pExtrap = reinterpret_cast<uint32_t*>(netMgr + proffsets::exe::kNetMgr_ExtrapTimeOff);
+    if (!g_adaptInitialized) {
+        g_adaptInterpFloatMs = static_cast<double>(std::clamp(*pInterp, 100u, 420u));
+        g_adaptInitialized = true;
+    }
+
+    // Account for +20ms rewind-parity offset so predictTime remains cleanly inside the 32-slot ring
+    const double jitterMargin = std::clamp(45.0 + 1.5 * g_adaptJitterMs, 45.0, 105.0);
+    const double baseNeed = std::max(g_adaptNeedEnvMs + jitterMargin, rttFloorMs + 1.2 * g_adaptJitterMs);
+    const double maxMs = static_cast<double>(std::clamp(g_cfg.infantryInterpMaxMs, 100, 420));
+    const double desiredMs = std::clamp(baseNeed, 100.0, maxMs);
+
+    const double diff = desiredMs - g_adaptInterpFloatMs;
+    // Hysteresis deadband (+-15ms): keep interpMs rock-solid during gunfights so server
+    // m_playerInterpolationTime never lags behind a continuously ramping client window.
+    if (std::fabs(diff) > 15.0) {
+        const double maxStep = (std::fabs(diff) > 40.0) ? 8.0 : 1.0;
+        const double delta = std::clamp(diff, -maxStep, maxStep);
+        g_adaptInterpFloatMs = std::clamp(g_adaptInterpFloatMs + delta, 100.0, maxMs);
+    }
+
+    const uint32_t appliedInterp = static_cast<uint32_t>(std::lround(g_adaptInterpFloatMs));
+    const uint32_t appliedExtrap = std::max<uint32_t>(appliedInterp, 300u);
+    *pInterp = appliedInterp;
+    *pExtrap = appliedExtrap;
+    g_adaptiveInterpLastMs.store(appliedInterp, std::memory_order_relaxed);
+}
 std::atomic<uint64_t> g_remoteTurretInterps{0};
 std::atomic<uint64_t> g_remoteTurretExtraps{0};
 std::atomic<uint64_t> g_remoteTurretSeamWraps{0};
@@ -896,6 +1126,9 @@ void __fastcall hookRotBundlePredict(void* netObjThis, void* /*edx*/, float now)
 //      100-200ms forward to m_head. Clamping `now` to the ring tail holds the oldest valid sample.
 //   3. Unwrapped / bunched yawRate: retail computes (newest->facing - prev->facing) / (ringDt/1000)
 //      without 360-deg wraparound or a minimum dt floor, spiking physics rotationalSpeed across seams.
+void __fastcall hookSoldierSetPredState(void* thisPtr, void* edx, void* soldier,
+                                        const void* update1, const void* update2, float fraction);
+
 void __fastcall hookSoldierPredict(void* netObjThis, void* /*edx*/, float now) {
     if (!g_origSoldierPredict) return;
     if (!netObjThis || !g_exeBase || !std::isfinite(now)) {
@@ -920,6 +1153,369 @@ void __fastcall hookSoldierPredict(void* netObjThis, void* /*edx*/, float now) {
     if (!updates || head >= 4u || !netMgr) {
         g_origSoldierPredict(netObjThis, now);
         return;
+    }
+
+    // Mode 1 (32-slot Hermite + kinematic damped extrap) and Mode 2 (+ adaptive matched interp window)
+    if (g_cfg.infantryInterpMode >= 1 && g_fnSoldierPredictSetTrans && g_origSoldierSetPred) {
+        uint8_t* soldier = *reinterpret_cast<uint8_t**>(edi + 0x08);
+        // Keep vehicle passengers and ragdolls on retail path (zero side effects)
+        if (soldier &&
+            *reinterpret_cast<void* const*>(soldier + 0x28) == nullptr &&
+            *reinterpret_cast<void* const*>(soldier + 0x254) == nullptr &&
+            count >= 1u && count <= 4u && tail < 4u) {
+
+            // 1. Ingest all unseen retail 4-slot ring entries (oldest -> newest) into our 32-slot side ring
+            SoldierExtTrack* tr = findOrAllocSoldierExtTrack(netObjThis, soldier);
+            const double wallMs = nowWallMs();
+            const float prevNewestBefore = tr->newestTimeMs;
+            // Collect indices from oldest to newest
+            uint32_t order[4] = {};
+            uint32_t nValid = 0;
+            for (uint32_t step = count; step > 0u; --step) {
+                const uint32_t idx = (head + 4u - (step - 1u)) & 3u;
+                const uint8_t* r = updates + static_cast<size_t>(idx) * 0xA0u;
+                const float rt = *reinterpret_cast<const float*>(r + 0x00);
+                if (std::isfinite(rt)) {
+                    order[nValid++] = idx;
+                }
+            }
+            // Insertion sort by timestamp in case of ring wrap edge
+            for (uint32_t a = 1; a < nValid; ++a) {
+                uint32_t key = order[a];
+                float kt = *reinterpret_cast<const float*>(updates + static_cast<size_t>(key) * 0xA0u);
+                int b = static_cast<int>(a) - 1;
+                while (b >= 0 && *reinterpret_cast<const float*>(updates + static_cast<size_t>(order[b]) * 0xA0u) > kt) {
+                    order[b + 1] = order[b];
+                    --b;
+                }
+                order[b + 1] = key;
+            }
+            for (uint32_t k = 0; k < nValid; ++k) {
+                pushSoldierExtSnapshot(*tr, updates + static_cast<size_t>(order[k]) * 0xA0u, wallMs);
+            }
+
+            if (tr->count >= 1u) {
+                const bool freshArrival = (tr->newestTimeMs > prevNewestBefore + 0.01f);
+                if (g_cfg.infantryInterpMode == 2) {
+                    updateAdaptiveInterpController(netMgr, now, tr->newestTimeMs, wallMs, freshArrival);
+                }
+
+                // Match retail preamble: m_next = m_head, update physics positional & rotational speed
+                *reinterpret_cast<uint32_t*>(edi - 0x04) = head;
+                const SoldierUpdateSnapshot& newest = extRingAtOffset(*tr, 0u);
+                uint8_t* phys = *reinterpret_cast<uint8_t**>(soldier + 0x44);
+                if (phys) {
+                    float yawRate = 0.0f;
+                    if (tr->count >= 2u) {
+                        for (uint32_t age = 1u; age < tr->count; ++age) {
+                            const SoldierUpdateSnapshot& cand = extRingAtOffset(*tr, age);
+                            const float span = newest.timeMs() - cand.timeMs();
+                            if (std::isfinite(span) && span >= 5.0f && span < 500.0f &&
+                                isFiniteAngle(newest.facing()) && isFiniteAngle(cand.facing())) {
+                                yawRate = wrapAngle180(newest.facing() - cand.facing()) / (span * 0.001f);
+                                break;
+                            }
+                        }
+                    }
+                    auto** physVt = *reinterpret_cast<void***>(phys);
+                    if (reinterpret_cast<FnPhysNodeIsMobile>(physVt[0x130 / 4])(phys)) {
+                        float spd[3] = {newest.vel()[0], newest.vel()[1], newest.vel()[2]};
+                        if (newest.grounded() != 0 && std::isfinite(spd[1]) && spd[1] < 0.0f) {
+                            spd[1] = 0.0f;
+                        }
+                        reinterpret_cast<FnPhysNodeSetVec3>(physVt[0x64 / 4])(phys, spd);
+                        const float rotSpd[3] = {0.0f, yawRate, 0.0f};
+                        reinterpret_cast<FnPhysNodeSetVec3>(physVt[0x68 / 4])(phys, rotSpd);
+                    }
+                }
+
+                const uint32_t interpMsU32 = *reinterpret_cast<const uint32_t*>(
+                    netMgr + proffsets::exe::kNetMgr_InterpTimeOff);
+                const float extrapMs = static_cast<float>(*reinterpret_cast<const uint32_t*>(
+                    netMgr + proffsets::exe::kNetMgr_ExtrapTimeOff));
+                // Rewind-parity offset (+20ms when interpMs > 1 tick):
+                // Retail server SoldierPhysicsNode::getLatencyCompensatedTransformation(L) increments
+                // m_latencyIndex after writing tick N, so it always rewinds by (L - 33.33ms), and
+                // client BF2FrameInterpolator adds ~16.7ms half-tick render delay (offset by ~30ms
+                // ActionBuffer lead -> net ~20ms behind server hitbox). Advancing predictTime by
+                // +20ms aligns rendered infantry directly onto the server's lag-compensated hitbox.
+                const double rewindParityMs = (interpMsU32 > 34u) ? 20.0 : 0.0;
+                const float predictTime = static_cast<float>(
+                    static_cast<double>(now) - static_cast<double>(interpMsU32) + rewindParityMs);
+
+                float outPos[3] = {newest.pos()[0], newest.pos()[1], newest.pos()[2]};
+                int32_t outPredState = 0; // 0=snap/settle, 1=extrap, 2=interp
+                const void* stateU1 = nullptr;
+                const void* stateU2 = newest.raw;
+                float stateFrac = 0.0f;
+
+                if (predictTime > newest.timeMs()) {
+                    const float overMs = predictTime - newest.timeMs();
+                    // Retail ClientConnection::packetAcked overwrites m_extrapolationTime to match
+                    // m_interpolationTime (~140-160ms), causing violent 50-70cm backward snaps on
+                    // ordinary jitter spikes or single dropped packets. Since we already apply
+                    // exponential velocity damping past 95ms, floor the snap ceiling at 300ms.
+                    const float effectiveExtrapMs = std::max(extrapMs, 300.0f);
+                    if (overMs <= effectiveExtrapMs) {
+                        // Kinematic damped extrapolation using 32-slot history
+                        float vx = newest.vel()[0];
+                        float vy = newest.vel()[1];
+                        float vz = newest.vel()[2];
+                        if (!std::isfinite(vx) || !std::isfinite(vy) || !std::isfinite(vz)) {
+                            vx = vy = vz = 0.0f;
+                        }
+                        if (newest.grounded() != 0 && vy < 0.0f) {
+                            vy = 0.0f;
+                            g_remoteSoldierSinkClamps.fetch_add(1, std::memory_order_relaxed);
+                        }
+
+                        // Estimate horizontal acceleration & detect stop/deceleration from recent history
+                        float ax = 0.0f, az = 0.0f;
+                        bool decelerating = false;
+                        if (tr->count >= 2u) {
+                            for (uint32_t age = 1u; age < std::min<uint32_t>(tr->count, 4u); ++age) {
+                                const SoldierUpdateSnapshot& prev = extRingAtOffset(*tr, age);
+                                const float dtMs = newest.timeMs() - prev.timeMs();
+                                if (dtMs >= 20.0f && dtMs <= 250.0f) {
+                                    const float dtSec = dtMs * 0.001f;
+                                    const float pvx = prev.vel()[0];
+                                    const float pvz = prev.vel()[2];
+                                    // Also check finite-difference velocity in case positionalSpeed lagged
+                                    const float fdvx = (newest.pos()[0] - prev.pos()[0]) / dtSec;
+                                    const float fdvz = (newest.pos()[2] - prev.pos()[2]) / dtSec;
+                                    const float fdSpd = std::sqrt(fdvx * fdvx + fdvz * fdvz);
+                                    const float curSpd = std::sqrt(vx * vx + vz * vz);
+                                    const float prevSpd = std::sqrt(pvx * pvx + pvz * pvz);
+
+                                    if (std::isfinite(fdSpd) && fdSpd < 12.0f && curSpd < 12.0f) {
+                                        ax = (vx - pvx) / dtSec;
+                                        az = (vz - pvz) / dtSec;
+                                        const float aMag = std::sqrt(ax * ax + az * az);
+                                        if (aMag > 14.0f) {
+                                            const float sc = 14.0f / aMag;
+                                            ax *= sc;
+                                            az *= sc;
+                                        }
+                                        // Detect deceleration or sharp direction change
+                                        const float dotVA = vx * ax + vz * az;
+                                        if (dotVA < -1.5f || (prevSpd > 1.0f && curSpd < prevSpd * 0.80f)) {
+                                            decelerating = true;
+                                        }
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+
+                        const float dtSec = overMs * 0.001f;
+                        // Compute effective displacement dt with velocity damping:
+                        //  - Decelerating/stopping: exponential damping tau=65ms prevents overshoot on stops/corner-peeks
+                        //  - Steady/accelerating: full linear up to 95ms, gentle exponential damping (tau=160ms) beyond
+                        float effDt = dtSec;
+                        if (decelerating) {
+                            constexpr float kTauDecel = 0.065f;
+                            effDt = kTauDecel * (1.0f - std::exp(-dtSec / kTauDecel));
+                        } else if (dtSec > 0.095f) {
+                            constexpr float kTauLong = 0.160f;
+                            const float extra = dtSec - 0.095f;
+                            effDt = 0.095f + kTauLong * (1.0f - std::exp(-extra / kTauLong));
+                        }
+
+                        float dx = vx * effDt;
+                        float dy = vy * effDt;
+                        float dz = vz * effDt;
+
+                        // Clamped forward acceleration term on burst-starts (prevents start-of-sprint lag)
+                        if (!decelerating && (ax != 0.0f || az != 0.0f)) {
+                            const float curSpd = std::sqrt(vx * vx + vz * vz);
+                            const float dotVA = vx * ax + vz * az;
+                            if (dotVA > 0.5f && curSpd < 5.5f) {
+                                const float dtAcc = std::min(dtSec, 0.060f);
+                                const float addX = 0.5f * ax * dtAcc * dtAcc;
+                                const float addZ = 0.5f * az * dtAcc * dtAcc;
+                                const float addMag = std::sqrt(addX * addX + addZ * addZ);
+                                if (addMag > 0.0f && addMag <= 0.20f) {
+                                    dx += addX;
+                                    dz += addZ;
+                                }
+                            }
+                        }
+
+                        outPos[0] = newest.pos()[0] + dx;
+                        outPos[1] = newest.pos()[1] + dy;
+                        outPos[2] = newest.pos()[2] + dz;
+                        outPredState = 1;
+                        tr->hasExtrapAnchor = true;
+                        tr->extrapAnchorPos[0] = outPos[0];
+                        tr->extrapAnchorPos[1] = outPos[1];
+                        tr->extrapAnchorPos[2] = outPos[2];
+                        tr->extrapSettleStartMs = predictTime;
+                        g_remoteSoldierExtraps.fetch_add(1, std::memory_order_relaxed);
+                        g_remoteSoldierDampedExtraps.fetch_add(1, std::memory_order_relaxed);
+                    } else {
+                        // Past extrapMs: smooth 120ms cubic settle toward newest.pos() instead of violent 1-frame warp
+                        if (tr->hasExtrapAnchor) {
+                            const float settleMs = std::max(0.0f, predictTime - tr->extrapSettleStartMs);
+                            constexpr float kSettleDurMs = 120.0f;
+                            if (settleMs < kSettleDurMs) {
+                                const float u = settleMs / kSettleDurMs;
+                                const float s = u * u * (3.0f - 2.0f * u);
+                                outPos[0] = tr->extrapAnchorPos[0] + (newest.pos()[0] - tr->extrapAnchorPos[0]) * s;
+                                outPos[1] = tr->extrapAnchorPos[1] + (newest.pos()[1] - tr->extrapAnchorPos[1]) * s;
+                                outPos[2] = tr->extrapAnchorPos[2] + (newest.pos()[2] - tr->extrapAnchorPos[2]) * s;
+                                g_remoteSoldierSmoothSettles.fetch_add(1, std::memory_order_relaxed);
+                            } else {
+                                tr->hasExtrapAnchor = false;
+                            }
+                        }
+                        outPredState = 0;
+                    }
+                } else {
+                    // Search our 32-slot side ring for exact bracketing pair [lo, hi]
+                    tr->hasExtrapAnchor = false;
+                    const SoldierUpdateSnapshot* loSnap = nullptr;
+                    const SoldierUpdateSnapshot* hiSnap = nullptr;
+                    const SoldierUpdateSnapshot& oldest = extRingAtOffset(*tr, tr->count - 1u);
+
+                    if (predictTime <= oldest.timeMs()) {
+                        // Clamp smoothly to oldest available sample (never snap forward to newest!)
+                        loSnap = &oldest;
+                        hiSnap = (tr->count >= 2u) ? &extRingAtOffset(*tr, tr->count - 2u) : &oldest;
+                        outPos[0] = oldest.pos()[0];
+                        outPos[1] = oldest.pos()[1];
+                        outPos[2] = oldest.pos()[2];
+                        outPredState = 2;
+                        stateU1 = loSnap->raw;
+                        stateU2 = hiSnap->raw;
+                        stateFrac = 0.0f;
+                        g_remoteSoldierUnderflows.fetch_add(1, std::memory_order_relaxed);
+                    } else {
+                        for (uint32_t age = 0u; age + 1u < tr->count; ++age) {
+                            const SoldierUpdateSnapshot& hi = extRingAtOffset(*tr, age);
+                            const SoldierUpdateSnapshot& lo = extRingAtOffset(*tr, age + 1u);
+                            if (lo.timeMs() <= predictTime && predictTime <= hi.timeMs()) {
+                                loSnap = &lo;
+                                hiSnap = &hi;
+                                break;
+                            }
+                        }
+                        if (loSnap && hiSnap) {
+                            const float spanMs = hiSnap->timeMs() - loSnap->timeMs();
+                            if (spanMs > 0.5f && spanMs < 500.0f) {
+                                const float u = std::clamp((predictTime - loSnap->timeMs()) / spanMs, 0.0f, 1.0f);
+                                const float dtSec = spanMs * 0.001f;
+
+                                // Check teleport guard (> 4.0m between consecutive snapshots -> linear/snap)
+                                const float dpx = hiSnap->pos()[0] - loSnap->pos()[0];
+                                const float dpy = hiSnap->pos()[1] - loSnap->pos()[1];
+                                const float dpz = hiSnap->pos()[2] - loSnap->pos()[2];
+                                const float distSq = dpx * dpx + dpy * dpy + dpz * dpz;
+
+                                if (distSq < 16.0f && dtSec >= 0.015f) {
+                                    // Clamped Cubic Hermite interpolation on X/Z, linear on Y (avoids vertical bounce)
+                                    const float u2 = u * u;
+                                    const float u3 = u2 * u;
+                                    const float h00 = 2.0f * u3 - 3.0f * u2 + 1.0f;
+                                    const float h10 = u3 - 2.0f * u2 + u;
+                                    const float h01 = -2.0f * u3 + 3.0f * u2;
+                                    const float h11 = u3 - u2;
+
+                                    // Clamp endpoint tangents to monotonic Fritsch-Carlson bounds so Hermite never overshoots stops
+                                    auto clampTangent = [](float vDt, float dp) -> float {
+                                        if (std::fabs(dp) < 1e-4f) return 0.0f;
+                                        if (vDt * dp <= 0.0f) return 0.0f;
+                                        const float maxT = 2.2f * std::fabs(dp);
+                                        return std::clamp(vDt, -maxT, maxT);
+                                    };
+                                    const float m0x = clampTangent(loSnap->vel()[0] * dtSec, dpx);
+                                    const float m1x = clampTangent(hiSnap->vel()[0] * dtSec, dpx);
+                                    const float m0z = clampTangent(loSnap->vel()[2] * dtSec, dpz);
+                                    const float m1z = clampTangent(hiSnap->vel()[2] * dtSec, dpz);
+
+                                    outPos[0] = h00 * loSnap->pos()[0] + h10 * m0x + h01 * hiSnap->pos()[0] + h11 * m1x;
+                                    outPos[1] = loSnap->pos()[1] + dpy * u;
+                                    outPos[2] = h00 * loSnap->pos()[2] + h10 * m0z + h01 * hiSnap->pos()[2] + h11 * m1z;
+                                    g_remoteSoldierHermiteInterps.fetch_add(1, std::memory_order_relaxed);
+                                } else {
+                                    outPos[0] = loSnap->pos()[0] + dpx * u;
+                                    outPos[1] = loSnap->pos()[1] + dpy * u;
+                                    outPos[2] = loSnap->pos()[2] + dpz * u;
+                                }
+                                outPredState = 2;
+                                stateU1 = loSnap->raw;
+                                stateU2 = hiSnap->raw;
+                                stateFrac = u;
+                            }
+                        }
+                    }
+                }
+
+                // Visual-only exponential decay on non-teleport correction discontinuities (jitter/extrap snap-back)
+                if (tr->hasPrevOut) {
+                    const float stepDtMs = std::clamp(predictTime - tr->prevPredTimeMs, 1.0f, 100.0f);
+                    const float jumpX = outPos[0] - tr->prevOutPos[0];
+                    const float jumpY = outPos[1] - tr->prevOutPos[1];
+                    const float jumpZ = outPos[2] - tr->prevOutPos[2];
+                    const float jumpDist = std::sqrt(jumpX * jumpX + jumpY * jumpY + jumpZ * jumpZ);
+                    // Expected max physical step in stepDtMs at sprint speed (~6 m/s) + small margin
+                    const float maxPhysStep = 6.5f * (stepDtMs * 0.001f) + 0.06f;
+                    if (jumpDist >= 2.5f) {
+                        // True teleport / respawn: clear residual immediately
+                        tr->errOffset[0] = tr->errOffset[1] = tr->errOffset[2] = 0.0f;
+                    } else if (jumpDist > maxPhysStep) {
+                        // Absorb the excess discontinuity into decaying error offset so crosshair never jolts
+                        const float excessFrac = (jumpDist - maxPhysStep) / jumpDist;
+                        tr->errOffset[0] -= jumpX * excessFrac;
+                        tr->errOffset[1] -= jumpY * excessFrac;
+                        tr->errOffset[2] -= jumpZ * excessFrac;
+                        // Clamp total residual <= 0.45m so visuals never drift far from truth
+                        const float eMag = std::sqrt(tr->errOffset[0] * tr->errOffset[0] +
+                                                     tr->errOffset[1] * tr->errOffset[1] +
+                                                     tr->errOffset[2] * tr->errOffset[2]);
+                        if (eMag > 0.45f) {
+                            const float sc = 0.45f / eMag;
+                            tr->errOffset[0] *= sc;
+                            tr->errOffset[1] *= sc;
+                            tr->errOffset[2] *= sc;
+                        }
+                        g_remoteSoldierErrSmooths.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    // Decay residual smoothly (tau = 45ms)
+                    const float decay = std::exp(-stepDtMs / 45.0f);
+                    tr->errOffset[0] *= decay;
+                    tr->errOffset[1] *= decay;
+                    tr->errOffset[2] *= decay;
+                    if (std::fabs(tr->errOffset[0]) + std::fabs(tr->errOffset[1]) + std::fabs(tr->errOffset[2]) < 0.002f) {
+                        tr->errOffset[0] = tr->errOffset[1] = tr->errOffset[2] = 0.0f;
+                    }
+                }
+
+                const float finalPos[3] = {
+                    outPos[0] + tr->errOffset[0],
+                    outPos[1] + tr->errOffset[1],
+                    outPos[2] + tr->errOffset[2],
+                };
+                tr->prevOutPos[0] = finalPos[0];
+                tr->prevOutPos[1] = finalPos[1];
+                tr->prevOutPos[2] = finalPos[2];
+                tr->prevPredTimeMs = predictTime;
+                tr->hasPrevOut = true;
+
+                // Build transform matrix (identity + translation; setPredictedState updates exact rotation)
+                float mat[16] = {
+                    1.0f, 0.0f, 0.0f, 0.0f,
+                    0.0f, 1.0f, 0.0f, 0.0f,
+                    0.0f, 0.0f, 1.0f, 0.0f,
+                    finalPos[0], finalPos[1], finalPos[2], 1.0f,
+                };
+                g_fnSoldierPredictSetTrans(soldier, mat);
+                *reinterpret_cast<int32_t*>(edi + 0x10) = outPredState;
+
+                // Apply predicted soldier state (facing, look, pose, stamina, weapon, ladder) via our hook
+                hookSoldierSetPredState(edi - 0x3C, nullptr, soldier, stateU1, stateU2, stateFrac);
+                return;
+            }
+        }
     }
 
     auto recPtr = [updates](uint32_t idx) -> uint8_t* {
@@ -1478,7 +2074,7 @@ void __fastcall hookSoldierSetPredState(void* thisPtr, void* /*edx*/, void* sold
     }
 
     if (f0 == f1 && lr0 == lr1 && ud0 == ud1) {
-        return; // Unchanged pose; retail already applied exact angles
+        return; // Unchanged angles; retail already applied exact angles and pose
     }
 
     bool wrapped = false;
@@ -3067,10 +3663,20 @@ void installNetQol(uintptr_t exeBase, const QolConfig& cfg, LogFn logFn) {
 
     if (cfg.fixRemoteSoldierInterp) {
         // Assign helper pointers BEFORE activating the detour
+        g_fnSoldierPredictSetTrans = reinterpret_cast<FnSoldierPredictSetTrans>(
+            exeBase + proffsets::exe::kFn_SoldierNet_PredictSetTrans);
         g_fnSoldierUpdateTrans = reinterpret_cast<FnSoldierVoid>(
             exeBase + proffsets::exe::kFn_Soldier_UpdateTransform);
         g_fnSoldierUpdateCam = reinterpret_cast<FnSoldierVoid>(
             exeBase + proffsets::exe::kFn_Soldier_UpdateCamTransform);
+        if (cfg.infantryInterpMode == 2) {
+            auto* pAutoPing = reinterpret_cast<uint8_t*>(exeBase + proffsets::exe::kGlobal_ClientConn_AutoPing);
+            if (isReadable(pAutoPing, 1)) {
+                g_savedAutoPingVal = *pAutoPing;
+                g_savedAutoPingValid = true;
+                *pAutoPing = 0; // Let our smooth slew-limited adaptive controller manage m_interpolationTime
+            }
+        }
         // SoldierNetworkable::setPredictedState (0x0062CF90): 55 8B EC 83 EC 08
         static const uint8_t kPredExpected[6] = {0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x08};
         void* target = reinterpret_cast<void*>(exeBase + proffsets::exe::kFn_SoldierNet_SetPredState);
@@ -3078,7 +3684,8 @@ void installNetQol(uintptr_t exeBase, const QolConfig& cfg, LogFn logFn) {
                                     kPredExpected, sizeof(kPredExpected),
                                     reinterpret_cast<void**>(&g_origSoldierSetPred));
         if (tramp) {
-            if (logFn) logFn("fix_remote_soldier_interp: installed at %p", target);
+            if (logFn) logFn("fix_remote_soldier_interp: installed at %p (mode=%d max_ms=%d)",
+                             target, cfg.infantryInterpMode, cfg.infantryInterpMaxMs);
         } else {
             if (logFn) logFn("fix_remote_soldier_interp: prologue mismatch at %p", target);
         }
@@ -3264,6 +3871,14 @@ void shutdownNetQol(bool underLoaderLock) {
     clearVisualSnapError();
     resetRecoilShotHistory(nullptr);
     std::memset(g_remoteSoldierDevTrack, 0, sizeof(g_remoteSoldierDevTrack));
+    std::memset(g_soldierExtTracks, 0, sizeof(g_soldierExtTracks));
+    if (g_savedAutoPingValid && g_exeBase) {
+        auto* pAutoPing = reinterpret_cast<uint8_t*>(g_exeBase + proffsets::exe::kGlobal_ClientConn_AutoPing);
+        if (isReadable(pAutoPing, 1)) {
+            *pAutoPing = g_savedAutoPingVal;
+        }
+        g_savedAutoPingValid = false;
+    }
 
     AcquireSRWLockExclusive(&g_qosLock);
     g_qosShutDown = true;
@@ -3305,7 +3920,7 @@ void shutdownNetQol(bool underLoaderLock) {
 
 void logNetQolStats(LogFn logFn) {
     if (!logFn) return;
-    logFn("net_stats: setConnectionType_calls=%u last_type=%d interp=%ums extrap=%ums tuned_sockets=%u qos_flows=%u qos_failures=%u tos_tagged=%u remote_soldier_interps=%llu soldier_wraps=%llu soldier_extraps=%llu soldier_sink_clamps=%llu soldier_underflows=%llu soldier_yaw_clamps=%llu remote_turret_interps=%llu turret_extraps=%llu turret_wraps=%llu veh_interps=%llu veh_extraps=%llu veh_rot_extraps=%llu veh_underflows=%llu veh_vel_clamps=%llu veh_settles=%llu proj_underflows=%llu proj_vel_clamps=%llu rem_dev_soldiers=%llu rem_dev_vehs=%llu rem_dev_shots=%llu rem_dev_spread=%llu recoil_shots=%llu recoil_tick_remaps=%llu recoil_cache_syncs=%llu recoil_vanilla_overrides=%llu recoil_snaps_smoothed=%llu recoil_smooth_frames=%llu recoil_max_snap_deg=%.2f replay_prev_trans=%llu sol_coll_skip_rem=%llu sol_coll_aligned=%llu sol_coll_hits=%llu",
+    logFn("net_stats: setConnectionType_calls=%u last_type=%d interp=%ums extrap=%ums tuned_sockets=%u qos_flows=%u qos_failures=%u tos_tagged=%u remote_soldier_interps=%llu soldier_wraps=%llu soldier_extraps=%llu soldier_sink_clamps=%llu soldier_underflows=%llu soldier_yaw_clamps=%llu soldier_hermite=%llu soldier_damped_extrap=%llu soldier_settles=%llu soldier_err_smooths=%llu adaptive_interp=%ums remote_turret_interps=%llu turret_extraps=%llu turret_wraps=%llu veh_interps=%llu veh_extraps=%llu veh_rot_extraps=%llu veh_underflows=%llu veh_vel_clamps=%llu veh_settles=%llu proj_underflows=%llu proj_vel_clamps=%llu rem_dev_soldiers=%llu rem_dev_vehs=%llu rem_dev_shots=%llu rem_dev_spread=%llu recoil_shots=%llu recoil_tick_remaps=%llu recoil_cache_syncs=%llu recoil_vanilla_overrides=%llu recoil_snaps_smoothed=%llu recoil_smooth_frames=%llu recoil_max_snap_deg=%.2f replay_prev_trans=%llu sol_coll_skip_rem=%llu sol_coll_aligned=%llu sol_coll_hits=%llu",
           g_setConnCalls.load(std::memory_order_relaxed),
           g_lastAppliedType.load(std::memory_order_relaxed),
           g_lastAppliedInterp.load(std::memory_order_relaxed),
@@ -3320,6 +3935,11 @@ void logNetQolStats(LogFn logFn) {
           static_cast<unsigned long long>(g_remoteSoldierSinkClamps.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(g_remoteSoldierUnderflows.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(g_remoteSoldierYawClamps.load(std::memory_order_relaxed)),
+          static_cast<unsigned long long>(g_remoteSoldierHermiteInterps.load(std::memory_order_relaxed)),
+          static_cast<unsigned long long>(g_remoteSoldierDampedExtraps.load(std::memory_order_relaxed)),
+          static_cast<unsigned long long>(g_remoteSoldierSmoothSettles.load(std::memory_order_relaxed)),
+          static_cast<unsigned long long>(g_remoteSoldierErrSmooths.load(std::memory_order_relaxed)),
+          g_adaptiveInterpLastMs.load(std::memory_order_relaxed),
           static_cast<unsigned long long>(g_remoteTurretInterps.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(g_remoteTurretExtraps.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(g_remoteTurretSeamWraps.load(std::memory_order_relaxed)),

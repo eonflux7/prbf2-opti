@@ -124,6 +124,21 @@ void applyKeyValue(QolConfig& cfg, const std::string& rawKey, const std::string&
     else if (k == "net_socket_tuning") cfg.netSocketTuning = parseBool(v);
     else if (k == "net_qos_priority") cfg.netQosPriority = parseBool(v);
     else if (k == "fix_remote_soldier_interp") cfg.fixRemoteSoldierInterp = parseBool(v);
+    else if (k == "infantry_interp_mode") {
+        std::string l = toLower(trim(v));
+        if (l == "0" || l == "legacy" || l == "off") {
+            cfg.infantryInterpMode = 0;
+        } else if (l == "1" || l == "enhanced" || l == "damped" || l == "default") {
+            cfg.infantryInterpMode = 1;
+        } else if (l == "2" || l == "adaptive" || l == "pure_interp") {
+            cfg.infantryInterpMode = 2;
+        } else {
+            cfg.infantryInterpMode = std::clamp(parseInt(v, cfg.infantryInterpMode), 0, 2);
+        }
+    }
+    else if (k == "infantry_interp_max_ms") {
+        cfg.infantryInterpMaxMs = std::clamp(parseInt(v, cfg.infantryInterpMaxMs), 100, 420);
+    }
     else if (k == "fix_remote_turret_interp") cfg.fixRemoteTurretInterp = parseBool(v);
     else if (k == "fix_remote_vehicle_interp") cfg.fixRemoteVehicleInterp = parseBool(v);
     else if (k == "fix_remote_projectile_interp") cfg.fixRemoteProjectileInterp = parseBool(v);

@@ -29,6 +29,8 @@ struct QolConfig {
     bool netSocketTuning = false;    // SO_RCVBUF=512KB, SO_SNDBUF=256KB, SIO_UDP_CONNRESET=FALSE
     bool netQosPriority = false;     // opt-in Windows qWave QoS / WMM AudioVideo flow prioritization on UDP socket
     bool fixRemoteSoldierInterp = true;     // shortest-arc yaw, look smoothing, floor-sink fix & ring-underflow tail clamp
+    int infantryInterpMode = 1;             // 0 = legacy 4-slot fix, 1 = 32-slot Hermite + damped kinematic extrap (zero added delay), 2 = adaptive matched interp window (pure interp)
+    int infantryInterpMaxMs = 320;          // max adaptive interp window in mode 2 [100..420] (PR server max = 500ms)
     bool fixRemoteTurretInterp = true;      // fix RotationalBundleNetworkable::predict off-by-one extrap + 360-deg wrap
     bool fixRemoteVehicleInterp = false;    // SimpleObjectNetworkable::predict ring-underflow clamp, rot extrap, vel guard & settle
     bool fixRemoteProjectileInterp = false; // GenericProjectileNetworkable::predict ring-underflow clamp, bracket & vel guard
