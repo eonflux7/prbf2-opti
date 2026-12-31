@@ -124,6 +124,41 @@ void reportLoaderDisplayMode(const char* mode) {
     }
 }
 
+bool readEngineRequestedModeSize(UINT& outW, UINT& outH) {
+    if (!g_rendererBasePtr) return false;
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!VirtualQuery(g_rendererBasePtr, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT) {
+        return false;
+    }
+    const auto* rb = static_cast<const uint8_t*>(*g_rendererBasePtr);
+    if (!rb) return false;
+    if (!VirtualQuery(rb + proffsets::renddx9::kRendBase_ModeWidthOff, &mbi, sizeof(mbi)) ||
+        mbi.State != MEM_COMMIT) {
+        return false;
+    }
+    const uint16_t w = *reinterpret_cast<const uint16_t*>(rb + proffsets::renddx9::kRendBase_ModeWidthOff);
+    const uint16_t h = *reinterpret_cast<const uint16_t*>(rb + proffsets::renddx9::kRendBase_ModeHeightOff);
+    if (w < 320 || h < 200 || w > 16384 || h > 16384) return false;
+    outW = static_cast<UINT>(w);
+    outH = static_cast<UINT>(h);
+    return true;
+}
+
+void writeBackResolvedPresentDims(D3DPRESENT_PARAMETERS* pPP, const D3DPRESENT_PARAMETERS& modPP) {
+    if (!pPP) return;
+    // D3D9 fills in zero BackBufferWidth/Height/Count on successful CreateDevice/Reset;
+    // mirror those back into RendDX9Base::pp when we routed through a local modPP copy.
+    if (pPP->BackBufferWidth == 0 && modPP.BackBufferWidth > 0) {
+        pPP->BackBufferWidth = modPP.BackBufferWidth;
+    }
+    if (pPP->BackBufferHeight == 0 && modPP.BackBufferHeight > 0) {
+        pPP->BackBufferHeight = modPP.BackBufferHeight;
+    }
+    if (pPP->BackBufferCount == 0 && modPP.BackBufferCount > 0) {
+        pPP->BackBufferCount = modPP.BackBufferCount;
+    }
+}
+
 HRESULT WINAPI hookD3D9DeviceReset(IDirect3DDevice9* self, D3DPRESENT_PARAMETERS* pPP) {
     D3D9DeviceResetFn origFn = g_origDevReset.load(std::memory_order_acquire);
     if (!origFn) return D3DERR_INVALIDCALL;
@@ -181,19 +216,24 @@ HRESULT WINAPI hookD3D9DeviceReset(IDirect3DDevice9* self, D3DPRESENT_PARAMETERS
             hr = origFn(self, pPP);
             usedWindowed = false;
         } else {
+            writeBackResolvedPresentDims(pPP, modPP);
             usedWindowed = true;
             g_borderlessForcedWindowed.fetch_add(1, std::memory_order_relaxed);
         }
     } else if (g_borderlessEnabled && pPP && pPP->Windowed &&
                pPP->BackBufferWidth == 0 && pPP->BackBufferHeight == 0) {
-        // Preserve BF2's originally requested windowed client resolution across Reset() so
-        // non-native resolutions keep stretching cleanly instead of snapping to the stretched
-        // borderless monitor rect.
-        UINT useW = g_borderlessWindowedW.load(std::memory_order_acquire);
-        UINT useH = g_borderlessWindowedH.load(std::memory_order_acquire);
-        if ((useW == 0 || useH == 0) && haveOrigClient) {
-            useW = static_cast<UINT>(origClient.right - origClient.left);
-            useH = static_cast<UINT>(origClient.bottom - origClient.top);
+        // Read BF2's exact requested mode dimensions from RendDX9Base (+0xA4/+0xA6) so
+        // non-native windowed resolutions stay sharp/aligned even when WM_WINDOWPOSCHANGING
+        // already stretched the window to the monitor rect or after in-game Video Options edits.
+        UINT useW = 0;
+        UINT useH = 0;
+        if (!readEngineRequestedModeSize(useW, useH)) {
+            useW = g_borderlessWindowedW.load(std::memory_order_acquire);
+            useH = g_borderlessWindowedH.load(std::memory_order_acquire);
+            if ((useW == 0 || useH == 0) && haveOrigClient) {
+                useW = static_cast<UINT>(origClient.right - origClient.left);
+                useH = static_cast<UINT>(origClient.bottom - origClient.top);
+            }
         }
         if (useW > 0 && useH > 0) {
             D3DPRESENT_PARAMETERS modPP = *pPP;
@@ -202,6 +242,10 @@ HRESULT WINAPI hookD3D9DeviceReset(IDirect3DDevice9* self, D3DPRESENT_PARAMETERS
             hr = origFn(self, &modPP);
             if (FAILED(hr)) {
                 hr = origFn(self, pPP);
+            } else {
+                writeBackResolvedPresentDims(pPP, modPP);
+                g_borderlessWindowedW.store(useW, std::memory_order_release);
+                g_borderlessWindowedH.store(useH, std::memory_order_release);
             }
         } else {
             hr = origFn(self, pPP);
@@ -292,24 +336,34 @@ HRESULT WINAPI hookD3D9CreateDevice(
                 setBorderlessMode(false);
             }
         } else {
+            writeBackResolvedPresentDims(pPP, modPP);
             usedWindowed = true;
             g_borderlessForcedWindowed.fetch_add(1, std::memory_order_relaxed);
         }
     } else if (g_borderlessEnabled && pPP && pPP->Windowed &&
-               pPP->BackBufferWidth == 0 && pPP->BackBufferHeight == 0 && haveOrigClient) {
-        // Preserve BF2's requested windowed client resolution as the backbuffer size so non-native
-        // resolutions stretch cleanly across the full borderless monitor without black bars.
-        const UINT reqW = static_cast<UINT>(origClient.right - origClient.left);
-        const UINT reqH = static_cast<UINT>(origClient.bottom - origClient.top);
-        D3DPRESENT_PARAMETERS modPP = *pPP;
-        modPP.BackBufferWidth = reqW;
-        modPP.BackBufferHeight = reqH;
-        hr = origFn(self, adapter, devType, hFocusWnd, behaviorFlags, &modPP, ppDevice);
-        if (FAILED(hr)) {
-            hr = origFn(self, adapter, devType, hFocusWnd, behaviorFlags, pPP, ppDevice);
+               pPP->BackBufferWidth == 0 && pPP->BackBufferHeight == 0) {
+        // Prefer RendDX9Base::modeWidth/modeHeight (+0xA4/+0xA6) over GetClientRect because
+        // hookWndProc may have already resized the window to the full monitor before CreateDevice.
+        UINT reqW = 0;
+        UINT reqH = 0;
+        if (!readEngineRequestedModeSize(reqW, reqH) && haveOrigClient) {
+            reqW = static_cast<UINT>(origClient.right - origClient.left);
+            reqH = static_cast<UINT>(origClient.bottom - origClient.top);
+        }
+        if (reqW > 0 && reqH > 0) {
+            D3DPRESENT_PARAMETERS modPP = *pPP;
+            modPP.BackBufferWidth = reqW;
+            modPP.BackBufferHeight = reqH;
+            hr = origFn(self, adapter, devType, hFocusWnd, behaviorFlags, &modPP, ppDevice);
+            if (FAILED(hr)) {
+                hr = origFn(self, adapter, devType, hFocusWnd, behaviorFlags, pPP, ppDevice);
+            } else {
+                writeBackResolvedPresentDims(pPP, modPP);
+                g_borderlessWindowedW.store(reqW, std::memory_order_release);
+                g_borderlessWindowedH.store(reqH, std::memory_order_release);
+            }
         } else {
-            g_borderlessWindowedW.store(reqW, std::memory_order_release);
-            g_borderlessWindowedH.store(reqH, std::memory_order_release);
+            hr = origFn(self, adapter, devType, hFocusWnd, behaviorFlags, pPP, ppDevice);
         }
     } else {
         hr = origFn(self, adapter, devType, hFocusWnd, behaviorFlags, pPP, ppDevice);

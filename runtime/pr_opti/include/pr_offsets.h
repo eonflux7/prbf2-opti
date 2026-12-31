@@ -837,6 +837,8 @@ constexpr uintptr_t kFn_RenderView_GetViewProj     = 0x1C2EE0; // 0x101C2EE0 (Re
 constexpr uintptr_t kGlobal_AtocRenderState        = 0x23D08C; // 0x1023D08C (0xB5 D3DRS_ADAPTIVETESS_Y or 0x9A D3DRS_POINTSIZE)
 constexpr uintptr_t kGlobal_AtocEnableVal          = 0x23D090; // 0x1023D090 ('ATOC' or 'A2M1')
 constexpr uintptr_t kGlobal_AtocDisableVal         = 0x23D094; // 0x1023D094 (0 or 'A2M0')
+constexpr uintptr_t kRendBase_ModeWidthOff         = 0x0A4;    // uint16_t modeWidth  (RendDX9Base::buildPresentParameters 0x1000A45A)
+constexpr uintptr_t kRendBase_ModeHeightOff        = 0x0A6;    // uint16_t modeHeight (RendDX9Base::buildPresentParameters 0x1000A46B)
 constexpr uintptr_t kRendBase_SupportsAtocOff      = 0x516;    // uint8_t m_supportsATOC (set by checkAlphaToCoverage 0x1000A2B0)
 constexpr uintptr_t kRendBase_AppActiveOff         = 0x517;    // uint8_t m_appActive (CEActivateApp byte; 0 = waitWhileAppInactive)
 constexpr uintptr_t kPatch_Renderer_RenderAheadDef = 0x02DD4C; // 0x1002DD4C (c7 86 b8 05 00 00 02 00 00 00)

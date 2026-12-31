@@ -194,7 +194,14 @@ IDirect3D9* WINAPI Direct3DCreate9(UINT SDKVersion) {
     if (!loadRealD3D9()) return nullptr;
     IDirect3D9* realD3D = pDirect3DCreate9(SDKVersion);
     if (!realD3D) return nullptr;
-    return new prbench::ProxyDirect3D9(realD3D);
+    IDirect3D9* proxyD3D = new prbench::ProxyDirect3D9(realD3D);
+    if (g_qolDll) {
+        using FnOnD3D9 = void(WINAPI*)(void*);
+        auto pOnD3D9 = reinterpret_cast<FnOnD3D9>(
+            reinterpret_cast<void*>(GetProcAddress(g_qolDll, "PrQol_OnDirect3DCreate9")));
+        if (pOnD3D9) pOnD3D9(proxyD3D);
+    }
+    return proxyD3D;
 }
 
 int WINAPI D3DPERF_BeginEvent(D3DCOLOR col, LPCWSTR wszName) {
