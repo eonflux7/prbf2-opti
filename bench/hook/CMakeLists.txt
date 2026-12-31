@@ -21,6 +21,7 @@ add_library(bench_d3d9 SHARED
   src/cpu_profiler.cpp
   src/dllmain.cpp
   src/fast_forward.cpp
+  src/infantry_showcase.cpp
   src/load_profiler.cpp
   src/metrics.cpp
   src/overlay.cpp
@@ -34,6 +35,33 @@ add_library(bench_d3d9 SHARED
   third_party/imgui/backends/imgui_impl_dx9.cpp
   third_party/imgui/backends/imgui_impl_win32.cpp
   d3d9.def
+)
+
+add_library(bench_srv_hitbox SHARED
+  src/srv_hitbox_dll.cpp
+  dbghelp_srv.def
+)
+
+set_target_properties(bench_srv_hitbox PROPERTIES
+  PREFIX ""
+  OUTPUT_NAME "dbghelp_srv"
+  SUFFIX ".dll"
+  RUNTIME_OUTPUT_DIRECTORY "${PRBENCH_OUT_DIR}"
+  ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/implib"
+)
+
+target_include_directories(bench_srv_hitbox PRIVATE src)
+target_compile_definitions(bench_srv_hitbox PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(bench_srv_hitbox PRIVATE -O2 -g -msse2 -mfpmath=sse -Wall -Wextra -Wno-unused-parameter)
+if(PR_IS_CLANG)
+  target_compile_options(bench_srv_hitbox PRIVATE -gcodeview -ffunction-sections -fdata-sections -Wno-microsoft-exception-spec)
+  target_link_options(bench_srv_hitbox PRIVATE -Wl,--enable-stdcall-fixup -Wl,--kill-at -Wl,--gc-sections -static -fuse-ld=lld "-Wl,--pdb=${PRBENCH_SYMBOLS_DIR}/dbghelp_srv.pdb" "-Wl,--Xlink=-pdbaltpath:dbghelp_srv.pdb")
+else()
+  target_link_options(bench_srv_hitbox PRIVATE -m32 -Wl,--enable-stdcall-fixup -Wl,--kill-at -Wl,--gc-sections -static -static-libgcc -static-libstdc++)
+endif()
+add_custom_command(TARGET bench_srv_hitbox POST_BUILD
+  COMMAND "${CMAKE_STRIP}" --strip-unneeded "$<TARGET_FILE:bench_srv_hitbox>"
+  COMMENT "Stripping bench dbghelp_srv.dll"
 )
 
 set_target_properties(bench_d3d9 PROPERTIES

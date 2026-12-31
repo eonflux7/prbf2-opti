@@ -1,4 +1,5 @@
 #include "overlay.h"
+#include "infantry_showcase.h"
 #include "recoil_showcase.h"
 #include "pr_offsets.h"
 
@@ -46,7 +47,7 @@ bool __fastcall hookLoadGameLogicIsDone(void* self, void* /*edx*/) {
             if (loading1 || loading2) {
                 s_sawLoadingFlag = true;
             } else {
-                const bool oneShot = prbench::recoilShowcaseEnabled();
+                const bool oneShot = prbench::recoilShowcaseEnabled() || prbench::infantryShowcaseEnabled();
                 if (oneShot && !s_sawLoadingFlag) {
                     return g_origLoadLogicIsDone ? g_origLoadLogicIsDone(self) : false;
                 }
@@ -390,8 +391,8 @@ void Overlay::render(IDirect3DDevice9* realDev) {
         if (metrics_->is3dActive()) {
             removeDirectAutoReadyHook();
             autoJoin_ = false;
-        } else if (prbench::recoilShowcaseEnabled()) {
-            // In live multiplayer recoil showcase, hookLoadGameLogicIsDone fires MenuEvent(15)
+        } else if (prbench::recoilShowcaseEnabled() || prbench::infantryShowcaseEnabled()) {
+            // In live multiplayer showcases, hookLoadGameLogicIsDone fires MenuEvent(15)
             // once after loading flags clear; avoid duplicate pushEvent(15) retries.
         } else if (!autoJoinLoadReady_) {
             const FrameRecord& lf = metrics_->lastFrame();
@@ -495,20 +496,77 @@ void Overlay::render(IDirect3DDevice9* realDev) {
     }
 
     const bool showcaseMode = prbench::recoilShowcaseEnabled();
+    const bool infantryMode = prbench::infantryShowcaseEnabled();
     if (showcaseMode) {
         prbench::recoilShowcaseTickFrame(realDev, metrics_->lastFrame().frameIndex);
     }
+    if (infantryMode) {
+        prbench::infantryShowcaseTickFrame(realDev, metrics_->lastFrame().frameIndex);
+    }
 
-    // Frame-locked raw BGRX video capture for every recorded 3D frame (pre-overlay)
+    // In infantry showcase mode, render the 3D client-vs-server debug hitbox overlay
+    // BEFORE video capture so the wireframes and HUD are baked into the captured video.
+    if (infantryMode && prbench::infantryShowcaseWantsOverlay()) {
+        if (stateBlock_) stateBlock_->Capture();
+
+        IDirect3DSurface9* savedRt = nullptr;
+        IDirect3DSurface9* savedDs = nullptr;
+        IDirect3DVertexShader9* savedVs = nullptr;
+        IDirect3DPixelShader9* savedPs = nullptr;
+        D3DVIEWPORT9 savedVp{};
+        realDev->GetRenderTarget(0, &savedRt);
+        realDev->GetDepthStencilSurface(&savedDs);
+        realDev->GetViewport(&savedVp);
+        realDev->GetVertexShader(&savedVs);
+        realDev->GetPixelShader(&savedPs);
+
+        IDirect3DSurface9* backBuf = nullptr;
+        if (SUCCEEDED(realDev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &backBuf)) && backBuf) {
+            realDev->SetRenderTarget(0, backBuf);
+            D3DSURFACE_DESC desc{};
+            if (SUCCEEDED(backBuf->GetDesc(&desc))) {
+                D3DVIEWPORT9 vp{0, 0, desc.Width, desc.Height, 0.0f, 1.0f};
+                realDev->SetViewport(&vp);
+            }
+            backBuf->Release();
+        }
+        realDev->SetVertexShader(nullptr);
+        realDev->SetPixelShader(nullptr);
+
+        ImGui::GetIO().MouseDrawCursor = false;
+        ImGui_ImplDX9_NewFrame();
+        ImGui_ImplWin32_NewFrame();
+        ImGui::NewFrame();
+        prbench::infantryShowcaseDrawOverlay();
+        ImGui::EndFrame();
+        if (SUCCEEDED(realDev->BeginScene())) {
+            ImGui::Render();
+            ImGui_ImplDX9_RenderDrawData(ImGui::GetDrawData());
+            realDev->EndScene();
+        }
+
+        if (stateBlock_) stateBlock_->Apply();
+        if (savedRt) { realDev->SetRenderTarget(0, savedRt); savedRt->Release(); }
+        if (savedDs) { realDev->SetDepthStencilSurface(savedDs); savedDs->Release(); }
+        realDev->SetViewport(&savedVp);
+        if (savedVs) { realDev->SetVertexShader(savedVs); savedVs->Release(); }
+        if (savedPs) { realDev->SetPixelShader(savedPs); savedPs->Release(); }
+    }
+
+    // Frame-locked raw BGRX video capture for every recorded 3D frame
     const bool captureThisFrame = showcaseMode
         ? prbench::recoilShowcaseShouldCaptureFrame()
-        : (metrics_->isRecording() && metrics_->is3dActive() && metrics_->warmupRemaining() == 0);
+        : (infantryMode
+            ? prbench::infantryShowcaseShouldCaptureFrame()
+            : (metrics_->isRecording() && metrics_->is3dActive() && metrics_->warmupRemaining() == 0));
     if (!videoFailed_ && !metrics_->config().videoOutPath.empty() && captureThisFrame) {
-        if (captureVideoFrame(realDev) && showcaseMode) {
-            prbench::recoilShowcaseOnVideoFrameWritten();
+        if (captureVideoFrame(realDev)) {
+            if (showcaseMode) prbench::recoilShowcaseOnVideoFrameWritten();
+            if (infantryMode) prbench::infantryShowcaseOnVideoFrameWritten();
         }
     }
-    if (showcaseMode && prbench::recoilShowcaseWantsExit()) {
+    if ((showcaseMode && prbench::recoilShowcaseWantsExit()) ||
+        (infantryMode && prbench::infantryShowcaseWantsExit())) {
         closeVideo();
         ExitProcess(0);
     }

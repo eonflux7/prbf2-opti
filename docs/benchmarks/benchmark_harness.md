@@ -21,6 +21,10 @@ Automated, hands-free performance benchmarking, live profiling, and game launchi
   - Live hotkeys: `F9` Record/Stop, `F10` Toggle HUD, `F11` Toggle Mouse Capture, `F12` Screenshot + JSON.
   - Auto-continues `"BF2 Error"` assertion dialogs and logs them to `prbench.log`.
   - Zero-overhead mode (`--no-overlay`, default for `timedemo`) skips ImGui rendering while still collecting metrics, screenshots, and auto-join.
+- **`bench/infantry_showcase.py` & `bench/render_infantry_showcase.py`** — Deterministic dual-client (`PRBF2_w32ded.exe` + 4× ACOG Observer `PRBF2.exe` + scripted Actor `PRBF2.exe`) infantry interpolation/extrapolation accuracy harness with a live 3D debug hitbox overlay:
+  - Uses `bench/build/dbghelp_srv.dll` (`bench/hook/src/srv_hitbox_dll.cpp`, `hitbox_shm.h`) inside the disposable dedicated server to publish authoritative live + shot-now lag-compensated 3D collision skeleton capsules (`LatencyCompensation::getLatency` + `IPhysicsNode::getLatencyCompensatedTransformation` + `Soldier::getCollisionSkeleton`) over lock-free seqlock shared memory (`hitbox_shm.bin`) alongside `server_truth.csv`.
+  - Runs a deterministic Python UDP impairment proxy (`lan_0ms`, `normal_70ms`, `eu_80ms`, `jitter_160ms`, `loss_200ms`) and renders synced 3D wireframe hitboxes (**Cyan** Client vs **Red** Server LagComp vs **Yellow** Server Live) directly into 120 FPS captures + `infantry_trace.csv` across `field_sprint` (65 m open sprint/stop/reverse/zigzag) and `corner_creep` (`basebarracks` crouch-creep & wide peek).
+  - `bench/render_infantry_showcase.py` composites matched Stock vs PR QoL captures into 1080p60 side-by-side 1.0×/0.5× slow-motion comparison videos with a synchronized live position-error graph.
 - **`bench/demos/` & `bench/waypoints/`** — Recorded `.bf2demo` files, waypoint JSONs, generated `.bf2cam` camera tracks, and real-battle `*_hotzone.json` specs (large raw battle `.bf2demo` files are gitignored).
 - **`bench/results/<label>/`** — Per-run outputs (`prbench_summary.json`, `prbench_frames.csv`, `shot_*.bmp`, `snapshot_*.json`, `prbench.log`).
 
