@@ -43,6 +43,7 @@ bool g_use3dTargetAim = true;
 float g_targetDistM = 40.2f;
 bool g_drawOverlay = true;
 int g_totalTicks = 300;     // 10s default @ 30 Hz sim ticks
+DWORD g_drawWaitMs = 3000;  // minimum ms after spawn before Active (raise to 4300+ for M240B delayToUse=3.8s)
 
 enum class Stage : int {
     WaitPlaying = 0,
@@ -107,6 +108,9 @@ DevState g_dev{};
 struct BulletPip {
     float worldPos[3];
     float devAtShot;
+    float fireDevPre;
+    float miscDevPre;
+    uint8_t dummyProj;
     int phaseId;
     int frameBorn;
 };
@@ -222,6 +226,7 @@ void ensureEnv() {
     if (const char* s = std::getenv("PRBENCH_DEV_DIST_M")) g_targetDistM = std::max(5.0f, static_cast<float>(std::atof(s)));
     if (const char* s = std::getenv("PRBENCH_DEV_DRAW_OVERLAY")) g_drawOverlay = (std::atoi(s) != 0);
     if (const char* s = std::getenv("PRBENCH_DEV_TOTAL_TICKS")) g_totalTicks = std::clamp(std::atoi(s), 30, 3600);
+    if (const char* s = std::getenv("PRBENCH_DEV_DRAW_WAIT_MS")) g_drawWaitMs = static_cast<DWORD>(std::clamp(std::atoi(s), 1000, 12000));
 
     loadScriptFile();
 }
@@ -613,6 +618,9 @@ void __fastcall hookDevShowcasePostFire(void* devCompIface, void* /*edx*/, void*
         g_pips.push_back(BulletPip{
             {hitWorld[0], hitWorld[1], hitWorld[2]},
             preDev.deviation,
+            preDev.fireDev,
+            preDev.miscDev,
+            dummyProj,
             g_currentPhaseId,
             g_videoFramesWritten,
         });
@@ -748,6 +756,14 @@ void __fastcall hookDevShowcasePlayerActionSet(void* actionThis, void* /*edx*/, 
                     if (isNewTick && relTick == cmd.startTick) {
                         setInputBit(inputs, mapFlags, 31, 1.0f);
                     }
+                } else if (cmd.action == "ads_on") {
+                    if (isNewTick && g_dev.zoomed == 0 && ((relTick - cmd.startTick) % 6 == 0)) {
+                        setInputBit(inputs, mapFlags, 31, 1.0f);
+                    }
+                } else if (cmd.action == "ads_off") {
+                    if (isNewTick && g_dev.zoomed != 0 && ((relTick - cmd.startTick) % 6 == 0)) {
+                        setInputBit(inputs, mapFlags, 31, 1.0f);
+                    }
                 } else if (cmd.action == "firemode_toggle") {
                     if (isNewTick && relTick == cmd.startTick) {
                         setInputBit(inputs, mapFlags, 46, 1.0f);
@@ -834,7 +850,8 @@ void openCsvs() {
                 "deviation,min_dev,fire_dev,speed_dev,turn_dev,misc_dev,"
                 "fire_dev_max,speed_dev_max,turn_dev_max,misc_dev_max,"
                 "pose_mod,zoom_mod,zoomed,pose,firing,ammo_in_mag,shot_count,"
-                "render_pitch,render_yaw,sim_pitch,sim_yaw\n");
+                "render_pitch,render_yaw,sim_pitch,sim_yaw,"
+                "aim_sx,aim_sy,r1_px,r2_px,tgt_sx,tgt_sy\n");
         }
     }
     if (!g_shotsCsv) {
@@ -1017,9 +1034,9 @@ void deviationShowcaseTickFrame(void* realDev, int /*frameIdx*/) {
             }
             const bool aligned = std::fabs(wrap180(wantY - sy)) < 0.08f &&
                                  std::fabs(wantP - sp) < 0.08f;
-            const bool drawDone = (now - g_spawnedAtMs >= 3000);
+            const bool drawDone = (now - g_spawnedAtMs >= g_drawWaitMs);
             const bool settled = (!g_dev.valid) || (g_dev.turnDev < 0.005f && g_dev.speedDev < 0.005f && g_dev.miscDev < 0.005f);
-            if ((aligned && drawDone && settled) || (now - g_stageStartMs >= 4200)) {
+            if ((aligned && drawDone && settled) || (now - g_stageStartMs >= g_drawWaitMs + 1500)) {
                 if (g_cam.valid) {
                     std::memcpy(g_refOrigin, g_cam.pos, 12);
                     std::memcpy(g_refFwd, g_cam.fwd, 12);
@@ -1070,44 +1087,56 @@ void deviationShowcaseDrawOverlay() {
 
     const float w = g_cam.screenW;
     const float h = g_cam.screenH;
+    const float sc = std::max(1.0f, h / 720.0f); // 1.5x crisp stroke scaling at native 1080p
 
     // Color-code cone by live deviation heat:
-    //   <= 0.18: crisp PR cyan-blue (settled ADS)
-    //   0.18..0.60: tactical amber (blooming / hipfire / moving)
-    //   > 0.60: alert coral-red (blown out / full-auto / prone penalty)
+    //   <= 0.01f: vivid emerald laser (hard engine zero-deviation cliff!)
+    //   <= 0.22f: crisp PR cyan-blue (settled ADS)
+    //   0.22..0.70: tactical amber (blooming / hipfire / moving)
+    //   > 0.70: alert coral-red (blown out / full-auto / prone/jump penalty)
     const float d = std::max(0.0f, g_dev.deviation);
-    ImU32 col1Sig = IM_COL32(65, 195, 255, 225);
-    ImU32 col2Sig = IM_COL32(65, 195, 255, 165);
-    ImU32 fill2Sig = IM_COL32(65, 195, 255, 22);
-    if (d > 0.70f) {
-        col1Sig = IM_COL32(250, 92, 82, 235);
-        col2Sig = IM_COL32(250, 92, 82, 180);
-        fill2Sig = IM_COL32(250, 92, 82, 28);
+    ImU32 col1Sig = IM_COL32(60, 225, 255, 245);
+    ImU32 col2Sig = IM_COL32(85, 210, 255, 200);
+    ImU32 fill2Sig = IM_COL32(60, 215, 255, 26);
+    if (d <= 0.01f && d > 0.0f) {
+        col1Sig = IM_COL32(65, 255, 145, 255);
+        col2Sig = IM_COL32(65, 255, 145, 220);
+        fill2Sig = IM_COL32(65, 255, 145, 36);
+    } else if (d > 0.70f) {
+        col1Sig = IM_COL32(255, 88, 82, 248);
+        col2Sig = IM_COL32(255, 110, 92, 210);
+        fill2Sig = IM_COL32(255, 88, 82, 30);
     } else if (d > 0.22f) {
-        col1Sig = IM_COL32(245, 192, 72, 230);
-        col2Sig = IM_COL32(245, 192, 72, 170);
-        fill2Sig = IM_COL32(245, 192, 72, 24);
+        col1Sig = IM_COL32(255, 202, 68, 245);
+        col2Sig = IM_COL32(255, 185, 62, 205);
+        fill2Sig = IM_COL32(255, 196, 68, 28);
     }
+    const ImU32 colShadow = IM_COL32(6, 10, 16, 215);
+
+    const float aimCenter[3] = {
+        g_cam.pos[0] + g_cam.fwd[0] * g_targetDistM,
+        g_cam.pos[1] + g_cam.fwd[1] * g_targetDistM,
+        g_cam.pos[2] + g_cam.fwd[2] * g_targetDistM,
+    };
+    ImVec2 cPt{};
+    const bool hasCenter = projectWorldToScreen(g_cam.vp, w, h, aimCenter, cPt);
 
     // Project concentric 1-sigma and 2-sigma rings around exact camera forward ray at 40m
     auto drawProjectedCone = [&](float sigmaMult, ImU32 strokeCol, ImU32 fillCol, float thickness, bool dashed) {
         const float rWorld = g_targetDistM * 0.01f * d * sigmaMult;
-        if (rWorld < 0.002f) return;
-        constexpr int kSegs = 64;
+        if (rWorld < 0.001f) return;
+        constexpr int kSegs = 72;
         constexpr float kTwoPi = 6.28318530718f;
         ImVec2 pts[kSegs];
         int validCount = 0;
-        const float cx = g_cam.pos[0] + g_cam.fwd[0] * g_targetDistM;
-        const float cy = g_cam.pos[1] + g_cam.fwd[1] * g_targetDistM;
-        const float cz = g_cam.pos[2] + g_cam.fwd[2] * g_targetDistM;
         for (int i = 0; i < kSegs; ++i) {
             const float a = (kTwoPi * i) / static_cast<float>(kSegs);
             const float ca = std::cos(a) * rWorld;
             const float sa = std::sin(a) * rWorld;
             const float wp[3] = {
-                cx + g_cam.right[0] * ca + g_cam.up[0] * sa,
-                cy + g_cam.right[1] * ca + g_cam.up[1] * sa,
-                cz + g_cam.right[2] * ca + g_cam.up[2] * sa,
+                aimCenter[0] + g_cam.right[0] * ca + g_cam.up[0] * sa,
+                aimCenter[1] + g_cam.right[1] * ca + g_cam.up[1] * sa,
+                aimCenter[2] + g_cam.right[2] * ca + g_cam.up[2] * sa,
             };
             if (projectWorldToScreen(g_cam.vp, w, h, wp, pts[i])) {
                 ++validCount;
@@ -1118,6 +1147,16 @@ void deviationShowcaseDrawOverlay() {
         if (validCount == kSegs && (fillCol >> 24) > 0) {
             dl->AddConvexPolyFilled(pts, kSegs, fillCol);
         }
+        // Pass 1: crisp dark shadow outline so rings pop over bright sky/sand/paper OR dark scope interior
+        const float shadowW = thickness + 2.0f * sc;
+        for (int i = 0; i < kSegs; ++i) {
+            if (dashed && (i & 1)) continue;
+            const int j = (i + 1) % kSegs;
+            if (pts[i].x > -5000.0f && pts[j].x > -5000.0f) {
+                dl->AddLine(pts[i], pts[j], colShadow, shadowW);
+            }
+        }
+        // Pass 2: vivid anti-aliased foreground ring
         for (int i = 0; i < kSegs; ++i) {
             if (dashed && (i & 1)) continue;
             const int j = (i + 1) % kSegs;
@@ -1127,23 +1166,33 @@ void deviationShowcaseDrawOverlay() {
         }
     };
 
-    // Outer 2-sigma envelope (86.5% 2D / 95% 1D) with subtle tint, then inner 1-sigma core
-    drawProjectedCone(2.0f, col2Sig, fill2Sig, 2.2f, true);
-    drawProjectedCone(1.0f, col1Sig, 0, 1.8f, false);
+    if (d <= 0.01f && d > 0.0f && hasCenter) {
+        // Special emerald diamond indicator for the <= 0.01f hard zero-deviation laser cliff!
+        const float dr = 8.0f * sc;
+        ImVec2 dia[4] = {
+            ImVec2(cPt.x, cPt.y - dr), ImVec2(cPt.x + dr, cPt.y),
+            ImVec2(cPt.x, cPt.y + dr), ImVec2(cPt.x - dr, cPt.y),
+        };
+        dl->AddPolyline(dia, 4, colShadow, 4.2f * sc, ImDrawFlags_Closed);
+        dl->AddPolyline(dia, 4, col1Sig, 2.2f * sc, ImDrawFlags_Closed);
+    } else {
+        // Outer 2-sigma envelope (86.5% 2D), then inner 1-sigma core (39.3% 2D)
+        drawProjectedCone(2.0f, col2Sig, fill2Sig, 1.8f * sc, true);
+        drawProjectedCone(1.0f, col1Sig, 0, 2.2f * sc, false);
+    }
 
-    // Subtle aim center crosshair ticks (never obscures red dot / ACOG chevron)
-    const float aimCenter[3] = {
-        g_cam.pos[0] + g_cam.fwd[0] * g_targetDistM,
-        g_cam.pos[1] + g_cam.fwd[1] * g_targetDistM,
-        g_cam.pos[2] + g_cam.fwd[2] * g_targetDistM,
-    };
-    ImVec2 cPt;
-    if (projectWorldToScreen(g_cam.vp, w, h, aimCenter, cPt)) {
-        const ImU32 cCol = IM_COL32(255, 255, 255, 190);
-        dl->AddLine(ImVec2(cPt.x - 7.0f, cPt.y), ImVec2(cPt.x - 3.0f, cPt.y), cCol, 1.5f);
-        dl->AddLine(ImVec2(cPt.x + 3.0f, cPt.y), ImVec2(cPt.x + 7.0f, cPt.y), cCol, 1.5f);
-        dl->AddLine(ImVec2(cPt.x, cPt.y - 7.0f), ImVec2(cPt.x, cPt.y - 3.0f), cCol, 1.5f);
-        dl->AddLine(ImVec2(cPt.x, cPt.y + 3.0f), ImVec2(cPt.x, cPt.y + 7.0f), cCol, 1.5f);
+    // Subtle dark-backed aim center crosshair ticks
+    if (hasCenter) {
+        const ImU32 cCol = IM_COL32(255, 255, 255, 215);
+        const float t0 = 3.0f * sc, t1 = 7.5f * sc;
+        dl->AddLine(ImVec2(cPt.x - t1, cPt.y), ImVec2(cPt.x - t0, cPt.y), colShadow, 3.0f * sc);
+        dl->AddLine(ImVec2(cPt.x + t0, cPt.y), ImVec2(cPt.x + t1, cPt.y), colShadow, 3.0f * sc);
+        dl->AddLine(ImVec2(cPt.x, cPt.y - t1), ImVec2(cPt.x, cPt.y - t0), colShadow, 3.0f * sc);
+        dl->AddLine(ImVec2(cPt.x, cPt.y + t0), ImVec2(cPt.x, cPt.y + t1), colShadow, 3.0f * sc);
+        dl->AddLine(ImVec2(cPt.x - t1, cPt.y), ImVec2(cPt.x - t0, cPt.y), cCol, 1.4f * sc);
+        dl->AddLine(ImVec2(cPt.x + t0, cPt.y), ImVec2(cPt.x + t1, cPt.y), cCol, 1.4f * sc);
+        dl->AddLine(ImVec2(cPt.x, cPt.y - t1), ImVec2(cPt.x, cPt.y - t0), cCol, 1.4f * sc);
+        dl->AddLine(ImVec2(cPt.x, cPt.y + t0), ImVec2(cPt.x, cPt.y + t1), cCol, 1.4f * sc);
     }
 
     // 3D bullet impact pips pinned on the 40m target plane
@@ -1151,19 +1200,30 @@ void deviationShowcaseDrawOverlay() {
         EnterCriticalSection(&g_pipCs);
         for (const auto& pip : g_pips) {
             const int age = g_videoFramesWritten - pip.frameBorn;
-            if (age < 0 || age > 360) continue; // ~6s @ 60fps
+            if (age < 0 || age > 420) continue; // ~7s @ 60fps
             ImVec2 sp;
             if (!projectWorldToScreen(g_cam.vp, w, h, pip.worldPos, sp)) continue;
-            if (sp.x < -10.0f || sp.x > w + 10.0f || sp.y < -10.0f || sp.y > h + 10.0f) continue;
-            const float fade = std::clamp(1.0f - static_cast<float>(age) / 360.0f, 0.25f, 1.0f);
-            const uint8_t aFill = static_cast<uint8_t>(fade * 240.0f);
+            if (sp.x < -12.0f || sp.x > w + 12.0f || sp.y < -12.0f || sp.y > h + 12.0f) continue;
+            const float fade = std::clamp(1.0f - static_cast<float>(age) / 420.0f, 0.30f, 1.0f);
+            const uint8_t aFill = static_cast<uint8_t>(fade * 245.0f);
             const uint8_t aRim  = static_cast<uint8_t>(fade * 255.0f);
-            const float rad = (age < 8) ? 5.2f : 3.6f;
-            dl->AddCircleFilled(sp, rad + 1.2f, IM_COL32(8, 12, 18, aRim), 12);
-            const ImU32 fill = (age < 8)
-                ? IM_COL32(255, 240, 120, aFill)
-                : IM_COL32(255, 130, 55, aFill);
-            dl->AddCircleFilled(sp, rad, fill, 12);
+            const float rad = ((age < 10) ? 4.8f : 3.4f) * sc;
+            dl->AddCircleFilled(sp, rad + 1.3f * sc, IM_COL32(6, 10, 16, aRim), 14);
+            ImU32 fill;
+            if (pip.dummyProj != 0) {
+                // Shotgun sub-pellets (1..8, immune to m_deviation!): bright cyan
+                fill = (age < 10) ? IM_COL32(180, 255, 255, aFill) : IM_COL32(55, 225, 255, aFill);
+            } else if (pip.fireDevPre < 0.02f && pip.miscDevPre < 0.05f && pip.devAtShot <= 0.25f) {
+                // Settled 1st-bullet shot: bright emerald-green
+                fill = (age < 10) ? IM_COL32(215, 255, 180, aFill) : IM_COL32(72, 248, 145, aFill);
+            } else if (pip.miscDevPre > 0.5f) {
+                // Prone/jump miscDev outlier (or shotgun Pellet 0 under jump!): vivid magenta-red
+                fill = (age < 10) ? IM_COL32(255, 170, 220, aFill) : IM_COL32(255, 72, 130, aFill);
+            } else {
+                // Bloomed follow-up shot: tactical gold/orange
+                fill = (age < 10) ? IM_COL32(255, 245, 135, aFill) : IM_COL32(255, 142, 52, aFill);
+            }
+            dl->AddCircleFilled(sp, rad, fill, 14);
         }
         LeaveCriticalSection(&g_pipCs);
     }
@@ -1190,19 +1250,52 @@ void deviationShowcaseOnVideoFrameWritten() {
     float renP = simP, renY = simY;
     readRenderedCameraAngles(renP, renY);
 
+    // Project exact screen coordinates of aimpoint, 1-sigma/2-sigma cone radii, and 40.2m target chest
+    float aimSx = g_cam.screenW * 0.5f, aimSy = g_cam.screenH * 0.5f;
+    float r1Px = 0.0f, r2Px = 0.0f;
+    float tgtSx = aimSx, tgtSy = aimSy;
+    if (g_cam.valid) {
+        const float ac[3] = {
+            g_cam.pos[0] + g_cam.fwd[0] * g_targetDistM,
+            g_cam.pos[1] + g_cam.fwd[1] * g_targetDistM,
+            g_cam.pos[2] + g_cam.fwd[2] * g_targetDistM,
+        };
+        ImVec2 cPt{}, p1{}, p2{}, tPt{};
+        if (projectWorldToScreen(g_cam.vp, g_cam.screenW, g_cam.screenH, ac, cPt)) {
+            aimSx = cPt.x;
+            aimSy = cPt.y;
+            const float r1W = g_targetDistM * 0.01f * std::max(0.0f, g_dev.deviation);
+            const float r2W = r1W * 2.0f;
+            const float wp1[3] = {ac[0] + g_cam.right[0] * r1W, ac[1] + g_cam.right[1] * r1W, ac[2] + g_cam.right[2] * r1W};
+            const float wp2[3] = {ac[0] + g_cam.right[0] * r2W, ac[1] + g_cam.right[1] * r2W, ac[2] + g_cam.right[2] * r2W};
+            if (projectWorldToScreen(g_cam.vp, g_cam.screenW, g_cam.screenH, wp1, p1)) {
+                r1Px = std::hypot(p1.x - cPt.x, p1.y - cPt.y);
+            }
+            if (projectWorldToScreen(g_cam.vp, g_cam.screenW, g_cam.screenH, wp2, p2)) {
+                r2Px = std::hypot(p2.x - cPt.x, p2.y - cPt.y);
+            }
+        }
+        if (projectWorldToScreen(g_cam.vp, g_cam.screenW, g_cam.screenH, g_targetPos, tPt)) {
+            tgtSx = tPt.x;
+            tgtSy = tPt.y;
+        }
+    }
+
     if (g_traceCsv) {
         std::fprintf(g_traceCsv,
             "%d,%.3f,%u,%d,%d,"
             "%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,"
             "%.5f,%.5f,%.5f,%.5f,"
             "%.4f,%.4f,%d,%d,%d,%d,%u,"
-            "%.5f,%.5f,%.5f,%.5f\n",
+            "%.5f,%.5f,%.5f,%.5f,"
+            "%.2f,%.2f,%.2f,%.2f,%.2f,%.2f\n",
             fIdx, tMs, simTick, relTick, g_currentPhaseId,
             g_dev.deviation, g_dev.minDev, g_dev.fireDev, g_dev.speedDev, g_dev.turnDev, g_dev.miscDev,
             g_dev.fireDevMax, g_dev.speedDevMax, g_dev.turnDevMax, g_dev.miscDevMax,
             g_dev.poseMod, g_dev.zoomMod, g_dev.zoomed, g_dev.pose, g_dev.firing, g_dev.ammoInMag,
             g_shotSeq.load(std::memory_order_relaxed),
-            renP, renY, simP, simY);
+            renP, renY, simP, simY,
+            aimSx, aimSy, r1Px, r2Px, tgtSx, tgtSy);
     }
 }
 
