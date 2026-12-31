@@ -48,7 +48,7 @@ struct Config {
     bool optSkipGeomPreload = true;       // Skip legacy AGP Renderer::geomStreamTick PreLoad() stutter (keeps render-end overlap barrier)
     bool optSoundObstructionCache = true; // Spatial obstruction cache + per-tick raycast budget on BfSound::evaluate
     bool optReclaimMemory = true;         // Empty-slab VirtualFree reclamation + psmPreLoadLevel map-change leak guard
-    bool optDefaultPoolTextures = true;   // Selective D3DPOOL_DEFAULT upload for static 2D .dds textures (eliminates 32-bit VA mirrors)
+    int optDefaultPoolTextures = 1;       // Selective D3DPOOL_DEFAULT 2D .dds (0=off, 1=auto: borderless/windowed/Wine, 2=force incl. Windows FSE)
 
     // Visual polish prototypes (100% client-side, opt-in / neutral by default)
     bool optSmoothLod = false;            // Complementary IGN screen-door dithered LOD & cull-in transitions on StaticMesh & opaque BundledMesh

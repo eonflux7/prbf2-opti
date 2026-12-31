@@ -53,8 +53,7 @@ constexpr DWORD kBorderlessStripStyle =
 constexpr DWORD kBorderlessStripExStyle =
     WS_EX_TOPMOST | WS_EX_DLGMODALFRAME | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE | WS_EX_WINDOWEDGE;
 
-bool getMonitorRectForWindow(HWND hwnd, RECT& outRc) {
-    HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+bool getMonitorRectFromHandle(HMONITOR mon, RECT& outRc) {
     if (!mon) return false;
     MONITORINFO mi{};
     mi.cbSize = sizeof(mi);
@@ -66,40 +65,93 @@ bool getMonitorRectForWindow(HWND hwnd, RECT& outRc) {
     return true;
 }
 
+bool getMonitorRectForWindow(HWND hwnd, RECT& outRc) {
+    return getMonitorRectFromHandle(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), outRc);
+}
+
+bool getMonitorRectForWindowPos(HWND hwnd, const WINDOWPOS* wp, RECT& outRc) {
+    if (wp && (wp->flags & SWP_NOMOVE) == 0 && (wp->flags & SWP_NOSIZE) == 0 &&
+        wp->cx > 0 && wp->cy > 0) {
+        POINT center{wp->x + wp->cx / 2, wp->y + wp->cy / 2};
+        if (getMonitorRectFromHandle(MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST), outRc)) {
+            return true;
+        }
+    } else if (wp && (wp->flags & SWP_NOMOVE) == 0) {
+        RECT curRc{};
+        if (GetWindowRect(hwnd, &curRc)) {
+            const LONG w = curRc.right - curRc.left;
+            const LONG h = curRc.bottom - curRc.top;
+            POINT center{wp->x + w / 2, wp->y + h / 2};
+            if (getMonitorRectFromHandle(MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST), outRc)) {
+                return true;
+            }
+        }
+    }
+    return getMonitorRectForWindow(hwnd, outRc);
+}
+
+void ensureEngineAppActiveFlags() {
+    if (g_exeBase) {
+        auto** pEngine = reinterpret_cast<uint8_t**>(g_exeBase + proffsets::exe::kGlobal_BF2Engine);
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(pEngine, &mbi, sizeof(mbi)) && mbi.State == MEM_COMMIT && *pEngine) {
+            uint8_t* eng = *pEngine;
+            if (VirtualQuery(eng + proffsets::exe::kBF2Engine_AppActiveOff, &mbi, sizeof(mbi)) &&
+                mbi.State == MEM_COMMIT && eng[proffsets::exe::kBF2Engine_AppActiveOff] == 0) {
+                eng[proffsets::exe::kBF2Engine_AppActiveOff] = 1;
+            }
+        }
+    }
+    if (HMODULE rendMod = GetModuleHandleA("RendDX9.dll")) {
+        auto** pRendBase = reinterpret_cast<uint8_t**>(
+            reinterpret_cast<uintptr_t>(rendMod) + proffsets::renddx9::kGlobal_RendererBase);
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(pRendBase, &mbi, sizeof(mbi)) && mbi.State == MEM_COMMIT && *pRendBase) {
+            uint8_t* rb = *pRendBase;
+            if (VirtualQuery(rb + proffsets::renddx9::kRendBase_AppActiveOff, &mbi, sizeof(mbi)) &&
+                mbi.State == MEM_COMMIT && rb[proffsets::renddx9::kRendBase_AppActiveOff] == 0) {
+                rb[proffsets::renddx9::kRendBase_AppActiveOff] = 1;
+            }
+        }
+    }
+}
+
 void clearEngineFullscreenFlag(HWND hwnd) {
-    if (!g_exeBase || !hwnd) return;
+    if (!g_exeBase) return;
     auto** pMainWin = reinterpret_cast<uint8_t**>(g_exeBase + proffsets::exe::kGlobal_MainWindow);
     MEMORY_BASIC_INFORMATION mbi{};
     if (!VirtualQuery(pMainWin, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT) return;
     uint8_t* winObj = *pMainWin;
     if (!winObj) return;
     if (!VirtualQuery(winObj, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT) return;
-    // Verify Window::m_hwnd (+0x10) matches hwnd before clearing Window::m_fullscreen (+0x38).
+    // Verify Window::m_hwnd (+0x10) matches hwnd (when supplied) before clearing Window::m_fullscreen (+0x38).
     // Clearing m_fullscreen stops Window::wndProc from posting ECCore event 15 (CEActivateApp)
-    // on Alt-Tab, which otherwise freezes BF2Engine::byte52 / RendDX9Base::appActive and causes
-    // DWM Independent-Flip black-screen flicker on Windows.
+    // on Alt-Tab, which otherwise freezes BF2Engine::m_appActive / RendDX9Base::appActive and causes
+    // DWM Independent-Flip black-screen flicker on Windows. Also restore both active flags in case
+    // WM_ACTIVATEAPP(0) arrived during early startup or Alt+Enter before m_fullscreen was cleared.
     HWND objHwnd = *reinterpret_cast<HWND*>(winObj + 0x10);
-    if (objHwnd != hwnd) return;
+    if (hwnd && objHwnd != hwnd) return;
     if (winObj[0x38] != 0) {
         winObj[0x38] = 0;
         if (g_logFn && !g_clearedEngineFullscreen.exchange(true, std::memory_order_acq_rel)) {
             g_logFn("borderless: cleared Window::m_fullscreen on mainWindow=%p (hwnd=%p) for flicker-free Alt-Tab",
-                    winObj, hwnd);
+                    winObj, objHwnd);
         }
     }
+    ensureEngineAppActiveFlags();
 }
 
 std::atomic<uint32_t> g_borderlessRectRetries{0};
 
-void enforceBorderlessIfDecorated(HWND hwnd) {
+void enforceBorderlessIfDecorated(HWND hwnd, bool allowRaise = false) {
     if (!g_borderlessEnabled.load(std::memory_order_relaxed) || t_inBorderlessPos) return;
-    if (!hwnd || !IsWindow(hwnd) || IsIconic(hwnd)) return;
+    if (!hwnd || !IsWindow(hwnd) || IsIconic(hwnd) || !IsWindowVisible(hwnd)) return;
     const DWORD style = static_cast<DWORD>(GetWindowLongA(hwnd, GWL_STYLE));
     const DWORD exStyle = static_cast<DWORD>(GetWindowLongA(hwnd, GWL_EXSTYLE));
     const bool styleBad = ((style & (WS_CAPTION | WS_THICKFRAME | WS_MAXIMIZE)) != 0) ||
                           ((exStyle & WS_EX_TOPMOST) != 0);
     if (styleBad) {
-        applyBorderlessWindow(hwnd);
+        applyBorderlessWindow(hwnd, allowRaise);
         return;
     }
     RECT monRc{}, curRc{};
@@ -107,7 +159,7 @@ void enforceBorderlessIfDecorated(HWND hwnd) {
         if (curRc.left != monRc.left || curRc.top != monRc.top ||
             curRc.right != monRc.right || curRc.bottom != monRc.bottom) {
             if (g_borderlessRectRetries.fetch_add(1, std::memory_order_relaxed) < 4u) {
-                applyBorderlessWindow(hwnd);
+                applyBorderlessWindow(hwnd, allowRaise);
             }
         } else {
             g_borderlessRectRetries.store(0, std::memory_order_relaxed);
@@ -276,7 +328,22 @@ LRESULT CALLBACK hookWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 
     if (g_borderlessEnabled.load(std::memory_order_relaxed) && isGameWnd && !t_inBorderlessPos) {
         if (msg == WM_WINDOWPOSCHANGED) {
-            enforceBorderlessIfDecorated(hwnd);
+            LRESULT res = g_origWndProc(hwnd, msg, wParam, lParam);
+            const auto* wp = reinterpret_cast<const WINDOWPOS*>(lParam);
+            if (wp && !IsIconic(hwnd) && IsWindowVisible(hwnd)) {
+                const bool hidingOrMinimizing =
+                    ((wp->flags & SWP_HIDEWINDOW) != 0) ||
+                    ((wp->flags & SWP_NOMOVE) == 0 && wp->x <= -30000 && wp->y <= -30000);
+                // Ignore pure Z-order changes (e.g. Alt-Tab away) so we never fight the OS over focus.
+                const bool geomOrStyleChanged =
+                    ((wp->flags & SWP_NOMOVE) == 0) ||
+                    ((wp->flags & SWP_NOSIZE) == 0) ||
+                    ((wp->flags & (SWP_FRAMECHANGED | SWP_SHOWWINDOW)) != 0);
+                if (!hidingOrMinimizing && geomOrStyleChanged) {
+                    enforceBorderlessIfDecorated(hwnd, false);
+                }
+            }
+            return res;
         } else if (msg == WM_WINDOWPOSCHANGING && lParam != 0 && !IsIconic(hwnd)) {
             auto* wp = reinterpret_cast<WINDOWPOS*>(lParam);
             const bool hidingOrMinimizing =
@@ -290,7 +357,7 @@ LRESULT CALLBACK hookWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 const bool hasSize = ((wp->flags & SWP_NOSIZE) == 0);
                 if (hasMove || hasSize) {
                     RECT rc{};
-                    if (getMonitorRectForWindow(hwnd, rc)) {
+                    if (getMonitorRectForWindowPos(hwnd, wp, rc)) {
                         const int monX = static_cast<int>(rc.left);
                         const int monY = static_cast<int>(rc.top);
                         const int monW = static_cast<int>(rc.right - rc.left);
@@ -348,11 +415,17 @@ LRESULT CALLBACK hookWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
     if (msg == WM_ACTIVATEAPP && isGameWnd) {
         const bool focused = (wParam != 0);
         updateFocusState(focused, hwnd);
+        // Ensure Window::m_fullscreen is cleared BEFORE PRBF2's WM_ACTIVATEAPP runs so
+        // CEActivateApp(false) can never freeze BF2Engine::m_appActive / RendDX9Base::appActive
+        // in borderless mode (even after startup or Alt+Enter toggleFullscreenStyle).
+        if (g_borderlessEnabled.load(std::memory_order_relaxed) && hwnd) {
+            clearEngineFullscreenFlag(hwnd);
+        }
         // Run PRBF2's original WM_ACTIVATEAPP handler FIRST so DirectInput8 finishes any
         // Acquire() call, then reclaim WM_INPUT ownership for gameHwnd afterward.
         LRESULT res = g_origWndProc(hwnd, msg, wParam, lParam);
         if (focused && hwnd) {
-            enforceBorderlessIfDecorated(hwnd);
+            enforceBorderlessIfDecorated(hwnd, true);
             if (g_wantRawMouse.load(std::memory_order_relaxed)) {
                 ensureRawMouseRegisteredInternal(hwnd, true);
                 g_focusGainEpoch.fetch_add(1, std::memory_order_release);
@@ -376,7 +449,7 @@ LRESULT CALLBACK hookWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         updateFocusState(true, hwnd);
         LRESULT res = g_origWndProc(hwnd, msg, wParam, lParam);
         if (hwnd) {
-            enforceBorderlessIfDecorated(hwnd);
+            enforceBorderlessIfDecorated(hwnd, true);
             if (g_wantRawMouse.load(std::memory_order_relaxed)) {
                 ensureRawMouseRegisteredInternal(hwnd, false);
                 g_focusGainEpoch.fetch_add(1, std::memory_order_release);
@@ -387,7 +460,7 @@ LRESULT CALLBACK hookWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 
     if (msg == WM_SHOWWINDOW && isGameWnd && wParam != 0) {
         LRESULT res = g_origWndProc(hwnd, msg, wParam, lParam);
-        enforceBorderlessIfDecorated(hwnd);
+        enforceBorderlessIfDecorated(hwnd, false);
         return res;
     }
 
@@ -617,13 +690,14 @@ void setBorderlessMode(bool enabled) {
     g_borderlessEnabled.store(enabled, std::memory_order_release);
     if (enabled) {
         HWND hwnd = g_gameHwnd.load(std::memory_order_acquire);
+        clearEngineFullscreenFlag(hwnd);
         if (hwnd && IsWindow(hwnd)) {
-            applyBorderlessWindow(hwnd);
+            applyBorderlessWindow(hwnd, true);
         }
     }
 }
 
-void applyBorderlessWindow(HWND hwnd) {
+void applyBorderlessWindow(HWND hwnd, bool allowRaise) {
     if (!hwnd || !IsWindow(hwnd) || IsIconic(hwnd)) return;
     if (t_inBorderlessPos) return;
 
@@ -657,7 +731,8 @@ void applyBorderlessWindow(HWND hwnd) {
         ~ReentrancyGuard() { flag = false; }
     } guard(t_inBorderlessPos);
 
-    if (IsZoomed(hwnd)) {
+    const bool isForeground = (GetForegroundWindow() == hwnd);
+    if (IsZoomed(hwnd) && isForeground && allowRaise) {
         ShowWindow(hwnd, SW_RESTORE);
     }
     if (styleDiff) {
@@ -667,9 +742,16 @@ void applyBorderlessWindow(HWND hwnd) {
         SetWindowLongA(hwnd, GWL_EXSTYLE, static_cast<LONG>(targetExStyle));
     }
     const bool wasTopmost = ((curExStyle & WS_EX_TOPMOST) != 0);
-    const HWND insertAfter = wasTopmost ? HWND_NOTOPMOST : HWND_TOP;
-    SetWindowPos(hwnd, insertAfter, monX, monY, monW, monH,
-                 SWP_FRAMECHANGED | SWP_NOOWNERZORDER);
+    if (wasTopmost) {
+        SetWindowPos(hwnd, HWND_NOTOPMOST, monX, monY, monW, monH,
+                     SWP_FRAMECHANGED | SWP_NOOWNERZORDER | SWP_NOACTIVATE);
+    } else if (allowRaise && isForeground) {
+        SetWindowPos(hwnd, HWND_TOP, monX, monY, monW, monH,
+                     SWP_FRAMECHANGED | SWP_NOOWNERZORDER | SWP_NOACTIVATE);
+    } else {
+        SetWindowPos(hwnd, nullptr, monX, monY, monW, monH,
+                     SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE);
+    }
     g_borderlessApplies.fetch_add(1, std::memory_order_relaxed);
     if (g_logFn && !g_borderlessLogged.exchange(true, std::memory_order_acq_rel)) {
         RECT afterWin{}, afterCli{};

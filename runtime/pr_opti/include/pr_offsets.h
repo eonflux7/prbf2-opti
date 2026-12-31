@@ -392,6 +392,7 @@ constexpr uintptr_t kCallSite_Soldier_Input_Mod    = 0x1AE27B; // 0x005AE27B (ca
 constexpr uintptr_t kPatch_Soldier_LookDeadzoneX   = 0x1AE242; // 0x005AE242 (7a 07 c7 45 fc 00 00 00 00)
 constexpr uintptr_t kPatch_Soldier_LookDeadzoneY   = 0x1AE25B; // 0x005AE25B (7a 07 c7 45 f8 00 00 00 00)
 constexpr uintptr_t kGlobal_BF2Engine              = 0x586F48; // 0x00986F48 (BF2Engine*)
+constexpr uintptr_t kBF2Engine_AppActiveOff        = 0x86;     // uint8_t m_appActive (CEActivateApp gate; 0 = 100ms idle sleep)
 constexpr uintptr_t kFn_UDPSocket_Create           = 0x2AD0C0; // 0x006AD0C0 (__thiscall bool(UDPSocket*, bool))
 constexpr uintptr_t kFn_UDPSocket_Connect          = 0x2AD5C0; // 0x006AD5C0 (__thiscall bool(UDPSocket*, const Address&, bool))
 constexpr uintptr_t kFn_PlayerAction_Set           = 0x1BC890; // 0x005BC890 (__thiscall void(PlayerAction*, const PlayerInput&))
@@ -497,6 +498,9 @@ constexpr uintptr_t kGlobal_RendEventManager    = 0x244AAC; // 0x10244AAC (IEven
 constexpr uintptr_t kGlobal_RendLoadStat        = 0x244AB8; // 0x10244AB8 (LoadStat*)
 constexpr uintptr_t kFn_TexMgr_LoadFromFile     = 0x018750; // 0x10018750 TextureManager::loadTextureFromFile
 constexpr uintptr_t kFn_TexMgr_Create2DOrVol    = 0x018230; // 0x10018230 TextureManager::create2DOrVolumeTexture
+constexpr uintptr_t kVtable_TexMgr_DeviceLost   = 0x1DE7AC; // 0x101DE7AC DeviceLostResetListener vtable (slot 0 onDeviceLost, slot 1 onDeviceReset)
+constexpr uintptr_t kFn_TexMgr_OnDeviceLost     = 0x018D10; // 0x10018D10 TextureManager::onDeviceLost (this = TextureManager + 4)
+constexpr uintptr_t kFn_TexMgr_OnDeviceReset    = 0x019130; // 0x10019130 TextureManager::onDeviceReset (this = TextureManager + 4)
 constexpr uintptr_t kFn_Texture_Attach          = 0x014A10; // 0x10014A10 textureAttach
 constexpr uintptr_t kFn_PSM_PreLoadLevel        = 0x0D3E50; // 0x100D3E50 ParticleSystemManager::preLoadLevel
 constexpr uintptr_t kFn_PSM_UnloadLevel         = 0x0D4FF0; // 0x100D4FF0 ParticleSystemManager::unloadLevel
@@ -834,6 +838,7 @@ constexpr uintptr_t kGlobal_AtocRenderState        = 0x23D08C; // 0x1023D08C (0x
 constexpr uintptr_t kGlobal_AtocEnableVal          = 0x23D090; // 0x1023D090 ('ATOC' or 'A2M1')
 constexpr uintptr_t kGlobal_AtocDisableVal         = 0x23D094; // 0x1023D094 (0 or 'A2M0')
 constexpr uintptr_t kRendBase_SupportsAtocOff      = 0x516;    // uint8_t m_supportsATOC (set by checkAlphaToCoverage 0x1000A2B0)
+constexpr uintptr_t kRendBase_AppActiveOff         = 0x517;    // uint8_t m_appActive (CEActivateApp byte; 0 = waitWhileAppInactive)
 constexpr uintptr_t kPatch_Renderer_RenderAheadDef = 0x02DD4C; // 0x1002DD4C (c7 86 b8 05 00 00 02 00 00 00)
 constexpr uintptr_t kFn_Renderer_SetRenderAhead    = 0x033580; // 0x10033580 (__thiscall void(Renderer*, uint32_t))
 

@@ -110,6 +110,8 @@ std::atomic<D3D9DeviceResetFn> g_origDevReset{nullptr};
 std::atomic<uint64_t> g_borderlessCreateCalls{0};
 std::atomic<uint64_t> g_borderlessForcedWindowed{0};
 std::atomic<uint64_t> g_borderlessResetCalls{0};
+std::atomic<UINT> g_borderlessWindowedW{0};
+std::atomic<UINT> g_borderlessWindowedH{0};
 
 void reportLoaderDisplayMode(const char* mode) {
     if (!mode || !mode[0]) return;
@@ -142,7 +144,7 @@ HRESULT WINAPI hookD3D9DeviceReset(IDirect3DDevice9* self, D3DPRESENT_PARAMETERS
         (targetWnd && IsWindow(targetWnd) && GetClientRect(targetWnd, &origClient) != FALSE &&
          (origClient.right - origClient.left) > 0 && (origClient.bottom - origClient.top) > 0);
     if (g_borderlessEnabled && targetWnd && IsWindow(targetWnd)) {
-        applyBorderlessWindow(targetWnd);
+        applyBorderlessWindow(targetWnd, true);
     }
 
     HRESULT hr = D3DERR_INVALIDCALL;
@@ -183,14 +185,25 @@ HRESULT WINAPI hookD3D9DeviceReset(IDirect3DDevice9* self, D3DPRESENT_PARAMETERS
             g_borderlessForcedWindowed.fetch_add(1, std::memory_order_relaxed);
         }
     } else if (g_borderlessEnabled && pPP && pPP->Windowed &&
-               pPP->BackBufferWidth == 0 && pPP->BackBufferHeight == 0 && haveOrigClient) {
-        // Preserve BF2's requested windowed client resolution as the backbuffer size so non-native
-        // resolutions stretch cleanly across the full borderless monitor without black bars.
-        D3DPRESENT_PARAMETERS modPP = *pPP;
-        modPP.BackBufferWidth = static_cast<UINT>(origClient.right - origClient.left);
-        modPP.BackBufferHeight = static_cast<UINT>(origClient.bottom - origClient.top);
-        hr = origFn(self, &modPP);
-        if (FAILED(hr)) {
+               pPP->BackBufferWidth == 0 && pPP->BackBufferHeight == 0) {
+        // Preserve BF2's originally requested windowed client resolution across Reset() so
+        // non-native resolutions keep stretching cleanly instead of snapping to the stretched
+        // borderless monitor rect.
+        UINT useW = g_borderlessWindowedW.load(std::memory_order_acquire);
+        UINT useH = g_borderlessWindowedH.load(std::memory_order_acquire);
+        if ((useW == 0 || useH == 0) && haveOrigClient) {
+            useW = static_cast<UINT>(origClient.right - origClient.left);
+            useH = static_cast<UINT>(origClient.bottom - origClient.top);
+        }
+        if (useW > 0 && useH > 0) {
+            D3DPRESENT_PARAMETERS modPP = *pPP;
+            modPP.BackBufferWidth = useW;
+            modPP.BackBufferHeight = useH;
+            hr = origFn(self, &modPP);
+            if (FAILED(hr)) {
+                hr = origFn(self, pPP);
+            }
+        } else {
             hr = origFn(self, pPP);
         }
     } else {
@@ -199,7 +212,7 @@ HRESULT WINAPI hookD3D9DeviceReset(IDirect3DDevice9* self, D3DPRESENT_PARAMETERS
 
     if (SUCCEEDED(hr)) {
         if (g_borderlessEnabled && usedWindowed && targetWnd && IsWindow(targetWnd)) {
-            applyBorderlessWindow(targetWnd);
+            applyBorderlessWindow(targetWnd, true);
             reportLoaderDisplayMode("Borderless");
         } else {
             reportLoaderDisplayMode(usedWindowed ? "Windowed" : "Fullscreen");
@@ -253,7 +266,7 @@ HRESULT WINAPI hookD3D9CreateDevice(
         (targetWnd && IsWindow(targetWnd) && GetClientRect(targetWnd, &origClient) != FALSE &&
          (origClient.right - origClient.left) > 0 && (origClient.bottom - origClient.top) > 0);
     if (g_borderlessEnabled && targetWnd && IsWindow(targetWnd)) {
-        applyBorderlessWindow(targetWnd);
+        applyBorderlessWindow(targetWnd, true);
     }
 
     HRESULT hr = D3DERR_INVALIDCALL;
@@ -275,6 +288,7 @@ HRESULT WINAPI hookD3D9CreateDevice(
             hr = origFn(self, adapter, devType, hFocusWnd, behaviorFlags, pPP, ppDevice);
             usedWindowed = false;
             if (SUCCEEDED(hr)) {
+                g_borderlessEnabled = false;
                 setBorderlessMode(false);
             }
         } else {
@@ -285,12 +299,17 @@ HRESULT WINAPI hookD3D9CreateDevice(
                pPP->BackBufferWidth == 0 && pPP->BackBufferHeight == 0 && haveOrigClient) {
         // Preserve BF2's requested windowed client resolution as the backbuffer size so non-native
         // resolutions stretch cleanly across the full borderless monitor without black bars.
+        const UINT reqW = static_cast<UINT>(origClient.right - origClient.left);
+        const UINT reqH = static_cast<UINT>(origClient.bottom - origClient.top);
         D3DPRESENT_PARAMETERS modPP = *pPP;
-        modPP.BackBufferWidth = static_cast<UINT>(origClient.right - origClient.left);
-        modPP.BackBufferHeight = static_cast<UINT>(origClient.bottom - origClient.top);
+        modPP.BackBufferWidth = reqW;
+        modPP.BackBufferHeight = reqH;
         hr = origFn(self, adapter, devType, hFocusWnd, behaviorFlags, &modPP, ppDevice);
         if (FAILED(hr)) {
             hr = origFn(self, adapter, devType, hFocusWnd, behaviorFlags, pPP, ppDevice);
+        } else {
+            g_borderlessWindowedW.store(reqW, std::memory_order_release);
+            g_borderlessWindowedH.store(reqH, std::memory_order_release);
         }
     } else {
         hr = origFn(self, adapter, devType, hFocusWnd, behaviorFlags, pPP, ppDevice);
@@ -298,7 +317,7 @@ HRESULT WINAPI hookD3D9CreateDevice(
 
     if (SUCCEEDED(hr)) {
         if (g_borderlessEnabled && usedWindowed && targetWnd && IsWindow(targetWnd)) {
-            applyBorderlessWindow(targetWnd);
+            applyBorderlessWindow(targetWnd, true);
             reportLoaderDisplayMode("Borderless");
         } else {
             reportLoaderDisplayMode(usedWindowed ? "Windowed" : "Fullscreen");

@@ -88,7 +88,16 @@ void applyKeyValue(Config& cfg, const std::string& rawKey, const std::string& ra
     else if (k == "skip_geom_preload" || k == "geom_preload_skip") cfg.optSkipGeomPreload = parseBool(v);
     else if (k == "sound_obstruction_cache" || k == "snd_occ_cache") cfg.optSoundObstructionCache = parseBool(v);
     else if (k == "reclaim_memory" || k == "va_reclaim") cfg.optReclaimMemory = parseBool(v);
-    else if (k == "default_pool_textures" || k == "va_default_pool") cfg.optDefaultPoolTextures = parseBool(v);
+    else if (k == "default_pool_textures" || k == "va_default_pool") {
+        std::string lv = lower(trim(v));
+        if (lv == "2" || lv == "force" || lv == "always") {
+            cfg.optDefaultPoolTextures = 2;
+        } else if (lv == "1" || lv == "auto" || lv == "true" || lv == "yes" || lv == "on") {
+            cfg.optDefaultPoolTextures = 1;
+        } else if (lv == "0" || lv == "off" || lv == "false" || lv == "no" || lv == "disabled") {
+            cfg.optDefaultPoolTextures = 0;
+        }
+    }
     else if (k == "smooth_lod" || k == "lod_fade") cfg.optSmoothLod = parseBool(v);
     else if (k == "smooth_lod_ms" || k == "lod_fade_ms") {
         errno = 0;

@@ -36,7 +36,7 @@ uint64_t getSuppressedSysMenuCount();
 uint64_t getHwSetCursorGuardCount();
 
 void setBorderlessMode(bool enabled);
-void applyBorderlessWindow(HWND hwnd);
+void applyBorderlessWindow(HWND hwnd, bool allowRaise = false);
 void logWindowHookStats(LogFn logFn);
 
 } // namespace prqol

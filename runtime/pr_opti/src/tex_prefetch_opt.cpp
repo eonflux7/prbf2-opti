@@ -139,6 +139,7 @@ using FnSoundHandleEvent = void(__thiscall*)(void* self, int cat, int id, void* 
 uintptr_t g_rendBase = 0;
 FnSweep g_origSweepPostLoad = nullptr;
 FnSweep g_origSweepPass2 = nullptr;
+FnSweep g_origTexMgrOnDeviceReset = nullptr;
 FnGeomLoadUsed g_origGeomLoadUsed = nullptr;
 FnSoundHandleEvent g_origSoundHandleEvent = nullptr;
 
@@ -186,6 +187,7 @@ std::atomic<uint64_t> g_sweeps{0};
 std::atomic<uint64_t> g_soundBatches{0};
 std::atomic<uint64_t> g_geomBatches{0};
 std::atomic<uint64_t> g_tex2Batches{0};
+std::atomic<uint64_t> g_texResetBatches{0};
 std::atomic<uint64_t> g_jobsQueued{0};
 std::atomic<uint64_t> g_inflatedOk{0};
 std::atomic<uint64_t> g_inflatedFail{0};
@@ -658,9 +660,16 @@ PR_HOOK_ALIGN void __fastcall hookGeomLoadUsed(void* gtm, void* /*edx*/) {
 }
 
 // ---------------------------------------------------------------------------
-// Scope 3 & 4: TextureManager::sweep(postLoad) & sweepPass2 parallel DDS prefetch
+// Scope 3, 4 & 5: TextureManager::sweep(postLoad), sweepPass2, and onDeviceReset
+// parallel DDS prefetch
 // ---------------------------------------------------------------------------
-void collectTexSweepPending(ArchiveSnapshot* snap, void* texMgr, bool pass2, std::vector<uint32_t>& pending) {
+enum class TexCollectMode : uint8_t {
+    PostLoad = 0,
+    Pass2 = 1,
+    DeviceReset = 2,
+};
+
+void collectTexSweepPending(ArchiveSnapshot* snap, void* texMgr, TexCollectMode mode, std::vector<uint32_t>& pending) {
     if (!snap) return;
     auto* tmBytes = reinterpret_cast<uint8_t*>(texMgr);
     const auto* texMap = reinterpret_cast<const Vc71MapHead*>(tmBytes + proffsets::renddx9::kTexMgr_TexturesOff);
@@ -694,12 +703,15 @@ void collectTexSweepPending(ArchiveSnapshot* snap, void* texMgr, bool pass2, std
         if (!tex || !texCache.isReadable(tex, 0x80)) return;
         auto* tb = reinterpret_cast<uint8_t*>(tex);
 
-        if (!pass2) {
+        if (mode == TexCollectMode::PostLoad) {
             const int32_t refCount = *reinterpret_cast<int32_t*>(tb + 0x04);
             void* baseTex = *reinterpret_cast<void**>(tb + 0x08);
             if (refCount <= 1 || baseTex != nullptr) return;
-        } else {
+        } else if (mode == TexCollectMode::Pass2) {
             if (suffixLen == 0u && tb[0x78] == 0) return;
+        } else {
+            const uint32_t pool = *reinterpret_cast<const uint32_t*>(tb + 0x4C);
+            if (pool != 0u) return;
         }
 
         const char* keyPtr = nullptr;
@@ -709,7 +721,7 @@ void collectTexSweepPending(ArchiveSnapshot* snap, void* texMgr, bool pass2, std
         size_t normLen = 0u;
         if (!normalizeSlashLower(keyPtr, keyLen, cand, sizeof(cand) - 4u, normLen) || normLen == 0u) return;
 
-        const bool trySuf = pass2 ? (suffixLen > 0u) : (tb[0x78] != 0 && suffixLen > 0u);
+        const bool trySuf = (mode == TexCollectMode::Pass2) ? (suffixLen > 0u) : (tb[0x78] != 0 && suffixLen > 0u);
         if (trySuf && normLen + 1u + suffixLen + 4u < sizeof(sufCand)) {
             std::memcpy(sufCand, cand, normLen);
             size_t sl = normLen;
@@ -724,7 +736,7 @@ void collectTexSweepPending(ArchiveSnapshot* snap, void* texMgr, bool pass2, std
                 pending.push_back(ei);
                 return;
             }
-            if (pass2 && tb[0x78] == 0) return;
+            if (mode == TexCollectMode::Pass2 && tb[0x78] == 0) return;
         }
 
         std::memcpy(cand + normLen, ".dds", 4u);
@@ -741,7 +753,7 @@ PR_HOOK_ALIGN void __fastcall hookSweepPostLoad(void* texMgr, void* /*edx*/) {
     if (!texMgr || !g_origSweepPostLoad) return;
     ArchiveSnapshot* snap = acquireArchiveSnapshot();
     std::vector<uint32_t> pending;
-    collectTexSweepPending(snap, texMgr, false, pending);
+    collectTexSweepPending(snap, texMgr, TexCollectMode::PostLoad, pending);
     if (pending.size() >= 8u) {
         g_sweeps.fetch_add(1, std::memory_order_relaxed);
     }
@@ -762,12 +774,32 @@ PR_HOOK_ALIGN void __fastcall hookSweepPass2(void* texMgr, void* /*edx*/) {
     }
     ArchiveSnapshot* snap = acquireArchiveSnapshot();
     std::vector<uint32_t> pending;
-    collectTexSweepPending(snap, texMgr, true, pending);
+    collectTexSweepPending(snap, texMgr, TexCollectMode::Pass2, pending);
     if (pending.size() >= 8u) {
         g_tex2Batches.fetch_add(1, std::memory_order_relaxed);
     }
     runPrefetchScope(snap, pending, ActiveScope::Tex, [&]() {
         g_origSweepPass2(texMgr);
+    });
+    releaseArchiveSnapshot(snap);
+}
+
+PR_HOOK_ALIGN void __fastcall hookTexMgrOnDeviceReset(void* listenerSelf, void* /*edx*/) {
+    if (!listenerSelf || !g_origTexMgrOnDeviceReset) return;
+    if (g_prefetchActive.load(std::memory_order_acquire)) {
+        g_origTexMgrOnDeviceReset(listenerSelf);
+        return;
+    }
+    // TextureManager inherits DeviceLostResetListener at +0x04 (0x1001914F: lea -4(%edi), %ecx).
+    void* texMgr = static_cast<uint8_t*>(listenerSelf) - 4;
+    ArchiveSnapshot* snap = acquireArchiveSnapshot();
+    std::vector<uint32_t> pending;
+    collectTexSweepPending(snap, texMgr, TexCollectMode::DeviceReset, pending);
+    if (pending.size() >= 8u) {
+        g_texResetBatches.fetch_add(1, std::memory_order_relaxed);
+    }
+    runPrefetchScope(snap, pending, ActiveScope::Tex, [&]() {
+        g_origTexMgrOnDeviceReset(listenerSelf);
     });
     releaseArchiveSnapshot(snap);
 }
@@ -976,6 +1008,14 @@ bool installTexPrefetchHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg,
                                   &origPass2, logFn, "L7v2 sweepPass2");
     if (pass2Ok) g_origSweepPass2 = reinterpret_cast<FnSweep>(origPass2);
 
+    // L7v2 Scope 5: TextureMgr::onDeviceReset (DeviceLostResetListener vtable slot 1)
+    void** tmDevVt = reinterpret_cast<void**>(g_rendBase + proffsets::renddx9::kVtable_TexMgr_DeviceLost);
+    void* origTexReset = nullptr;
+    bool texResetOk = patchVtableSlot(tmDevVt, 1, g_rendBase + proffsets::renddx9::kFn_TexMgr_OnDeviceReset,
+                                      reinterpret_cast<const void*>(&hookTexMgrOnDeviceReset),
+                                      &origTexReset, logFn, "L7v2 tex_reset_prefetch");
+    if (texResetOk) g_origTexMgrOnDeviceReset = reinterpret_cast<FnSweep>(origTexReset);
+
     // L7v2 Scope 2: GeometryTemplateManager::loadUsedTemplates (vtable slot 15 +0x3C)
     void** gtmVt = reinterpret_cast<void**>(g_rendBase + proffsets::renddx9::kVtable_GeomTmplMgr);
     void* origGeom = nullptr;
@@ -998,8 +1038,8 @@ bool installTexPrefetchHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg,
 
     g_installed = true;
     if (logFn) {
-        logFn("L7v2 prefetch installed: tex=1(chained=%p) tex2=%d geom=%d sound=%d workers=%d cap=%uMB",
-              orig, pass2Ok ? 1 : 0, geomOk ? 1 : 0, soundOk ? 1 : 0,
+        logFn("L7v2 prefetch installed: tex=1(chained=%p) tex2=%d texReset=%d geom=%d sound=%d workers=%d cap=%uMB",
+              orig, pass2Ok ? 1 : 0, texResetOk ? 1 : 0, geomOk ? 1 : 0, soundOk ? 1 : 0,
               g_configuredWorkers, static_cast<unsigned>(kMaxInflightBytes / (1024 * 1024)));
     }
     return true;
@@ -1007,11 +1047,12 @@ bool installTexPrefetchHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg,
 
 void logTexPrefetchStats(TexPrefetchLogFn logFn) {
     if (!logFn || !g_installed) return;
-    logFn("L7v2 prefetch stats: batches(snd=%llu geom=%llu tex=%llu tex2=%llu) queued=%llu inflated(ok=%llu fail=%llu) served=%llu(snd=%llu geom=%llu tex=%llu) waits=%llu bytes=%.1fMB",
+    logFn("L7v2 prefetch stats: batches(snd=%llu geom=%llu tex=%llu tex2=%llu texReset=%llu) queued=%llu inflated(ok=%llu fail=%llu) served=%llu(snd=%llu geom=%llu tex=%llu) waits=%llu bytes=%.1fMB",
           static_cast<unsigned long long>(g_soundBatches.load()),
           static_cast<unsigned long long>(g_geomBatches.load()),
           static_cast<unsigned long long>(g_sweeps.load()),
           static_cast<unsigned long long>(g_tex2Batches.load()),
+          static_cast<unsigned long long>(g_texResetBatches.load()),
           static_cast<unsigned long long>(g_jobsQueued.load()),
           static_cast<unsigned long long>(g_inflatedOk.load()),
           static_cast<unsigned long long>(g_inflatedFail.load()),

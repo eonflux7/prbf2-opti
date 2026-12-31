@@ -646,7 +646,7 @@ pub const EN: Strings = Strings {
         SettingText { title: "Persistent binary .fx shader cache", desc: "Caches compiled D3DX .fx shaders on disk to cut startup black screen by ~4.4s." },
         SettingText { title: "Fast Swiff/UI texture loader", desc: "Skips unnecessary CPU mipmap generation and dithering on UI textures (~1.2s saved)." },
         SettingText { title: "Fast disconnect & level unload", desc: "Replaces retail's O(N²) template teardown (~10s) and 3s network thread wait with <1s disconnect." },
-        SettingText { title: "D3DPOOL_DEFAULT static world textures (OOM relief)", desc: "Moves static 2D .dds textures out of 32-bit managed RAM mirrors (~700-980 MB saved); disable if exclusive-fullscreen Alt-Tab reloads or overlays misbehave." },
+        SettingText { title: "D3DPOOL_DEFAULT static world textures (OOM relief)", desc: "Moves static 2D .dds textures out of 32-bit managed RAM mirrors (~700-980 MB saved). Auto-pauses in Windows exclusive fullscreen to keep Alt-Tab instant; active in Borderless/Windowed and Wine." },
         SettingText { title: "Lazy deferred shader compile (opt-in)", desc: "Off by default to prevent mid-match shader compilation hitches." },
     ],
     opti_visual: [
@@ -1049,7 +1049,7 @@ pub const PT: Strings = Strings {
         SettingText { title: "Cache binário persistente de shaders .fx", desc: "Salva shaders D3DX .fx compilados em disco para reduzir ~4,4s da tela preta inicial." },
         SettingText { title: "Carregador rápido de texturas Swiff/UI", desc: "Pula geração desnecessária de mipmaps e dithering por CPU na UI (~1,2s economizado)." },
         SettingText { title: "Desconexão rápida e descarregamento de mapa", desc: "Substitui a limpeza O(N²) de templates (~10s) e a espera de 3s da thread de rede por desconexão em <1s." },
-        SettingText { title: "Texturas estáticas em D3DPOOL_DEFAULT (alívio de OOM)", desc: "Move texturas 2D .dds estáticas para fora do espelho de RAM 32-bit (~700-980 MB livres); desative se houver problemas em Alt-Tab tela cheia ou overlays." },
+        SettingText { title: "Texturas estáticas em D3DPOOL_DEFAULT (alívio de OOM)", desc: "Move texturas 2D .dds estáticas para fora do espelho de RAM 32-bit (~700-980 MB livres). Pausa automaticamente em tela cheia exclusiva no Windows para manter o Alt-Tab rápido; ativo em Sem Bordas/Janela e Wine." },
         SettingText { title: "Compilação tardia de shaders sob demanda (opcional)", desc: "Desligado por padrão para evitar engasgos durante a partida." },
     ],
     opti_visual: [
@@ -1452,7 +1452,7 @@ pub const RU: Strings = Strings {
         SettingText { title: "Постоянный бинарный кэш шейдеров .fx", desc: "Кэширует скомпилированные D3DX .fx на диске, сокращая чёрный экран на ~4,4 с." },
         SettingText { title: "Быстрый загрузчик UI-текстур Swiff", desc: "Пропускает лишнюю генерацию мипмапов и дизеринг на CPU для UI (~1,2 с экономии)." },
         SettingText { title: "Быстрый выход с сервера и выгрузка карты", desc: "Устраняет квадратичную очистку шаблонов (~10 с) и 3-секундное ожидание сетевого потока (выход <1 с)." },
-        SettingText { title: "Статические текстуры в D3DPOOL_DEFAULT (защита от OOM)", desc: "Убирает 32-битные копии статических 2D .dds из ОЗУ (~700–980 МБ экономии); отключите при проблемах Alt-Tab в полном экране или с оверлеями." },
+        SettingText { title: "Статические текстуры в D3DPOOL_DEFAULT (защита от OOM)", desc: "Убирает 32-битные копии статических 2D .dds из ОЗУ (~700–980 МБ экономии). Автоматически приостанавливается в эксклюзивном полном экране Windows для быстрого Alt-Tab; активно в Без рамок/Окне и Wine." },
         SettingText { title: "Отложенная ленивая компиляция шейдеров (опция)", desc: "Отключено по умолчанию во избежание фризов в середине матча." },
     ],
     opti_visual: [

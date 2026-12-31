@@ -160,7 +160,7 @@ PR_HOOK_ALIGN BOOL CALLBACK initOnceCallback(PINIT_ONCE, PVOID, PVOID*) {
             g_cfg.optSkipGeomPreload ? 1 : 0,
             g_cfg.optSoundObstructionCache ? 1 : 0,
             g_cfg.optReclaimMemory ? 1 : 0,
-            g_cfg.optDefaultPoolTextures ? 1 : 0,
+            g_cfg.optDefaultPoolTextures,
             g_cfg.optSmoothLod ? 1 : 0,
             g_cfg.smoothLodMs,
             g_cfg.optTerrainDetailLod ? 1 : 0,
@@ -431,7 +431,7 @@ void unbindDirectDeviceResources() {
     for (UINT stage = 0; stage < 16; ++stage) {
         dev->SetTexture(stage, nullptr);
     }
-    for (UINT stream = 0; stream < 8; ++stream) {
+    for (UINT stream = 0; stream < 16; ++stream) {
         dev->SetStreamSource(stream, nullptr, 0, 0);
     }
     dev->SetIndices(nullptr);
