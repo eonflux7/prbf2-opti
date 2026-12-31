@@ -41,6 +41,10 @@ float g_targetPitch = 0.0f;
 bool g_useAds = true;
 bool g_showLiveServer = true;
 bool g_drawOverlay = true;
+bool g_serverOnly = false;
+bool g_colorByMat = false;
+bool g_showEnemyCam = false;
+bool g_hideHudBox = false;
 int g_recordFrames = 720; // 6.0s @ 120fps
 
 enum class Stage : int {
@@ -199,6 +203,10 @@ void ensureEnv() {
     if (const char* s = std::getenv("PRBENCH_INF_ADS")) g_useAds = (std::atoi(s) != 0);
     if (const char* s = std::getenv("PRBENCH_INF_SHOW_LIVE")) g_showLiveServer = (std::atoi(s) != 0);
     if (const char* s = std::getenv("PRBENCH_INF_DRAW_OVERLAY")) g_drawOverlay = (std::atoi(s) != 0);
+    if (const char* s = std::getenv("PRBENCH_INF_SERVER_ONLY")) g_serverOnly = (std::atoi(s) != 0);
+    if (const char* s = std::getenv("PRBENCH_INF_COLOR_BY_MAT")) g_colorByMat = (std::atoi(s) != 0);
+    if (const char* s = std::getenv("PRBENCH_INF_SHOW_ENEMY_CAM")) g_showEnemyCam = (std::atoi(s) != 0);
+    if (const char* s = std::getenv("PRBENCH_INF_HIDE_HUD_BOX")) g_hideHudBox = (std::atoi(s) != 0);
     if (const char* s = std::getenv("PRBENCH_INF_FRAMES")) g_recordFrames = std::clamp(std::atoi(s), 60, 3600);
 }
 
@@ -669,10 +677,11 @@ void drawCapsuleWireframe(ImDrawList* dl, const float vp[16], float w, float h,
     const float vy = az * ux - ax * uz;
     const float vz = ax * uy - ay * ux;
 
-    constexpr int kSegs = 8;
+    constexpr int kSegs = 12;
     constexpr float kTwoPi = 6.28318530718f;
-    ImVec2 ring0[kSegs], ring1[kSegs];
-    bool ok0[kSegs], ok1[kSegs];
+    constexpr float kCos45 = 0.70710678f;
+    ImVec2 ring0[kSegs], ring1[kSegs], dome0[kSegs], dome1[kSegs];
+    bool ok0[kSegs], ok1[kSegs], okD0[kSegs], okD1[kSegs];
 
     for (int i = 0; i < kSegs; ++i) {
         const float ang = (kTwoPi * i) / static_cast<float>(kSegs);
@@ -684,40 +693,108 @@ void drawCapsuleWireframe(ImDrawList* dl, const float vp[16], float w, float h,
 
         const float q0[3] = {cap.p0[0] + ox, cap.p0[1] + oy, cap.p0[2] + oz};
         const float q1[3] = {cap.p1[0] + ox, cap.p1[1] + oy, cap.p1[2] + oz};
+        const float d0[3] = {
+            cap.p0[0] - ax * (cap.radius * kCos45) + ox * kCos45,
+            cap.p0[1] - ay * (cap.radius * kCos45) + oy * kCos45,
+            cap.p0[2] - az * (cap.radius * kCos45) + oz * kCos45,
+        };
+        const float d1[3] = {
+            cap.p1[0] + ax * (cap.radius * kCos45) + ox * kCos45,
+            cap.p1[1] + ay * (cap.radius * kCos45) + oy * kCos45,
+            cap.p1[2] + az * (cap.radius * kCos45) + oz * kCos45,
+        };
         ok0[i] = projectWorldToScreen(vp, w, h, q0, ring0[i]);
         ok1[i] = projectWorldToScreen(vp, w, h, q1, ring1[i]);
+        okD0[i] = projectWorldToScreen(vp, w, h, d0, dome0[i]);
+        okD1[i] = projectWorldToScreen(vp, w, h, d1, dome1[i]);
     }
 
     for (int i = 0; i < kSegs; ++i) {
         const int j = (i + 1) % kSegs;
         if (ok0[i] && ok0[j]) dl->AddLine(ring0[i], ring0[j], color, thickness);
         if (ok1[i] && ok1[j]) dl->AddLine(ring1[i], ring1[j], color, thickness);
-        if ((i & 1) == 0 && ok0[i] && ok1[i]) {
+        if (okD0[i] && okD0[j]) dl->AddLine(dome0[i], dome0[j], color, thickness * 0.8f);
+        if (okD1[i] && okD1[j]) dl->AddLine(dome1[i], dome1[j], color, thickness * 0.8f);
+        if ((i % 3) == 0 && ok0[i] && ok1[i]) {
             dl->AddLine(ring0[i], ring1[i], color, thickness);
         }
     }
 
-    // End cap poles for crisp head/limb silhouette
+    // True hemispherical end caps (ring -> 45deg dome ring -> pole)
     const float pole0[3] = {cap.p0[0] - ax * cap.radius, cap.p0[1] - ay * cap.radius, cap.p0[2] - az * cap.radius};
     const float pole1[3] = {cap.p1[0] + ax * cap.radius, cap.p1[1] + ay * cap.radius, cap.p1[2] + az * cap.radius};
     ImVec2 sp0, sp1;
     const bool pok0 = projectWorldToScreen(vp, w, h, pole0, sp0);
     const bool pok1 = projectWorldToScreen(vp, w, h, pole1, sp1);
-    for (int i = 0; i < kSegs; i += 2) {
-        if (pok0 && ok0[i]) dl->AddLine(sp0, ring0[i], color, thickness * 0.85f);
-        if (pok1 && ok1[i]) dl->AddLine(sp1, ring1[i], color, thickness * 0.85f);
+    for (int i = 0; i < kSegs; i += 3) {
+        if (ok0[i] && okD0[i]) dl->AddLine(ring0[i], dome0[i], color, thickness * 0.85f);
+        if (pok0 && okD0[i]) dl->AddLine(dome0[i], sp0, color, thickness * 0.85f);
+        if (ok1[i] && okD1[i]) dl->AddLine(ring1[i], dome1[i], color, thickness * 0.85f);
+        if (pok1 && okD1[i]) dl->AddLine(dome1[i], sp1, color, thickness * 0.85f);
     }
 }
 
 void drawSnapshotWireframe(ImDrawList* dl, const float vp[16], float w, float h,
-                           const HitboxPoseSnapshot& snap, ImU32 bodyCol, ImU32 headCol, float thickness) {
+                           const HitboxPoseSnapshot& snap, ImU32 bodyCol, ImU32 headCol, float thickness,
+                           bool colorByMat = false) {
     if (!snap.valid) return;
     for (uint32_t i = 0; i < snap.capsuleCount; ++i) {
-        const bool isHead = (snap.capsules[i].boneIdx == 47);
-        drawCapsuleWireframe(dl, vp, w, h, snap.capsules[i],
-                             isHead ? headCol : bodyCol,
-                             isHead ? (thickness + 0.5f) : thickness);
+        const auto& cap = snap.capsules[i];
+        const bool isHead = (cap.boneIdx == 47 || cap.matId == 25);
+        ImU32 col = isHead ? headCol : bodyCol;
+        float th = isHead ? (thickness + 0.5f) : thickness;
+        if (colorByMat) {
+            switch (cap.matId) {
+                case 25: // Human_head (5.0x 5.56 / 4.0x 7.62 / 8.0x 9mm)
+                    col = IM_COL32(255, 55, 55, 250);
+                    th = thickness + 0.55f;
+                    break;
+                case 24: // Human_body - unarmored upper legs (1.7x)
+                    col = IM_COL32(255, 200, 30, 245);
+                    th = thickness + 0.25f;
+                    break;
+                case 77: // Human_limbs - arms & lower legs (1.1x 5.56/9mm, 1.0x 7.62)
+                    col = IM_COL32(50, 235, 255, 240);
+                    th = thickness + 0.10f;
+                    break;
+                case 23: // Human_bodyarmour - spine2 & spine3 (1.0x 5.56/9mm, 1.15x 7.62)
+                    col = IM_COL32(85, 245, 115, 245);
+                    th = thickness + 0.25f;
+                    break;
+                default: // e.g. 3703 poor body armor
+                    col = IM_COL32(255, 140, 40, 240);
+                    break;
+            }
+        }
+        drawCapsuleWireframe(dl, vp, w, h, cap, col, th);
     }
+}
+
+void drawEnemyCameraMarker(ImDrawList* dl, const float vp[16], float w, float h,
+                           const HitboxPoseSnapshot& snap, const float /*obsCamRight*/[3]) {
+    if (!snap.valid || !snap.camValid) return;
+    const float rayLen = 0.55f;
+    const float pLook[3] = {
+        snap.camPos[0] + snap.camFwd[0] * rayLen,
+        snap.camPos[1] + snap.camFwd[1] * rayLen,
+        snap.camPos[2] + snap.camFwd[2] * rayLen,
+    };
+    ImVec2 sCam, sLook;
+    if (!projectWorldToScreen(vp, w, h, snap.camPos, sCam)) return;
+    if (projectWorldToScreen(vp, w, h, pLook, sLook)) {
+        const float dx = sLook.x - sCam.x;
+        const float dy = sLook.y - sCam.y;
+        // Draw forward look ray from camera point (foreshortens to a point when looking straight at observer)
+        if ((dx * dx + dy * dy) > 4.0f) {
+            dl->AddLine(sCam, sLook, IM_COL32(0, 0, 0, 220), 4.0f);
+            dl->AddLine(sCam, sLook, IM_COL32(255, 70, 245, 255), 2.2f);
+            dl->AddCircleFilled(sLook, 2.8f, IM_COL32(255, 255, 255, 255));
+        }
+    }
+    // Exact 1P camera origin point
+    dl->AddCircleFilled(sCam, 5.5f, IM_COL32(0, 0, 0, 235));
+    dl->AddCircleFilled(sCam, 3.8f, IM_COL32(255, 70, 245, 255));
+    dl->AddCircle(sCam, 6.0f, IM_COL32(255, 255, 255, 255), 14, 1.5f);
 }
 
 void sampleFrameOverlayState(void* realDevPtr) {
@@ -1128,31 +1205,41 @@ void infantryShowcaseDrawOverlay() {
     const float h = g_ov.screenH;
 
     // 1. Optional Dim Yellow: Live un-rewound server hitbox (shows peeker's advantage / true real-time pos)
-    if (g_showLiveServer && g_ov.srvLiveSnap.valid) {
+    if (!g_serverOnly && g_showLiveServer && g_ov.srvLiveSnap.valid) {
         drawSnapshotWireframe(dl, g_ov.viewProj, w, h, g_ov.srvLiveSnap,
                               IM_COL32(255, 220, 40, 110), IM_COL32(255, 240, 90, 150), 1.0f);
     }
 
-    // 2. Red / Orange: Server Authoritative Lag-Compensated Hitbox (where server tests your shot RIGHT NOW)
+    // 2. Red / Orange (or color-coded by PR damage material): Server Authoritative Hitbox
     if (g_ov.srvShotSnap.valid) {
         drawSnapshotWireframe(dl, g_ov.viewProj, w, h, g_ov.srvShotSnap,
-                              IM_COL32(255, 65, 55, 220), IM_COL32(255, 130, 40, 255), 1.75f);
+                              IM_COL32(255, 65, 55, 220), IM_COL32(255, 130, 40, 255),
+                              g_serverOnly ? 2.0f : 1.75f, g_colorByMat);
     }
 
-    // 3. Cyan / Green: Client-Rendered Hitbox (what you see and aim at)
-    if (g_ov.clientSnap.valid) {
+    // 3. Cyan / Green: Client-Rendered Hitbox (hidden in server-only inspection mode)
+    if (!g_serverOnly && g_ov.clientSnap.valid) {
         drawSnapshotWireframe(dl, g_ov.viewProj, w, h, g_ov.clientSnap,
                               IM_COL32(40, 245, 220, 225), IM_COL32(90, 255, 130, 255), 1.75f);
     }
 
-    // 4. Error vector line connecting Client Head -> Server Rewind Head
-    ImVec2 pCliHead, pSrvHead;
-    if (projectWorldToScreen(g_ov.viewProj, w, h, g_ov.clientSnap.headCenter, pCliHead) &&
-        projectWorldToScreen(g_ov.viewProj, w, h, g_ov.srvShotSnap.headCenter, pSrvHead)) {
-        dl->AddLine(pCliHead, pSrvHead, IM_COL32(255, 255, 255, 235), 2.0f);
-        dl->AddCircleFilled(pCliHead, 3.0f, IM_COL32(40, 245, 220, 255));
-        dl->AddCircleFilled(pSrvHead, 3.0f, IM_COL32(255, 65, 55, 255));
+    // 4. Optional Enemy 1P Camera eye-level line & forward sightline (exact server SoldierCamera transform)
+    if (g_showEnemyCam && g_ov.srvShotSnap.valid && g_ov.srvShotSnap.camValid) {
+        drawEnemyCameraMarker(dl, g_ov.viewProj, w, h, g_ov.srvShotSnap, g_ov.camRight);
     }
+
+    // 5. Error vector line connecting Client Head -> Server Rewind Head
+    if (!g_serverOnly) {
+        ImVec2 pCliHead, pSrvHead;
+        if (projectWorldToScreen(g_ov.viewProj, w, h, g_ov.clientSnap.headCenter, pCliHead) &&
+            projectWorldToScreen(g_ov.viewProj, w, h, g_ov.srvShotSnap.headCenter, pSrvHead)) {
+            dl->AddLine(pCliHead, pSrvHead, IM_COL32(255, 255, 255, 235), 2.0f);
+            dl->AddCircleFilled(pCliHead, 3.0f, IM_COL32(40, 245, 220, 255));
+            dl->AddCircleFilled(pSrvHead, 3.0f, IM_COL32(255, 65, 55, 255));
+        }
+    }
+
+    if (g_hideHudBox) return;
 
     // 5. Crisp compact HUD panel (top-left) showing live accuracy & legend
     const char* modeStr = (g_ov.predState == 2) ? "INTERP"

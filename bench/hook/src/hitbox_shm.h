@@ -7,7 +7,7 @@
 namespace prbench {
 
 constexpr uint32_t kHitboxShmMagic = 0x50524842u; // 'PRHB'
-constexpr uint32_t kHitboxShmVersion = 2;
+constexpr uint32_t kHitboxShmVersion = 3;
 constexpr uint32_t kMaxHitboxCapsules = 24;
 constexpr uint32_t kServerRingSize = 16;
 
@@ -27,6 +27,9 @@ struct HitboxPoseSnapshot {
     int32_t pose;          // 0=stand, 1=crouch, 2=prone
     float vel[3];          // SoldierPhysicsNode positionalSpeed
     float headCenter[3];   // world-space head capsule midpoint
+    uint32_t camValid;     // 1 if exact server SoldierCamera world transform was read
+    float camPos[3];       // exact server SoldierCamera world eye position
+    float camFwd[3];       // exact server SoldierCamera world forward look vector
     uint32_t capsuleCount;
     HitboxCapsule capsules[kMaxHitboxCapsules];
 };

@@ -26,6 +26,7 @@ constexpr uintptr_t kDed_Global_GameLogic       = 0x43BF50; // 0x0083BF50
 constexpr uintptr_t kDed_Global_PlayerManager   = 0x49AE50; // 0x0089AE50
 constexpr uintptr_t kDed_Global_WorldTickCount  = 0x45D090; // 0x0085D090 uint32_t WorldPref::mTickCount
 constexpr uintptr_t kDed_Global_WorldTime       = 0x45D088; // 0x0085D088 double   WorldPref::mWorldTime
+constexpr uintptr_t kDed_Global_IID_IObject     = 0x3FEB0C; // 0x007FEB0C IID_IObject (verified at 0x00550170)
 
 using FnSimulateFrame = bool(__thiscall*)(void* gameServer, float dt);
 using FnGetLatency = float(__fastcall*)(void* player);
@@ -118,8 +119,41 @@ std::string readVc71String(const void* strObj) {
     return std::string(chars, len);
 }
 
+bool readSoldierCameraWorld(void* /*player*/, void* soldier, float outPos[3], float outFwd[3]) {
+    if (!soldier || !g_exeBase || !isReadable(soldier, 0x1E0)) return false;
+    // Verified byte-for-byte at PRBF2_w32ded.exe 0x00550160 (Soldier::updateCameraTransformation):
+    //   m_ownCameras._Myhead = *(soldier + 0x1D0), begin = *(head), ICameraObject* = *(begin + 0x10)
+    const uint8_t* mapHead = *reinterpret_cast<const uint8_t* const*>(
+        static_cast<const uint8_t*>(soldier) + 0x1D0);
+    if (!mapHead || !isReadable(mapHead, 0x18)) return false;
+    const uint8_t* firstNode = *reinterpret_cast<const uint8_t* const*>(mapHead);
+    if (!firstNode || firstNode == mapHead || !isReadable(firstNode, 0x18)) return false;
+    void* camIface = *reinterpret_cast<void* const*>(firstNode + 0x10);
+    if (!camIface || !isReadable(camIface, 4)) return false;
+    const uint32_t iidObj = *reinterpret_cast<const uint32_t*>(g_exeBase + kDed_Global_IID_IObject);
+    auto** cvt = *reinterpret_cast<void***>(camIface);
+    using FnQI = void*(__thiscall*)(void*, uint32_t);
+    void* camObj = reinterpret_cast<FnQI>(cvt[0x0C / 4])(camIface, iidObj);
+    if (!camObj || !isReadable(camObj, 0x30)) return false;
+    auto** ovt = *reinterpret_cast<void***>(camObj);
+    using FnGetMat = const float*(__thiscall*)(void*);
+    const float* mat = reinterpret_cast<FnGetMat>(ovt[0x80 / 4])(camObj);
+    if (!mat || !isReadable(mat, 16 * sizeof(float)) || !std::isfinite(mat[12]) || !std::isfinite(mat[13])) {
+        return false;
+    }
+    outPos[0] = mat[12];
+    outPos[1] = mat[13];
+    outPos[2] = mat[14];
+    outFwd[0] = mat[8];
+    outFwd[1] = mat[9];
+    outFwd[2] = mat[10];
+    return true;
+}
+
 void populateSnapshot(prbench::HitboxPoseSnapshot& snap, void* soldier,
-                      const float mat16[16], int32_t poseOverride, const float vel[3]) {
+                      const float mat16[16], int32_t poseOverride, const float vel[3],
+                      const float liveMat16[16] = nullptr, bool hasCam = false,
+                      const float liveCamPos[3] = nullptr, const float liveCamFwd[3] = nullptr) {
     std::memset(&snap, 0, sizeof(snap));
     if (!soldier || !mat16) return;
     const auto* sb = static_cast<const uint8_t*>(soldier);
@@ -134,6 +168,18 @@ void populateSnapshot(prbench::HitboxPoseSnapshot& snap, void* soldier,
         snap.vel[0] = vel[0];
         snap.vel[1] = vel[1];
         snap.vel[2] = vel[2];
+    }
+    if (hasCam && liveCamPos && liveCamFwd) {
+        const float dx = liveMat16 ? (mat16[12] - liveMat16[12]) : 0.0f;
+        const float dy = liveMat16 ? (mat16[13] - liveMat16[13]) : 0.0f;
+        const float dz = liveMat16 ? (mat16[14] - liveMat16[14]) : 0.0f;
+        snap.camValid = 1;
+        snap.camPos[0] = liveCamPos[0] + dx;
+        snap.camPos[1] = liveCamPos[1] + dy;
+        snap.camPos[2] = liveCamPos[2] + dz;
+        snap.camFwd[0] = liveCamFwd[0];
+        snap.camFwd[1] = liveCamFwd[1];
+        snap.camFwd[2] = liveCamFwd[2];
     }
 
     void* skel = nullptr;
@@ -291,7 +337,42 @@ bool __fastcall hookSimulateFrame(void* gameServer, void* /*edx*/, float dt) {
                 const float* vel = reinterpret_cast<FnGetVec3>(pvt[0x5C / 4])(phys);
 
                 if (liveMat && vel) {
-                    populateSnapshot(liveSnap, veh, liveMat, -1, vel);
+                    // SoldierPhysicsNode retains -0.486 m/s downward gravity in positionalSpeed.y even
+                    // while standing completely still on ground; filter out fake vertical velocity when
+                    // actual world Y did not change between ticks so sub-tick overlay never bobs.
+                    static bool s_havePrevY = false;
+                    static float s_prevLiveY = 0.0f;
+                    float cleanVel[3] = {vel[0], vel[1], vel[2]};
+                    if (s_havePrevY && std::fabs(liveMat[13] - s_prevLiveY) < 0.0015f) {
+                        cleanVel[1] = 0.0f;
+                    }
+                    s_prevLiveY = liveMat[13];
+                    s_havePrevY = true;
+
+                    float liveCamPos[3] = {}, liveCamFwd[3] = {};
+                    const bool hasCam = readSoldierCameraWorld(targetPlayer, veh, liveCamPos, liveCamFwd);
+                    populateSnapshot(liveSnap, veh, liveMat, -1, cleanVel, liveMat, hasCam, liveCamPos, liveCamFwd);
+
+                    static bool s_loggedAnatomy = false;
+                    if (!s_loggedAnatomy && liveSnap.valid && liveSnap.capsuleCount > 0 && hasCam) {
+                        s_loggedAnatomy = true;
+                        logLine("[srv_hitbox] anatomy: root=(%.3f,%.3f,%.3f) head=(%.3f,%.3f,%.3f) cam=(%.3f,%.3f,%.3f) camFwd=(%.3f,%.3f,%.3f) camMinusHeadY=%.3fm camMinusRootY=%.3fm caps=%u",
+                                liveSnap.rootPos[0], liveSnap.rootPos[1], liveSnap.rootPos[2],
+                                liveSnap.headCenter[0], liveSnap.headCenter[1], liveSnap.headCenter[2],
+                                liveCamPos[0], liveCamPos[1], liveCamPos[2],
+                                liveCamFwd[0], liveCamFwd[1], liveCamFwd[2],
+                                liveCamPos[1] - liveSnap.headCenter[1],
+                                liveCamPos[1] - liveSnap.rootPos[1],
+                                liveSnap.capsuleCount);
+                        for (uint32_t ci = 0; ci < liveSnap.capsuleCount; ++ci) {
+                            const auto& c = liveSnap.capsules[ci];
+                            const float lx = c.p1[0] - c.p0[0], ly = c.p1[1] - c.p0[1], lz = c.p1[2] - c.p0[2];
+                            const float clen = std::sqrt(lx * lx + ly * ly + lz * lz);
+                            const float midY = 0.5f * (c.p0[1] + c.p1[1]);
+                            logLine("[srv_hitbox]   cap[%u]: boneIdx=%d matId=%d r=%.3f len=%.3f midY=%.3f (relRootY=%+.3f)",
+                                    ci, c.boneIdx, c.matId, c.radius, clen, midY, midY - liveSnap.rootPos[1]);
+                        }
+                    }
 
                     using FnGetLatMat = const float*(__thiscall*)(void*, float, int32_t*);
                     auto fnGetLatMat = reinterpret_cast<FnGetLatMat>(pvt[0x144 / 4]);
@@ -300,7 +381,7 @@ bool __fastcall hookSimulateFrame(void* gameServer, void* /*edx*/, float dt) {
                     int32_t rawPose = -1;
                     const float* rawMat = fnGetLatMat(phys, obsLatencySec, &rawPose);
                     if (rawMat) {
-                        populateSnapshot(rawRewindSnap, veh, rawMat, rawPose, vel);
+                        populateSnapshot(rawRewindSnap, veh, rawMat, rawPose, cleanVel, liveMat, hasCam, liveCamPos, liveCamFwd);
                     }
 
                     // Shot-now rewind: accounts for C2S travel time until shot reaches server
@@ -308,7 +389,7 @@ bool __fastcall hookSimulateFrame(void* gameServer, void* /*edx*/, float dt) {
                         int32_t rwPose = -1;
                         const float* rwMat = fnGetLatMat(phys, effRewindSec, &rwPose);
                         if (rwMat) {
-                            populateSnapshot(shotRewindSnap, veh, rwMat, rwPose, vel);
+                            populateSnapshot(shotRewindSnap, veh, rwMat, rwPose, cleanVel, liveMat, hasCam, liveCamPos, liveCamFwd);
                         }
                     } else if (effRewindSec >= 0.0f) {
                         // Within 0..1 tick: interpolate between liveMat and 1-tick-older history
@@ -323,17 +404,17 @@ bool __fastcall hookSimulateFrame(void* gameServer, void* /*edx*/, float dt) {
                             interpMat[13] = liveMat[13] + (olderMat[13] - liveMat[13]) * alpha;
                             interpMat[14] = liveMat[14] + (olderMat[14] - liveMat[14]) * alpha;
                         }
-                        populateSnapshot(shotRewindSnap, veh, interpMat, -1, vel);
+                        populateSnapshot(shotRewindSnap, veh, interpMat, -1, cleanVel, liveMat, hasCam, liveCamPos, liveCamFwd);
                     } else {
                         // C2S delay > server lag-comp latency (e.g. >300ms cap or sudden spike):
                         // target will have moved forward by (-effRewindSec) before shot arrives
                         float fwdMat[16];
                         std::memcpy(fwdMat, liveMat, sizeof(fwdMat));
                         const float dtFwd = -effRewindSec;
-                        fwdMat[12] += vel[0] * dtFwd;
-                        fwdMat[13] += vel[1] * dtFwd;
-                        fwdMat[14] += vel[2] * dtFwd;
-                        populateSnapshot(shotRewindSnap, veh, fwdMat, -1, vel);
+                        fwdMat[12] += cleanVel[0] * dtFwd;
+                        fwdMat[13] += cleanVel[1] * dtFwd;
+                        fwdMat[14] += cleanVel[2] * dtFwd;
+                        populateSnapshot(shotRewindSnap, veh, fwdMat, -1, cleanVel, liveMat, hasCam, liveCamPos, liveCamFwd);
                     }
                 }
             }

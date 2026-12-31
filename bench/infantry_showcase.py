@@ -114,6 +114,40 @@ SCENARIOS = {
         "act_pitch": 0.0,
         "frames": 300,  # 2.5s @ 120fps
     },
+    "closeup_ads_front": {
+        "map": "test_bootcamp",
+        "gamemode": "gpm_cq",
+        "layer": 64,
+        # Observer ADS (4x ACOG) 12.5m away facing +X, pitched down 3.2deg
+        "obs_pos": (-360.0, 25.05, 25.0),
+        "obs_rot": (90.0, 0.0, 0.0),
+        "obs_yaw": 90.0,
+        "obs_pitch": 3.2,
+        "obs_ads": 1,
+        # Actor standing still 12.5m away looking STRAIGHT AT observer (-X => yaw=-90)
+        "act_pos": (-347.5, 25.05, 25.0),
+        "act_rot": (-90.0, 0.0, 0.0),
+        "act_yaw": -90.0,
+        "act_pitch": 0.0,
+        "frames": 300,
+    },
+    "closeup_stand_front": {
+        "map": "test_bootcamp",
+        "gamemode": "gpm_cq",
+        "layer": 64,
+        # Observer hipfire 3.1m away facing +X, pitched down 11deg
+        "obs_pos": (-360.0, 25.05, 25.0),
+        "obs_rot": (90.0, 0.0, 0.0),
+        "obs_yaw": 90.0,
+        "obs_pitch": 11.0,
+        "obs_ads": 0,
+        # Actor standing still 3.1m away looking STRAIGHT AT observer (-X => yaw=-90)
+        "act_pos": (-356.9, 25.05, 25.0),
+        "act_rot": (-90.0, 0.0, 0.0),
+        "act_yaw": -90.0,
+        "act_pitch": 0.0,
+        "frames": 300,
+    },
 }
 
 # Deterministic network profiles (RTT ms, jitter amplitude ms, deterministic drop period packets)
@@ -607,6 +641,10 @@ def run_single_capture(
     frames_override: int | None,
     show_live: bool,
     record_video: bool,
+    server_only: bool = False,
+    color_by_mat: bool = False,
+    show_enemy_cam: bool = False,
+    hide_hud_box: bool = False,
 ) -> bool:
     sc = SCENARIOS[scenario_name]
     prof = NET_PROFILES[profile_name]
@@ -694,6 +732,10 @@ def run_single_capture(
         oenv["PRBENCH_INF_ADS"] = str(sc["obs_ads"])
         oenv["PRBENCH_INF_SHOW_LIVE"] = "1" if show_live else "0"
         oenv["PRBENCH_INF_DRAW_OVERLAY"] = "1"
+        oenv["PRBENCH_INF_SERVER_ONLY"] = "1" if server_only else "0"
+        oenv["PRBENCH_INF_COLOR_BY_MAT"] = "1" if color_by_mat else "0"
+        oenv["PRBENCH_INF_SHOW_ENEMY_CAM"] = "1" if show_enemy_cam else "0"
+        oenv["PRBENCH_INF_HIDE_HUD_BOX"] = "1" if hide_hud_box else "0"
         oenv["PRBENCH_INF_FRAMES"] = str(total_frames)
         oenv["PRBENCH_HITBOX_SHM"] = shm_wine
         oenv["PRBENCH_OUT_DIR"] = prbench.to_wine_path(out_dir)
@@ -863,6 +905,10 @@ def main() -> int:
     ap.add_argument("--fps", type=int, default=120)
     ap.add_argument("--frames", type=int, default=None)
     ap.add_argument("--no-live-hitbox", action="store_true", help="Hide dim yellow un-rewound server hitbox")
+    ap.add_argument("--server-only", action="store_true", help="Draw only the authoritative server hitbox")
+    ap.add_argument("--color-by-mat", action="store_true", help="Color server capsules by PR damage material zone")
+    ap.add_argument("--show-enemy-cam", action="store_true", help="Draw exact server enemy 1P camera height line & sightline")
+    ap.add_argument("--hide-hud-box", action="store_true", help="Hide top-left telemetry HUD box for clean screenshots")
     ap.add_argument("--no-video", action="store_true", help="Skip ffmpeg capture (faster CSV-only run)")
     ap.add_argument("--compare-pair", action="store_true", help="Run Stock vs PR QoL pair for the selected scenario & profile")
     ap.add_argument("--qol-test-flags", default="fix_remote_soldier_interp=1;net_interp_fix=1;interp_ms=100;extrap_ms=120;soldier_interp_mode=2")
@@ -907,6 +953,10 @@ def main() -> int:
             frames_override=args.frames,
             show_live=not args.no_live_hitbox,
             record_video=not args.no_video,
+            server_only=args.server_only,
+            color_by_mat=args.color_by_mat,
+            show_enemy_cam=args.show_enemy_cam,
+            hide_hud_box=args.hide_hud_box,
         )
         for log_name in ("srv_hitbox.log", "infantry_showcase.log", "actor_showcase.log"):
             lf = run_dir / log_name
