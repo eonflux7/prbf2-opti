@@ -172,24 +172,18 @@ bool isLikelyMainGameHwnd(HWND hwnd) {
 
 bool isRawMouseOwnedByHwnd(HWND hwnd) {
     if (!hwnd) return false;
-    UINT count = 0;
-    if (GetRegisteredRawInputDevices(nullptr, &count, sizeof(RAWINPUTDEVICE)) != 0 || count == 0) {
-        return false;
-    }
     RAWINPUTDEVICE stackBuf[32];
     std::vector<RAWINPUTDEVICE> heapBuf;
     RAWINPUTDEVICE* buf = stackBuf;
-    if (count > 32) {
-        heapBuf.resize(count);
-        buf = heapBuf.data();
-    }
+    UINT count = 32;
     UINT n = GetRegisteredRawInputDevices(buf, &count, sizeof(RAWINPUTDEVICE));
     if (n == static_cast<UINT>(-1)) {
-        if (GetLastError() == ERROR_INSUFFICIENT_BUFFER && count > 0) {
-            heapBuf.resize(count);
-            buf = heapBuf.data();
-            n = GetRegisteredRawInputDevices(buf, &count, sizeof(RAWINPUTDEVICE));
+        if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || count == 0) {
+            return false;
         }
+        heapBuf.resize(count);
+        buf = heapBuf.data();
+        n = GetRegisteredRawInputDevices(buf, &count, sizeof(RAWINPUTDEVICE));
         if (n == static_cast<UINT>(-1)) return false;
     }
     for (UINT i = 0; i < n; ++i) {
