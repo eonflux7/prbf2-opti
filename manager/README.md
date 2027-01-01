@@ -1,6 +1,6 @@
 # PR Opti Manager (`manager/`)
 
-Lightweight multiplatform (Windows + Linux) Rust + `egui` installer, updater, and configurator (`v0.4.1`) for the **PR:BF2** runtime DLLs (`pr_opti.dll`, `pr_qol.dll`, `d3d9.dll`, OpenAL Soft 1.25.2 `BF2OpenAL.dll`, and optional DXVK `d3d9_dxvk.dll` on Windows).
+Lightweight multiplatform (Windows + Linux) Rust + `egui` installer, updater, and configurator (`v0.4.5`) for the **PR:BF2** runtime DLLs (`pr_opti.dll`, `pr_qol.dll`, `d3d9.dll`, OpenAL Soft 1.25.2 `BF2OpenAL.dll`, and optional DXVK `d3d9_dxvk.dll` on Windows).
 
 ## Features
 - **Independent PR Opti, PR QoL & OpenAL Soft management:**
