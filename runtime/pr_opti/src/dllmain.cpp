@@ -49,11 +49,34 @@ std::atomic<uint32_t> g_deviceResetCount{0};
 bool g_trackingInitMismatches = false;
 int g_initHookMismatches = 0;
 
+using FnListBroadcastLost = void (__attribute__((thiscall)) *)(void* self);
+FnListBroadcastLost g_origListBroadcastLost = nullptr;
+
 using FnStateMgrOnLostDevice = void (__attribute__((thiscall)) *)(void* self);
 FnStateMgrOnLostDevice g_origStateMgrOnLostDevice = nullptr;
 
 using FnStateMgrOnResetDevice = void (__attribute__((thiscall)) *)(void* self);
 FnStateMgrOnResetDevice g_origStateMgrOnResetDevice = nullptr;
+
+using FnStateMgrOnDestroyDevice = void (__attribute__((thiscall)) *)(void* self);
+FnStateMgrOnDestroyDevice g_origStateMgrOnDestroyDevice = nullptr;
+
+uint8_t* g_lifecycleStubPage = nullptr;
+size_t g_lifecycleStubUsed = 0;
+std::atomic<bool> g_inPreLostBroadcast{false};
+std::atomic<bool> g_inDeviceDestroy{false};
+
+struct ScopedAtomicFlag {
+    std::atomic<bool>& flag;
+    bool prev;
+    explicit ScopedAtomicFlag(std::atomic<bool>& f) noexcept
+        : flag(f), prev(f.exchange(true, std::memory_order_acq_rel)) {}
+    ~ScopedAtomicFlag() noexcept {
+        flag.store(prev, std::memory_order_release);
+    }
+    ScopedAtomicFlag(const ScopedAtomicFlag&) = delete;
+    ScopedAtomicFlag& operator=(const ScopedAtomicFlag&) = delete;
+};
 
 using FnFileMgrUnmountAll = void (__attribute__((thiscall)) *)(void* self);
 FnFileMgrUnmountAll g_origFallbackUnmountAll = nullptr;
@@ -68,8 +91,26 @@ PR_HOOK_ALIGN void __fastcall hookFallbackUnmountAll(void* self, void* /*edx*/) 
 
 bool installFallbackLevelResetHook(HMODULE exeMod);
 
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookListBroadcastLost(void* self) {
+    const bool alreadyLost = (self && static_cast<const uint8_t*>(self)[0x0C] != 0);
+    if (!alreadyLost) {
+        ScopedAtomicFlag guard(g_inPreLostBroadcast);
+        propti::notifyDeviceLost();
+        if (g_origListBroadcastLost) {
+            g_origListBroadcastLost(self);
+        }
+        return;
+    }
+    if (g_origListBroadcastLost) {
+        g_origListBroadcastLost(self);
+    }
+}
+
 PR_HOOK_ALIGN void __attribute__((thiscall)) hookStateMgrOnLostDevice(void* self) {
-    propti::notifyDeviceLost();
+    if (!g_inPreLostBroadcast.load(std::memory_order_acquire) &&
+        !g_inDeviceDestroy.load(std::memory_order_acquire)) {
+        propti::notifyDeviceLost();
+    }
     if (g_origStateMgrOnLostDevice) {
         g_origStateMgrOnLostDevice(self);
     }
@@ -83,6 +124,15 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookStateMgrOnResetDevice(void* sel
     prstatus::onDeviceReset();
 }
 
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookStateMgrOnDestroyDevice(void* self) {
+    ScopedAtomicFlag guard(g_inDeviceDestroy);
+    propti::notifyDeviceDestroy();
+    if (g_origStateMgrOnDestroyDevice) {
+        g_origStateMgrOnDestroyDevice(self);
+    }
+}
+
+bool installListBroadcastLostDetour(HMODULE rendMod);
 bool installStateMgrResetVtableHook(HMODULE rendMod);
 
 PR_PRINTF_ATTR(1, 2) void logLine(const char* fmt, ...) {
@@ -268,9 +318,12 @@ PR_HOOK_ALIGN BOOL CALLBACK initOnceCallback(PINIT_ONCE, PVOID, PVOID*) {
     // Phase 2B parallel enqueue, Phase 2C async overlap) attach here.
     bool stateMgrDeviceHooksInstalled = false;
     if (rendMod) {
+        installListBroadcastLostDetour(rendMod);
         installStateMgrResetVtableHook(rendMod);
         stateMgrDeviceHooksInstalled =
-            (g_origStateMgrOnLostDevice != nullptr && g_origStateMgrOnResetDevice != nullptr);
+            (g_origStateMgrOnLostDevice != nullptr &&
+             g_origStateMgrOnResetDevice != nullptr &&
+             g_origStateMgrOnDestroyDevice != nullptr);
         if (g_cfg.optCullPrep) {
             propti::installObjectDrawerHooks(exeMod, rendMod, g_cfg, &g_pool, &logLine);
         }
@@ -366,76 +419,146 @@ bool installFallbackLevelResetHook(HMODULE exeMod) {
     return true;
 }
 
+bool installListBroadcastLostDetour(HMODULE rendMod) {
+    if (!rendMod || g_origListBroadcastLost) return false;
+    static const uint8_t kExpectedListBroadcastLost[7] = {
+        0x55, 0x8B, 0xEC, 0x51, 0x57, 0x8B, 0xF9
+    };
+    auto* site = reinterpret_cast<uint8_t*>(rendMod) + proffsets::renddx9::kFn_ListBroadcastLost;
+    if (!propti::patchDetourWithTrampoline(site, kExpectedListBroadcastLost, sizeof(kExpectedListBroadcastLost),
+                                          reinterpret_cast<const void*>(&hookListBroadcastLost),
+                                          reinterpret_cast<void**>(&g_origListBroadcastLost),
+                                          g_lifecycleStubPage, g_lifecycleStubUsed,
+                                          &logLine, "listBroadcastLost")) {
+        g_origListBroadcastLost = nullptr;
+        return false;
+    }
+    propti::protectExecStubReadOnly(g_lifecycleStubPage);
+    logLine("listBroadcastLost pre-lost quiesce detour installed @ %p", site);
+    return true;
+}
+
 bool installStateMgrResetVtableHook(HMODULE rendMod) {
     if (!rendMod) return false;
     auto* rendBase = reinterpret_cast<uint8_t*>(rendMod);
     void** lostSlot = reinterpret_cast<void**>(rendBase + proffsets::renddx9::kVtableSlot_StateMgr_OnLostDevice);
     const uintptr_t expectedLost = reinterpret_cast<uintptr_t>(rendBase + proffsets::renddx9::kFn_StateMgr_OnLostDevice);
-    void* origLost = nullptr;
     bool lostPatched = false;
-    if (propti::isReadable(lostSlot, sizeof(void*))) {
-        void* curLost = *lostSlot;
-        if (!curLost) {
-            logLine("skip vslot StateManager::onLostDevice: null target at %p", lostSlot);
-        } else if (curLost == reinterpret_cast<void*>(&hookStateMgrOnLostDevice)) {
-            logLine("StateManager::onLostDevice already hooked at %p", lostSlot);
-        } else {
-            if (reinterpret_cast<uintptr_t>(curLost) != expectedLost) {
-                logLine("chaining vslot StateManager::onLostDevice: existing=%p != retail=%p (e.g. pr_qol/overlay)",
-                        curLost, reinterpret_cast<void*>(expectedLost));
-            }
-            if (propti::patchVtableSlotAt(lostSlot, 0,
-                                          reinterpret_cast<const void*>(&hookStateMgrOnLostDevice),
-                                          &origLost, &logLine, "StateManager::onLostDevice")) {
-                g_origStateMgrOnLostDevice = reinterpret_cast<FnStateMgrOnLostDevice>(origLost);
-                lostPatched = true;
-            }
-        }
-    } else {
+    if (!propti::isReadable(lostSlot, sizeof(void*))) {
         logLine("skip vslot StateManager::onLostDevice: unreadable slot %p", lostSlot);
+        return false;
+    }
+    void* curLost = *lostSlot;
+    if (!curLost) {
+        logLine("skip vslot StateManager::onLostDevice: null target at %p", lostSlot);
+        return false;
+    }
+    if (curLost == reinterpret_cast<void*>(&hookStateMgrOnLostDevice)) {
+        logLine("StateManager::onLostDevice already hooked at %p", lostSlot);
+    } else {
+        if (reinterpret_cast<uintptr_t>(curLost) != expectedLost) {
+            logLine("chaining vslot StateManager::onLostDevice: existing=%p != retail=%p (e.g. pr_qol/overlay)",
+                    curLost, reinterpret_cast<void*>(expectedLost));
+        }
+        if (!propti::patchVtableSlotAt(lostSlot, 0,
+                                       reinterpret_cast<const void*>(&hookStateMgrOnLostDevice),
+                                       reinterpret_cast<void**>(&g_origStateMgrOnLostDevice),
+                                       &logLine, "StateManager::onLostDevice")) {
+            g_origStateMgrOnLostDevice = nullptr;
+            return false;
+        }
+        lostPatched = true;
     }
 
     auto rollbackLostIfNeeded = [&]() {
         if (lostPatched) {
-            if (!propti::patchVtableSlotAt(lostSlot, 0, origLost, nullptr,
-                                           &logLine, "StateManager::onLostDevice rollback")) {
+            if (!propti::patchVtableSlotAt(lostSlot, 0,
+                                           reinterpret_cast<const void*>(g_origStateMgrOnLostDevice),
+                                           nullptr, &logLine, "StateManager::onLostDevice rollback")) {
                 logLine("WARN: failed to roll back StateManager::onLostDevice at %p", lostSlot);
             }
             g_origStateMgrOnLostDevice = nullptr;
+            lostPatched = false;
         }
     };
 
-    void** slot = reinterpret_cast<void**>(rendBase + proffsets::renddx9::kVtableSlot_StateMgr_OnResetDevice);
-    const uintptr_t expected = reinterpret_cast<uintptr_t>(rendBase + proffsets::renddx9::kFn_StateMgr_OnResetDevice);
-    if (!propti::isReadable(slot, sizeof(void*))) {
-        logLine("skip vslot StateManager::onResetDevice: unreadable slot %p", slot);
+    void** resetSlot = reinterpret_cast<void**>(rendBase + proffsets::renddx9::kVtableSlot_StateMgr_OnResetDevice);
+    const uintptr_t expectedReset = reinterpret_cast<uintptr_t>(rendBase + proffsets::renddx9::kFn_StateMgr_OnResetDevice);
+    bool resetPatched = false;
+    if (!propti::isReadable(resetSlot, sizeof(void*))) {
+        logLine("skip vslot StateManager::onResetDevice: unreadable slot %p", resetSlot);
         rollbackLostIfNeeded();
         return false;
     }
-    void* curReset = *slot;
+    void* curReset = *resetSlot;
     if (!curReset) {
-        logLine("skip vslot StateManager::onResetDevice: null target at %p", slot);
+        logLine("skip vslot StateManager::onResetDevice: null target at %p", resetSlot);
         rollbackLostIfNeeded();
         return false;
     }
     if (curReset == reinterpret_cast<void*>(&hookStateMgrOnResetDevice)) {
-        logLine("StateManager::onResetDevice already hooked at %p", slot);
-        return g_origStateMgrOnResetDevice != nullptr;
+        logLine("StateManager::onResetDevice already hooked at %p", resetSlot);
+    } else {
+        if (reinterpret_cast<uintptr_t>(curReset) != expectedReset) {
+            logLine("chaining vslot StateManager::onResetDevice: existing=%p != retail=%p (e.g. pr_qol/overlay)",
+                    curReset, reinterpret_cast<void*>(expectedReset));
+        }
+        if (!propti::patchVtableSlotAt(resetSlot, 0,
+                                       reinterpret_cast<const void*>(&hookStateMgrOnResetDevice),
+                                       reinterpret_cast<void**>(&g_origStateMgrOnResetDevice),
+                                       &logLine, "StateManager::onResetDevice")) {
+            g_origStateMgrOnResetDevice = nullptr;
+            rollbackLostIfNeeded();
+            return false;
+        }
+        resetPatched = true;
     }
-    if (reinterpret_cast<uintptr_t>(curReset) != expected) {
-        logLine("chaining vslot StateManager::onResetDevice: existing=%p != retail=%p (e.g. pr_qol/overlay)",
-                curReset, reinterpret_cast<void*>(expected));
-    }
-    void* orig = nullptr;
-    if (!propti::patchVtableSlotAt(slot, 0,
-                                   reinterpret_cast<const void*>(&hookStateMgrOnResetDevice),
-                                   &orig, &logLine, "StateManager::onResetDevice")) {
+
+    auto rollbackResetAndLostIfNeeded = [&]() {
+        if (resetPatched) {
+            if (!propti::patchVtableSlotAt(resetSlot, 0,
+                                           reinterpret_cast<const void*>(g_origStateMgrOnResetDevice),
+                                           nullptr, &logLine, "StateManager::onResetDevice rollback")) {
+                logLine("WARN: failed to roll back StateManager::onResetDevice at %p", resetSlot);
+            }
+            g_origStateMgrOnResetDevice = nullptr;
+            resetPatched = false;
+        }
         rollbackLostIfNeeded();
+    };
+
+    void** destroySlot = reinterpret_cast<void**>(rendBase + proffsets::renddx9::kVtableSlot_StateMgr_OnDestroyDevice);
+    const uintptr_t expectedDestroy = reinterpret_cast<uintptr_t>(rendBase + proffsets::renddx9::kFn_StateMgr_OnDestroyDevice);
+    if (!propti::isReadable(destroySlot, sizeof(void*))) {
+        logLine("skip vslot StateManager::onDestroyDevice: unreadable slot %p", destroySlot);
+        rollbackResetAndLostIfNeeded();
         return false;
     }
-    g_origStateMgrOnResetDevice = reinterpret_cast<FnStateMgrOnResetDevice>(orig);
-    logLine("StateManager device lifecycle vtable hooks installed (onLost=%d onReset=1)",
-            g_origStateMgrOnLostDevice ? 1 : 0);
+    void* curDestroy = *destroySlot;
+    if (!curDestroy) {
+        logLine("skip vslot StateManager::onDestroyDevice: null target at %p", destroySlot);
+        rollbackResetAndLostIfNeeded();
+        return false;
+    }
+    if (curDestroy == reinterpret_cast<void*>(&hookStateMgrOnDestroyDevice)) {
+        logLine("StateManager::onDestroyDevice already hooked at %p", destroySlot);
+        return g_origStateMgrOnLostDevice != nullptr &&
+               g_origStateMgrOnResetDevice != nullptr &&
+               g_origStateMgrOnDestroyDevice != nullptr;
+    }
+    if (reinterpret_cast<uintptr_t>(curDestroy) != expectedDestroy) {
+        logLine("chaining vslot StateManager::onDestroyDevice: existing=%p != retail=%p (e.g. pr_qol/overlay)",
+                curDestroy, reinterpret_cast<void*>(expectedDestroy));
+    }
+    if (!propti::patchVtableSlotAt(destroySlot, 0,
+                                   reinterpret_cast<const void*>(&hookStateMgrOnDestroyDevice),
+                                   reinterpret_cast<void**>(&g_origStateMgrOnDestroyDevice),
+                                   &logLine, "StateManager::onDestroyDevice")) {
+        g_origStateMgrOnDestroyDevice = nullptr;
+        rollbackResetAndLostIfNeeded();
+        return false;
+    }
+    logLine("StateManager device lifecycle vtable hooks installed (onLost=1 onReset=1 onDestroy=1)");
     return true;
 }
 
@@ -509,25 +632,45 @@ void unbindDirectDeviceResources() {
     // Unbind any direct-D3D textures, instancing VB streams, and index buffer before
     // StateManager::onLostDevice / IDirect3DDevice9::Reset so no device or wrapper layer
     // holds a lingering reference to a D3DPOOL_DEFAULT resource.
+    D3DCAPS9 caps{};
+    const bool hasCaps = SUCCEEDED(dev->GetDeviceCaps(&caps));
+    const UINT maxStreams = hasCaps ? (caps.MaxStreams < 16u ? static_cast<UINT>(caps.MaxStreams) : 16u) : 16u;
+    const UINT maxRts = hasCaps ? (caps.NumSimultaneousRTs < 4u ? static_cast<UINT>(caps.NumSimultaneousRTs) : 4u) : 4u;
+    const bool hasSm3 = !hasCaps || caps.VertexShaderVersion >= D3DVS_VERSION(3, 0);
+    const bool hasDmap = !hasCaps || (caps.DevCaps2 & D3DDEVCAPS2_DMAPNPATCH) != 0;
+
     for (UINT stage = 0; stage < 16; ++stage) {
         dev->SetTexture(stage, nullptr);
     }
-    for (UINT stream = 0; stream < 16; ++stream) {
+    if (hasDmap) {
+        dev->SetTexture(D3DDMAPSAMPLER, nullptr);
+    }
+    if (hasSm3) {
+        for (UINT vt = D3DVERTEXTEXTURESAMPLER0; vt <= D3DVERTEXTEXTURESAMPLER3; ++vt) {
+            dev->SetTexture(vt, nullptr);
+        }
+    }
+    for (UINT stream = 0; stream < maxStreams; ++stream) {
         dev->SetStreamSource(stream, nullptr, 0, 0);
+        if (hasSm3) {
+            dev->SetStreamSourceFreq(stream, 1u);
+        }
     }
     dev->SetIndices(nullptr);
+    dev->SetVertexDeclaration(nullptr);
     dev->SetVertexShader(nullptr);
     dev->SetPixelShader(nullptr);
+    dev->SetDepthStencilSurface(nullptr);
+    for (UINT rt = 1; rt < maxRts; ++rt) {
+        dev->SetRenderTarget(rt, nullptr);
+    }
 }
 
-void notifyDeviceLost() {
-    prdiag::noteDeviceReset();
-    const uint32_t n = g_deviceResetCount.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (n <= 32) {
-        logLine("event: device_lost #%u", static_cast<unsigned>(n));
-    }
+void resetDeviceLifecycleCaches(bool unbindDevice) {
     resetOverlapCaches();
-    unbindDirectDeviceResources();
+    if (unbindDevice) {
+        unbindDirectDeviceResources();
+    }
     resetRaShaderCaches();
     lodfade::resetDeviceCaches();
     resetTerrainCaches();
@@ -538,6 +681,15 @@ void notifyDeviceLost() {
     resetFrameCaches();
     resetLightManagerCaches();
     resetTexVaOptCaches();
+}
+
+void notifyDeviceLost() {
+    prdiag::noteDeviceReset();
+    const uint32_t n = g_deviceResetCount.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 32) {
+        logLine("event: device_lost #%u", static_cast<unsigned>(n));
+    }
+    resetDeviceLifecycleCaches(true);
     prstatus::onDeviceLost();
 }
 
@@ -547,17 +699,17 @@ void notifyDeviceReset() {
     if (n <= 32) {
         logLine("event: device_reset #%u", static_cast<unsigned>(n));
     }
-    resetOverlapCaches();
-    resetRaShaderCaches();
-    lodfade::resetDeviceCaches();
-    resetTerrainCaches();
-    resetEnqueueCaches();
-    resetObjectDrawerCaches();
-    resetOverGrowthCaches();
-    resetHudOptCaches();
-    resetFrameCaches();
-    resetLightManagerCaches();
-    resetTexVaOptCaches();
+    resetDeviceLifecycleCaches(false);
+}
+
+void notifyDeviceDestroy() {
+    prdiag::noteDeviceReset();
+    const uint32_t n = g_deviceResetCount.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 32) {
+        logLine("event: device_destroy #%u", static_cast<unsigned>(n));
+    }
+    resetDeviceLifecycleCaches(true);
+    prstatus::onDeviceDestroy();
 }
 
 } // namespace propti

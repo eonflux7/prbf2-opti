@@ -577,12 +577,14 @@ struct UgDrawItem {
 
 IDirect3DDevice9* g_ugDevice = nullptr;
 void*             g_ugEffect = nullptr;
+void*             g_ugD3dxEffect = nullptr;
 UgTechPlan        g_ugTechPlans[20]{};
 std::vector<UgDrawItem> g_ugItems;
 
 inline void clearUndergrowthPlans() noexcept {
     g_ugDevice = nullptr;
     g_ugEffect = nullptr;
+    g_ugD3dxEffect = nullptr;
     for (auto& p : g_ugTechPlans) {
         p = UgTechPlan{};
     }
@@ -764,10 +766,14 @@ PR_HOOK_ALIGN uint8_t __attribute__((thiscall)) fastUndergrowthColorPass(void* s
     IDirect3DDevice9* dev = *reinterpret_cast<IDirect3DDevice9**>(static_cast<uint8_t*>(rendBaseObj) + 0x0C);
     if (!dev) return 0u;
 
-    if (dev != g_ugDevice || effect != g_ugEffect) {
+    void* d3dxEffect = *reinterpret_cast<void**>(static_cast<uint8_t*>(effect) + 0x08);
+    if (!d3dxEffect) return 0u;
+
+    if (dev != g_ugDevice || effect != g_ugEffect || d3dxEffect != g_ugD3dxEffect) {
         clearUndergrowthPlans();
         g_ugDevice = dev;
         g_ugEffect = effect;
+        g_ugD3dxEffect = d3dxEffect;
     }
 
     // Read visibleCells VC71Vector<{float dist, void* cell}> at self+0x2E4

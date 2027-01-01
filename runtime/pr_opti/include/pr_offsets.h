@@ -853,10 +853,13 @@ constexpr uintptr_t kCallSite_Permutator_D3DX24Comp   = 0x03F1EB; // call 0x1003
 // PR QoL RVAs (verified in retail RendDX9.dll)
 constexpr uintptr_t kFn_GpuInfo_IsNvidia           = 0x0011C0; // 0x100011C0 (cmp dword ptr [ecx+0x558], 0x10de)
 constexpr uintptr_t kCallSite_AtocVendorCheck1     = 0x023D29; // 0x10023D29 (call 0x100011C0 for Alpha2Mask macro table)
+constexpr uintptr_t kFn_ListBroadcastLost              = 0x002500; // 0x10002500 (55 8B EC 51 57 8B F9)
 constexpr uintptr_t kVtableSlot_StateMgr_OnLostDevice  = 0x1DFE98; // holds 0x10026080 = kFn_StateMgr_OnLostDevice
 constexpr uintptr_t kFn_StateMgr_OnLostDevice      = 0x026080; // 0x10026080 (StateManager::onLostDevice)
 constexpr uintptr_t kVtableSlot_StateMgr_OnResetDevice = 0x1DFE9C; // holds 0x10026C20 = kFn_StateMgr_OnResetDevice
 constexpr uintptr_t kFn_StateMgr_OnResetDevice     = 0x026C20; // 0x10026C20 (StateManager::onResetDevice)
+constexpr uintptr_t kVtableSlot_StateMgr_OnDestroyDevice = kVtableSlot_StateMgr_OnLostDevice + 8; // 0x1DFEA0, holds 0x10026120 = kFn_StateMgr_OnDestroyDevice
+constexpr uintptr_t kFn_StateMgr_OnDestroyDevice   = 0x026120; // 0x10026120 (StateManager::onDestroyDevice; tail-jumps to slot 0)
 constexpr uintptr_t kFn_StateMgr_RenderStateIssue  = 0x027A40; // 0x10027A40 (RenderStateBlock::issue -> SetRenderState)
 constexpr uintptr_t kFn_StateMgr_SamplerIssue      = 0x027B70; // 0x10027B70 (SamplerBlock::issue -> SetSamplerState)
 constexpr uintptr_t kCallSite_Renderer_SetCamMat   = 0x03022D; // 0x1003022D (call 0x10038C30 in Renderer::render, main RenderView)

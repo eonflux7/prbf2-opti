@@ -35,6 +35,7 @@ void installStatusOverlay(prloader::ModuleId moduleId,
 // Explicit device lifecycle notifications (idempotent; safe alongside vtable hooks).
 void onDeviceLost();
 void onDeviceReset();
+void onDeviceDestroy();
 
 // Restores the DebugTextWriterManager vtable slot on clean unload.
 void shutdownStatusOverlay();

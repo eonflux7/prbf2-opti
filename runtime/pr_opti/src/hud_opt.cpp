@@ -550,6 +550,7 @@ bool g_qdHookInstalled = false;
 
 IDirect3DDevice9* g_qdDevice = nullptr;
 void*             g_qdEffect = nullptr;
+void*             g_qdD3dxEffect = nullptr;
 QuadPassCapture   g_qdPasses[3]{};
 
 // Mirror retail ID3DXEffect sticky parameter defaults from PortedMenuShader.fx
@@ -572,6 +573,7 @@ void clearQuadDrawerCaches() noexcept {
     }
     g_qdDevice = nullptr;
     g_qdEffect = nullptr;
+    g_qdD3dxEffect = nullptr;
     g_qdStickyAlphaTest = false;
     g_qdStickyAlphaFunc = D3DCMP_GREATER;
     g_qdStickyAlphaRef  = 0u;
@@ -938,10 +940,18 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookQuadDrawerFlush(void* self) {
         return;
     }
 
-    if (dev != g_qdDevice || effect != g_qdEffect) {
+    void* d3dxEffect = *reinterpret_cast<void**>(static_cast<uint8_t*>(effect) + 0x08);
+    if (!d3dxEffect) {
+        ++g_hudQuadFb;
+        g_origQuadFlush(self);
+        return;
+    }
+
+    if (dev != g_qdDevice || effect != g_qdEffect || d3dxEffect != g_qdD3dxEffect) {
         clearQuadDrawerCaches();
         g_qdDevice = dev;
         g_qdEffect = effect;
+        g_qdD3dxEffect = d3dxEffect;
     }
 
     // Update sticky ID3DXEffect parameter mirrors matching QuadDrawer::uploadStateParams (0x1008BA90)
@@ -1028,9 +1038,12 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookQuadDrawerFlush(void* self) {
     void* locked = (vbOffset == 0u)
         ? g_fnVbLock(vbWrap, 0u, 0u, D3DLOCK_DISCARD)
         : g_fnVbLock(vbWrap, vbOffset, vertCount, D3DLOCK_NOOVERWRITE);
-    if (locked) {
-        std::memcpy(locked, base + 0x64, static_cast<size_t>(vertCount) * 44u);
+    if (!locked) {
+        g_fnVbUnlock(vbWrap);
+        *reinterpret_cast<uint32_t*>(base + 0x60) = 0u;
+        return;
     }
+    std::memcpy(locked, base + 0x64, static_cast<size_t>(vertCount) * 44u);
     g_fnVbUnlock(vbWrap);
 
     // 2. Bind VS, PS, VDecl, Stream0 directly on device (only when different from StateManager mirror)

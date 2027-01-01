@@ -202,13 +202,15 @@ bool g_manageDeviceHooks = true;
 bool g_deviceHooksInstalled = false;
 uintptr_t* g_lostSlot = nullptr;
 uintptr_t* g_resetSlot = nullptr;
+uintptr_t* g_destroySlot = nullptr;
 FnStateMgrDeviceEvent g_origOnLost = nullptr;
 FnStateMgrDeviceEvent g_origOnReset = nullptr;
+FnStateMgrDeviceEvent g_origOnDestroy = nullptr;
 
 // Self-contained D3DPOOL_MANAGED 5x8 bitmap font atlas (zero d3dx9/GDI dependency)
 IDirect3DDevice9* g_atlasDev = nullptr;
 IDirect3DTexture9* g_atlasTex = nullptr;
-bool g_deviceLost = false;
+std::atomic<bool> g_deviceLost{false};
 DWORD g_atlasNextRetryTick = 0;
 OverlayVert g_verts[kMaxQuads * 6];
 
@@ -573,53 +575,96 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookStateMgrOnReset(void* self) {
     onDeviceReset();
 }
 
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookStateMgrOnDestroy(void* self) {
+    onDeviceDestroy();
+    if (g_origOnDestroy) g_origOnDestroy(self);
+}
+
 void installDeviceLifecycleHooks() {
     if (g_lostSlot || !g_rendBase) return;
     static_assert(proffsets::renddx9::kVtableSlot_StateMgr_OnResetDevice ==
                       proffsets::renddx9::kVtableSlot_StateMgr_OnLostDevice + 4,
                   "StateManager OnResetDevice vtable slot must immediately follow OnLostDevice");
-    auto* lostSlot = reinterpret_cast<uintptr_t*>(g_rendBase + proffsets::renddx9::kVtableSlot_StateMgr_OnLostDevice);
-    auto* resetSlot = reinterpret_cast<uintptr_t*>(g_rendBase + proffsets::renddx9::kVtableSlot_StateMgr_OnResetDevice);
-    {
-        propti::ScopedProtect guard(lostSlot, sizeof(uintptr_t) * 2, PAGE_READWRITE);
-        if (!guard.ok()) return;
-        g_origOnLost = reinterpret_cast<FnStateMgrDeviceEvent>(*lostSlot);
-        g_origOnReset = reinterpret_cast<FnStateMgrDeviceEvent>(*resetSlot);
-        std::atomic_thread_fence(std::memory_order_release);
-        InterlockedExchangePointer(reinterpret_cast<void* volatile*>(lostSlot),
-                                   reinterpret_cast<void*>(&hookStateMgrOnLost));
-        InterlockedExchangePointer(reinterpret_cast<void* volatile*>(resetSlot),
-                                   reinterpret_cast<void*>(&hookStateMgrOnReset));
-        g_lostSlot = lostSlot;
-        g_resetSlot = resetSlot;
+    static_assert(proffsets::renddx9::kVtableSlot_StateMgr_OnDestroyDevice ==
+                      proffsets::renddx9::kVtableSlot_StateMgr_OnLostDevice + 8,
+                  "StateManager OnDestroyDevice vtable slot must immediately follow OnResetDevice");
+    auto* lostSlot = reinterpret_cast<void**>(g_rendBase + proffsets::renddx9::kVtableSlot_StateMgr_OnLostDevice);
+    auto* resetSlot = reinterpret_cast<void**>(g_rendBase + proffsets::renddx9::kVtableSlot_StateMgr_OnResetDevice);
+    auto* destroySlot = reinterpret_cast<void**>(g_rendBase + proffsets::renddx9::kVtableSlot_StateMgr_OnDestroyDevice);
+
+    if (!propti::patchVtableSlotAt(lostSlot, 0, reinterpret_cast<const void*>(&hookStateMgrOnLost),
+                                   reinterpret_cast<void**>(&g_origOnLost))) {
+        return;
     }
+    if (!propti::patchVtableSlotAt(resetSlot, 0, reinterpret_cast<const void*>(&hookStateMgrOnReset),
+                                   reinterpret_cast<void**>(&g_origOnReset))) {
+        propti::patchVtableSlotAt(lostSlot, 0, reinterpret_cast<const void*>(g_origOnLost), nullptr);
+        g_origOnLost = nullptr;
+        return;
+    }
+    if (!propti::patchVtableSlotAt(destroySlot, 0, reinterpret_cast<const void*>(&hookStateMgrOnDestroy),
+                                   reinterpret_cast<void**>(&g_origOnDestroy))) {
+        propti::patchVtableSlotAt(resetSlot, 0, reinterpret_cast<const void*>(g_origOnReset), nullptr);
+        propti::patchVtableSlotAt(lostSlot, 0, reinterpret_cast<const void*>(g_origOnLost), nullptr);
+        g_origOnReset = nullptr;
+        g_origOnLost = nullptr;
+        return;
+    }
+    g_lostSlot = reinterpret_cast<uintptr_t*>(lostSlot);
+    g_resetSlot = reinterpret_cast<uintptr_t*>(resetSlot);
+    g_destroySlot = reinterpret_cast<uintptr_t*>(destroySlot);
 }
 
 void restoreDeviceLifecycleHooks() {
     if (g_lostSlot && g_origOnLost) {
-        propti::ScopedProtect guard(g_lostSlot, sizeof(uintptr_t), PAGE_READWRITE);
-        if (guard.ok()) {
-            InterlockedCompareExchangePointer(reinterpret_cast<void* volatile*>(g_lostSlot),
-                                              reinterpret_cast<void*>(g_origOnLost),
-                                              reinterpret_cast<void*>(&hookStateMgrOnLost));
+        bool restored = false;
+        {
+            propti::ScopedProtect guard(g_lostSlot, sizeof(uintptr_t), PAGE_READWRITE);
+            if (guard.ok()) {
+                restored = (InterlockedCompareExchangePointer(
+                                reinterpret_cast<void* volatile*>(g_lostSlot),
+                                reinterpret_cast<void*>(g_origOnLost),
+                                reinterpret_cast<void*>(&hookStateMgrOnLost)) ==
+                            reinterpret_cast<void*>(&hookStateMgrOnLost));
+            }
         }
         g_lostSlot = nullptr;
-        g_origOnLost = nullptr;
+        if (restored) g_origOnLost = nullptr;
     }
     if (g_resetSlot && g_origOnReset) {
-        propti::ScopedProtect guard(g_resetSlot, sizeof(uintptr_t), PAGE_READWRITE);
-        if (guard.ok()) {
-            InterlockedCompareExchangePointer(reinterpret_cast<void* volatile*>(g_resetSlot),
-                                              reinterpret_cast<void*>(g_origOnReset),
-                                              reinterpret_cast<void*>(&hookStateMgrOnReset));
+        bool restored = false;
+        {
+            propti::ScopedProtect guard(g_resetSlot, sizeof(uintptr_t), PAGE_READWRITE);
+            if (guard.ok()) {
+                restored = (InterlockedCompareExchangePointer(
+                                reinterpret_cast<void* volatile*>(g_resetSlot),
+                                reinterpret_cast<void*>(g_origOnReset),
+                                reinterpret_cast<void*>(&hookStateMgrOnReset)) ==
+                            reinterpret_cast<void*>(&hookStateMgrOnReset));
+            }
         }
         g_resetSlot = nullptr;
-        g_origOnReset = nullptr;
+        if (restored) g_origOnReset = nullptr;
+    }
+    if (g_destroySlot && g_origOnDestroy) {
+        bool restored = false;
+        {
+            propti::ScopedProtect guard(g_destroySlot, sizeof(uintptr_t), PAGE_READWRITE);
+            if (guard.ok()) {
+                restored = (InterlockedCompareExchangePointer(
+                                reinterpret_cast<void* volatile*>(g_destroySlot),
+                                reinterpret_cast<void*>(g_origOnDestroy),
+                                reinterpret_cast<void*>(&hookStateMgrOnDestroy)) ==
+                            reinterpret_cast<void*>(&hookStateMgrOnDestroy));
+            }
+        }
+        g_destroySlot = nullptr;
+        if (restored) g_origOnDestroy = nullptr;
     }
 }
 
 bool ensureBitmapAtlas(IDirect3DDevice9* dev) {
-    if (g_deviceLost || !dev) return false;
+    if (g_deviceLost.load(std::memory_order_acquire) || !dev) return false;
     if (!g_deviceHooksInstalled) {
         g_deviceHooksInstalled = true;
         if (g_manageDeviceHooks) {
@@ -1161,13 +1206,19 @@ void installStatusOverlay(prloader::ModuleId moduleId,
 }
 
 void onDeviceLost() {
-    g_deviceLost = true;
+    g_deviceLost.store(true, std::memory_order_release);
 }
 
 void onDeviceReset() {
     g_probedDisplayDev = nullptr;
     g_atlasNextRetryTick = 0;
-    g_deviceLost = false;
+    g_deviceLost.store(false, std::memory_order_release);
+}
+
+void onDeviceDestroy() {
+    g_probedDisplayDev = nullptr;
+    g_deviceLost.store(true, std::memory_order_release);
+    releaseAtlasResources();
 }
 
 void shutdownStatusOverlay() {

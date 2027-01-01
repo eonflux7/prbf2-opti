@@ -7,6 +7,8 @@
 #include <cstring>
 #include <vector>
 
+#include "hud_opt.h"
+#include "light_mgr_opt.h"
 #include "lod_fade_opt.h"
 #include "pr_offsets.h"
 #include "pr_patch.h"
@@ -2199,6 +2201,8 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookShaderManagerReloadAllEffects(v
     g_origReloadAllEffects(self);
     resetTerrainCaches();
     lodfade::resetDeviceCaches();
+    resetHudOptCaches();
+    resetLightManagerCaches();
 }
 
 bool installReloadAllEffectsDetour(uint8_t* rendBase, TerrainOptLogFn logFn) {
