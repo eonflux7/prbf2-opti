@@ -47,7 +47,9 @@ bool isMeshTransitionActive(const void* mesh) noexcept;
 // outFromLod == kCullFadeInLod) this frame, outputting outFromLod, outToLod, and outProgress in (0, 1).
 // If returning false, caller should draw normally with single LOD (no dither).
 bool evaluateTransition(void* mesh,
+                        const void* tmpl,
                         uint32_t geomIdx,
+                        uint32_t lodCount,
                         uint32_t curLod,
                         uint32_t desiredLod,
                         uint32_t lastFrameDrawn,

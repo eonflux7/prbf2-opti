@@ -204,6 +204,15 @@ void updateCellsNoScrollFast(OverGrowthRaw* self, void* view) {
     const float viewDistFade = self->viewDistanceFade;
     const int32_t gridSize = self->gridSize;
     const float invCellSize = 1.0f / cellSize;
+    if (!std::isfinite(newCam.x) || !std::isfinite(newCam.z) ||
+        !std::isfinite(invCellSize) ||
+        std::fabs(newCam.x * invCellSize) >= 1.0e6f ||
+        std::fabs(newCam.z * invCellSize) >= 1.0e6f) {
+        g_ogBaseUpdateCells(self, view);
+        g_ogCellCache.valid = false;
+        g_cellMinD2Valid = false;
+        return;
+    }
     const int32_t camCellX = static_cast<int32_t>(newCam.x * invCellSize);
     const int32_t camCellZ = static_cast<int32_t>(newCam.z * invCellSize);
     const uint8_t forceAllVisible = *(g_rendBase + proffsets::renddx9::kGlobal_OgForceAllVisible);
@@ -793,6 +802,7 @@ void updateOverGrowthFast(OverGrowthRaw* self, void* view,
             OverGrowthCellRaw* cell = job.cell;
             OverGrowthPatchRaw* patch = job.patch;
             bool okFast = false;
+            bool forceRetail = false;
             if (!rj.useRetail && !rj.overflowed) {
                 OverGrowthInstanceRaw* instBeg = patch->instances.first;
                 const size_t patchInstCount = instBeg ? static_cast<size_t>(patch->instances.last - instBeg) : 0u;
@@ -804,23 +814,42 @@ void updateOverGrowthFast(OverGrowthRaw* self, void* view,
                     rj.idxs[0].clear();
                     rj.idxs[1].clear();
                 }
+                auto canUploadBatch = [](const OverGrowthBatchRaw* batch,
+                                         const std::vector<OgPackedVert>& verts,
+                                         const std::vector<uint16_t>& idxs) noexcept -> bool {
+                    if (!batch) return false;
+                    if (verts.empty() || idxs.empty()) return true;
+                    if (!batch->vb || !batch->ib || batch->isLocked) return false;
+                    return static_cast<int32_t>(verts.size()) <= batch->maxVertCount &&
+                           static_cast<int32_t>(idxs.size()) <= batch->maxIdxCount;
+                };
                 auto* batchA = static_cast<OverGrowthBatchRaw*>(cell->batches[0]);
                 auto* batchB = static_cast<OverGrowthBatchRaw*>(cell->batches[1]);
-                if (uploadBatchBuffers(batchA, rj.verts[0], rj.idxs[0]) &&
-                    uploadBatchBuffers(batchB, rj.verts[1], rj.idxs[1])) {
-                    if (newCount > 0u) {
-                        std::memcpy(cell->lowLodInsts.first, newInsts.data(),
-                                    newCount * sizeof(OverGrowthInstanceRaw*));
+                if (canUploadBatch(batchA, rj.verts[0], rj.idxs[0]) &&
+                    canUploadBatch(batchB, rj.verts[1], rj.idxs[1])) {
+                    if (uploadBatchBuffers(batchA, rj.verts[0], rj.idxs[0])) {
+                        if (uploadBatchBuffers(batchB, rj.verts[1], rj.idxs[1])) {
+                            if (newCount > 0u) {
+                                std::memcpy(cell->lowLodInsts.first, newInsts.data(),
+                                            newCount * sizeof(OverGrowthInstanceRaw*));
+                            }
+                            if (cell->lowLodInsts.first) {
+                                cell->lowLodInsts.last = cell->lowLodInsts.first + newCount;
+                            }
+                            cell->hasCloseOverride = (patchInstCount != newCount) ? 1u : 0u;
+                            cell->empty = (newCount == 0u || patchInstCount == 0u) ? 1u : 0u;
+                            cell->bounds = patch->bounds;
+                            cell->lastPatch = patch;
+                            okFast = true;
+                            ++g_statLowLodFastReb;
+                        } else {
+                            // batchA already uploaded; force retail rebuild so batchA/batchB never split.
+                            forceRetail = true;
+                            ++g_statFbUpload;
+                        }
+                    } else {
+                        ++g_statFbUpload;
                     }
-                    if (cell->lowLodInsts.first) {
-                        cell->lowLodInsts.last = cell->lowLodInsts.first + newCount;
-                    }
-                    cell->hasCloseOverride = (patchInstCount != newCount) ? 1u : 0u;
-                    cell->empty = (newCount == 0u || patchInstCount == 0u) ? 1u : 0u;
-                    cell->bounds = patch->bounds;
-                    cell->lastPatch = patch;
-                    okFast = true;
-                    ++g_statLowLodFastReb;
                 } else {
                     ++g_statFbUpload;
                 }
@@ -828,7 +857,7 @@ void updateOverGrowthFast(OverGrowthRaw* self, void* view,
                 ++g_statFbOverflow;
             }
             if (!okFast) {
-                if (retailExecuted >= kMaxDirtyRebuildsPerFrame) continue;
+                if (!forceRetail && retailExecuted >= kMaxDirtyRebuildsPerFrame) continue;
                 ++retailExecuted;
                 reinterpret_cast<FnUpdateCellLowLod>(vtblOf(self)[0x3C / 4])(
                     self, cell, &patch->instances, job.patchChanged);

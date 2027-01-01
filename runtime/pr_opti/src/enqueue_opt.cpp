@@ -244,10 +244,15 @@ bool tryDrawSmoothStaticMesh(uint8_t* sm, void* renderView, void* occluder,
         return false;
     }
 
+    using FnGetLodCount = int (__attribute__((thiscall)) *)(void*);
+    const int rawLodCount = reinterpret_cast<FnGetLodCount>(vtblOf(sm)[0x80 / 4])(sm);
+    if (rawLodCount <= 0) return false;
+    const uint32_t lodCount = static_cast<uint32_t>(rawLodCount);
+
     uint32_t fromLod = 0;
     uint32_t toLod = 0;
     float progress = 0.0f;
-    if (!lodfade::evaluateTransition(sm, geomIdx, curLod, desiredLod, lastFrameDrawn,
+    if (!lodfade::evaluateTransition(sm, tmpl, geomIdx, lodCount, curLod, desiredLod, lastFrameDrawn,
                                      /*isBundledMesh=*/false, distance, worldPos, snap.viewProj.m,
                                      fromLod, toLod, progress)) {
         return false;
@@ -374,11 +379,16 @@ bool tryDrawSmoothBundledMesh(uint8_t* bm, void* renderView, void* occluder,
         return false;
     }
 
+    using FnGetLodCount = int (__attribute__((thiscall)) *)(void*);
+    const int rawLodCount = reinterpret_cast<FnGetLodCount>(vtblOf(bm)[0x80 / 4])(bm);
+    if (rawLodCount <= 0) return false;
+    const uint32_t lodCount = static_cast<uint32_t>(rawLodCount);
+
     const float bmWorldPos[3] = { rootMat->m[12], rootMat->m[13], rootMat->m[14] };
     uint32_t fromLod = 0;
     uint32_t toLod = 0;
     float progress = 0.0f;
-    if (!lodfade::evaluateTransition(bm, geomIdx, curLod, desiredLod, lastFrameDrawn,
+    if (!lodfade::evaluateTransition(bm, tmpl, geomIdx, lodCount, curLod, desiredLod, lastFrameDrawn,
                                      /*isBundledMesh=*/true, distance, bmWorldPos, snap.viewProj.m,
                                      fromLod, toLod, progress)) {
         return false;
@@ -482,6 +492,16 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookObjectDrawerEnqueue(ObjectDrawe
         return;
     }
 
+    using FnGetUint = uint32_t (__attribute__((thiscall)) *)(void*);
+    const uint32_t curFrameOrd = reinterpret_cast<FnGetUint>(vtblOf(rendererBase)[0x54 / 4])(rendererBase);
+    const bool isSameFrameAsCached = (g_cachedSnap.valid && g_cachedSnap.frameOrdinal == curFrameOrd);
+    if (isSameFrameAsCached &&
+        self->renderView != g_cachedSnap.mainView && self->renderView != g_cachedSnap.viewDup) {
+        g_origEnqueue(self, time);
+        onEnqueueEndOverlapHook();
+        return;
+    }
+
     // Optional StaticMesh/BundledMesh LOD distance multiplier (RAII-restored on exit)
     ScopedLodScaleOverride lodScaleGuard(renderer);
 
@@ -494,7 +514,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookObjectDrawerEnqueue(ObjectDrawe
         return;
     }
 
-    if (lodfade::isEnabled()) {
+    if (lodfade::isEnabled() && !isSameFrameAsCached) {
         lodfade::beginFrame(snap.frameOrdinal, snap.invZoom, time,
                             snap.camMat.m[8], snap.camMat.m[9], snap.camMat.m[10]);
     }
@@ -696,9 +716,14 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookObjectDrawerEnqueue(ObjectDrawe
     const int64_t tFb0 = tMerge;
     for (uint32_t w = 0; w < numSlots; ++w) {
         for (uint8_t* fb : g_workerScratch[w].fallbackStatic) {
-            if (!tryDrawSmoothStaticMesh(fb, renderView, occluder, snap, pool)) {
+            if (vtblOf(fb) != g_vtableStaticMesh ||
+                !tryDrawSmoothStaticMesh(fb, renderView, occluder, snap, pool)) {
                 reinterpret_cast<FnGeomDraw>(vtblOf(fb)[0x18 / 4])(fb, renderView, occluder, 1);
             }
+            ++g_statStaticFallback;
+        }
+        for (uint8_t* fb : g_workerScratch[w].fallbackSkinned) {
+            reinterpret_cast<FnGeomDraw>(vtblOf(fb)[0x18 / 4])(fb, renderView, occluder, 1);
             ++g_statStaticFallback;
         }
     }
@@ -829,6 +854,7 @@ bool installEnqueueHooksImpl(HMODULE exeMod, HMODULE rendMod, const Config& cfg,
     for (uint32_t w = 0; w < kMaxWorkers; ++w) {
         g_workerScratch[w].items.reserve(1024);
         g_workerScratch[w].fallbackStatic.reserve(64);
+        g_workerScratch[w].fallbackSkinned.reserve(64);
     }
 
     void* orig = nullptr;

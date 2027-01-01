@@ -214,13 +214,17 @@ static void executeDirectOpsImpl(IDirect3DDevice9* dev,
             }
         }
         if (didBytesFallback && effect) {
-            // CommitChanges() flushes effect state and may clobber template registers/textures
-            // uploaded earlier by flushTemplateDirectOps(). resetDirectCachesAfterPreDraw() sets
-            // g_templateDirectDirty = true so callers re-upload directTemplateOps (with
-            // hasBytesOp=false) right after this call returns.
-            effect->CommitChanges();
-            g_effectDirty = false;
-            resetDirectCachesAfterPreDraw();
+            // Flush via StateManager::preDrawApply when available so pending StateManager
+            // state changes run alongside CommitChanges(). Both paths invoke
+            // resetDirectCachesAfterPreDraw(), setting g_templateDirectDirty = true so callers
+            // re-upload directTemplateOps (with hasBytesOp=false) right after this call returns.
+            if (g_stateManagerPtr && *g_stateManagerPtr && g_stateMgrPreDraw) {
+                flushPreDrawApply(*g_stateManagerPtr, effect);
+            } else {
+                effect->CommitChanges();
+                g_effectDirty = false;
+                resetDirectCachesAfterPreDraw();
+            }
         }
     }
 

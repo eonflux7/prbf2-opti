@@ -230,9 +230,17 @@ struct InstBucketRange {
     bool uniformKey = false;
 };
 
+inline constexpr uintptr_t kRaShader_BuildSerialOff = 0x174; // uint32_t m_buildSerial (verified at 0x0E9EF1/0x10FBD1/0x11944E/0x04C569)
+
+inline uint32_t readShaderBuildSerial(const RaShaderRaw* shader) noexcept {
+    return *reinterpret_cast<const uint32_t*>(
+        reinterpret_cast<const uint8_t*>(shader) + kRaShader_BuildSerialOff);
+}
+
 struct PassPlan {
     RaShaderRaw* shader = nullptr;
     ID3DXEffect* effect = nullptr;
+    uint32_t buildSerial = 0u;
     bool canBypass = false;
     std::vector<DirectOp> templateFallbackOps;
     std::vector<DirectOpMeta> templateFallbackMetas;
@@ -448,8 +456,10 @@ struct PassPlanCache {
         return static_cast<uint32_t>(k);
     }
 
-    PassPlan* find(uint64_t key, ID3DXEffect* effect, size_t* outSlotIdx = nullptr) noexcept {
-        if (__builtin_expect(mruPlan != nullptr && mruKey == key && mruPlan->effect == effect, 1)) {
+    PassPlan* find(uint64_t key, ID3DXEffect* effect, uint32_t buildSerial,
+                   size_t* outSlotIdx = nullptr) noexcept {
+        if (__builtin_expect(mruPlan != nullptr && mruKey == key &&
+                             mruPlan->effect == effect && mruPlan->buildSerial == buildSerial, 1)) {
             if (outSlotIdx) *outSlotIdx = mruSlotIdx;
             return mruPlan;
         }
@@ -467,7 +477,7 @@ struct PassPlanCache {
             }
             if (s.key == key) {
                 if (outSlotIdx) *outSlotIdx = idx;
-                if (s.plan->effect == effect) {
+                if (s.plan->effect == effect && s.plan->buildSerial == buildSerial) {
                     mruKey = key;
                     mruPlan = s.plan;
                     mruSlotIdx = idx;
@@ -477,6 +487,34 @@ struct PassPlanCache {
             }
             idx = (idx + 1u) & mask;
         }
+    }
+
+    template <typename ReleaseFn>
+    [[gnu::noinline]] bool evictStaleForShader(const RaShaderRaw* shader,
+                                                ID3DXEffect* curEffect,
+                                                uint32_t curBuildSerial,
+                                                ReleaseFn&& onReleaseVs) {
+        if (!shader || slots.empty()) return false;
+        bool evictedAny = false;
+        for (Slot& s : slots) {
+            if (!s.plan) continue;
+            if (s.plan->shader == shader &&
+                (s.plan->effect != curEffect || s.plan->buildSerial != curBuildSerial)) {
+                if (s.plan->instProg.instVs) {
+                    onReleaseVs(s.plan->instProg.instVs);
+                }
+                s.plan->instProg.release();
+                *s.plan = PassPlan{};
+                s.plan = nullptr;
+                s.key = 0;
+                --count;
+                evictedAny = true;
+            }
+        }
+        if (evictedAny) {
+            grow(slots.size());
+        }
+        return evictedAny;
     }
 
     void grow(size_t newCap) {

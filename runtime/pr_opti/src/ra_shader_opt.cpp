@@ -110,13 +110,24 @@ constexpr uintptr_t kFn_QueueProfiler_Begin       = 0x0479F0; // mov [g_currentQ
 constexpr uintptr_t kFn_QueueProfiler_End         = 0x047A00; // mov eax, [g_defaultQueueProfiler]; mov [g_currentQueueProfiler], eax; ret
 
 // Local verified retail RendDX9.dll RVAs/offsets for Material::applyStreams + DIP cache (Wave B1)
-constexpr uintptr_t kVtable_BundledMeshMaterial   = 0x21A6CC; // applyStreams=0x0E9EE0 (stream 0 + vdecl + ib)
-constexpr uintptr_t kVtable_SkinnedMeshMaterial   = 0x21BFC0; // applyStreams=0x10FBC0 (stream 0 + vdecl + ib)
-constexpr uintptr_t kVtable_StaticMeshMaterial    = 0x21C4E4; // applyStreams=0x119440 (streams 0..N-1 + vdecl + ib)
-constexpr uintptr_t kRaShader_BuildSerialOff      = 0x174;    // uint32_t m_buildSerial (verified at 0x0E9EF1/0x10FBD1/0x11944E)
-constexpr uintptr_t kStateMgr_CurIBOff            = 0x1E70;   // void* indices (verified in preDrawApply 0x026CB0+0xFA)
-constexpr uintptr_t kStateMgr_DirtyIBOff          = 0x1E74;   // uint32_t indicesDirty (verified in preDrawApply 0x026CB0+0xEF)
-constexpr uintptr_t kStateMgr_MaxStreamTouchedOff = 0x1EA0;   // uint32_t maxStreamTouched (verified in preDrawApply 0x026CB0+0xE7)
+constexpr uintptr_t kVtable_BundledMeshMaterial    = 0x21A6CC; // applyStreams=0x0E9EE0 (stream 0 + vdecl + ib)
+constexpr uintptr_t kVtable_SkinnedMeshMaterial    = 0x21BFC0; // applyStreams=0x10FBC0 (stream 0 + vdecl + ib)
+constexpr uintptr_t kVtable_StaticMeshMaterial     = 0x21C4E4; // applyStreams=0x119440 (streams 0..N-1 + vdecl + ib)
+constexpr uintptr_t kStaticMeshMat_StreamVecFirstOff = 0x18;   // VC7.1 vector<VBWrapper*>::_Myfirst
+constexpr uintptr_t kStaticMeshMat_StreamVecLastOff  = 0x1C;   // VC7.1 vector<VBWrapper*>::_Mylast
+constexpr uintptr_t kStaticMeshMat_StartIndexOff   = 0x184;    // int32_t indexStart (getter +0x20)
+constexpr uintptr_t kStaticMeshMat_PrimCountOff    = 0x188;    // int32_t primitiveCount (getter +0x10)
+constexpr uintptr_t kStaticMeshMat_OwnerTmplOff    = 0x1F4;    // StaticMeshTemplate*
+constexpr uintptr_t kStaticMeshTmpl_IndexBufOff    = 0x9C;     // IndexBufferWrapper*
+constexpr uintptr_t kBufWrapper_ComPtrOff          = 0x08;     // unwrapped IDirect3D{Vertex,Index}Buffer9*
+constexpr uintptr_t kStateMgr_CurIBOff             = 0x1E70;   // void* indices (verified in preDrawApply 0x026CB0+0xFA)
+constexpr uintptr_t kStateMgr_DirtyIBOff           = 0x1E74;   // uint32_t indicesDirty (verified in preDrawApply 0x026CB0+0xEF)
+constexpr uintptr_t kStateMgr_MaxStreamTouchedOff  = 0x1EA0;   // uint32_t maxStreamTouched (verified in preDrawApply 0x026CB0+0xE7)
+
+// Local verified retail RendDX9.dll RVAs/slots for cache invalidation hooks (Wave 3A)
+constexpr uintptr_t kFn_EffectMgr_ResetEffects     = 0x034FE0; // non-virtual __thiscall void(); prologue: 55 8B EC 83 EC 1C
+constexpr int       kSlot_GeomTmplMgr_Clear        = 0x28 / 4; // slot 10 (+0x28)
+constexpr uintptr_t kFn_GeomTmplMgr_Clear          = 0x15DEA0;
 
 static void* g_vtBundledMeshMat = nullptr;
 static void* g_vtSkinnedMeshMat = nullptr;
@@ -128,13 +139,26 @@ struct CachedMatStream {
     uint32_t stride;
 };
 
+struct MaterialLiveTags {
+    const void* tagA = nullptr;
+    const void* tagB = nullptr;
+    const void* comIb = nullptr;
+    const void* comVb0 = nullptr;
+    int32_t primCount = 0;
+    int32_t indexStart = 0;
+};
+
 struct MaterialStreamEntry {
     uint64_t key = 0; // (uintptr_t(mat) << 32) | buildSerial; 0 == empty
     void** matVtbl = nullptr;
     void* vdecl = nullptr;
     void* ib = nullptr;
-    const void* liveTagA = nullptr; // live buffer/owner validation against mid-match UAF reuse
+    const void* liveTagA = nullptr;   // live buffer/owner validation against mid-match UAF reuse
     const void* liveTagB = nullptr;
+    const void* liveComIb = nullptr;  // StaticMeshMaterial: unwrapped IDirect3DIndexBuffer9*
+    const void* liveComVb0 = nullptr; // StaticMeshMaterial: unwrapped stream-0 IDirect3DVertexBuffer9*
+    int32_t livePrimCount = 0;        // StaticMeshMaterial: primitiveCount (+0x188)
+    int32_t liveIndexStart = 0;       // StaticMeshMaterial: indexStart (+0x184)
     uint8_t streamCount = 0;
     uint8_t hasDip = 0;
     uint8_t nonCacheable = 0;
@@ -144,17 +168,44 @@ struct MaterialStreamEntry {
 };
 
 static inline void readMaterialLiveTags(const void* mat, void** matVtbl,
-                                        const void*& outA, const void*& outB) noexcept {
+                                        MaterialLiveTags& out) noexcept {
     const auto* mb = static_cast<const uint8_t*>(mat);
     if (matVtbl == g_vtStaticMeshMat) {
-        outA = *reinterpret_cast<const void* const*>(mb + 0x1F4); // ownerPtr
-        outB = *reinterpret_cast<const void* const*>(mb + 0x18);  // streamVecFirst
+        const auto* tmpl = *reinterpret_cast<const uint8_t* const*>(mb + kStaticMeshMat_OwnerTmplOff);
+        const auto* const* vbFirst = *reinterpret_cast<const uint8_t* const* const*>(mb + kStaticMeshMat_StreamVecFirstOff);
+        const auto* const* vbLast  = *reinterpret_cast<const uint8_t* const* const*>(mb + kStaticMeshMat_StreamVecLastOff);
+        out.tagA = tmpl;
+        out.tagB = vbFirst;
+        out.comIb = nullptr;
+        out.comVb0 = nullptr;
+        if (tmpl) {
+            const auto* ibWrap = *reinterpret_cast<const uint8_t* const*>(tmpl + kStaticMeshTmpl_IndexBufOff);
+            if (ibWrap) {
+                out.comIb = *reinterpret_cast<const void* const*>(ibWrap + kBufWrapper_ComPtrOff);
+            }
+        }
+        if (vbFirst && vbFirst < vbLast) {
+            const auto* vb0Wrap = vbFirst[0];
+            if (vb0Wrap) {
+                out.comVb0 = *reinterpret_cast<const void* const*>(vb0Wrap + kBufWrapper_ComPtrOff);
+            }
+        }
+        out.primCount  = *reinterpret_cast<const int32_t*>(mb + kStaticMeshMat_PrimCountOff);
+        out.indexStart = *reinterpret_cast<const int32_t*>(mb + kStaticMeshMat_StartIndexOff);
     } else if (matVtbl == g_vtSkinnedMeshMat) {
-        outA = *reinterpret_cast<const void* const*>(mb + 0x194); // vb
-        outB = *reinterpret_cast<const void* const*>(mb + 0x19C); // ib
+        out.tagA = *reinterpret_cast<const void* const*>(mb + 0x194); // vb
+        out.tagB = *reinterpret_cast<const void* const*>(mb + 0x19C); // ib
+        out.comIb = nullptr;
+        out.comVb0 = nullptr;
+        out.primCount = 0;
+        out.indexStart = 0;
     } else { // BundledMeshMaterial
-        outA = *reinterpret_cast<const void* const*>(mb + 0x178); // vb
-        outB = *reinterpret_cast<const void* const*>(mb + 0x180); // ib
+        out.tagA = *reinterpret_cast<const void* const*>(mb + 0x178); // vb
+        out.tagB = *reinterpret_cast<const void* const*>(mb + 0x180); // ib
+        out.comIb = nullptr;
+        out.comVb0 = nullptr;
+        out.primCount = 0;
+        out.indexStart = 0;
     }
 }
 
@@ -226,15 +277,13 @@ bool applyMaterialStreamsCached(void* mat,
         return true;
     }
 
-    const uint32_t buildSerial = *reinterpret_cast<const uint32_t*>(
-        reinterpret_cast<const uint8_t*>(shader) + kRaShader_BuildSerialOff);
+    const uint32_t buildSerial = readShaderBuildSerial(shader);
     const uint64_t key = (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(mat)) << 32) |
                          static_cast<uint64_t>(buildSerial);
     auto* const smBase = static_cast<uint8_t*>(*g_stateManagerPtr);
 
-    const void* liveTagA = nullptr;
-    const void* liveTagB = nullptr;
-    readMaterialLiveTags(mat, matVtbl, liveTagA, liveTagB);
+    MaterialLiveTags live{};
+    readMaterialLiveTags(mat, matVtbl, live);
 
     if (__builtin_expect(!g_matStreamCache.empty(), 1)) {
         const uint32_t mask = static_cast<uint32_t>(g_matStreamCache.size()) - 1u;
@@ -244,7 +293,10 @@ bool applyMaterialStreamsCached(void* mat,
             if (s.key == 0u) break;
             if (s.key == key) {
                 if (__builtin_expect(s.matVtbl == matVtbl && !s.nonCacheable &&
-                                     s.liveTagA == liveTagA && s.liveTagB == liveTagB, 1)) {
+                                     s.liveTagA == live.tagA && s.liveTagB == live.tagB &&
+                                     s.liveComIb == live.comIb && s.liveComVb0 == live.comVb0 &&
+                                     s.livePrimCount == live.primCount &&
+                                     s.liveIndexStart == live.indexStart, 1)) {
                     auto*& smVDecl = *reinterpret_cast<void**>(smBase + kStateMgr_CurVDeclOff);
                     if (smVDecl != s.vdecl) {
                         smVDecl = s.vdecl;
@@ -333,7 +385,14 @@ bool applyMaterialStreamsCached(void* mat,
     entry.matVtbl = matVtbl;
     entry.vdecl = *reinterpret_cast<void**>(smBase + kStateMgr_CurVDeclOff);
     entry.ib = *reinterpret_cast<void**>(smBase + kStateMgr_CurIBOff);
-    readMaterialLiveTags(mat, matVtbl, entry.liveTagA, entry.liveTagB);
+    MaterialLiveTags fresh{};
+    readMaterialLiveTags(mat, matVtbl, fresh);
+    entry.liveTagA = fresh.tagA;
+    entry.liveTagB = fresh.tagB;
+    entry.liveComIb = fresh.comIb;
+    entry.liveComVb0 = fresh.comVb0;
+    entry.livePrimCount = fresh.primCount;
+    entry.liveIndexStart = fresh.indexStart;
 
     bool contiguous = (newMaxStr < 8u);
     uint32_t sc = 0u;
@@ -365,14 +424,18 @@ bool applyMaterialStreamsCached(void* mat,
     return true;
 }
 
-using FnFlushWithArg       = void (__attribute__((thiscall)) *)(void*, uint8_t);
-using FnQueueProfilerBegin = void (__attribute__((thiscall)) *)(void*);
-using FnQueueProfilerEnd   = void (__attribute__((thiscall)) *)(void*);
+using FnFlushWithArg          = void (__attribute__((thiscall)) *)(void*, uint8_t);
+using FnQueueProfilerBegin    = void (__attribute__((thiscall)) *)(void*);
+using FnQueueProfilerEnd      = void (__attribute__((thiscall)) *)(void*);
+using FnEffectMgrResetEffects = void (__attribute__((thiscall)) *)(void*);
+using FnGeomTmplMgrClear      = void (__attribute__((thiscall)) *)(void*);
 
 static void** g_rendererPtr = nullptr;
 static FnFlushWithArg g_origFlushWithArg = nullptr;
 static FnQueueProfilerBegin g_queueProfilerBegin = nullptr;
 static FnQueueProfilerEnd g_queueProfilerEnd = nullptr;
+static FnEffectMgrResetEffects g_origEffectMgrResetEffects = nullptr;
+static FnGeomTmplMgrClear g_origGeomTmplMgrClear = nullptr;
 static uint8_t* g_flushStubPage = nullptr;
 static size_t g_flushStubUsed = 0;
 
@@ -506,7 +569,8 @@ static PR_HOOK_ALIGN uint32_t __attribute__((thiscall)) hookRaShaderBegin(RaShad
     uint32_t passes = g_origBegin(self, entry);
     if (passes == 1 && self && self->effect && self->activeTechnique && self->device) {
         const uint64_t key = makePlanKey(self, self->activeTechnique);
-        if (const PassPlan* hit = g_planCache.find(key, self->effect)) {
+        const uint32_t curBuildSerial = readShaderBuildSerial(self);
+        if (const PassPlan* hit = g_planCache.find(key, self->effect, curBuildSerial)) {
             g_activePlan = hit;
         } else {
             // Compile on first applyTemplate/applyInstance (after BeginPass(0) binds VS/PS!)
@@ -780,9 +844,12 @@ void emitNonInstancedDirectLoop(IDirect3DDevice9* dev,
         if (fbCount > 0) {
             executeDirectOps(dev, eff, e, fbOps, fbCount, fbMetas, globalConstBlk, false);
             if (g_materialStateDirty) {
+                if (boundDitherPs != nullptr) {
+                    dev->SetPixelShader(savedOrigPs);
+                    boundDitherPs = nullptr;
+                }
                 if (flushPreDrawApply(sm, eff)) {
                     flushTemplateDirectOps(dev, eff, plan, e, globalConstBlk);
-                    boundDitherPs = nullptr;
                 }
             }
         }
@@ -1474,8 +1541,9 @@ static PR_HOOK_ALIGN void __attribute__((thiscall)) hookRenderQueueDrawWalkDefau
                                 } else if (transparentPass && !transparentStatesReady) {
                                     applyTransparentPassStates(sm);
                                     transparentStatesReady = true;
-                                    ++runPreDrawSkip;
-                                    ++runCommitSkip;
+                                    if (flushPreDrawApply(sm, eff)) {
+                                        flushTemplateDirectOps(dev, eff, plan, fe, globalConstBlk);
+                                    }
                                 } else {
                                     ++runPreDrawSkip;
                                     ++runCommitSkip;
@@ -1671,6 +1739,24 @@ static PR_HOOK_ALIGN void __attribute__((thiscall)) hookRenderQueueFlushWithArg(
     g_queueProfilerEnd(profiler);
 }
 
+static PR_HOOK_ALIGN void __attribute__((thiscall)) hookEffectMgrResetEffects(void* self) {
+    resetRaShaderCaches();
+    lodfade::resetDeviceCaches();
+    g_origEffectMgrResetEffects(self);
+    resetRaShaderCaches();
+    lodfade::resetDeviceCaches();
+}
+
+static PR_HOOK_ALIGN void __attribute__((thiscall)) hookGeomTmplMgrClear(void* self) {
+    g_matStreamCache.clear();
+    g_matStreamCacheCount = 0;
+    g_cachedMat.material = nullptr;
+    g_origGeomTmplMgrClear(self);
+    g_matStreamCache.clear();
+    g_matStreamCacheCount = 0;
+    g_cachedMat.material = nullptr;
+}
+
 } // namespace ra
 
 // ---------------------------------------------------------------------------
@@ -1780,6 +1866,8 @@ bool installRaShaderHooks(HMODULE rendMod, const Config& cfg, LogFn logFn) {
     bool okWalk = false;
     bool okDef = false;
     bool okFlush = false;
+    bool okResetEff = false;
+    bool okGtmClear = false;
     if (ok == 5) {
         void** rqVtbl = reinterpret_cast<void**>(base + kVtable_RenderQueue);
         void* origWalkNear = nullptr;
@@ -1810,9 +1898,33 @@ bool installRaShaderHooks(HMODULE rendMod, const Config& cfg, LogFn logFn) {
                 reinterpret_cast<const void*>(&hookRenderQueueFlushWithArg),
                 reinterpret_cast<void**>(&g_origFlushWithArg), g_flushStubPage, g_flushStubUsed,
                 logFn, "RenderQueue::flushWithArg");
-            if (okFlush) {
-                protectExecStubReadOnly(g_flushStubPage);
-            }
+        }
+
+        // Detour non-virtual Ra::EffectManager::resetEffects() (15 direct callers/jmps in RendDX9.dll)
+        // so PassPlanCache, g_instDeclCache, g_instVbRing, g_matStreamCache, and lodfade dither PS
+        // are always invalidated when effects rebuild or the device is lost.
+        static constexpr uint8_t kResetEffectsPrologue[6] = {0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x1C};
+        okResetEff = patchDetourWithTrampoline(
+            base + kFn_EffectMgr_ResetEffects,
+            kResetEffectsPrologue, sizeof(kResetEffectsPrologue),
+            reinterpret_cast<const void*>(&hookEffectMgrResetEffects),
+            reinterpret_cast<void**>(&g_origEffectMgrResetEffects), g_flushStubPage, g_flushStubUsed,
+            logFn, "Ra::EffectManager::resetEffects");
+
+        if (g_flushStubPage) {
+            protectExecStubReadOnly(g_flushStubPage);
+        }
+
+        // Hook GeometryTemplateManager::clear() (vtable slot +0x28) to clear g_matStreamCache
+        // whenever geometry templates and their underlying VB/IB wrappers are destroyed.
+        void** gtmVtbl = reinterpret_cast<void**>(base + kVtable_GeomTmplMgr);
+        void* origGtmClear = nullptr;
+        okGtmClear = patchVtableSlot(gtmVtbl, static_cast<size_t>(kSlot_GeomTmplMgr_Clear),
+                                     reinterpret_cast<uintptr_t>(base + kFn_GeomTmplMgr_Clear),
+                                     reinterpret_cast<const void*>(&hookGeomTmplMgrClear),
+                                     &origGtmClear, logFn, "GeometryTemplateManager::clear");
+        if (okGtmClear) {
+            g_origGeomTmplMgrClear = reinterpret_cast<FnGeomTmplMgrClear>(origGtmClear);
         }
     }
 
@@ -1820,8 +1932,10 @@ bool installRaShaderHooks(HMODULE rendMod, const Config& cfg, LogFn logFn) {
     initInstProbe();
 
     if (logFn) {
-        logFn("RaShader Phase 1C/1D/1E/1F hooks installed: %d/5 vtable slots, walkNear=%d walkDef=%d flushWithArg=%d instancing=%d instProbe=%d",
-              ok, okWalk ? 1 : 0, okDef ? 1 : 0, okFlush ? 1 : 0, g_optInstancing ? 1 : 0, isInstProbeEnabled() ? 1 : 0);
+        logFn("RaShader Phase 1C/1D/1E/1F hooks installed: %d/5 vtable slots, walkNear=%d walkDef=%d flushWithArg=%d resetEffects=%d gtmClear=%d instancing=%d instProbe=%d",
+              ok, okWalk ? 1 : 0, okDef ? 1 : 0, okFlush ? 1 : 0,
+              okResetEff ? 1 : 0, okGtmClear ? 1 : 0,
+              g_optInstancing ? 1 : 0, isInstProbeEnabled() ? 1 : 0);
     }
     return ok == 5;
 }

@@ -13,6 +13,15 @@ FnStrDtor* g_iatStrDtor = nullptr;
 uint32_t g_geomFailStage = 0;
 std::vector<OgCachedLodGeom> g_cachedLodGeoms;
 
+namespace {
+struct OgCachedLodGeomKey {
+    const void* self = nullptr;
+    const void* geomsFirst = nullptr;
+    void* lodTmpl = nullptr;
+};
+std::vector<OgCachedLodGeomKey> g_cachedLodGeomKeys;
+} // namespace
+
 // Resolve per-(geometryIndex, submesh) atlas UV rect & batch index ONCE per map load,
 // using RendDX9's own MSVCP71 std::string ctor/dtor and TextureAtlas::getRect (0x10015910).
 const OgCachedLodGeom* ensureCachedLodGeom(const OverGrowthRaw* self, int32_t gIdx) {
@@ -21,10 +30,30 @@ const OgCachedLodGeom* ensureCachedLodGeom(const OverGrowthRaw* self, int32_t gI
     if (g_cachedLodGeoms.size() < typeCount) {
         g_cachedLodGeoms.resize(typeCount);
     }
+    if (g_cachedLodGeomKeys.size() < typeCount) {
+        g_cachedLodGeomKeys.resize(typeCount);
+    }
     OgCachedLodGeom& cache = g_cachedLodGeoms[gIdx];
+    OgCachedLodGeomKey& key = g_cachedLodGeomKeys[gIdx];
     void* lodGeom = self->geometries.first[gIdx].lod.geometry;
     void* atlas = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(self) + 0xFC);
-    if (cache.resolved && cache.lodGeom == lodGeom && cache.atlas == atlas) {
+
+    if (!lodGeom || !g_atlasLookup || !g_iatStrCtorCstr || !g_iatStrDtor) {
+        cache.lodGeom = lodGeom;
+        cache.atlas = atlas;
+        cache.resolved = true;
+        cache.valid = false;
+        cache.submeshes.clear();
+        key = OgCachedLodGeomKey{self, self->geometries.first, nullptr};
+        g_geomFailStage = 1;
+        return nullptr;
+    }
+
+    using FnGetPtr = void* (__attribute__((thiscall)) *)(void*);
+    void* lodTmpl = reinterpret_cast<FnGetPtr>(vtblOf(lodGeom)[0x38 / 4])(lodGeom);
+
+    if (cache.resolved && cache.lodGeom == lodGeom && cache.atlas == atlas &&
+        key.self == self && key.geomsFirst == self->geometries.first && key.lodTmpl == lodTmpl) {
         return cache.valid ? &cache : nullptr;
     }
 
@@ -33,24 +62,32 @@ const OgCachedLodGeom* ensureCachedLodGeom(const OverGrowthRaw* self, int32_t gI
     cache.resolved = true;
     cache.valid = false;
     cache.submeshes.clear();
+    key = OgCachedLodGeomKey{self, self->geometries.first, lodTmpl};
 
-    if (!lodGeom || !g_atlasLookup || !g_iatStrCtorCstr || !g_iatStrDtor) { g_geomFailStage = 1; return nullptr; }
     FnStrCtorCstr fnStrCtor = *g_iatStrCtorCstr;
     FnStrDtor fnStrDtor = *g_iatStrDtor;
     if (!fnStrCtor || !fnStrDtor) { g_geomFailStage = 2; return nullptr; }
 
-    using FnGetPtr = void* (__attribute__((thiscall)) *)(void*);
-    void* lodTmpl = reinterpret_cast<FnGetPtr>(vtblOf(lodGeom)[0x38 / 4])(lodGeom);
     if (!lodTmpl) { g_geomFailStage = 3; return nullptr; }
     const auto* lgb = static_cast<const uint8_t*>(lodTmpl);
-    if (!isReadable(lgb + 0xD0, sizeof(void*))) { g_geomFailStage = 3; return nullptr; }
+    if (!isReadable(lgb + 0xD0, 8)) { g_geomFailStage = 3; return nullptr; }
     const uint8_t* pD0 = *reinterpret_cast<const uint8_t* const*>(lgb + 0xD0);
-    if (!pD0 || !isReadable(pD0 + 0x04, sizeof(void*))) { g_geomFailStage = 4; return nullptr; }
+    const uint8_t* pD0Last = *reinterpret_cast<const uint8_t* const*>(lgb + 0xD4);
+    if (!pD0 || pD0Last <= pD0 || static_cast<size_t>(pD0Last - pD0) < 0x10u ||
+        !isReadable(pD0 + 0x04, 8)) {
+        g_geomFailStage = 4;
+        return nullptr;
+    }
     const uint8_t* pD4 = *reinterpret_cast<const uint8_t* const*>(pD0 + 0x04);
-    if (!pD4 || !isReadable(pD4 + 0x04, 8)) { g_geomFailStage = 5; return nullptr; }
+    const uint8_t* pD4Last = *reinterpret_cast<const uint8_t* const*>(pD0 + 0x08);
+    if (!pD4 || pD4Last <= pD4 || static_cast<size_t>(pD4Last - pD4) < 0x10u ||
+        !isReadable(pD4 + 0x04, 8)) {
+        g_geomFailStage = 5;
+        return nullptr;
+    }
     const uint8_t* matFirst = *reinterpret_cast<const uint8_t* const*>(pD4 + 0x04);
     const uint8_t* matLast  = *reinterpret_cast<const uint8_t* const*>(pD4 + 0x08);
-    if (!matFirst || matLast < matFirst) { g_geomFailStage = 6; return nullptr; }
+    if (!matFirst || matLast <= matFirst) { g_geomFailStage = 6; return nullptr; }
 
     const ptrdiff_t matBytes = matLast - matFirst;
     const size_t subCount = static_cast<size_t>(matBytes) / kStaticMeshMaterialSize;
@@ -410,10 +447,14 @@ bool uploadBatchBuffers(OverGrowthBatchRaw* batch,
     auto ibLock = reinterpret_cast<FnD3DBufLock>(ibVt[0x2C / 4]);
     auto ibUnlock = reinterpret_cast<FnD3DBufUnlock>(ibVt[0x30 / 4]);
 
-    if (vbLock(batch->vb, 0u, vBytes, &vbDst, 0u) < 0 || !vbDst) {
+    const int32_t vbHr = vbLock(batch->vb, 0u, vBytes, &vbDst, 0u);
+    if (vbHr < 0 || !vbDst) {
+        if (vbHr >= 0) vbUnlock(batch->vb);
         return false;
     }
-    if (ibLock(batch->ib, 0u, iBytes, &ibDst, 0u) < 0 || !ibDst) {
+    const int32_t ibHr = ibLock(batch->ib, 0u, iBytes, &ibDst, 0u);
+    if (ibHr < 0 || !ibDst) {
+        if (ibHr >= 0) ibUnlock(batch->ib);
         vbUnlock(batch->vb);
         return false;
     }
@@ -601,6 +642,7 @@ void lowLodEvalWorkerSlice(uint32_t begin, uint32_t end, uint32_t /*workerIdx*/,
 
 void resetLowLodCaches() {
     g_cachedLodGeoms.clear();
+    g_cachedLodGeomKeys.clear();
 }
 
 } // namespace propti::og

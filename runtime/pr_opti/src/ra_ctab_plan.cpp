@@ -204,9 +204,10 @@ static void parseLiveShaderCtab(IDirect3DDevice9* dev,
         auto* smBase = static_cast<uint8_t*>(*g_stateManagerPtr);
         vs = *reinterpret_cast<IDirect3DVertexShader9**>(smBase + kStateMgr_CurVsOff);
         ps = *reinterpret_cast<IDirect3DPixelShader9**>(smBase + kStateMgr_CurPsOff);
+    } else {
+        if (SUCCEEDED(dev->GetVertexShader(&vs)) && vs) releaseVs = true;
+        if (SUCCEEDED(dev->GetPixelShader(&ps)) && ps) releasePs = true;
     }
-    if (!vs && SUCCEEDED(dev->GetVertexShader(&vs)) && vs) releaseVs = true;
-    if (!ps && SUCCEEDED(dev->GetPixelShader(&ps)) && ps) releasePs = true;
 
     if (vs) {
         UINT sz = 0;
@@ -737,6 +738,7 @@ static void buildInstancingPlan(PassPlan& plan,
         }
         case HolderKind::LightRecordPtr: {
             if (op.vsReg >= 0) {
+                if (op.vsCount > 3) return;
                 if (op.vsCount >= 1) {
                     InstVsRegSource s{};
                     s.vsReg = static_cast<uint16_t>(op.vsReg + 0);
@@ -1026,14 +1028,16 @@ static void fuseContiguousVsOps(std::vector<DirectOp>& ops) {
 
 const PassPlan* getOrCompilePlan(RaShaderRaw* self, RenderQueueEntryRaw* entry) {
     const uint64_t key = makePlanKey(self, self->activeTechnique);
+    const uint32_t curBuildSerial = readShaderBuildSerial(self);
     size_t slotHint = PassPlanCache::kInvalidSlot;
-    if (const PassPlan* hit = g_planCache.find(key, self->effect, &slotHint)) {
+    if (const PassPlan* hit = g_planCache.find(key, self->effect, curBuildSerial, &slotHint)) {
         return hit;
     }
 
     PassPlan plan;
     plan.shader = self;
     plan.effect = self->effect;
+    plan.buildSerial = curBuildSerial;
     plan.canBypass = false;
     ++g_statPlansCompiled;
 
@@ -1264,6 +1268,17 @@ const PassPlan* getOrCompilePlan(RaShaderRaw* self, RenderQueueEntryRaw* entry) 
                       shaderName.c_str(), isStmShader ? 1 : 0, plan.canBypass ? 1 : 0,
                       directCnt, fallbackCnt, extra.c_str());
         g_compiledPlanSummary.emplace_back(buf);
+    }
+
+    // Evict any stale cached plans belonging to this shader (e.g. after m_buildSerial bump
+    // or effect rebuild) before inserting the fresh plan so sibling techniques never linger.
+    const bool evictedStale = g_planCache.evictStaleForShader(
+        self, self->effect, curBuildSerial,
+        [](IDirect3DVertexShader9* deadVs) {
+            g_instDeclCache.invalidateForVs(deadVs);
+        });
+    if (evictedStale) {
+        slotHint = PassPlanCache::kInvalidSlot;
     }
 
     IDirect3DVertexShader9* releasedVs = nullptr;

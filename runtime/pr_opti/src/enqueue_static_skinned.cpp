@@ -616,7 +616,7 @@ void processSkinnedMeshFullOnWorker(const SkinnedWorkItem& job, const FrameSnaps
         return;
     }
     if (matCount > 4u) {
-        scratch.fallbackStatic.push_back(skm);
+        scratch.fallbackSkinned.push_back(skm);
         return;
     }
 
@@ -722,7 +722,7 @@ void processSkinnedMeshFullOnWorker(const SkinnedWorkItem& job, const FrameSnaps
         if (!scratch.tryLookupSkinnedShader(bits, allowDirectShaderLookup, shader)) {
             scratch.items.resize(itemsMark);
             chunkCur = chunkCurMark;
-            scratch.fallbackStatic.push_back(skm);
+            scratch.fallbackSkinned.push_back(skm);
             return;
         }
         if (!shader) continue;
@@ -731,7 +731,7 @@ void processSkinnedMeshFullOnWorker(const SkinnedWorkItem& job, const FrameSnaps
         if (!claimDeterministicPoolSlot(chunkCur, chunkEnd, overflowPoolSlot, poolCap, slot)) {
             scratch.items.resize(itemsMark);
             chunkCur = chunkCurMark;
-            scratch.fallbackStatic.push_back(skm);
+            scratch.fallbackSkinned.push_back(skm);
             return;
         }
         uint8_t* entry = snap.poolEntries[slot];
@@ -863,6 +863,7 @@ bool dispatchStaticAndSkinnedBatch(FrameSnapshot& snap,
     for (uint32_t w = 0; w < numSlots; ++w) {
         g_workerScratch[w].items.clear();
         g_workerScratch[w].fallbackStatic.clear();
+        g_workerScratch[w].fallbackSkinned.clear();
         g_workerScratch[w].missingStaticKeys.clear();
         g_workerScratch[w].missingSkinnedKeys.clear();
         g_workerScratch[w].culledMaterials = 0;

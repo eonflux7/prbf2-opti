@@ -38,7 +38,9 @@ bool g_allowCullFadeIn = false;
 
 // Active per-mesh transitions (only meshes currently mid-fade live here!)
 struct ActiveTransition {
+    const void* tmpl = nullptr;
     uint32_t geomIdx = 0;
+    uint32_t lodCount = 0u;
     uint32_t fromLod = 0;
     uint32_t toLod = 0;
     uint32_t lastSeenFrame = 0;
@@ -479,7 +481,9 @@ bool isMeshTransitionActive(const void* mesh) noexcept {
 }
 
 bool evaluateTransition(void* mesh,
+                        const void* tmpl,
                         uint32_t geomIdx,
+                        uint32_t lodCount,
                         uint32_t curLod,
                         uint32_t desiredLod,
                         uint32_t lastFrameDrawn,
@@ -492,14 +496,24 @@ bool evaluateTransition(void* mesh,
                         float& outProgress) noexcept {
     if (!g_enabled || !mesh) return false;
 
+    const bool validLods = (lodCount > 0u && desiredLod < lodCount &&
+                            (curLod < lodCount || curLod == kCullFadeInLod));
     const float step = (g_durationSec > 1e-4f) ? (g_dtSec / g_durationSec) : 1.0f;
     auto it = g_activeTransitions.find(mesh);
 
     if (it != g_activeTransitions.end()) {
         ActiveTransition& tr = it->second;
-        // Abort cleanly if geom changed (e.g., 1P<->3P, wreck/damage), zoom snapped,
+        // Abort cleanly if slab-reused (tmpl/type/lastFrameDrawn changed), geom changed
+        // (e.g., 1P<->3P, wreck/damage), LOD indices out of bounds, zoom snapped,
         // or mesh was culled/invisible for >4 frames.
-        if (g_zoomSnapped || tr.geomIdx != geomIdx ||
+        if (g_zoomSnapped ||
+            !validLods ||
+            tr.tmpl != tmpl ||
+            tr.isBundled != isBundledMesh ||
+            tr.geomIdx != geomIdx ||
+            lastFrameDrawn == 0u ||
+            (tr.fromLod != kCullFadeInLod && tr.fromLod >= lodCount) ||
+            tr.toLod >= lodCount ||
             (g_frameOrdinal - tr.lastSeenFrame) > 4u) {
             g_activeTransitions.erase(it);
             return false;
@@ -536,7 +550,7 @@ bool evaluateTransition(void* mesh,
         return true;
     }
 
-    if (g_zoomSnapped || step >= 1.0f) {
+    if (g_zoomSnapped || step >= 1.0f || !validLods) {
         return false;
     }
 
@@ -558,7 +572,9 @@ bool evaluateTransition(void* mesh,
                 const float ndcY = cy * invW;
                 if (std::fabs(ndcX) < 0.90f && std::fabs(ndcY) < 0.90f) {
                     ActiveTransition tr{};
+                    tr.tmpl = tmpl;
                     tr.geomIdx = geomIdx;
+                    tr.lodCount = lodCount;
                     tr.fromLod = kCullFadeInLod;
                     tr.toLod = desiredLod;
                     tr.lastSeenFrame = g_frameOrdinal;
@@ -586,7 +602,9 @@ bool evaluateTransition(void* mesh,
     }
 
     ActiveTransition tr{};
+    tr.tmpl = tmpl;
     tr.geomIdx = geomIdx;
+    tr.lodCount = lodCount;
     tr.fromLod = curLod;
     tr.toLod = desiredLod;
     tr.lastSeenFrame = g_frameOrdinal;

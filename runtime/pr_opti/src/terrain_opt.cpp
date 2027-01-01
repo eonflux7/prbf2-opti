@@ -7,6 +7,7 @@
 #include <cstring>
 #include <vector>
 
+#include "lod_fade_opt.h"
 #include "pr_offsets.h"
 #include "pr_patch.h"
 #include "pr_vc71.h"
@@ -28,6 +29,7 @@ using FnEffectBeginPass = void(__attribute__((thiscall))*)(void* effect, uint32_
 using FnStateMgrPreDraw = void(__attribute__((thiscall))*)(void* sm);
 using FnVbApply = void(__attribute__((thiscall))*)(void* vb, uint32_t stream);
 using FnIbApply = void(__attribute__((thiscall))*)(void* ib);
+using FnShaderMgrReloadAll = void(__attribute__((thiscall))*)(void* self);
 using FnDrawIndexed = void(__attribute__((thiscall))*)(
     void* rendBase, uint32_t primCount, uint32_t numVerts,
     uint32_t primType, int baseVert, uint32_t minVert, uint32_t startIdx);
@@ -47,6 +49,7 @@ constexpr uintptr_t kCallSite_DrawFinal_QuadPatchDrawFinal = 0x0DBE4C; // call 0
 constexpr uintptr_t kFn_QuadPatch_DrawFinal                = 0x18CAF0;
 constexpr uintptr_t kFn_QuadTree_GetVisibleNodes           = 0x0E35A0;
 constexpr uintptr_t kFn_Effect_BeginPass                   = 0x01DD60;
+constexpr uintptr_t kFn_ShaderManager_ReloadAllEffects     = 0x023730;
 constexpr uintptr_t kFn_Vb_Apply                           = 0x014890;
 constexpr uintptr_t kFn_Ib_Apply                           = 0x014670;
 constexpr uintptr_t kFn_DrawIndexed                        = 0x005790;
@@ -57,14 +60,18 @@ constexpr uintptr_t kPatch_Terrain_HmcSite1                = 0x0E1556; // 40B in
 constexpr uintptr_t kPatch_Terrain_HmcSite2                = 0x0DC2F3; // 46B in Terrain::updateWaterConstants
 constexpr uintptr_t kPatch_Terrain_HmcSite3                = 0x0DCCED; // 41B in Terrain::drawWater
 
-// Verified retail StateManager mirror offsets (StateManager::preDraw @ 0x10026CB0)
-constexpr uintptr_t kSm_TexCellsOff      = 0x1208; // StateCell[16], stride 16, +0 = f0Device
-constexpr uintptr_t kSm_StreamVBBaseOff  = 0x1D70; // IDirect3DVertexBuffer9*[16]
-constexpr uintptr_t kSm_StreamOffBaseOff = 0x1DB0; // uint32_t[16]
-constexpr uintptr_t kSm_StreamStrBaseOff = 0x1DF0; // uint32_t[16]
-constexpr uintptr_t kSm_CurIBOff         = 0x1E70; // IDirect3DIndexBuffer9*
-constexpr uintptr_t kSm_VsConstOff       = 0x1EA8; // float[256][4]
-constexpr uintptr_t kSm_PsConstOff       = 0x2FB4; // float[224][4]
+// Verified retail StateManager mirror offsets (StateManager::preDraw @ 0x10026CB0, OpenBF2 StateManager.cpp)
+constexpr uintptr_t kSm_TexCellsOff        = 0x1208; // StateCell[16], stride 16, +0 = f0Device
+constexpr uintptr_t kSm_StreamVBBaseOff    = 0x1D70; // IDirect3DVertexBuffer9*[16]
+constexpr uintptr_t kSm_StreamOffBaseOff   = 0x1DB0; // uint32_t[16]
+constexpr uintptr_t kSm_StreamStrBaseOff   = 0x1DF0; // uint32_t[16]
+constexpr uintptr_t kSm_StreamDirtyBaseOff = 0x1E30; // uint32_t[16]
+constexpr uintptr_t kSm_CurIBOff           = 0x1E70; // IDirect3DIndexBuffer9*
+constexpr uintptr_t kSm_CurIBDirtyOff      = 0x1E74; // uint32_t
+constexpr uintptr_t kSm_CurVsOff           = 0x1E80; // IDirect3DVertexShader9*
+constexpr uintptr_t kSm_CurPsOff           = 0x1E88; // IDirect3DPixelShader9*
+constexpr uintptr_t kSm_VsConstOff         = 0x1EA8; // float[256][4]
+constexpr uintptr_t kSm_PsConstOff         = 0x2FB4; // float[224][4]
 
 uint8_t* g_rendBase = nullptr;
 uint8_t* g_stubPage = nullptr;
@@ -78,18 +85,21 @@ FnQuadPatchDraw g_origQuadPatchDraw = nullptr;
 FnQuadPatchDraw g_origQuadPatchDrawFinal = nullptr;
 FnQuadTreeGetVis g_fnGetVisibleNodes = nullptr;
 FnEffectBeginPass g_fnEffectBeginPass = nullptr;
+FnShaderMgrReloadAll g_origReloadAllEffects = nullptr;
 FnStateMgrPreDraw g_fnStateMgrPreDraw = nullptr;
 FnVbApply g_fnVbApply = nullptr;
 FnIbApply g_fnIbApply = nullptr;
 FnDrawIndexed g_fnDrawIndexed = nullptr;
 
-// HeightmapCluster singleton cache (cleared on resetTerrainCaches)
+// HeightmapCluster singleton cache (keyed on live Terrain*, cleared on resetTerrainCaches)
 void* g_cachedHeightmapCluster = nullptr;
+void* g_cachedHeightmapTerrain = nullptr;
 
 struct TechCacheEntry {
     const void* self;
     const void* d3dx;
     const void* techMapHead;
+    const void* techMapRoot;
     const void* techPtr;
     uint32_t techMapSize;
     uint64_t nameHash;
@@ -144,11 +154,14 @@ struct TerrainPassPlan {
 
     float capturedScaleUV = 0.0f;
     float capturedColorLight[2] = {0.0f, 0.0f};
+    void* expectedVs = nullptr;
+    void* expectedPs = nullptr;
 };
 
 constexpr size_t kMaxTerrainPlans = 32u; // [0..15] Hi_Terrain, [16..31] Low_Terrain
 IDirect3DDevice9* g_terrDev = nullptr;
 void* g_terrEffect = nullptr;
+void* g_terrD3dx = nullptr;
 TerrainPassPlan g_passPlans[kMaxTerrainPlans]{};
 
 enum class TerrainDrawMode : uint8_t {
@@ -165,6 +178,7 @@ struct TerrainDirectState {
     uint8_t* smBytes = nullptr;
     void* rendBaseObj = nullptr;
     void* effect = nullptr;
+    void* d3dx = nullptr;
     IDirect3DDevice9* dev = nullptr;
     const VC71Vector<void*>* visVec = nullptr;
     bool isLowTech = false;
@@ -282,9 +296,33 @@ inline void resetParamCache() {
 inline void clearTerrainDirectPlans() noexcept {
     g_terrDev = nullptr;
     g_terrEffect = nullptr;
+    g_terrD3dx = nullptr;
     for (auto& p : g_passPlans) {
         p = TerrainPassPlan{};
     }
+}
+
+inline bool planMatchesSmShaders(const TerrainPassPlan& plan, const uint8_t* smBytes) noexcept {
+    if (!plan.valid || !smBytes || !plan.expectedVs || !plan.expectedPs) return false;
+    const void* curVs = *reinterpret_cast<void* const*>(smBytes + kSm_CurVsOff);
+    const void* curPs = *reinterpret_cast<void* const*>(smBytes + kSm_CurPsOff);
+    return curVs == plan.expectedVs && curPs == plan.expectedPs;
+}
+
+inline bool checkAndSyncTerrainEffect() noexcept {
+    if (!g_direct.effect) return false;
+    void* curD3dx = *reinterpret_cast<void* const*>(
+        static_cast<const uint8_t*>(g_direct.effect) + 0x08);
+    if (g_direct.dev != g_terrDev || g_direct.effect != g_terrEffect || curD3dx != g_terrD3dx) {
+        clearTerrainDirectPlans();
+        g_terrDev = g_direct.dev;
+        g_terrEffect = g_direct.effect;
+        g_terrD3dx = curD3dx;
+        g_direct.d3dx = curD3dx;
+        return true;
+    }
+    g_direct.d3dx = curD3dx;
+    return false;
 }
 
 inline void callEffectParamPtr(void* param, const void* val) noexcept {
@@ -337,7 +375,7 @@ inline void flushDeferredTexParams() noexcept {
 inline void endDirectMode() noexcept {
     if (!g_direct.inDirect) return;
     IDirect3DDevice9* dev = g_direct.dev;
-    const uint8_t* smBytes = g_direct.smBytes;
+    uint8_t* smBytes = g_direct.smBytes;
     if (dev && smBytes) {
         for (DWORD s = 0u; s < 16u; ++s) {
             if (g_direct.texTouched[s]) {
@@ -347,18 +385,19 @@ inline void endDirectMode() noexcept {
         }
         if (g_direct.vbTouched) {
             const uint32_t st = g_direct.vbStreamIdx;
-            auto* smVb = *reinterpret_cast<IDirect3DVertexBuffer9* const*>(
-                smBytes + kSm_StreamVBBaseOff + st * 4u);
-            const uint32_t smOff = *reinterpret_cast<const uint32_t*>(
-                smBytes + kSm_StreamOffBaseOff + st * 4u);
-            const uint32_t smStr = *reinterpret_cast<const uint32_t*>(
-                smBytes + kSm_StreamStrBaseOff + st * 4u);
-            dev->SetStreamSource(st, smVb, smOff, smStr);
+            dev->SetStreamSource(st, nullptr, 0u, 0u);
+            if (st < 16u) {
+                *reinterpret_cast<IDirect3DVertexBuffer9**>(smBytes + kSm_StreamVBBaseOff + st * 4u) = nullptr;
+                *reinterpret_cast<uint32_t*>(smBytes + kSm_StreamOffBaseOff + st * 4u) = ~0u;
+                *reinterpret_cast<uint32_t*>(smBytes + kSm_StreamStrBaseOff + st * 4u) = ~0u;
+                *reinterpret_cast<uint32_t*>(smBytes + kSm_StreamDirtyBaseOff + st * 4u) = 0u;
+            }
             g_direct.vbTouched = false;
         }
         if (g_direct.ibTouched) {
-            auto* smIb = *reinterpret_cast<IDirect3DIndexBuffer9* const*>(smBytes + kSm_CurIBOff);
-            dev->SetIndices(smIb);
+            dev->SetIndices(nullptr);
+            *reinterpret_cast<IDirect3DIndexBuffer9**>(smBytes + kSm_CurIBOff) = nullptr;
+            *reinterpret_cast<uint32_t*>(smBytes + kSm_CurIBDirtyOff) = 0u;
             g_direct.ibTouched = false;
         }
     }
@@ -429,10 +468,13 @@ struct TerrainDirectScope {
         auto* dev = *reinterpret_cast<IDirect3DDevice9**>(static_cast<uint8_t*>(rendBaseObj) + 0x0C);
         if (!dev) return;
 
-        if (dev != g_terrDev || effect != g_terrEffect) {
+        void* curD3dx = *reinterpret_cast<void* const*>(
+            static_cast<const uint8_t*>(effect) + 0x08);
+        if (dev != g_terrDev || effect != g_terrEffect || curD3dx != g_terrD3dx) {
             clearTerrainDirectPlans();
             g_terrDev = dev;
             g_terrEffect = effect;
+            g_terrD3dx = curD3dx;
         }
 
         const int32_t patchSize = *reinterpret_cast<const int32_t*>(terr + 0x38);
@@ -445,6 +487,7 @@ struct TerrainDirectScope {
         g_direct.smBytes = static_cast<uint8_t*>(sm);
         g_direct.rendBaseObj = rendBaseObj;
         g_direct.effect = effect;
+        g_direct.d3dx = curD3dx;
         g_direct.dev = dev;
         g_direct.visVec = nullptr; // lazily refreshed in hookQuadPatchDraw* after drawMain/drawFinal updates visVec
         g_direct.isLowTech = (terr[0x35F] != 0u);
@@ -817,11 +860,17 @@ void captureAndVerifyPassPlan(TerrainPassPlan& plan, IDirect3DDevice9* dev,
     if (!verifyTex(plan.psTex5Stage, exp.checkTex5, exp.tex5)) return;
     if (!verifyTex(plan.psTex6Stage, exp.checkTex6, exp.tex6)) return;
 
+    void* smVsObj = *reinterpret_cast<void* const*>(smBytes + kSm_CurVsOff);
+    void* smPsObj = *reinterpret_cast<void* const*>(smBytes + kSm_CurPsOff);
+    if (!smVsObj || !smPsObj) return;
+
     plan.capturedScaleUV = exp.scaleBaseUV;
     if (exp.colorLightTex) {
         plan.capturedColorLight[0] = exp.colorLightTex[0];
         plan.capturedColorLight[1] = exp.colorLightTex[1];
     }
+    plan.expectedVs = smVsObj;
+    plan.expectedPs = smPsObj;
     plan.valid = true;
 }
 
@@ -1025,10 +1074,67 @@ bool drawPatchMainDirect(uint8_t* patch, void*** itPtr) {
     return true;
 }
 
+inline bool rangeHasEmittedDraw(const uint8_t* patch, void** beginIt, void** endIt, bool mergeDrawCalls) noexcept {
+    if (!patch || !beginIt || !endIt || beginIt == endIt) return false;
+    if (!mergeDrawCalls) {
+        for (void** it = beginIt; it != endIt; ++it) {
+            const auto* node = static_cast<const uint8_t*>(*it);
+            if (*reinterpret_cast<void* const*>(node) != patch) break;
+            const int32_t lod = *reinterpret_cast<const int32_t*>(node + 0xF8);
+            const int32_t edgeMask = *reinterpret_cast<const int32_t*>(node + 0x100);
+            const auto* idxTable = *reinterpret_cast<const int32_t* const*>(node + 0x04);
+            if (idxTable[((lod + 3) << 4) + edgeMask] >= 3) return true;
+        }
+        return false;
+    }
+    void** it = beginIt;
+    while (it != endIt) {
+        const auto* node = static_cast<const uint8_t*>(*it);
+        if (*reinterpret_cast<void* const*>(node) != patch) break;
+        const int32_t lod = *reinterpret_cast<const int32_t*>(node + 0xF8);
+        const int32_t edgeMask = *reinterpret_cast<const int32_t*>(node + 0x100);
+        const auto* idxTable = *reinterpret_cast<const int32_t* const*>(node + 0x04);
+        int32_t startIdx = idxTable[(lod << 4) + edgeMask];
+        int32_t numIdx = idxTable[((lod + 3) << 4) + edgeMask];
+        ++it;
+        while (it != endIt) {
+            const auto* nextNode = static_cast<const uint8_t*>(*it);
+            if (*reinterpret_cast<void* const*>(nextNode) != patch) break;
+            const int32_t nextLod = *reinterpret_cast<const int32_t*>(nextNode + 0xF8);
+            if (nextLod != lod) break;
+            const int32_t nextEdge = *reinterpret_cast<const int32_t*>(nextNode + 0x100);
+            const auto* nextTbl = *reinterpret_cast<const int32_t* const*>(nextNode + 0x04);
+            const int32_t nextStart = nextTbl[(nextLod << 4) + nextEdge];
+            const int32_t nextCount = nextTbl[((nextLod + 3) << 4) + nextEdge];
+            if (nextStart == startIdx + numIdx) {
+                numIdx += nextCount;
+            } else if (nextStart + nextCount == startIdx) {
+                startIdx -= nextCount;
+                numIdx += nextCount;
+            } else {
+                break;
+            }
+            ++it;
+        }
+        if (numIdx >= 3) return true;
+    }
+    return false;
+}
+
 PR_HOOK_ALIGN void __attribute__((thiscall)) hookQuadPatchDraw(void* patchPtr, void*** itPtr) {
     if (!g_direct.active || g_direct.mode != TerrainDrawMode::Main || !patchPtr || !itPtr) {
         g_origQuadPatchDraw(patchPtr, itPtr);
         return;
+    }
+
+    if (checkAndSyncTerrainEffect()) {
+        if (g_direct.inDirect) {
+            endDirectMode();
+        }
+        resetParamCache();
+        g_paramCache.active = true;
+        g_direct.tex0Deferred = false;
+        g_direct.tex5Deferred = false;
     }
 
     auto* patch = static_cast<uint8_t*>(patchPtr);
@@ -1045,28 +1151,51 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookQuadPatchDraw(void* patchPtr, v
     }
 
     if (g_direct.inDirect && g_direct.curPlan && g_direct.curPlan->valid) {
-        void** savedIt = *itPtr;
-        if (drawPatchMainDirect(patch, itPtr)) {
-            g_direct.tex0Deferred = false;
-            if (*itPtr == g_direct.visVec->last) {
-                endDirectMode();
+        if (!planMatchesSmShaders(*g_direct.curPlan, g_direct.smBytes)) {
+            getPassPlan(g_direct.isLowTech, g_direct.curPass) = TerrainPassPlan{};
+            endDirectMode();
+            flushDeferredTexParams();
+        } else {
+            void** savedIt = *itPtr;
+            if (drawPatchMainDirect(patch, itPtr)) {
+                g_direct.tex0Deferred = false;
+                if (*itPtr == g_direct.visVec->last) {
+                    endDirectMode();
+                }
+                return;
             }
-            return;
+            // Fallback to retail if preshader constraint prevented direct upload
+            *itPtr = savedIt;
+            endDirectMode();
+            flushDeferredTexParams();
         }
-        // Fallback to retail if preshader constraint prevented direct upload
-        *itPtr = savedIt;
-        endDirectMode();
-        flushDeferredTexParams();
     }
 
     // Retail path (Patch 1 of pass 0, or fallback)
+    void** const savedIt = *itPtr;
     g_origQuadPatchDraw(patchPtr, itPtr);
     ++g_statTerrEffect;
 
     // Immediately after Patch 1 finishes via retail StateManager::preDraw + DIP,
     // capture/verify pass 0 CTAB plan and switch Patches 2..N to Direct-D3D!
     if (*itPtr != g_direct.visVec->last) {
+        const bool mergeDrawCalls = (g_direct.terrain[0x3C4] != 0u);
+        const bool emittedDraw = rangeHasEmittedDraw(patch, savedIt, *itPtr, mergeDrawCalls);
         TerrainPassPlan& plan = getPassPlan(g_direct.isLowTech, 0);
+        if (!emittedDraw) {
+            // Patch 1 emitted 0 prims, so StateManager::preDraw never ran yet.
+            // Defer unattempted plan capture until a patch actually flushes pass 0 state;
+            // if a valid plan already exists, flush StateManager::preDraw before direct mode.
+            if (plan.valid) {
+                g_fnStateMgrPreDraw(g_direct.sm);
+                if (planMatchesSmShaders(plan, g_direct.smBytes)) {
+                    beginDirectMode(&plan, 0, true);
+                } else {
+                    plan = TerrainPassPlan{};
+                }
+            }
+            return;
+        }
         if (!plan.attempted) {
             const float scaleTransXZ[4] = {
                 g_direct.scaleX * 255.0f,
@@ -1095,6 +1224,10 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookQuadPatchDraw(void* patchPtr, v
             captureAndVerifyPassPlan(plan, g_direct.dev, g_direct.smBytes, exp);
         }
         if (plan.valid) {
+            if (!planMatchesSmShaders(plan, g_direct.smBytes)) {
+                plan = TerrainPassPlan{};
+                return;
+            }
             beginDirectMode(&plan, 0, false);
             g_direct.hasScaleUV = true;
             g_direct.lastScaleUV = g_direct.scaleBaseUV;
@@ -1266,8 +1399,12 @@ void drawPatchFinalFullAndLow(uint8_t* patch, void*** itPtr) {
     auto* const lastLayerPtr = reinterpret_cast<int32_t*>(terr + 0x420);
     auto* const lastLodPtr = reinterpret_cast<int32_t*>(terr + 0x424);
     const int32_t debugLayer = *reinterpret_cast<const int32_t*>(terr + 0x3C0);
-    void* const* layersArr = *reinterpret_cast<void* const* const*>(patch + 0x0C);
-    void* const* matsArr = *reinterpret_cast<void* const* const*>(terr + 0x33C);
+    const auto& layersVec = *reinterpret_cast<const VC71Vector<void*>*>(patch + 0x08);
+    void* const* layersArr = layersVec.first;
+    const uint32_t detailLayersCount = layersVec.size();
+    const auto& matsVec = *reinterpret_cast<const VC71Vector<void*>*>(terr + 0x338);
+    void* const* matsArr = matsVec.first;
+    const uint32_t detailTexCount = matsVec.size();
     void* envOwner = *reinterpret_cast<void**>(g_rendBase + proffsets::renddx9::kGlobal_BmEnvTexOwner);
     void* envTex = envOwner ? *reinterpret_cast<void**>(static_cast<uint8_t*>(envOwner) + 0x64) : nullptr;
     const bool trackFullStats = ((terr[0x360] & 2u) == 0u);
@@ -1372,7 +1509,7 @@ void drawPatchFinalFullAndLow(uint8_t* patch, void*** itPtr) {
                 firstLayer = layer;
             }
             if (debugLayer != -1 && debugLayer == layer) continue;
-            if (layer < 0 || layer >= 7) continue;
+            if (layer < 0 || layer >= 7 || static_cast<uint32_t>(layer) >= detailLayersCount) continue;
 
             auto* ld = static_cast<uint8_t*>(layersArr[layer]);
             if (!ld) continue;
@@ -1401,6 +1538,10 @@ void drawPatchFinalFullAndLow(uint8_t* patch, void*** itPtr) {
                     } else {
                         const int32_t matId = *reinterpret_cast<const int32_t*>(ld + 0x20);
                         const int32_t detIdx = matId / 3;
+                        if (matId < 0 || static_cast<uint32_t>(matId) >= detailTexCount ||
+                            static_cast<uint32_t>(detIdx) >= 2u || !matsArr || !matsArr[matId]) {
+                            break;
+                        }
                         *reinterpret_cast<int32_t*>(patch + 0xC4) = detIdx;
                         tex2 = *reinterpret_cast<void* const*>(patch + 0x40 + static_cast<size_t>(detIdx) * 4u);
 
@@ -1429,8 +1570,10 @@ void drawPatchFinalFullAndLow(uint8_t* patch, void*** itPtr) {
                     layerSetupDone = true;
                 }
 
-                auto* const* lsmArr = *reinterpret_cast<uint8_t* const* const*>(node + 0x0C);
-                const uint8_t* lsm = lsmArr ? lsmArr[layer] : nullptr;
+                const auto& lsmVec = *reinterpret_cast<const VC71Vector<uint8_t*>*>(node + 0x08);
+                uint8_t* const* lsmArr = lsmVec.first;
+                const uint32_t lsmCount = lsmVec.size();
+                const uint8_t* lsm = (lsmArr && static_cast<uint32_t>(layer) < lsmCount) ? lsmArr[layer] : nullptr;
                 const int32_t indexCount = lsm ? *reinterpret_cast<const int32_t*>(lsm + 0xC0) : 0;
                 if (indexCount < 3) {
                     *itPtr += 1;
@@ -1452,7 +1595,11 @@ void drawPatchFinalFullAndLow(uint8_t* patch, void*** itPtr) {
                     } else if (!wasDirect) {
                         g_fnStateMgrPreDraw(g_direct.sm);
                     }
-                    beginDirectMode(&plan, wantPass, true);
+                    if (!planMatchesSmShaders(plan, g_direct.smBytes)) {
+                        plan = TerrainPassPlan{};
+                    } else {
+                        beginDirectMode(&plan, wantPass, true);
+                    }
                 }
 
                 bool drewDirect = false;
@@ -1530,9 +1677,14 @@ void drawPatchFinalFullAndLow(uint8_t* patch, void*** itPtr) {
             } else if (!wasDirect) {
                 g_fnStateMgrPreDraw(g_direct.sm);
             }
-            beginDirectMode(&lowPlan, lowPass, true);
+            if (!planMatchesSmShaders(lowPlan, g_direct.smBytes)) {
+                lowPlan = TerrainPassPlan{};
+            } else {
+                beginDirectMode(&lowPlan, lowPass, true);
+            }
         }
-        if (drawPatchFinalLowDirect(patch, itPtr)) {
+        if (g_direct.inDirect && g_direct.curPass == lowPass && g_direct.curPlan == &lowPlan &&
+            drawPatchFinalLowDirect(patch, itPtr)) {
             return;
         }
     }
@@ -1552,6 +1704,7 @@ void drawPatchFinalFullAndLow(uint8_t* patch, void*** itPtr) {
     g_fnVbApply(patchVb, g_direct.vbStreamIdx);
     g_fnIbApply(*reinterpret_cast<void**>(terr + 0xD8));
 
+    bool anyLowDrawn = false;
     while (*itPtr != visEnd) {
         auto* node = static_cast<uint8_t*>(**itPtr);
         if (*reinterpret_cast<void**>(node) != patch) break;
@@ -1574,6 +1727,7 @@ void drawPatchFinalFullAndLow(uint8_t* patch, void*** itPtr) {
             g_fnDrawIndexed(g_direct.rendBaseObj, static_cast<uint32_t>(numIdx / 3),
                             g_direct.numVerts, g_direct.primType, 0, 0u, static_cast<uint32_t>(startIdx));
             ++g_statTerrEffect;
+            anyLowDrawn = true;
         }
         *itPtr += 1;
     }
@@ -1582,6 +1736,9 @@ void drawPatchFinalFullAndLow(uint8_t* patch, void*** itPtr) {
     g_direct.tex5Deferred = false;
     updatePatchLastFrame(patch);
 
+    if (!anyLowDrawn) {
+        return;
+    }
     if (!lowPlan.attempted) {
         const int32_t lastLod = *lastLodPtr;
         float morphSel[4], morphLim[4], morphAdder[12];
@@ -1605,6 +1762,10 @@ void drawPatchFinalFullAndLow(uint8_t* patch, void*** itPtr) {
         captureAndVerifyPassPlan(lowPlan, g_direct.dev, g_direct.smBytes, exp);
     }
     if (lowPlan.valid) {
+        if (!planMatchesSmShaders(lowPlan, g_direct.smBytes)) {
+            lowPlan = TerrainPassPlan{};
+            return;
+        }
         beginDirectMode(&lowPlan, lowPass, false);
         g_direct.hasScaleUV = true;
         g_direct.lastScaleUV = g_direct.scaleBaseUV;
@@ -1620,6 +1781,16 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookQuadPatchDrawFinal(void* patchP
     if (!g_direct.active || g_direct.mode != TerrainDrawMode::Final || !patchPtr || !itPtr) {
         g_origQuadPatchDrawFinal(patchPtr, itPtr);
         return;
+    }
+
+    if (checkAndSyncTerrainEffect()) {
+        if (g_direct.inDirect) {
+            endDirectMode();
+        }
+        resetParamCache();
+        g_paramCache.active = true;
+        g_direct.tex0Deferred = false;
+        g_direct.tex5Deferred = false;
     }
 
     auto* patch = static_cast<uint8_t*>(patchPtr);
@@ -1655,7 +1826,11 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookQuadPatchDrawFinal(void* patchP
             } else if (!wasDirect) {
                 g_fnStateMgrPreDraw(g_direct.sm);
             }
-            beginDirectMode(&plan, wantPass, true);
+            if (!planMatchesSmShaders(plan, g_direct.smBytes)) {
+                plan = TerrainPassPlan{};
+            } else {
+                beginDirectMode(&plan, wantPass, true);
+            }
         }
 
         if (g_direct.inDirect && g_direct.curPass == wantPass && g_direct.curPlan == &plan && plan.valid) {
@@ -1677,10 +1852,24 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookQuadPatchDrawFinal(void* patchP
         }
 
         // First patch of wantPass (or fallback): run exact retail QuadPatch::drawFinal
+        void** const savedIt = *itPtr;
         g_origQuadPatchDrawFinal(patchPtr, itPtr);
         ++g_statTerrEffect;
 
         if (*itPtr != visEnd && *reinterpret_cast<const int32_t*>(g_direct.terrain + 0x348) == wantPass) {
+            const bool noMerge = ((g_direct.terrain[0x360] & 1u) != 0u);
+            const bool emittedDraw = rangeHasEmittedDraw(patch, savedIt, *itPtr, !noMerge);
+            if (!emittedDraw) {
+                if (plan.valid) {
+                    g_fnStateMgrPreDraw(g_direct.sm);
+                    if (planMatchesSmShaders(plan, g_direct.smBytes)) {
+                        beginDirectMode(&plan, wantPass, true);
+                    } else {
+                        plan = TerrainPassPlan{};
+                    }
+                }
+                return;
+            }
             if (!plan.attempted) {
                 const float scaleTransXZ[4] = {
                     g_direct.scaleX * 255.0f,
@@ -1712,6 +1901,10 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookQuadPatchDrawFinal(void* patchP
                 captureAndVerifyPassPlan(plan, g_direct.dev, g_direct.smBytes, exp);
             }
             if (plan.valid) {
+                if (!planMatchesSmShaders(plan, g_direct.smBytes)) {
+                    plan = TerrainPassPlan{};
+                    return;
+                }
                 beginDirectMode(&plan, wantPass, false);
                 g_direct.hasScaleUV = true;
                 g_direct.lastScaleUV = g_direct.scaleBaseUV;
@@ -1737,8 +1930,24 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookQuadPatchDrawFinal(void* patchP
 // Bonus: Cached ClassManager::getSingleton("HeightmapCluster") (3x/frame)
 // ---------------------------------------------------------------------------
 PR_HOOK_ALIGN void* __cdecl getCachedHeightmapCluster() {
-    if (g_cachedHeightmapCluster) return g_cachedHeightmapCluster;
     if (!g_rendBase) return nullptr;
+    auto* terrain = *reinterpret_cast<uint8_t**>(g_rendBase + proffsets::renddx9::kGlobal_Terrain);
+    if (terrain) {
+        // Verified Terrain::m_heightmapCluster (+0x2DC) in RendDX9.dll (0x100D9CA6 / 0x100DFA05).
+        void* liveHmc = *reinterpret_cast<void* const*>(terrain + 0x2DC);
+        if (liveHmc) {
+            g_cachedHeightmapTerrain = terrain;
+            g_cachedHeightmapCluster = liveHmc;
+            return liveHmc;
+        }
+        if (terrain == g_cachedHeightmapTerrain && g_cachedHeightmapCluster) {
+            return g_cachedHeightmapCluster;
+        }
+    } else {
+        g_cachedHeightmapTerrain = nullptr;
+        g_cachedHeightmapCluster = nullptr;
+    }
+
     void* classMgr = *reinterpret_cast<void**>(g_rendBase + kGlobal_ClassManager);
     if (!classMgr) return nullptr;
     auto fnStrCtor = *reinterpret_cast<FnVc71StrCtorCStr*>(g_rendBase + proffsets::renddx9::kIat_Vc71Str_CtorCStr);
@@ -1751,7 +1960,8 @@ PR_HOOK_ALIGN void* __cdecl getCachedHeightmapCluster() {
     void* res = reinterpret_cast<FnClassMgrGetSingleton>(vt[0x48 / 4])(
         classMgr, reinterpret_cast<const VC71String*>(strBuf));
     fnStrDtor(strBuf);
-    if (res) {
+    if (res && terrain) {
+        g_cachedHeightmapTerrain = terrain;
         g_cachedHeightmapCluster = res;
     }
     return res;
@@ -1886,19 +2096,23 @@ PR_HOOK_ALIGN uint8_t __attribute__((thiscall)) hookEffectSetTechnique(void* sel
         }
     }
 
-    // Fast-path 2 (cached technique switch): hit (self, d3dx, techMapHead, techMapSize, nameHash) and call
+    // Fast-path 2 (cached technique switch): hit (self, d3dx, techMapHead, techMapRoot, techMapSize, nameHash) and call
     // retail Effect::setTechniqueRecord(self, slot.techPtr) directly, skipping std::map::find.
+    const void* techMapRoot = (techMapHead && techMapSize > 0u)
+        ? static_cast<const Vc71TreeNode*>(techMapHead)->parent
+        : nullptr;
     const char* nameStr = name->c_str();
     const uint64_t nameHash = nameStr ? fnv1a64(nameStr, name->size) : 0ull;
     const size_t setIdx = ((reinterpret_cast<uintptr_t>(self) >> 5) ^
                            static_cast<size_t>(nameHash)) & (kTechCacheSets - 1u);
     TechCacheEntry* ways = &g_techCache[setIdx * kTechCacheWays];
 
-    if (d3dx && techMapHead && g_fnSetTechniqueRecord) {
+    if (d3dx && techMapHead && techMapRoot && g_fnSetTechniqueRecord) {
         for (size_t w = 0; w < kTechCacheWays; ++w) {
             const TechCacheEntry& slot = ways[w];
             if (slot.self == self && slot.d3dx == d3dx &&
                 slot.techMapHead == techMapHead &&
+                slot.techMapRoot == techMapRoot &&
                 slot.techMapSize == techMapSize && slot.nameHash == nameHash &&
                 slot.techPtr != nullptr &&
                 *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(slot.techPtr) + 0x1C) != nullptr &&
@@ -1915,8 +2129,11 @@ PR_HOOK_ALIGN uint8_t __attribute__((thiscall)) hookEffectSetTechnique(void* sel
         const void* newD3dx = *reinterpret_cast<void* const*>(bytes + 0x08);
         const void* newMapHead = *reinterpret_cast<void* const*>(bytes + 0x2C);
         const uint32_t newMapSize = *reinterpret_cast<const uint32_t*>(bytes + 0x30);
+        const void* newMapRoot = (newMapHead && newMapSize > 0u)
+            ? static_cast<const Vc71TreeNode*>(newMapHead)->parent
+            : nullptr;
         const void* newTech = *reinterpret_cast<void* const*>(bytes + 0x34);
-        if (newD3dx && newMapHead && newTech &&
+        if (newD3dx && newMapHead && newMapRoot && newTech &&
             *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(newTech) + 0x1C) != nullptr) {
             size_t victim = (g_techCacheMru[setIdx] ^ 1u) & 1u;
             for (size_t w = 0; w < kTechCacheWays; ++w) {
@@ -1932,6 +2149,7 @@ PR_HOOK_ALIGN uint8_t __attribute__((thiscall)) hookEffectSetTechnique(void* sel
             ways[victim].self = self;
             ways[victim].d3dx = newD3dx;
             ways[victim].techMapHead = newMapHead;
+            ways[victim].techMapRoot = newMapRoot;
             ways[victim].techPtr = newTech;
             ways[victim].techMapSize = newMapSize;
             ways[victim].nameHash = nameHash;
@@ -1971,6 +2189,32 @@ bool installEffectSetTechniqueDetour(uint8_t* rendBase, TerrainOptLogFn logFn) {
         return false;
     }
     g_origSetTechnique = reinterpret_cast<FnEffectSetTechnique>(orig);
+    return true;
+}
+
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookShaderManagerReloadAllEffects(void* self) {
+    if (g_direct.inDirect) {
+        endDirectMode();
+    }
+    g_origReloadAllEffects(self);
+    resetTerrainCaches();
+    lodfade::resetDeviceCaches();
+}
+
+bool installReloadAllEffectsDetour(uint8_t* rendBase, TerrainOptLogFn logFn) {
+    // Verified retail RendDX9.dll ShaderManager::reloadAllEffects @ 0x10023730
+    static const uint8_t kExpectedReloadAll[10] = {
+        0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x38, 0x56, 0x57, 0x8B, 0xF9
+    };
+    uint8_t* site = rendBase + kFn_ShaderManager_ReloadAllEffects;
+    void* orig = nullptr;
+    if (!patchDetourWithTrampoline(site, kExpectedReloadAll, sizeof(kExpectedReloadAll),
+                                   reinterpret_cast<const void*>(&hookShaderManagerReloadAllEffects),
+                                   &orig, g_stubPage, g_stubOffset,
+                                   logFn, "ShaderManager::reloadAllEffects")) {
+        return false;
+    }
+    g_origReloadAllEffects = reinterpret_cast<FnShaderMgrReloadAll>(orig);
     return true;
 }
 
@@ -2291,8 +2535,10 @@ bool installTerrainOptHooks(HMODULE rendMod, const Config& cfg, TerrainOptLogFn 
     g_paramCache.active = false;
     clearTerrainDirectPlans();
     g_cachedHeightmapCluster = nullptr;
+    g_cachedHeightmapTerrain = nullptr;
 
     const bool t2Ok = installEffectSetTechniqueDetour(rendBase, logFn);
+    const bool reloadOk = installReloadAllEffectsDetour(rendBase, logFn);
     int directHooks = 0;
     const int t3Ok = installParamDedupHooks(rendBase, logFn, directHooks);
     const int hmcOk = installHeightmapClusterCachePatches(rendBase, logFn);
@@ -2300,10 +2546,10 @@ bool installTerrainOptHooks(HMODULE rendMod, const Config& cfg, TerrainOptLogFn 
     protectExecStubReadOnly(g_stubPage);
 
     if (logFn) {
-        logFn("terrain_opt hooks installed: t2_tech=%d t3_params=%d/7 direct=%d/2 hmc=%d/3 detail_lod=%d",
-              t2Ok ? 1 : 0, t3Ok, directHooks, hmcOk, g_optTerrainDetailLod ? 1 : 0);
+        logFn("terrain_opt hooks installed: t2_tech=%d reload=%d t3_params=%d/7 direct=%d/2 hmc=%d/3 detail_lod=%d",
+              t2Ok ? 1 : 0, reloadOk ? 1 : 0, t3Ok, directHooks, hmcOk, g_optTerrainDetailLod ? 1 : 0);
     }
-    return t2Ok || (t3Ok > 0) || (hmcOk > 0);
+    return t2Ok || reloadOk || (t3Ok > 0) || (hmcOk > 0);
 }
 
 void resetTerrainCaches() {
@@ -2313,6 +2559,7 @@ void resetTerrainCaches() {
     g_paramCache.active = false;
     clearTerrainDirectPlans();
     g_cachedHeightmapCluster = nullptr;
+    g_cachedHeightmapTerrain = nullptr;
 }
 
 void logTerrainOptStats(TerrainOptLogFn logFn) {

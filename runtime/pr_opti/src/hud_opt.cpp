@@ -484,11 +484,11 @@ constexpr uintptr_t kRendGlobal_StateManager    = 0x23B984;
 constexpr uintptr_t kSm_RsCellsOff              = 0x0014; // StateCell cells[255] (16 B each, +0 = f0Device)
 constexpr uintptr_t kSm_RsPendingOff            = 0x1203; // uint8_t countPending
 constexpr uintptr_t kSm_TexCellsOff             = 0x1208; // StateCell cells[16] (+0 = f0Device)
-constexpr uintptr_t kSm_TexPendingOff           = 0x132B; // uint8_t countPending
+constexpr uintptr_t kSm_TexPendingOff           = 0x1329; // uint8_t countPending (TextureBlock at +0x1204, +0x125)
 constexpr uintptr_t kSm_SampBaseOff             = 0x132C; // SamplerBlock[8], stride 0x12C
 constexpr uintptr_t kSm_SampStride              = 0x012C;
 constexpr uintptr_t kSm_SampCellsRel            = 0x0004; // StateCell cells[16] (+0 = f0Device)
-constexpr uintptr_t kSm_SampPendingRel          = 0x0127; // uint8_t countPending
+constexpr uintptr_t kSm_SampPendingRel          = 0x0125; // uint8_t countPending
 constexpr uintptr_t kSm_StreamVB0Off            = 0x1D70;
 constexpr uintptr_t kSm_StreamOffset0Off        = 0x1DB0;
 constexpr uintptr_t kSm_StreamStride0Off        = 0x1DF0;
@@ -1292,6 +1292,11 @@ PR_HOOK_ALIGN bool __fastcall hookInsert(NameTreeContainer* self, void* /*edx*/,
     return true;
 }
 
+void* findObjectNoChain(NameTreeContainer* self, void* sys, const char* path,
+                        const char* sep, size_t prefixLen);
+
+PR_HOOK_ALIGN void* __fastcall hookFindObject(NameTreeContainer* self, void* /*edx*/, void* sys, const char* path);
+
 void* searchChildren(NameTreeContainer* self, void* sys, const char* path) {
     const char* sep = findSep(path);
     if (!sep) {
@@ -1305,10 +1310,18 @@ void* searchChildren(NameTreeContainer* self, void* sys, const char* path) {
         return nullptr;
     }
 
-    // Path contains a container separator: check leading sub-containers only
+    // Path contains a container separator: check leading sub-containers only.
+    // Call findObjectNoChain for hooked container nodes to avoid O(K^2)/O(K^D)
+    // redundant sibling-chain walks through cur->next on multi-segment misses.
+    const size_t prefixLen = static_cast<size_t>(sep - path);
     for (NameTreeNode* cur = self->m_children; cur && !getNodeObject(cur); cur = cur->next) {
-        if (isNodeContainer(cur)) {
-            auto fnFind = reinterpret_cast<FnNodeFindObj>(cur->vptr[0x40 / 4]);
+        if (!isNodeContainer(cur)) continue;
+        void* fnFindPtr = cur->vptr[0x40 / 4];
+        if (fnFindPtr == reinterpret_cast<void*>(&hookFindObject)) {
+            void* found = findObjectNoChain(reinterpret_cast<NameTreeContainer*>(cur), sys, path, sep, prefixLen);
+            if (found) return found;
+        } else {
+            auto fnFind = reinterpret_cast<FnNodeFindObj>(fnFindPtr);
             void* found = fnFind(cur, sys, path);
             if (found) return found;
         }
@@ -1317,24 +1330,25 @@ void* searchChildren(NameTreeContainer* self, void* sys, const char* path) {
     return nullptr;
 }
 
+void* findObjectNoChain(NameTreeContainer* self, void* sys, const char* path,
+                        const char* sep, size_t prefixLen) {
+    if (!self->m_children) return nullptr;
+    if (!self->m_name) {
+        return searchChildren(self, sys, path);
+    }
+    if (sep && std::strlen(self->m_name) == prefixLen &&
+        std::memcmp(self->m_name, path, prefixLen) == 0) {
+        return searchChildren(self, sys, sep + 1);
+    }
+    return nullptr;
+}
+
 PR_HOOK_ALIGN void* __fastcall hookFindObject(NameTreeContainer* self, void* /*edx*/, void* sys, const char* path) {
     if (!path) return nullptr;
-    if (self->m_children) {
-        if (!self->m_name) {
-            void* obj = searchChildren(self, sys, path);
-            if (obj) return obj;
-        } else {
-            const char* sep = findSep(path);
-            if (sep) {
-                size_t prefixLen = static_cast<size_t>(sep - path);
-                if (std::strlen(self->m_name) == prefixLen &&
-                    std::memcmp(self->m_name, path, prefixLen) == 0) {
-                    void* obj = searchChildren(self, sys, sep + 1);
-                    if (obj) return obj;
-                }
-            }
-        }
-    }
+    const char* sep = findSep(path);
+    const size_t prefixLen = sep ? static_cast<size_t>(sep - path) : 0u;
+    void* obj = findObjectNoChain(self, sys, path, sep, prefixLen);
+    if (obj) return obj;
     if (self->next) {
         auto fnFind = reinterpret_cast<FnNodeFindObj>(self->next->vptr[0x40 / 4]);
         return fnFind(self->next, sys, path);

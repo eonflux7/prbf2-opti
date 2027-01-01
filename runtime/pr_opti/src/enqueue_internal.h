@@ -323,6 +323,7 @@ extern KnownShaderMap g_knownSkinnedShaders;
 struct alignas(64) WorkerScratch {
     std::vector<PendingQueueItem> items;
     std::vector<uint8_t*> fallbackStatic;
+    std::vector<uint8_t*> fallbackSkinned;
     std::vector<uint32_t> missingStaticKeys;
     std::vector<uint32_t> missingSkinnedKeys;
     uint32_t culledMaterials = 0;
