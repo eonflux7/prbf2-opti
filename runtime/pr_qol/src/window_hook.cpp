@@ -36,10 +36,53 @@ std::atomic<uint64_t> g_borderlessPosClamps{0};
 std::atomic<uint64_t> g_borderlessStyleStrips{0};
 thread_local bool t_inBorderlessPos = false;
 
+constexpr UINT kMsgDpiChanged = 0x02E0;
+
 constexpr DWORD kBorderlessStripStyle =
-    WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU | WS_MAXIMIZE;
+    WS_CAPTION | WS_THICKFRAME | WS_MAXIMIZEBOX | WS_SYSMENU | WS_MAXIMIZE;
 constexpr DWORD kBorderlessStripExStyle =
     WS_EX_TOPMOST | WS_EX_DLGMODALFRAME | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE | WS_EX_WINDOWEDGE;
+
+std::atomic<uintptr_t> g_rendBase{0};
+std::atomic<uint8_t*> g_cachedMainWindow{nullptr};
+
+uintptr_t getRendBaseCached() {
+    uintptr_t base = g_rendBase.load(std::memory_order_acquire);
+    if (base) return base;
+    if (HMODULE rendMod = GetModuleHandleA("RendDX9.dll")) {
+        base = reinterpret_cast<uintptr_t>(rendMod);
+        g_rendBase.store(base, std::memory_order_release);
+    }
+    return base;
+}
+
+uint8_t* getValidatedMainWindow(HWND hwnd, bool allowVirtualQuery) {
+    uint8_t* winObj = g_cachedMainWindow.load(std::memory_order_acquire);
+    if (winObj) {
+        HWND objHwnd = *reinterpret_cast<HWND*>(winObj + 0x10);
+        if (!hwnd || objHwnd == hwnd) return winObj;
+        winObj = nullptr;
+    }
+    if (!allowVirtualQuery || !g_exeBase) return nullptr;
+    auto** pMainWin = reinterpret_cast<uint8_t**>(g_exeBase + proffsets::exe::kGlobal_MainWindow);
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!VirtualQuery(pMainWin, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT) return nullptr;
+    winObj = *pMainWin;
+    if (!winObj) return nullptr;
+    if (!VirtualQuery(winObj, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT) return nullptr;
+    HWND objHwnd = *reinterpret_cast<HWND*>(winObj + 0x10);
+    if (hwnd && objHwnd != hwnd) return nullptr;
+    g_cachedMainWindow.store(winObj, std::memory_order_release);
+    return winObj;
+}
+
+void setEngineMainWindowHasFocus(HWND hwnd, uint8_t val) {
+    uint8_t* winObj = getValidatedMainWindow(hwnd, true);
+    if (!winObj) return;
+    HWND objHwnd = *reinterpret_cast<HWND*>(winObj + 0x10);
+    if (hwnd && objHwnd != hwnd) return;
+    winObj[0x39] = val;
+}
 
 bool getMonitorRectFromHandle(HMONITOR mon, RECT& outRc) {
     if (!mon) return false;
@@ -90,9 +133,9 @@ void ensureEngineAppActiveFlags() {
             }
         }
     }
-    if (HMODULE rendMod = GetModuleHandleA("RendDX9.dll")) {
+    if (uintptr_t rendBase = getRendBaseCached()) {
         auto** pRendBase = reinterpret_cast<uint8_t**>(
-            reinterpret_cast<uintptr_t>(rendMod) + proffsets::renddx9::kGlobal_RendererBase);
+            rendBase + proffsets::renddx9::kGlobal_RendererBase);
         MEMORY_BASIC_INFORMATION mbi{};
         if (VirtualQuery(pRendBase, &mbi, sizeof(mbi)) && mbi.State == MEM_COMMIT && *pRendBase) {
             uint8_t* rb = *pRendBase;
@@ -105,20 +148,14 @@ void ensureEngineAppActiveFlags() {
 }
 
 void clearEngineFullscreenFlag(HWND hwnd) {
-    if (!g_exeBase) return;
-    auto** pMainWin = reinterpret_cast<uint8_t**>(g_exeBase + proffsets::exe::kGlobal_MainWindow);
-    MEMORY_BASIC_INFORMATION mbi{};
-    if (!VirtualQuery(pMainWin, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT) return;
-    uint8_t* winObj = *pMainWin;
+    uint8_t* winObj = getValidatedMainWindow(hwnd, true);
     if (!winObj) return;
-    if (!VirtualQuery(winObj, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT) return;
+    HWND objHwnd = *reinterpret_cast<HWND*>(winObj + 0x10);
     // Verify Window::m_hwnd (+0x10) matches hwnd (when supplied) before clearing Window::m_fullscreen (+0x38).
     // Clearing m_fullscreen stops Window::wndProc from posting ECCore event 15 (CEActivateApp)
     // on Alt-Tab, which otherwise freezes BF2Engine::m_appActive / RendDX9Base::appActive and causes
     // DWM Independent-Flip black-screen flicker on Windows. Also restore both active flags in case
     // WM_ACTIVATEAPP(0) arrived during early startup or Alt+Enter before m_fullscreen was cleared.
-    HWND objHwnd = *reinterpret_cast<HWND*>(winObj + 0x10);
-    if (hwnd && objHwnd != hwnd) return;
     if (winObj[0x38] != 0) {
         winObj[0x38] = 0;
         if (g_logFn && !g_clearedEngineFullscreen.exchange(true, std::memory_order_acq_rel)) {
@@ -157,6 +194,7 @@ void enforceBorderlessIfDecorated(HWND hwnd, bool allowRaise = false) {
 
 std::atomic<RawInputCallback> g_rawInputCb{nullptr};
 std::atomic<SetCursorGuardCallback> g_setCursorGuardCb{nullptr};
+std::atomic<MouseActivateCallback> g_mouseActivateCb{nullptr};
 std::atomic<MainThreadTickCallback> g_mainThreadTickCb{nullptr};
 constexpr int kMaxFocusCbs = 4;
 std::atomic<FocusCallback> g_focusCbs[kMaxFocusCbs] = {};
@@ -259,13 +297,24 @@ LRESULT CALLBACK hookWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
     }
 
     if (msg == WM_INPUT) {
-        if (GET_RAWINPUT_CODE_WPARAM(wParam) == RIM_INPUT && lParam != 0) {
+        if (g_appFocused.load(std::memory_order_acquire) &&
+            GET_RAWINPUT_CODE_WPARAM(wParam) == RIM_INPUT && lParam != 0) {
             RawInputCallback cb = g_rawInputCb.load(std::memory_order_acquire);
             if (cb) cb(reinterpret_cast<HRAWINPUT>(lParam));
         }
         // DefWindowProcA releases kernel HRAWINPUT resources directly without traversing PRBF2's
         // entire WndProc on every 4-8 kHz mouse packet.
         return DefWindowProcA(hwnd, msg, wParam, lParam);
+    }
+
+    const bool isGameWnd = (!cur || hwnd == cur);
+
+    if (msg == WM_SYSKEYDOWN && wParam == VK_RETURN && (lParam & (1L << 29)) != 0 &&
+        g_borderlessEnabled.load(std::memory_order_relaxed) && isGameWnd &&
+        g_appFocused.load(std::memory_order_relaxed)) {
+        // Suppress destructive Alt+Enter mode switch in Borderless so it doesn't trigger a
+        // pointless 2-5s Device Lost/Reset cycle only to stay Borderless.
+        return 0;
     }
 
     if (msg == WM_SYSCOMMAND) {
@@ -294,13 +343,56 @@ LRESULT CALLBACK hookWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         }
     }
 
-    if (msg == WM_MOUSEMOVE || msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN) {
+    if ((msg == WM_MOUSEMOVE || msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN) &&
+        g_appFocused.load(std::memory_order_relaxed)) {
         g_legacyMouseActivity.fetch_add(1, std::memory_order_relaxed);
     }
 
-    const bool isGameWnd = (!cur || hwnd == cur);
+    if (g_borderlessEnabled.load(std::memory_order_relaxed) && isGameWnd && g_exeBase != 0 &&
+        (msg == WM_MOUSEMOVE ||
+         msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP || msg == WM_LBUTTONDBLCLK ||
+         msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP || msg == WM_RBUTTONDBLCLK ||
+         msg == WM_MBUTTONDOWN || msg == WM_MBUTTONUP || msg == WM_MBUTTONDBLCLK)) {
+        void* menuLogic = *reinterpret_cast<void* volatile*>(g_exeBase + proffsets::exe::kGlobal_MenuLogic);
+        if (menuLogic) {
+            uintptr_t rendBase = getRendBaseCached();
+            if (rendBase) {
+                const auto* rb = *reinterpret_cast<const uint8_t* volatile*>(
+                    rendBase + proffsets::renddx9::kGlobal_RendererBase);
+                if (rb) {
+                    const uint16_t modeW = *reinterpret_cast<const uint16_t*>(
+                        rb + proffsets::renddx9::kRendBase_ModeWidthOff);
+                    const uint16_t modeH = *reinterpret_cast<const uint16_t*>(
+                        rb + proffsets::renddx9::kRendBase_ModeHeightOff);
+                    RECT cli{};
+                    if (GetClientRect(hwnd, &cli)) {
+                        const int cliW = cli.right - cli.left;
+                        const int cliH = cli.bottom - cli.top;
+                        if (cliW > 0 && cliH > 0 && modeW >= 320 && modeH >= 200 &&
+                            (cliW != modeW || cliH != modeH)) {
+                            const int x = static_cast<int>(static_cast<short>(LOWORD(lParam)));
+                            const int y = static_cast<int>(static_cast<short>(HIWORD(lParam)));
+                            int sx = MulDiv(x, static_cast<int>(modeW), cliW);
+                            int sy = MulDiv(y, static_cast<int>(modeH), cliH);
+                            if (sx < 0) sx = 0;
+                            else if (sx >= modeW) sx = modeW - 1;
+                            if (sy < 0) sy = 0;
+                            else if (sy >= modeH) sy = modeH - 1;
+                            lParam = MAKELPARAM(static_cast<WORD>(sx), static_cast<WORD>(sy));
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     if (g_borderlessEnabled.load(std::memory_order_relaxed) && isGameWnd && !t_inBorderlessPos) {
+        if (msg == WM_DISPLAYCHANGE || msg == kMsgDpiChanged) {
+            LRESULT res = g_origWndProc(hwnd, msg, wParam, lParam);
+            g_borderlessRectRetries.store(0, std::memory_order_relaxed);
+            applyBorderlessWindow(hwnd, false);
+            return res;
+        }
         if (msg == WM_WINDOWPOSCHANGED) {
             LRESULT res = g_origWndProc(hwnd, msg, wParam, lParam);
             const auto* wp = reinterpret_cast<const WINDOWPOS*>(lParam);
@@ -378,11 +470,37 @@ LRESULT CALLBACK hookWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         if (tickCb) tickCb();
     }
 
+    if (msg == WM_MOUSEACTIVATE && isGameWnd && LOWORD(lParam) == HTCLIENT &&
+        !g_appFocused.load(std::memory_order_acquire)) {
+        MouseActivateCallback maCb = g_mouseActivateCb.load(std::memory_order_acquire);
+        if (maCb && maCb(static_cast<UINT>(HIWORD(lParam)))) {
+            return MA_ACTIVATEANDEAT;
+        }
+    }
+
     if (msg == WM_SETCURSOR && isGameWnd && LOWORD(lParam) == HTCLIENT) {
-        SetCursorGuardCallback guardCb = g_setCursorGuardCb.load(std::memory_order_acquire);
-        if (guardCb && guardCb()) {
+        if (!g_appFocused.load(std::memory_order_acquire)) {
+            SetCursor(LoadCursorA(nullptr, IDC_ARROW));
             g_hwSetCursorGuards.fetch_add(1, std::memory_order_relaxed);
             return TRUE;
+        }
+        SetCursorGuardCallback guardCb = g_setCursorGuardCb.load(std::memory_order_acquire);
+        if (guardCb) {
+            switch (guardCb()) {
+                case CursorPolicy::KeepCurrent:
+                    g_hwSetCursorGuards.fetch_add(1, std::memory_order_relaxed);
+                    return TRUE;
+                case CursorPolicy::ForceArrow:
+                    SetCursor(LoadCursorA(nullptr, IDC_ARROW));
+                    g_hwSetCursorGuards.fetch_add(1, std::memory_order_relaxed);
+                    return TRUE;
+                case CursorPolicy::ForceHidden:
+                    SetCursor(nullptr);
+                    g_hwSetCursorGuards.fetch_add(1, std::memory_order_relaxed);
+                    return TRUE;
+                case CursorPolicy::PassThrough:
+                    break;
+            }
         }
     }
 
@@ -399,6 +517,7 @@ LRESULT CALLBACK hookWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         // Acquire() call, then reclaim WM_INPUT ownership for gameHwnd afterward.
         LRESULT res = g_origWndProc(hwnd, msg, wParam, lParam);
         if (focused && hwnd) {
+            g_borderlessRectRetries.store(0, std::memory_order_relaxed);
             enforceBorderlessIfDecorated(hwnd, true);
             if (g_wantRawMouse.load(std::memory_order_relaxed)) {
                 ensureRawMouseRegisteredInternal(hwnd, true);
@@ -409,18 +528,28 @@ LRESULT CALLBACK hookWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
     }
 
     if (msg == WM_ACTIVATE && isGameWnd) {
-        const bool active = (LOWORD(wParam) != WA_INACTIVE);
+        const bool minimized = (HIWORD(wParam) != 0);
+        const bool active = (LOWORD(wParam) != WA_INACTIVE) && !minimized;
         updateFocusState(active, hwnd);
+        if (active && LOWORD(wParam) == WA_CLICKACTIVE) {
+            // Retail Window::wndProc at 0x0058DFC6 checks `cmp edi, 1; sete dl` (WA_ACTIVE only),
+            // which mistakenly clears Window::m_hasFocus on click-to-focus (WA_CLICKACTIVE == 2).
+            wParam = MAKEWPARAM(WA_ACTIVE, 0);
+        }
         LRESULT res = g_origWndProc(hwnd, msg, wParam, lParam);
-        if (active && hwnd && g_wantRawMouse.load(std::memory_order_relaxed)) {
-            ensureRawMouseRegisteredInternal(hwnd, false);
-            g_focusGainEpoch.fetch_add(1, std::memory_order_release);
+        if (active && hwnd) {
+            setEngineMainWindowHasFocus(hwnd, 1);
+            if (g_wantRawMouse.load(std::memory_order_relaxed)) {
+                ensureRawMouseRegisteredInternal(hwnd, false);
+                g_focusGainEpoch.fetch_add(1, std::memory_order_release);
+            }
         }
         return res;
     }
 
     if (msg == WM_SETFOCUS && isGameWnd) {
         updateFocusState(true, hwnd);
+        g_borderlessRectRetries.store(0, std::memory_order_relaxed);
         LRESULT res = g_origWndProc(hwnd, msg, wParam, lParam);
         if (hwnd) {
             enforceBorderlessIfDecorated(hwnd, true);
@@ -428,6 +557,15 @@ LRESULT CALLBACK hookWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 ensureRawMouseRegisteredInternal(hwnd, false);
                 g_focusGainEpoch.fetch_add(1, std::memory_order_release);
             }
+        }
+        return res;
+    }
+
+    if (msg == WM_SIZE && isGameWnd) {
+        LRESULT res = g_origWndProc(hwnd, msg, wParam, lParam);
+        if (!g_appFocused.load(std::memory_order_acquire) ||
+            GetForegroundWindow() != hwnd || IsIconic(hwnd)) {
+            setEngineMainWindowHasFocus(hwnd, 0);
         }
         return res;
     }
@@ -464,6 +602,17 @@ bool installWindowHook(uintptr_t exeBase, LogFn logFn) {
         return false;
     }
     if (logFn) logFn("window_hook: installed on Window::wndProc at %p", target);
+    if (uint8_t* winObj = getValidatedMainWindow(nullptr, true)) {
+        HWND hwnd = *reinterpret_cast<HWND*>(winObj + 0x10);
+        if (hwnd && IsWindow(hwnd)) {
+            g_gameHwnd.store(hwnd, std::memory_order_release);
+            const bool focused = (GetForegroundWindow() == hwnd && !IsIconic(hwnd));
+            g_appFocused.store(focused, std::memory_order_release);
+            if (logFn) {
+                logFn("window_hook: seeded hwnd=%p focused=%d", hwnd, focused ? 1 : 0);
+            }
+        }
+    }
     return true;
 }
 
@@ -499,6 +648,10 @@ void registerSetCursorGuardCallback(SetCursorGuardCallback cb) {
     g_setCursorGuardCb.store(cb, std::memory_order_release);
 }
 
+void registerMouseActivateCallback(MouseActivateCallback cb) {
+    g_mouseActivateCb.store(cb, std::memory_order_release);
+}
+
 void registerMainThreadTickCallback(MainThreadTickCallback cb) {
     g_mainThreadTickCb.store(cb, std::memory_order_release);
 }
@@ -512,14 +665,62 @@ bool isAppFocused() {
 }
 
 void syncFocusFromForeground() {
-    if (g_appFocused.load(std::memory_order_acquire)) return;
     HWND hwnd = g_gameHwnd.load(std::memory_order_acquire);
-    if (!hwnd || !IsWindow(hwnd) || IsIconic(hwnd)) return;
-    if (GetForegroundWindow() != hwnd) return;
-    updateFocusState(true, hwnd);
-    if (g_wantRawMouse.load(std::memory_order_relaxed)) {
-        ensureRawMouseRegisteredInternal(hwnd, false);
-        g_focusGainEpoch.fetch_add(1, std::memory_order_release);
+    if (!hwnd || !IsWindow(hwnd)) return;
+
+    static DWORD s_nullFgFirstTick = 0;
+    static uint32_t s_nullFgPolls = 0;
+
+    if (!g_appFocused.load(std::memory_order_acquire)) {
+        s_nullFgFirstTick = 0;
+        s_nullFgPolls = 0;
+        if (IsIconic(hwnd)) return;
+        if (GetForegroundWindow() != hwnd) return;
+        updateFocusState(true, hwnd);
+        if (g_wantRawMouse.load(std::memory_order_relaxed)) {
+            ensureRawMouseRegisteredInternal(hwnd, false);
+            g_focusGainEpoch.fetch_add(1, std::memory_order_release);
+        }
+        return;
+    }
+
+    if (IsIconic(hwnd)) {
+        s_nullFgFirstTick = 0;
+        s_nullFgPolls = 0;
+        updateFocusState(false, hwnd);
+        return;
+    }
+    HWND fg = GetForegroundWindow();
+    if (!fg) {
+        // Transient NULL foreground can occur during Win32/Wine focus handoffs or notifications;
+        // debounce across >= 2 polls / 100ms while GetActiveWindow() != hwnd before demoting.
+        if (GetActiveWindow() == hwnd) {
+            s_nullFgFirstTick = 0;
+            s_nullFgPolls = 0;
+            return;
+        }
+        const DWORD nowTick = GetTickCount();
+        if (s_nullFgPolls == 0) {
+            s_nullFgFirstTick = nowTick;
+            s_nullFgPolls = 1;
+            return;
+        }
+        ++s_nullFgPolls;
+        if (s_nullFgPolls >= 2 && (nowTick - s_nullFgFirstTick) >= 100u) {
+            s_nullFgFirstTick = 0;
+            s_nullFgPolls = 0;
+            updateFocusState(false, hwnd);
+        }
+        return;
+    }
+    s_nullFgFirstTick = 0;
+    s_nullFgPolls = 0;
+    if (fg != hwnd) {
+        DWORD fgPid = 0;
+        GetWindowThreadProcessId(fg, &fgPid);
+        if (fgPid != GetCurrentProcessId()) {
+            updateFocusState(false, hwnd);
+        }
     }
 }
 
@@ -556,7 +757,7 @@ uint32_t drainPendingRawInputMessages() {
         return 0;
     }
     HWND hwnd = g_gameHwnd.load(std::memory_order_acquire);
-    if (!hwnd || !IsWindow(hwnd)) return 0;
+    if (!hwnd || !IsWindow(hwnd) || GetForegroundWindow() != hwnd) return 0;
 
     RawInputCallback cb = g_rawInputCb.load(std::memory_order_acquire);
     if (!cb) return 0;
@@ -567,6 +768,14 @@ uint32_t drainPendingRawInputMessages() {
     uint32_t drained = 0;
     MSG msg{};
     while (drained < 2048 && PeekMessageA(&msg, hwnd, WM_INPUT, WM_INPUT, PM_REMOVE | PM_NOYIELD)) {
+        if (msg.message == WM_QUIT) {
+            PostQuitMessage(static_cast<int>(msg.wParam));
+            break;
+        }
+        if (msg.message != WM_INPUT) {
+            ++drained;
+            continue;
+        }
         if (GET_RAWINPUT_CODE_WPARAM(msg.wParam) == RIM_INPUT && msg.lParam != 0) {
             cb(reinterpret_cast<HRAWINPUT>(msg.lParam));
         }
@@ -651,6 +860,10 @@ void applyBorderlessWindow(HWND hwnd, bool allowRaise) {
     if (wasTopmost) {
         SetWindowPos(hwnd, HWND_NOTOPMOST, monX, monY, monW, monH,
                      SWP_FRAMECHANGED | SWP_NOOWNERZORDER | SWP_NOACTIVATE);
+        if (allowRaise && isForeground) {
+            SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER | SWP_NOACTIVATE);
+        }
     } else if (allowRaise && isForeground) {
         SetWindowPos(hwnd, HWND_TOP, monX, monY, monW, monH,
                      SWP_FRAMECHANGED | SWP_NOOWNERZORDER | SWP_NOACTIVATE);

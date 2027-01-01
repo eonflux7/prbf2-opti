@@ -69,6 +69,11 @@ uint32_t g_deferredKeyUpCount = 0;
 const void* g_lastValidKbdHead = nullptr;
 std::atomic<bool> g_pendingMouseFocusReset{false};
 std::atomic<bool> g_mouseDeviceActive{false};
+std::atomic<bool> g_diMouseAcquired{false};
+std::atomic<uint32_t> g_suppressHeldBtnMask{0};
+std::atomic<double> g_suppressArmTimeMs{0.0};
+uint8_t g_prevMouseActive = 0;
+bool g_pendingActiveReclaim = false;
 std::atomic<bool> g_cursorClipped{false};
 std::atomic<uint64_t> g_cursorClipApplies{0};
 std::atomic<bool> g_rhooksCached{false};
@@ -113,7 +118,7 @@ bool isHudMenuLoading() {
 // Version-safe detection of active rhooks.dll hardware OS cursor:
 // rhooks zeroes BF2HudManager::m_pointerWidth/Height (+0x154/+0x158) exclusively when
 // HardwareMouseEnabled == 1 (vanilla PR sets 25.0f in generalhudsettings.con / 32.0f in ctor).
-bool isRhooksHardwareCursorActive() {
+bool isRhooksHardwareCursorActiveIgnoringFocus() {
     if (!g_exeBase || !isRhooksLoaded() || isSwiffMenuActive()) return false;
     const auto* hudMgr = *reinterpret_cast<const uint8_t* volatile*>(
         g_exeBase + proffsets::exe::kGlobal_HudManager);
@@ -124,6 +129,49 @@ bool isRhooksHardwareCursorActive() {
     const float ptrW = *reinterpret_cast<const float*>(hudMgr + proffsets::exe::kHudMgr_PointerWidthOff);
     const float ptrH = *reinterpret_cast<const float*>(hudMgr + proffsets::exe::kHudMgr_PointerHeightOff);
     return ptrW == 0.0f && ptrH == 0.0f;
+}
+
+bool isRhooksHardwareCursorActive() {
+    if (!isAppFocused()) return false;
+    return isRhooksHardwareCursorActiveIgnoringFocus();
+}
+
+CursorPolicy queryCursorPolicy() {
+    if (!isAppFocused()) {
+        return CursorPolicy::ForceArrow;
+    }
+    if (isRhooksHardwareCursorActiveIgnoringFocus()) {
+        return CursorPolicy::KeepCurrent;
+    }
+    if (isRawMouseRegistered() &&
+        g_mouseDeviceActive.load(std::memory_order_relaxed) &&
+        !isSwiffMenuActive() &&
+        !isHudMenuLoading()) {
+        return CursorPolicy::ForceHidden;
+    }
+    return CursorPolicy::PassThrough;
+}
+
+void armHeldButtonSuppression(uint32_t extraMask);
+
+bool onMouseActivate(UINT mouseMsg) {
+    if (!g_exeBase) return false;
+    void* gameClient = *reinterpret_cast<void* volatile*>(
+        g_exeBase + proffsets::exe::kGlobal_GameClient);
+    if (!gameClient || isSwiffMenuActive() ||
+        isRhooksHardwareCursorActiveIgnoringFocus() || isHudMenuLoading()) {
+        return false;
+    }
+    uint32_t extraMask = 0;
+    if (mouseMsg == WM_LBUTTONDOWN || mouseMsg == WM_LBUTTONDBLCLK) {
+        extraMask = (1u << 0);
+    } else if (mouseMsg == WM_RBUTTONDOWN || mouseMsg == WM_RBUTTONDBLCLK) {
+        extraMask = (1u << 1);
+    } else if (mouseMsg == WM_MBUTTONDOWN || mouseMsg == WM_MBUTTONDBLCLK) {
+        extraMask = (1u << 2);
+    }
+    armHeldButtonSuppression(extraMask);
+    return true;
 }
 
 void applyHardwareCursorOverrideIfReady() {
@@ -255,6 +303,7 @@ double g_axisQuantRem[2] = {0.0, 0.0};
 uint32_t g_axisIdleTicks[2] = {0, 0};
 
 std::atomic<uint64_t> g_rawPacketCount{0};
+std::atomic<uint64_t> g_rawAnyPacketCount{0};
 std::atomic<uint64_t> g_kbdOverflowDrains{0};
 std::atomic<uint64_t> g_zoomSensScaledCalls{0};
 std::atomic<uint64_t> g_preservedMouseTaps{0};
@@ -263,6 +312,8 @@ std::atomic<uint64_t> g_axisQuantAdjusted{0};
 std::atomic<uint64_t> g_postPacerDrains{0};
 std::atomic<uint64_t> g_preRenderDrains{0};
 
+using FnMouseActivate = bool(__thiscall*)(void* thisPtr);
+using FnMouseDeActivate = bool(__thiscall*)(void* thisPtr);
 using FnMouseUpdate = void(__thiscall*)(void* thisPtr, float dt);
 using FnMousePeakXY = void(__thiscall*)(void* thisPtr, float* outX, float* outY);
 using FnKbdUpdate = void(__thiscall*)(void* thisPtr, float dt);
@@ -271,6 +322,8 @@ using FnListClear = void(__thiscall*)(void* listPtr);
 using FnSoldierGetMouseMod = float(__thiscall*)(void* soldier);
 using FnPlayerActionSet = void(__thiscall*)(void* actionPtr, const void* playerInput);
 
+FnMouseActivate g_origMouseActivate = nullptr;
+FnMouseDeActivate g_origMouseDeActivate = nullptr;
 FnMouseUpdate g_origMouseUpdate = nullptr;
 FnMousePeakXY g_origMousePeakXY = nullptr;
 FnKbdUpdate g_origKbdUpdate = nullptr;
@@ -281,6 +334,31 @@ double nowMs() {
     LARGE_INTEGER li{};
     QueryPerformanceCounter(&li);
     return static_cast<double>(li.QuadPart) / g_qpcFreqMs;
+}
+
+void flushRawMouseQueues() {
+    g_deferredBtnUpMask = 0;
+    if (g_rawCsInit) {
+        EnterCriticalSection(&g_rawCs);
+        g_incomingEvents.clear();
+        g_sampleQueue.clear();
+        g_peakQueue.clear();
+        g_pollTimeMs = 0.0;
+        g_sampleTimeMs = 0.0;
+        g_wheelAccum = 0;
+        LeaveCriticalSection(&g_rawCs);
+    }
+}
+
+void armHeldButtonSuppression(uint32_t extraMask) {
+    uint32_t mask = extraMask;
+    if (GetAsyncKeyState(VK_LBUTTON) & 0x8000) mask |= (1u << 0);
+    if (GetAsyncKeyState(VK_RBUTTON) & 0x8000) mask |= (1u << 1);
+    if (GetAsyncKeyState(VK_MBUTTON) & 0x8000) mask |= (1u << 2);
+    if (mask != 0) {
+        g_suppressHeldBtnMask.fetch_or(mask, std::memory_order_acq_rel);
+        g_suppressArmTimeMs.store(nowMs(), std::memory_order_release);
+    }
 }
 
 bool isPureMotion(const RawEvent& ev) {
@@ -305,6 +383,7 @@ void compactQueuePreserveButtons(std::vector<RawEvent>& q) {
 }
 
 void processRawMouseData(const RAWMOUSE& m) {
+    g_rawAnyPacketCount.fetch_add(1, std::memory_order_relaxed);
     RawEvent ev{};
     // On absolute-mode events (RDP/tablets/Steam Input/Wine virtual mouse), zero relative
     // motion instead of returning early so button clicks and scroll wheel are preserved.
@@ -329,6 +408,27 @@ void processRawMouseData(const RAWMOUSE& m) {
     if (bf & RI_MOUSE_BUTTON_4_UP)        ev.buttonUpMask   |= (1u << 3);
     if (bf & RI_MOUSE_BUTTON_5_DOWN)      ev.buttonDownMask |= (1u << 4);
     if (bf & RI_MOUSE_BUTTON_5_UP)        ev.buttonUpMask   |= (1u << 4);
+
+    // Suppress held button DOWN events carried over from click-to-focus until UP arrives
+    // (or safety expiry verifies the button is already released so nothing can ever wedge).
+    uint32_t suppress = g_suppressHeldBtnMask.load(std::memory_order_relaxed);
+    if (suppress != 0) {
+        if (ev.buttonUpMask) {
+            suppress = g_suppressHeldBtnMask.fetch_and(~ev.buttonUpMask, std::memory_order_acq_rel) &
+                       ~ev.buttonUpMask;
+        }
+        if (suppress != 0 && (ev.timeMs - g_suppressArmTimeMs.load(std::memory_order_relaxed)) >= 250.0) {
+            uint32_t stillDown = 0;
+            if ((suppress & (1u << 0)) && (GetAsyncKeyState(VK_LBUTTON) & 0x8000)) stillDown |= (1u << 0);
+            if ((suppress & (1u << 1)) && (GetAsyncKeyState(VK_RBUTTON) & 0x8000)) stillDown |= (1u << 1);
+            if ((suppress & (1u << 2)) && (GetAsyncKeyState(VK_MBUTTON) & 0x8000)) stillDown |= (1u << 2);
+            const uint32_t cleared = suppress & ~stillDown;
+            if (cleared) {
+                suppress = g_suppressHeldBtnMask.fetch_and(~cleared, std::memory_order_acq_rel) & ~cleared;
+            }
+        }
+        ev.buttonDownMask &= ~suppress;
+    }
 
     if (ev.dx == 0 && ev.dy == 0 && rawWheelDelta == 0 &&
         ev.buttonDownMask == 0 && ev.buttonUpMask == 0) {
@@ -411,7 +511,9 @@ void onFocusChanged(bool focused, HWND) {
     if (!focused) {
         releaseCursorClip();
         g_pendingMouseFocusReset.store(true, std::memory_order_release);
-        g_deferredBtnUpMask = 0;
+        g_suppressHeldBtnMask.store(0, std::memory_order_release);
+        g_prevMouseActive = 0;
+        g_pendingActiveReclaim = false;
         std::memset(g_deferredKeyUp, 0, sizeof(g_deferredKeyUp));
         g_deferredKeyUpCount = 0;
         g_lastValidKbdHead = nullptr;
@@ -419,16 +521,9 @@ void onFocusChanged(bool focused, HWND) {
         g_axisQuantRem[1] = 0.0;
         g_axisIdleTicks[0] = 0;
         g_axisIdleTicks[1] = 0;
-        if (g_rawCsInit) {
-            EnterCriticalSection(&g_rawCs);
-            g_incomingEvents.clear();
-            g_sampleQueue.clear();
-            g_peakQueue.clear();
-            g_pollTimeMs = 0.0;
-            g_sampleTimeMs = 0.0;
-            g_wheelAccum = 0;
-            LeaveCriticalSection(&g_rawCs);
-        }
+        flushRawMouseQueues();
+    } else {
+        armHeldButtonSuppression(0);
     }
 }
 
@@ -782,13 +877,83 @@ void __fastcall hookMousePeakXYAxis(void* thisPtr, void* /*edx*/, float* outX, f
     if (outY) *outY = y;
 }
 
+bool __fastcall hookMouseActivate(void* thisPtr, void* /*edx*/) {
+    auto* self = static_cast<uint8_t*>(thisPtr);
+    void* diDev = *reinterpret_cast<void**>(self + 0xD0);
+    if (!diDev) return false;
+    if (isRawMouseRegistered()) {
+        if (self[0x30] == 0) {
+            if (!isAppFocused()) {
+                syncFocusFromForeground();
+            }
+            if (isAppFocused()) {
+                self[0x30] = 1;
+                g_mouseDeviceActive.store(true, std::memory_order_relaxed);
+                ensureRawMouseRegistered(false);
+            }
+        }
+        return true;
+    }
+    const bool r = g_origMouseActivate ? g_origMouseActivate(thisPtr) : false;
+    const bool active = (self[0x30] != 0);
+    g_mouseDeviceActive.store(active, std::memory_order_relaxed);
+    if (active) {
+        g_diMouseAcquired.store(true, std::memory_order_release);
+    }
+    return r;
+}
+
+bool __fastcall hookMouseDeActivate(void* thisPtr, void* /*edx*/) {
+    auto* self = static_cast<uint8_t*>(thisPtr);
+    void* diDev = *reinterpret_cast<void**>(self + 0xD0);
+    if (!diDev) return false;
+    const bool wasActive = (self[0x30] != 0);
+    if (isRawMouseRegistered() && !g_diMouseAcquired.load(std::memory_order_acquire)) {
+        if (wasActive) {
+            self[0x30] = 0;
+            g_mouseDeviceActive.store(false, std::memory_order_relaxed);
+            if (g_exeBase) {
+                auto fnClear = reinterpret_cast<FnListClear>(g_exeBase + 0x060320); // 0x00460320
+                fnClear(self + 0xD8);
+            }
+            *reinterpret_cast<uint32_t*>(self + 0x10) = 0;
+            *reinterpret_cast<uint32_t*>(self + 0x14) = 0;
+            auto* axesClr = reinterpret_cast<float*>(self + 0x18);
+            axesClr[0] = 0.0f;
+            axesClr[1] = 0.0f;
+            axesClr[2] = 0.0f;
+            axesClr[3] = 0.0f;
+            flushRawMouseQueues();
+            releaseCursorClip();
+        }
+        return true;
+    }
+    const bool r = g_origMouseDeActivate ? g_origMouseDeActivate(thisPtr) : false;
+    g_diMouseAcquired.store(false, std::memory_order_release);
+    g_mouseDeviceActive.store(self[0x30] != 0, std::memory_order_relaxed);
+    if (wasActive) {
+        flushRawMouseQueues();
+        releaseCursorClip();
+    }
+    return r;
+}
+
 void __fastcall hookMouseUpdate(void* thisPtr, void* /*edx*/, float dt) {
     if (!isRawMouseRegistered()) {
-        if (g_origMouseUpdate) g_origMouseUpdate(thisPtr, dt);
+        if (g_origMouseUpdate) {
+            g_origMouseUpdate(thisPtr, dt);
+            auto* self = static_cast<uint8_t*>(thisPtr);
+            if (self[0x30] != 0) {
+                g_diMouseAcquired.store(true, std::memory_order_release);
+            }
+        }
         return;
     }
 
     auto* self = static_cast<uint8_t*>(thisPtr);
+    if (dt <= 0.0f) {
+        syncFocusFromForeground();
+    }
     // Clear live MouseDevice button/axis state after focus loss so holding LMB/RMB/M4/M5 across
     // Alt-Tab or overlay focus theft can never stick a button DOWN (Raw Input bypasses DIERR_INPUTLOST).
     if (g_pendingMouseFocusReset.exchange(false, std::memory_order_acq_rel)) {
@@ -799,18 +964,16 @@ void __fastcall hookMouseUpdate(void* thisPtr, void* /*edx*/, float dt) {
         axesClr[1] = 0.0f;
         axesClr[2] = 0.0f;
         axesClr[3] = 0.0f;
+        flushRawMouseQueues();
     }
-    static uint8_t s_prevActive = 0;
-    static bool s_pendingActiveReclaim = false;
     uint8_t curActive = self[0x30];
     const uint32_t coopMode = *reinterpret_cast<const uint32_t*>(self + 0x08); // 0 = IDM_EXCLUSIVE
     g_mouseDeviceActive.store(curActive != 0, std::memory_order_relaxed);
-    if (curActive != 0) {
-        syncFocusFromForeground();
+    if (dt <= 0.0f) {
+        updateCursorClip(curActive != 0, coopMode);
     }
-    updateCursorClip(curActive != 0, coopMode);
-    if (curActive != 0 && s_prevActive == 0) {
-        s_pendingActiveReclaim = true;
+    if (curActive != 0 && g_prevMouseActive == 0) {
+        g_pendingActiveReclaim = true;
         // Flush stale menu/spawn-map state so returning to active 3D look never fires a ghost click or jerk.
         *reinterpret_cast<uint32_t*>(self + 0x10) = 0;
         *reinterpret_cast<uint32_t*>(self + 0x14) = 0;
@@ -819,17 +982,9 @@ void __fastcall hookMouseUpdate(void* thisPtr, void* /*edx*/, float dt) {
         axesClr[1] = 0.0f;
         axesClr[2] = 0.0f;
         axesClr[3] = 0.0f;
-        g_deferredBtnUpMask = 0;
-        EnterCriticalSection(&g_rawCs);
-        g_incomingEvents.clear();
-        g_sampleQueue.clear();
-        g_peakQueue.clear();
-        g_pollTimeMs = 0.0;
-        g_sampleTimeMs = 0.0;
-        g_wheelAccum = 0;
-        LeaveCriticalSection(&g_rawCs);
+        flushRawMouseQueues();
     }
-    s_prevActive = curActive;
+    g_prevMouseActive = curActive;
     if (curActive == 0) return; // !m_active
     void* diDev = *reinterpret_cast<void**>(self + 0xD0);
     if (!diDev) return; // !m_device
@@ -963,28 +1118,29 @@ void __fastcall hookMouseUpdate(void* thisPtr, void* /*edx*/, float dt) {
     static uint64_t s_lastRawPkts = 0;
     static uint64_t s_lastLegacyAct = 0;
 
+    const bool isFgGame = isAppFocused() && GetForegroundWindow() == getGameHwnd();
     const uint32_t curEpoch = getFocusGainEpoch();
     bool reclaimedNow = false;
-    if (!s_reclaimedAfterInit || curEpoch != s_seenFocusEpoch || s_pendingActiveReclaim) {
+    if (isFgGame && (!s_reclaimedAfterInit || curEpoch != s_seenFocusEpoch || g_pendingActiveReclaim)) {
         if (ensureRawMouseRegistered(true)) {
             reclaimedNow = true;
             s_reclaimedAfterInit = true;
-            s_pendingActiveReclaim = false;
+            g_pendingActiveReclaim = false;
             s_seenFocusEpoch = curEpoch;
             s_deferredReclaimAtMs = now + 250.0;
             s_lastActivityCheckMs = now;
             s_watchdogBackoffMs = 150.0;
-            s_lastRawPkts = g_rawPacketCount.load(std::memory_order_relaxed);
+            s_lastRawPkts = g_rawAnyPacketCount.load(std::memory_order_relaxed);
             s_lastLegacyAct = getLegacyMouseActivity();
         }
-    } else if (s_deferredReclaimAtMs > 0.0 && now >= s_deferredReclaimAtMs) {
+    } else if (isFgGame && s_deferredReclaimAtMs > 0.0 && now >= s_deferredReclaimAtMs) {
         s_deferredReclaimAtMs = 0.0;
         if (!isRawMouseOwnedByGameWindow()) {
             reclaimedNow = ensureRawMouseRegistered(true);
         }
-    } else if (isAppFocused() && now - s_lastActivityCheckMs >= s_watchdogBackoffMs) {
+    } else if (isFgGame && now - s_lastActivityCheckMs >= s_watchdogBackoffMs) {
         s_lastActivityCheckMs = now;
-        uint64_t curRaw = g_rawPacketCount.load(std::memory_order_relaxed);
+        uint64_t curRaw = g_rawAnyPacketCount.load(std::memory_order_relaxed);
         uint64_t curLegacy = getLegacyMouseActivity();
         if (curRaw != s_lastRawPkts) {
             s_watchdogBackoffMs = 150.0;
@@ -1226,15 +1382,37 @@ void installInputQol(uintptr_t exeBase, uintptr_t rendBase, const QolConfig& cfg
 
             if (mouseUpdTramp && mousePeakTramp) {
                 peakHooked = true;
+                static const uint8_t kMouseActExpected[9] = {
+                    0x56, 0x8B, 0xF1, 0x8B, 0x86, 0xD0, 0x00, 0x00, 0x00
+                };
+                static const uint8_t kMouseDeActExpected[10] = {
+                    0x53, 0x56, 0x8B, 0xF1, 0x8B, 0x86, 0xD0, 0x00, 0x00, 0x00
+                };
+                void* mouseActTarget = reinterpret_cast<void*>(exeBase + proffsets::exe::kFn_MouseDevice_Activate);
+                void* mouseDeActTarget = reinterpret_cast<void*>(exeBase + proffsets::exe::kFn_MouseDevice_DeActivate);
+                void* actTramp = installDetour(mouseActTarget,
+                                               reinterpret_cast<const void*>(&hookMouseActivate),
+                                               kMouseActExpected, sizeof(kMouseActExpected),
+                                               reinterpret_cast<void**>(&g_origMouseActivate));
+                void* deActTramp = installDetour(mouseDeActTarget,
+                                                 reinterpret_cast<const void*>(&hookMouseDeActivate),
+                                                 kMouseDeActExpected, sizeof(kMouseDeActExpected),
+                                                 reinterpret_cast<void**>(&g_origMouseDeActivate));
+                if ((!actTramp || !deActTramp) && logFn) {
+                    logFn("raw_input: MouseDevice activate/deActivate hook partial (act=%d deact=%d)",
+                          actTramp ? 1 : 0, deActTramp ? 1 : 0);
+                }
+
                 registerRawInputCallback(&onRawInput);
-                registerSetCursorGuardCallback(&isRhooksHardwareCursorActive);
+                registerSetCursorGuardCallback(&queryCursorPolicy);
+                registerMouseActivateCallback(&onMouseActivate);
                 registerFocusCallback(&onFocusChanged);
                 focusRegistered = true;
                 requestRawMouseRegistration();
                 if (logFn) {
-                    logFn("raw_input: hooks installed (update=%p peakXY=%p zoom_sens=%d dropped_taps=%d hw_cursor=%d)",
-                          mouseUpdTarget, mousePeakTarget, cfg.zoomSensScale ? 1 : 0,
-                          cfg.fixDroppedTaps ? 1 : 0, g_hardwareCursorMode);
+                    logFn("raw_input: hooks installed (update=%p peakXY=%p act=%d deact=%d zoom_sens=%d dropped_taps=%d hw_cursor=%d)",
+                          mouseUpdTarget, mousePeakTarget, actTramp ? 1 : 0, deActTramp ? 1 : 0,
+                          cfg.zoomSensScale ? 1 : 0, cfg.fixDroppedTaps ? 1 : 0, g_hardwareCursorMode);
                 }
             } else {
                 if (logFn) logFn("raw_input: failed to install MouseDevice detours");
@@ -1245,7 +1423,7 @@ void installInputQol(uintptr_t exeBase, uintptr_t rendBase, const QolConfig& cfg
     }
 
     if (g_hardwareCursorMode >= 0) {
-        registerSetCursorGuardCallback(&isRhooksHardwareCursorActive);
+        registerSetCursorGuardCallback(&queryCursorPolicy);
         registerMainThreadTickCallback(&applyHardwareCursorOverrideIfReady);
         if (logFn) {
             logFn("hardware_cursor: override armed (mode=%d -> pr.hardwaremouse %d once in-game)",

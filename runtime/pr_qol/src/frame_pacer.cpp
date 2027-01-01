@@ -131,6 +131,16 @@ FnDwmGetCompositionTimingInfo g_fnDwmGetTiming = nullptr;
 bool g_dwmAttempted = false;
 bool g_dwmFailed = false;
 
+std::atomic<bool> g_resetFrameAnchor{false};
+std::atomic<uint32_t> g_dwmMonCheckEpoch{1};
+bool g_dwmMonCacheValid = false;
+uint32_t g_dwmMonCachedEpoch = 0;
+HWND g_dwmMonCachedHwnd = nullptr;
+int64_t g_dwmMonLastCheckQpc = 0;
+double g_dwmMonCachedDwmHz = 0.0;
+bool g_dwmMonCachedOk = true;
+bool g_latentMixedHzLogged = false;
+
 using FnDemoGetFrameTime = double(__thiscall*)(void* demoPtr, double engineFrameTime);
 using FnDemoShouldLockFps = uint8_t(__thiscall*)(void* demoPtr);
 using FnFrameInterpUpdate = void(__thiscall*)(void* thisPtr, int ticks);
@@ -204,6 +214,10 @@ void setTimerPeriodActive(bool active) {
 }
 
 void onPacerFocusChanged(bool focused, HWND) {
+    if (focused) {
+        g_resetFrameAnchor.store(true, std::memory_order_release);
+        g_dwmMonCheckEpoch.fetch_add(1, std::memory_order_release);
+    }
     if (!g_timerMgmtActive.load(std::memory_order_acquire)) return;
     setTimerPeriodActive(focused);
 }
@@ -294,12 +308,131 @@ void ensureDwmTimingLoaded() {
     }
 }
 
-void sleepUntilDeadline(int64_t deadline) {
-    int64_t now = qpcNow();
-    if (now >= deadline) return;
+// Cached check: DwmGetCompositionTimingInfo(nullptr, &ti) always reports the primary monitor's
+// refresh rate. Re-evaluates only on focus gain, HWND change, DWM Hz shift, or every ~2 seconds.
+bool isGameMonitorPrimaryRefresh(HWND hwnd, uint32_t dwmHzNum, uint32_t dwmHzDen, int64_t nowQpc) {
+    if (dwmHzNum == 0 || dwmHzDen == 0) {
+        if (!g_latentMixedHzLogged && g_logFn) {
+            g_latentMixedHzLogged = true;
+            g_logFn("frame_pacer: latent_vsync skipped (invalid DWM refresh ratio %u/%u)",
+                    dwmHzNum, dwmHzDen);
+        }
+        return false;
+    }
 
+    const double dwmHz = static_cast<double>(dwmHzNum) / static_cast<double>(dwmHzDen);
+    const uint32_t epoch = g_dwmMonCheckEpoch.load(std::memory_order_acquire);
+    const bool cacheStale =
+        !g_dwmMonCacheValid ||
+        (epoch != g_dwmMonCachedEpoch) ||
+        (hwnd != g_dwmMonCachedHwnd) ||
+        (nowQpc - g_dwmMonLastCheckQpc >= g_qpcFreq * 2) ||
+        (std::fabs(dwmHz - g_dwmMonCachedDwmHz) > 0.5);
+
+    if (!cacheStale) {
+        return g_dwmMonCachedOk;
+    }
+
+    g_dwmMonCacheValid = true;
+    g_dwmMonCachedEpoch = epoch;
+    g_dwmMonCachedHwnd = hwnd;
+    g_dwmMonLastCheckQpc = nowQpc;
+    g_dwmMonCachedDwmHz = dwmHz;
+
+    bool ok = true;
+    if (hwnd) {
+        HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if (mon) {
+            MONITORINFOEXW mi{};
+            mi.cbSize = sizeof(mi);
+            if (GetMonitorInfoW(mon, &mi)) {
+                if ((mi.dwFlags & MONITORINFOF_PRIMARY) == 0) {
+                    DEVMODEW dm{};
+                    dm.dmSize = sizeof(dm);
+                    if (EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm) &&
+                        dm.dmDisplayFrequency > 1) {
+                        const double monHz = static_cast<double>(dm.dmDisplayFrequency);
+                        if (std::fabs(monHz - dwmHz) > 1.0) {
+                            ok = false;
+                            if (!g_latentMixedHzLogged && g_logFn) {
+                                g_latentMixedHzLogged = true;
+                                g_logFn("frame_pacer: latent_vsync disabled on non-primary monitor (monitor=%.1fHz vs DWM=%.1fHz); falling back to normal pacing",
+                                        monHz, dwmHz);
+                            }
+                        }
+                    } else {
+                        ok = false;
+                    }
+                }
+            }
+        }
+    }
+
+    g_dwmMonCachedOk = ok;
+    return ok;
+}
+
+// Returns true if woken early by a focus gain while allowMsgWake is enabled.
+bool sleepUntilDeadline(int64_t deadline, bool allowMsgWake = false) {
+    int64_t now = qpcNow();
+    if (now >= deadline) return false;
+
+    const bool focusedAtStart = isAppFocused();
     const double spinMarginSec = std::clamp(g_emaOversleepSec, 0.0005, 0.0025);
-    const int64_t spinMarginTicks = static_cast<int64_t>(spinMarginSec * static_cast<double>(g_qpcFreq));
+    const int64_t spinMarginTicks = focusedAtStart
+        ? static_cast<int64_t>(spinMarginSec * static_cast<double>(g_qpcFreq))
+        : 0;
+
+    if (allowMsgWake) {
+        // Unfocused pacing: wake only on QS_SENDMESSAGE (focus/activation messages such as
+        // WM_MOUSEACTIVATE / WM_ACTIVATEAPP / WM_SETFOCUS) in a bounded loop so WM_MOUSEMOVE,
+        // WM_TIMER, or stale QS_PAINT can never defeat fps_cap_unfocused or busy-spin.
+        int sendWakes = 0;
+        while (true) {
+            now = qpcNow();
+            if (now >= deadline) return false;
+            const double waitSec = static_cast<double>(deadline - now) / static_cast<double>(g_qpcFreq);
+            const bool useMsgWait = (sendWakes < 4);
+            bool earlySendMsg = false;
+
+            if (g_waitTimer) {
+                LARGE_INTEGER due{};
+                due.QuadPart = -static_cast<LONGLONG>(waitSec * 10000000.0);
+                if (due.QuadPart >= 0 || !SetWaitableTimer(g_waitTimer, &due, 0, nullptr, nullptr, FALSE)) {
+                    return false;
+                }
+                const DWORD timeoutMs = static_cast<DWORD>(waitSec * 1000.0) + 50u;
+                const DWORD waitRc = useMsgWait
+                    ? MsgWaitForMultipleObjects(1, &g_waitTimer, FALSE, timeoutMs, QS_SENDMESSAGE)
+                    : WaitForSingleObject(g_waitTimer, timeoutMs);
+                g_timerWaits.fetch_add(1, std::memory_order_relaxed);
+                earlySendMsg = (useMsgWait && waitRc == WAIT_OBJECT_0 + 1);
+            } else {
+                DWORD ms = static_cast<DWORD>(waitSec * 1000.0);
+                if (ms < 1) return false;
+                if (useMsgWait) {
+                    const DWORD waitRc = MsgWaitForMultipleObjects(0, nullptr, FALSE, ms, QS_SENDMESSAGE);
+                    g_timerWaits.fetch_add(1, std::memory_order_relaxed);
+                    earlySendMsg = (waitRc == WAIT_OBJECT_0);
+                } else {
+                    Sleep(ms);
+                    g_timerWaits.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+
+            if (!earlySendMsg) {
+                return false;
+            }
+            ++sendWakes;
+            // Non-destructively dispatch sent messages without touching posted messages or WM_QUIT.
+            MSG msg{};
+            PeekMessageA(&msg, nullptr, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
+            HWND hwnd = getGameHwnd();
+            if (isAppFocused() || (hwnd && GetForegroundWindow() == hwnd)) {
+                return true;
+            }
+        }
+    }
 
     int64_t remaining = deadline - now;
     if (remaining > spinMarginTicks) {
@@ -324,7 +457,8 @@ void sleepUntilDeadline(int64_t deadline) {
             }
         }
         now = qpcNow();
-        if (waited) {
+        // Never pollute g_emaOversleepSec with unfocused 15.6ms timer-granularity sleeps
+        if (waited && focusedAtStart && isAppFocused()) {
             const double oversleepSec = static_cast<double>(now - targetWakeQpc) / static_cast<double>(g_qpcFreq);
             if (oversleepSec > 0.0) {
                 const double sample = std::clamp(oversleepSec + 0.00025, 0.0005, 0.0025);
@@ -335,24 +469,35 @@ void sleepUntilDeadline(int64_t deadline) {
         }
     }
 
-    // Short precision QPC spin for final sub-millisecond alignment
+    if (!focusedAtStart || !isAppFocused()) {
+        return false;
+    }
+
+    // Short precision QPC spin for final sub-millisecond alignment (focused only)
     while (now < deadline) {
         _mm_pause();
         now = qpcNow();
     }
+    return false;
 }
 
 void paceToTargetSec(double targetSec) {
     int64_t now = qpcNow();
+    if (g_resetFrameAnchor.exchange(false, std::memory_order_acq_rel)) {
+        g_lastFrameQpc = 0;
+    }
     const bool validTarget = (targetSec > 0.0 && targetSec <= 1.0);
+    const bool focused = isAppFocused();
 
     // Mode 2 (opt-in): Latent VSync — align wake deadline to DWM VBlank minus measured work time
-    if (g_cfg.pacerMode == 2 && isAppFocused() && !isInMainMenu()) {
+    if (g_cfg.pacerMode == 2 && focused && !isInMainMenu()) {
         ensureDwmTimingLoaded();
         if (!g_dwmFailed && g_fnDwmGetTiming) {
             LocalDwmTimingInfo ti{};
             ti.cbSize = sizeof(ti);
-            if (SUCCEEDED(g_fnDwmGetTiming(nullptr, &ti)) && ti.qpcRefreshPeriod > 0) {
+            if (SUCCEEDED(g_fnDwmGetTiming(nullptr, &ti)) && ti.qpcRefreshPeriod > 0 &&
+                isGameMonitorPrimaryRefresh(getGameHwnd(), ti.rateRefresh.uiNumerator,
+                                            ti.rateRefresh.uiDenominator, now)) {
                 const int64_t period = static_cast<int64_t>(ti.qpcRefreshPeriod);
                 const int64_t workTicks = static_cast<int64_t>(
                     std::clamp(g_emaWorkSec, 0.001, 0.050) * static_cast<double>(g_qpcFreq));
@@ -371,7 +516,7 @@ void paceToTargetSec(double targetSec) {
                     deadline = vblank - leadTicks;
                 }
                 if (deadline > now && (deadline - now) <= period * 2) {
-                    sleepUntilDeadline(deadline);
+                    sleepUntilDeadline(deadline, false);
                     now = qpcNow();
                     g_lastFrameQpc = now;
                     g_frameWorkStartQpc = now;
@@ -385,11 +530,11 @@ void paceToTargetSec(double targetSec) {
 
     // Mode 1 (opt-in): Reflex-style GPU anti-bloat when uncapped & GPU-bound on default queue (2)
     if (!validTarget && g_cfg.pacerMode == 1 && g_cfg.renderAheadLimit == 0 &&
-        isAppFocused() && g_emaFenceWaitSec > 0.0005) {
+        focused && g_emaFenceWaitSec > 0.0005) {
         const double delaySec = std::clamp(g_emaFenceWaitSec - 0.0005, 0.0, 0.012);
         const int64_t delayTicks = static_cast<int64_t>(delaySec * static_cast<double>(g_qpcFreq));
         if (delayTicks > 0) {
-            sleepUntilDeadline(now + delayTicks);
+            sleepUntilDeadline(now + delayTicks, false);
             now = qpcNow();
             g_reflexSleeps.fetch_add(1, std::memory_order_relaxed);
             g_pacedFrames.fetch_add(1, std::memory_order_relaxed);
@@ -421,8 +566,14 @@ void paceToTargetSec(double targetSec) {
         return;
     }
 
-    sleepUntilDeadline(deadline);
+    const bool allowMsgWake = !focused;
+    const bool msgWoke = sleepUntilDeadline(deadline, allowMsgWake);
     now = qpcNow();
+    if (msgWoke) {
+        // Woke early on queued Win32 message while unfocused; don't push anchor into the future
+        g_frameWorkStartQpc = now;
+        return;
+    }
 
     // Advance target anchor cleanly, clamping drift if overslept > half frame
     g_lastFrameQpc = (now - deadline > targetTicks / 2) ? now : deadline;

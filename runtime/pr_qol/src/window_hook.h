@@ -7,10 +7,18 @@
 
 namespace prqol {
 
+enum class CursorPolicy {
+    PassThrough,
+    KeepCurrent,
+    ForceArrow,
+    ForceHidden,
+};
+
 using RawInputCallback = void (*)(HRAWINPUT hRawInput);
 using FocusCallback = void (*)(bool focused, HWND hwnd);
 using KeyCallback = void (*)(uint32_t vkCode, bool isSysKey, HWND hwnd);
-using SetCursorGuardCallback = bool (*)();
+using SetCursorGuardCallback = CursorPolicy (*)();
+using MouseActivateCallback = bool (*)(UINT mouseMsg);
 using MainThreadTickCallback = void (*)();
 
 bool installWindowHook(uintptr_t exeBase, LogFn logFn);
@@ -18,6 +26,7 @@ void registerRawInputCallback(RawInputCallback cb);
 void registerFocusCallback(FocusCallback cb);
 void registerKeyCallback(KeyCallback cb);
 void registerSetCursorGuardCallback(SetCursorGuardCallback cb);
+void registerMouseActivateCallback(MouseActivateCallback cb);
 void registerMainThreadTickCallback(MainThreadTickCallback cb);
 
 HWND getGameHwnd();

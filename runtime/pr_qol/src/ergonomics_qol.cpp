@@ -42,8 +42,18 @@ HANDLE g_audioThread = nullptr;
 
 bool g_attenuated = false;
 float g_savedSessionVol = 1.0f;
+float g_lastWrittenVol = -1.0f;
 float g_currentFactor = 1.0f;
 uint32_t g_appliedEndpointEpoch = 0;
+
+// Verified retail PRBF2.exe 0x004014EF..0x004014FD (BF2::handleInGameWinMessages):
+//   80 7D F8 00    cmp byte ptr [ebp-8], 0
+//   8B 10          mov edx, [eax]
+//   8B C8          mov ecx, eax
+//   75 65          jne 0x0040155E  (setMasterVolume(1.0f) + return)
+//   6A 00          push 0          (setMasterVolume(0.0f) + return)
+//   FF 52 1C       call [edx+0x1C]
+constexpr uintptr_t kPatch_UnfocusedMuteCheck = 0x0014EF;
 
 // ---------------------------------------------------------------------------
 // WASAPI process-level ISimpleAudioVolume controller
@@ -73,6 +83,13 @@ bool applyProcessVolumeFactor(float factor, bool forceRebind) {
     }
 
     bool applied = false;
+    const bool wasAttenuated = g_attenuated;
+    const float prevWrittenVol = g_lastWrittenVol;
+    float newSavedVol = g_savedSessionVol;
+    bool rebased = false;
+    float newLastWrittenVol = g_lastWrittenVol;
+    bool newAttenuated = g_attenuated;
+
     if (SUCCEEDED(hr) && sessionEnum) {
         int count = 0;
         sessionEnum->GetCount(&count);
@@ -92,23 +109,55 @@ bool applyProcessVolumeFactor(float factor, bool forceRebind) {
                                                        reinterpret_cast<void**>(&vol))) && vol) {
                         const bool wantAtten = (factor < 0.999f);
                         if (wantAtten) {
-                            if (!g_attenuated || forceRebind) {
+                            if (!wasAttenuated && !rebased) {
                                 float cur = 1.0f;
-                                if (!g_attenuated && SUCCEEDED(vol->GetMasterVolume(&cur))) {
-                                    g_savedSessionVol = std::clamp(cur, 0.0f, 1.0f);
+                                if (SUCCEEDED(vol->GetMasterVolume(&cur))) {
+                                    newSavedVol = std::clamp(cur, 0.0f, 1.0f);
+                                    rebased = true;
                                 }
-                                g_attenuated = true;
+                            } else if (wasAttenuated && !forceRebind && !rebased && prevWrittenVol >= 0.0f) {
+                                // Preserve manual Windows Volume Mixer adjustments made while attenuated
+                                float cur = 1.0f;
+                                if (SUCCEEDED(vol->GetMasterVolume(&cur))) {
+                                    cur = std::clamp(cur, 0.0f, 1.0f);
+                                    if (std::fabs(cur - prevWrittenVol) > 0.015f) {
+                                        if (prevWrittenVol > 0.01f && g_currentFactor > 0.01f) {
+                                            newSavedVol = std::clamp(cur / g_currentFactor, 0.0f, 1.0f);
+                                        } else {
+                                            // Was muted to ~0 and user manually unmuted to `cur`
+                                            newSavedVol = cur;
+                                        }
+                                        rebased = true;
+                                    }
+                                }
                             }
-                            const float target = std::clamp(g_savedSessionVol * factor, 0.0f, 1.0f);
+                            const float target = std::clamp(newSavedVol * factor, 0.0f, 1.0f);
                             if (SUCCEEDED(vol->SetMasterVolume(target, nullptr))) {
+                                newAttenuated = true;
+                                newLastWrittenVol = target;
                                 applied = true;
                             }
-                        } else if (g_attenuated || forceRebind) {
-                            const float restore = std::clamp(g_savedSessionVol, 0.0f, 1.0f);
+                        } else if (wasAttenuated || forceRebind) {
+                            if (wasAttenuated && !forceRebind && !rebased && prevWrittenVol >= 0.0f) {
+                                float cur = 1.0f;
+                                if (SUCCEEDED(vol->GetMasterVolume(&cur))) {
+                                    cur = std::clamp(cur, 0.0f, 1.0f);
+                                    if (std::fabs(cur - prevWrittenVol) > 0.015f) {
+                                        if (prevWrittenVol > 0.01f && g_currentFactor > 0.01f) {
+                                            newSavedVol = std::clamp(cur / g_currentFactor, 0.0f, 1.0f);
+                                        } else {
+                                            newSavedVol = cur;
+                                        }
+                                        rebased = true;
+                                    }
+                                }
+                            }
+                            const float restore = std::clamp(newSavedVol, 0.0f, 1.0f);
                             if (SUCCEEDED(vol->SetMasterVolume(restore, nullptr))) {
+                                newAttenuated = false;
+                                newLastWrittenVol = -1.0f;
                                 applied = true;
                             }
-                            g_attenuated = false;
                         }
                         vol->Release();
                     }
@@ -117,6 +166,12 @@ bool applyProcessVolumeFactor(float factor, bool forceRebind) {
             }
             ctrl->Release();
         }
+    }
+
+    if (applied) {
+        g_savedSessionVol = newSavedVol;
+        g_attenuated = newAttenuated;
+        g_lastWrittenVol = newLastWrittenVol;
     }
 
     if (sessionEnum) sessionEnum->Release();
@@ -146,62 +201,80 @@ bool pollInGameState() {
     return gameClient != nullptr;
 }
 
-DWORD WINAPI wasapiAudioWorker(LPVOID) {
-    HRESULT coHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    const bool needUninit = SUCCEEDED(coHr);
+void checkLoadCompleteFlash();
 
+DWORD WINAPI wasapiAudioWorker(LPVOID) {
+    const bool needAudioWorker =
+        (g_cfg.unfocusedVolume < 0.999f) || (g_cfg.loadingVolume < 0.999f) || (g_cfg.earplugsKey != 0);
     const bool trackLoading = (g_cfg.loadingVolume < 0.999f);
+    const bool pollLoad = trackLoading || g_cfg.flashOnLoad;
+
+    bool needUninit = false;
+    if (needAudioWorker) {
+        HRESULT coHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        needUninit = SUCCEEDED(coHr);
+    }
+
     constexpr float kRampStep = 0.12f; // ~125-150ms full 1.0 <-> 0.0 transition at 15ms cadence
 
     while (!g_stopAudioThread.load(std::memory_order_acquire)) {
-        if (trackLoading) {
-            g_inGameAudio.store(pollInGameState(), std::memory_order_release);
+        if (pollLoad) {
+            checkLoadCompleteFlash();
         }
 
-        const uint32_t ep = g_endpointEpoch.load(std::memory_order_acquire);
-        const bool endpointChanged = (ep != g_appliedEndpointEpoch);
-        const float target = computeTargetFactor();
+        if (needAudioWorker) {
+            const uint32_t ep = g_endpointEpoch.load(std::memory_order_acquire);
+            const bool endpointChanged = (ep != g_appliedEndpointEpoch);
+            const float target = computeTargetFactor();
 
-        if (endpointChanged || std::fabs(target - g_currentFactor) > 0.002f) {
-            const bool entering = (target < 0.999f) && (g_currentFactor >= 0.999f);
-            const bool leaving = (target >= 0.999f) && (g_currentFactor < 0.999f);
-            if (entering || leaving) {
-                g_duckTransitions.fetch_add(1, std::memory_order_relaxed);
-            }
-
-            float next = target;
-            if (!endpointChanged) {
-                const float diff = target - g_currentFactor;
-                if (std::fabs(diff) > kRampStep) {
-                    next = g_currentFactor + (diff > 0.0f ? kRampStep : -kRampStep);
+            if (endpointChanged || std::fabs(target - g_currentFactor) > 0.002f) {
+                float next = target;
+                if (!endpointChanged) {
+                    const float diff = target - g_currentFactor;
+                    if (std::fabs(diff) > kRampStep) {
+                        next = g_currentFactor + (diff > 0.0f ? kRampStep : -kRampStep);
+                    }
                 }
-            }
 
-            if (applyProcessVolumeFactor(next, endpointChanged)) {
-                g_currentFactor = next;
-                if (endpointChanged) {
-                    g_appliedEndpointEpoch = ep;
-                    g_endpointReapplies.fetch_add(1, std::memory_order_relaxed);
+                const bool wasDucked = (g_currentFactor < 0.999f);
+                if (applyProcessVolumeFactor(next, endpointChanged)) {
+                    g_currentFactor = next;
+                    const bool nowDucked = (next < 0.999f);
+                    if (nowDucked != wasDucked) {
+                        g_duckTransitions.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    if (endpointChanged) {
+                        g_appliedEndpointEpoch = ep;
+                        g_endpointReapplies.fetch_add(1, std::memory_order_relaxed);
+                    }
+                } else if (endpointChanged) {
+                    // Retry next wake/tick if session hasn't moved to new endpoint yet
+                    WaitForSingleObject(g_audioEvent, 50);
+                    continue;
+                } else if (target < 0.999f) {
+                    // No WASAPI session yet (early startup) while attenuation is desired:
+                    // keep g_currentFactor unchanged and retry so attenuation ramps in
+                    // as soon as BF2Audio creates its WASAPI session.
+                    WaitForSingleObject(g_audioEvent, 250);
+                    continue;
+                } else if (!g_attenuated) {
+                    g_currentFactor = next;
+                } else {
+                    WaitForSingleObject(g_audioEvent, 250);
+                    continue;
                 }
-            } else if (endpointChanged) {
-                // Retry next wake/tick if session hasn't moved to new endpoint yet
-                Sleep(50);
-                continue;
-            } else {
-                // No WASAPI session yet (early startup); advance state cleanly and recheck later
-                g_currentFactor = next;
-            }
 
-            if (std::fabs(target - g_currentFactor) > 0.002f) {
-                WaitForSingleObject(g_audioEvent, 15);
-                continue;
+                if (std::fabs(target - g_currentFactor) > 0.002f) {
+                    WaitForSingleObject(g_audioEvent, 15);
+                    continue;
+                }
             }
         }
 
-        WaitForSingleObject(g_audioEvent, trackLoading ? 150 : 500);
+        WaitForSingleObject(g_audioEvent, pollLoad ? 150 : 500);
     }
 
-    if (g_attenuated) {
+    if (needAudioWorker && g_attenuated) {
         applyProcessVolumeFactor(1.0f, true);
     }
     if (needUninit) CoUninitialize();
@@ -236,15 +309,17 @@ void onKeyDownErgonomics(uint32_t vkCode, bool /*isSysKey*/, HWND) {
 void checkLoadCompleteFlash() {
     if (!g_exeBase) return;
     const bool inGameNow = pollInGameState();
-    g_inGameAudio.store(inGameNow, std::memory_order_release);
+    const bool prevInGameAudio = g_inGameAudio.exchange(inGameNow, std::memory_order_acq_rel);
+    if (prevInGameAudio != inGameNow) {
+        signalAudioWorker();
+    }
 
-    if (!g_cfg.flashOnLoad) return;
+    if (!g_cfg.flashOnLoad || g_stopAudioThread.load(std::memory_order_acquire)) return;
     if (g_wasInGame.load(std::memory_order_relaxed) != inGameNow) {
         bool prev = g_wasInGame.exchange(inGameNow, std::memory_order_acq_rel);
         if (!prev && inGameNow) {
-            signalAudioWorker();
             HWND hwnd = getGameHwnd();
-            if (hwnd && !isAppFocused() && GetForegroundWindow() != hwnd) {
+            if (hwnd && IsWindow(hwnd) && !isAppFocused() && GetForegroundWindow() != hwnd) {
                 FLASHWINFO fi{};
                 fi.cbSize = sizeof(fi);
                 fi.hwnd = hwnd;
@@ -276,12 +351,42 @@ void installErgonomicsQol(uintptr_t exeBase, uintptr_t rendBase, const QolConfig
     g_cfg = cfg;
     g_logFn = logFn;
 
+    // Bypass retail unfocused hard-mute (setMasterVolume(0.0f)) ONLY when explicit partial
+    // background audio is requested (0.001 < unfocused_volume < 0.999).
+    // unfocused_volume == 1.0 means disabled (retail behavior); == 0.0 keeps retail mute as a
+    // guaranteed silence safety net if WASAPI is unavailable or fails.
+    if (exeBase && cfg.unfocusedVolume > 0.001f && cfg.unfocusedVolume < 0.999f) {
+        static const uint8_t kMuteExpected[15] = {
+            0x80, 0x7D, 0xF8, 0x00, // cmp byte ptr [ebp-8], 0
+            0x8B, 0x10,             // mov edx, [eax]
+            0x8B, 0xC8,             // mov ecx, eax
+            0x75, 0x65,             // jne 0x40155E
+            0x6A, 0x00,             // push 0
+            0xFF, 0x52, 0x1C        // call [edx+0x1C]
+        };
+        uint8_t* site = reinterpret_cast<uint8_t*>(exeBase + kPatch_UnfocusedMuteCheck);
+        if (verifyBytes(site, kMuteExpected, sizeof(kMuteExpected))) {
+            static const uint8_t kJmpShort = 0xEB; // jmp 0x40155E (setMasterVolume(1.0f))
+            if (writeBytes(site + 8, &kJmpShort, 1)) {
+                if (logFn) {
+                    logFn("wasapi_audio: bypassed retail unfocused hard-mute at %p (unfocused_volume=%.2f)",
+                          site + 8, cfg.unfocusedVolume);
+                }
+            }
+        } else if (logFn) {
+            logFn("wasapi_audio: unfocused hard-mute byte mismatch at %p", site);
+        }
+    }
+
     const bool needAudioWorker =
         (cfg.unfocusedVolume < 0.999f) || (cfg.loadingVolume < 0.999f) || (cfg.earplugsKey != 0);
+    const bool needWorker = needAudioWorker || cfg.flashOnLoad;
 
-    if (needAudioWorker) {
+    if (needWorker) {
+        const bool inGameNow = pollInGameState();
         g_focused.store(isAppFocused(), std::memory_order_release);
-        g_inGameAudio.store(pollInGameState(), std::memory_order_release);
+        g_inGameAudio.store(inGameNow, std::memory_order_release);
+        g_wasInGame.store(inGameNow, std::memory_order_release);
         g_stopAudioThread.store(false, std::memory_order_release);
 
         if (cfg.unfocusedVolume < 0.999f) {
@@ -299,8 +404,13 @@ void installErgonomicsQol(uintptr_t exeBase, uintptr_t rendBase, const QolConfig
             }
         }
         if (logFn) {
-            logFn("wasapi_audio: active (unfocused_volume=%.2f loading_volume=%.2f earplugs_key=0x%02X earplugs_volume=%.2f)",
-                  cfg.unfocusedVolume, cfg.loadingVolume, cfg.earplugsKey, cfg.earplugsVolume);
+            if (needAudioWorker) {
+                logFn("wasapi_audio: active (unfocused_volume=%.2f loading_volume=%.2f earplugs_key=0x%02X earplugs_volume=%.2f flash_on_load=%d)",
+                      cfg.unfocusedVolume, cfg.loadingVolume, cfg.earplugsKey, cfg.earplugsVolume,
+                      cfg.flashOnLoad ? 1 : 0);
+            } else {
+                logFn("ergonomics: load-complete watcher thread active (flash_on_load=1)");
+            }
         }
     }
 
