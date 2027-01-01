@@ -10,8 +10,8 @@ Lightweight multiplatform (Windows + Linux) Rust + `egui` installer, updater, an
   - Detects existing third-party `d3d9.dll` (e.g. DXVK / ReShade), chains it via `d3d9_chain.dll`, and restores it on uninstall.
   - **Opt-in DXVK-on-Windows & Borderless mode:** Includes a Windows Vulkan 1.3 + GPL preflight, SHA-256 verified pure-Rust DXVK v2.7.1 installer (`d3d9_dxvk.dll` with ReShade coexistence detection and self-healing System32 fallback), and a one-click Borderless windowed fullscreen toggle.
   - Preserves your existing `pr_opti.ini` and `pr_qol.ini` across updates and shares `.pr_opti_update_cache.json` with the in-game status banner.
-- **Rate-limit-free GitHub Releases updates:**
-  - Fetches `https://github.com/<owner>/<repo>/releases/latest/download/manifest.json` (no API rate limits or tokens), verifies SHA-256 checksums, detects same-version DLL rebuilds via hash comparison, and supports auto-relaunch manager self-updates.
+- **Rate-limit-free GitHub Releases updates (Stable & Beta channels):**
+  - Fetches `https://github.com/<owner>/<repo>/releases/latest/download/manifest.json` on **Stable** and `https://github.com/<owner>/<repo>/releases/download/beta-channel/manifest.json` on **Beta** (falling back to Stable when no beta pointer exists — zero GitHub API rate limits or tokens), verifies SHA-256 checksums, detects same-version DLL rebuilds and Beta → Stable rollbacks via hash comparison, and supports auto-relaunch manager self-updates (`--channel stable|beta` or `PR_OPTI_CHANNEL` on CLI).
   - Also supports **Local DLL Folder** (`runtime/build/`), **Local ZIP Bundle**, and **Custom Manifest URL** (`http://` / `https://` / `file://`) for offline testing.
 - **GUI Config Editors & Log Diagnostics:**
   - **`pr_opti.ini` editor:** Presets (`Recommended`, `Safe (Single-Thread)`, `Load-Time Only`) and per-feature toggles (including Fast Disconnect, `D3DPOOL_DEFAULT` texture offload, and Status Overlay) matching `runtime/common/config.h`.
@@ -43,4 +43,4 @@ python3 manager/scripts/package_release.py \
   --out dist/release
 ```
 
-Versions default automatically from `runtime/VERSION`, `runtime/pr_qol/VERSION`, and `manager/Cargo.toml`. When publishing to GitHub, verify `DEFAULT_GITHUB_REPO` in `manager/src/constants.rs` and push a `v*` tag — `.github/workflows/release.yml` builds all shipping runtime DLLs (`pr_opti.dll`, `pr_qol.dll`, `d3d9.dll`, and OpenAL Soft `BF2OpenAL.dll`) plus Linux & Windows manager binaries and publishes the GitHub Release automatically.
+Versions default automatically from `runtime/VERSION`, `runtime/pr_qol/VERSION`, and `manager/Cargo.toml`. When publishing to GitHub, verify `DEFAULT_GITHUB_REPO` in `manager/src/constants.rs` and push a `v*` tag — `.github/workflows/release.yml` builds all shipping runtime DLLs (`pr_opti.dll`, `pr_qol.dll`, `d3d9.dll`, and OpenAL Soft `BF2OpenAL.dll`) plus Linux & Windows manager binaries and publishes the GitHub Release automatically. Pre-release tags containing `-` (e.g. `v1.7.0-beta.1`) are published as GitHub Pre-releases and update the rolling `beta-channel` manifest pointer without affecting Stable users; Stable releases also advance `beta-channel` whenever they are newer than the active beta.

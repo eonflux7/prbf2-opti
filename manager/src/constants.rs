@@ -7,6 +7,7 @@ pub const OPENAL_SOFT_VERSION: &str = "1.25.2";
 pub const DEFAULT_GITHUB_REPO: &str = "eonflux7/prbf2-opti";
 
 pub const MANIFEST_ASSET_NAME: &str = "manifest.json";
+pub const BETA_CHANNEL_TAG: &str = "beta-channel";
 pub const STATE_FILE_NAME: &str = ".pr_opti_state.json";
 pub const UPDATE_CACHE_FILE_NAME: &str = ".pr_opti_update_cache.json";
 pub const BACKUP_DIR_NAME: &str = ".pr_opti_backup";
@@ -65,6 +66,14 @@ pub fn github_latest_manifest_url(repo: &str) -> String {
     format!(
         "https://github.com/{}/releases/latest/download/{}",
         trimmed, MANIFEST_ASSET_NAME
+    )
+}
+
+pub fn github_beta_manifest_url(repo: &str) -> String {
+    let trimmed = repo.trim().trim_matches('/');
+    format!(
+        "https://github.com/{}/releases/download/{}/{}",
+        trimmed, BETA_CHANNEL_TAG, MANIFEST_ASSET_NAME
     )
 }
 

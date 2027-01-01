@@ -810,6 +810,7 @@ pub fn install_dxvk_bytes(
             InstalledState {
                 schema_version: 2,
                 version: version.to_string(),
+                channel: None,
                 opti_version: None,
                 qol_version: None,
                 openal_version: None,

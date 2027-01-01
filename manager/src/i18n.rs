@@ -81,6 +81,7 @@ pub struct Strings {
 
     // Self-update banner
     pub update_and_restart: &'static str,
+    pub switch_and_restart: &'static str,
 
     // Worker / status messages
     pub checking_updates: &'static str,
@@ -105,6 +106,7 @@ pub struct Strings {
     pub st_not_installed: &'static str,
     pub st_up_to_date: &'static str,
     pub st_update: &'static str,
+    pub st_switch: &'static str,
     pub st_new_build: &'static str,
     pub st_modified: &'static str,
     pub st_manual_install: &'static str,
@@ -113,6 +115,7 @@ pub struct Strings {
     pub btn_install: &'static str,
     pub btn_reinstall: &'static str,
     pub btn_update: &'static str,
+    pub btn_switch: &'static str,
     pub btn_repair: &'static str,
     pub btn_adopt: &'static str,
     pub btn_uninstall: &'static str,
@@ -162,6 +165,11 @@ pub struct Strings {
     pub src_local_dir: &'static str,
     pub src_local_zip: &'static str,
     pub src_custom_url: &'static str,
+    pub lbl_channel: &'static str,
+    pub channel_stable: &'static str,
+    pub channel_beta: &'static str,
+    pub channel_beta_tip: &'static str,
+    pub tag_beta: &'static str,
     pub lbl_repo: &'static str,
     pub lbl_dll_folder: &'static str,
     pub lbl_zip_bundle: &'static str,
@@ -349,6 +357,14 @@ impl Strings {
         }
     }
 
+    pub fn mgr_switch_stable_avail(lang: Language, app: &str, new_ver: &str, cur_ver: &str) -> String {
+        match lang {
+            Language::En => format!("Switch {} to Stable v{} (current: v{})", app, new_ver, cur_ver),
+            Language::Pt => format!("Voltar {} para Estável v{} (atual: v{})", app, new_ver, cur_ver),
+            Language::Ru => format!("Переключить {} на Stable v{} (текущая: v{})", app, new_ver, cur_ver),
+        }
+    }
+
     pub fn status_mgr_avail(lang: Language, app: &str, new_ver: &str) -> String {
         match lang {
             Language::En => format!("{} v{} is available.", app, new_ver),
@@ -480,6 +496,7 @@ pub const EN: Strings = Strings {
     warning_completed_with_notes: "Completed with warnings — check Activity Log for details.",
 
     update_and_restart: "Update & Restart",
+    switch_and_restart: "Switch & Restart",
 
     checking_updates: "Checking for updates...",
     checking_manifest: "Checking release manifest...",
@@ -502,6 +519,7 @@ pub const EN: Strings = Strings {
     st_not_installed: "NOT INSTALLED",
     st_up_to_date: "UP TO DATE",
     st_update: "UPDATE",
+    st_switch: "SWITCH",
     st_new_build: "new build",
     st_modified: "MODIFIED",
     st_manual_install: "MANUAL INSTALL",
@@ -510,6 +528,7 @@ pub const EN: Strings = Strings {
     btn_install: "Install",
     btn_reinstall: "Reinstall",
     btn_update: "Update",
+    btn_switch: "Switch",
     btn_repair: "Repair",
     btn_adopt: "Adopt",
     btn_uninstall: "Uninstall",
@@ -557,6 +576,11 @@ pub const EN: Strings = Strings {
     src_local_dir: "Local DLL Folder",
     src_local_zip: "Local ZIP Bundle",
     src_custom_url: "Custom Manifest URL",
+    lbl_channel: "Channel:",
+    channel_stable: "Stable",
+    channel_beta: "Beta",
+    channel_beta_tip: "Opt into pre-release Beta builds for Manager, PR Opti, and PR QoL. Automatically follows Stable when no newer Beta is active; switch back to Stable anytime to roll back.",
+    tag_beta: "BETA",
     lbl_repo: "Repository:",
     lbl_dll_folder: "DLL Folder:",
     lbl_zip_bundle: "ZIP Bundle:",
@@ -883,6 +907,7 @@ pub const PT: Strings = Strings {
     warning_completed_with_notes: "Concluído com avisos — verifique o Registro de Atividades.",
 
     update_and_restart: "Atualizar e Reiniciar",
+    switch_and_restart: "Trocar e Reiniciar",
 
     checking_updates: "Verificando atualizações...",
     checking_manifest: "Verificando manifesto de versão...",
@@ -905,6 +930,7 @@ pub const PT: Strings = Strings {
     st_not_installed: "NÃO INSTALADO",
     st_up_to_date: "ATUALIZADO",
     st_update: "ATUALIZAR",
+    st_switch: "TROCAR",
     st_new_build: "nova compilação",
     st_modified: "MODIFICADO",
     st_manual_install: "INSTALAÇÃO MANUAL",
@@ -913,6 +939,7 @@ pub const PT: Strings = Strings {
     btn_install: "Instalar",
     btn_reinstall: "Reinstalar",
     btn_update: "Atualizar",
+    btn_switch: "Trocar",
     btn_repair: "Reparar",
     btn_adopt: "Adotar",
     btn_uninstall: "Desinstalar",
@@ -960,6 +987,11 @@ pub const PT: Strings = Strings {
     src_local_dir: "Pasta Local de DLLs",
     src_local_zip: "Pacote ZIP Local",
     src_custom_url: "URL de Manifesto",
+    lbl_channel: "Canal:",
+    channel_stable: "Estável",
+    channel_beta: "Beta",
+    channel_beta_tip: "Receba compilações de teste Beta para o Gerenciador, PR Opti e PR QoL. Segue a versão Estável quando não há Beta mais recente; volte para Estável a qualquer momento.",
+    tag_beta: "BETA",
     lbl_repo: "Repositório:",
     lbl_dll_folder: "Pasta DLL:",
     lbl_zip_bundle: "Pacote ZIP:",
@@ -1286,6 +1318,7 @@ pub const RU: Strings = Strings {
     warning_completed_with_notes: "Выполнено с предупреждениями — подробности в журнале действий.",
 
     update_and_restart: "Обновить и перезапустить",
+    switch_and_restart: "Перекл. и перезапустить",
 
     checking_updates: "Проверка обновлений...",
     checking_manifest: "Загрузка манифеста релиза...",
@@ -1308,6 +1341,7 @@ pub const RU: Strings = Strings {
     st_not_installed: "НЕ УСТАНОВЛЕНО",
     st_up_to_date: "АКТУАЛЬНО",
     st_update: "ОБНОВЛЕНИЕ",
+    st_switch: "СМЕНА ВЕТКИ",
     st_new_build: "новая сборка",
     st_modified: "ИЗМЕНЕНО",
     st_manual_install: "РУЧНАЯ УСТАНОВКА",
@@ -1316,6 +1350,7 @@ pub const RU: Strings = Strings {
     btn_install: "Установить",
     btn_reinstall: "Переустан.",
     btn_update: "Обновить",
+    btn_switch: "Перекл.",
     btn_repair: "Починить",
     btn_adopt: "Принять",
     btn_uninstall: "Удалить",
@@ -1363,6 +1398,11 @@ pub const RU: Strings = Strings {
     src_local_dir: "Локальная папка DLL",
     src_local_zip: "Локальный ZIP-архив",
     src_custom_url: "Свой URL манифеста",
+    lbl_channel: "Канал:",
+    channel_stable: "Stable",
+    channel_beta: "Beta",
+    channel_beta_tip: "Получать тестовые Beta-сборки для менеджера, PR Opti и PR QoL. Автоматически использует Stable, если нет более новой Beta; можно вернуться на Stable в любой момент.",
+    tag_beta: "BETA",
     lbl_repo: "Репозиторий:",
     lbl_dll_folder: "Папка DLL:",
     lbl_zip_bundle: "ZIP-архив:",

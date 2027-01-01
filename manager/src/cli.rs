@@ -13,11 +13,11 @@ use crate::hash::short_hash;
 use crate::installer::{
     inspect_install, install_components, uninstall_components, InstallComponents, InstallHealth,
 };
-use crate::manifest::{compare_versions, UpdateSource};
+use crate::manifest::{compare_versions, is_prerelease_version, ReleaseChannel, UpdateSource};
 use crate::platform::{is_elevated, probe_dir_writable};
 use crate::support::export_support_bundle;
 use crate::updater::{
-    fetch_manifest, self_update_manager, source_allows_file_urls, stage_payload,
+    fetch_manifest, self_update_manager, source_allows_file_urls, stage_payload, write_update_cache,
 };
 use crate::wine::discover_wine_prefixes;
 
@@ -111,6 +111,7 @@ pub fn maybe_run_cli(args: &[String]) -> CliOutcome {
 
     let mut path_arg: Option<PathBuf> = None;
     let mut repo_arg: Option<String> = None;
+    let mut channel_arg: Option<ReleaseChannel> = None;
     let mut manifest_url_arg: Option<String> = None;
     let mut local_dir_arg: Option<PathBuf> = None;
     let mut bundle_arg: Option<PathBuf> = None;
@@ -137,6 +138,19 @@ pub fn maybe_run_cli(args: &[String]) -> CliOutcome {
             },
             "--repo" => match next_flag_value(args, &mut i, flag) {
                 Ok(v) => repo_arg = Some(v),
+                Err(e) => {
+                    eprintln!("{}", e);
+                    return CliOutcome::Exit(2);
+                }
+            },
+            "--channel" => match next_flag_value(args, &mut i, flag) {
+                Ok(v) => match ReleaseChannel::parse(&v) {
+                    Ok(ch) => channel_arg = Some(ch),
+                    Err(e) => {
+                        eprintln!("{}", e);
+                        return CliOutcome::Exit(2);
+                    }
+                },
                 Err(e) => {
                     eprintln!("{}", e);
                     return CliOutcome::Exit(2);
@@ -202,7 +216,23 @@ pub fn maybe_run_cli(args: &[String]) -> CliOutcome {
         None
     };
 
+    let explicit_channel = channel_arg.is_some();
+    let channel = channel_arg
+        .or_else(|| {
+            std::env::var("PR_OPTI_CHANNEL")
+                .ok()
+                .and_then(|s| ReleaseChannel::parse(&s).ok())
+        })
+        .unwrap_or_else(|| {
+            if is_prerelease_version(APP_VERSION) {
+                ReleaseChannel::Beta
+            } else {
+                ReleaseChannel::Stable
+            }
+        });
+
     let explicit_source = repo_arg.is_some()
+        || explicit_channel
         || manifest_url_arg.is_some()
         || local_dir_arg.is_some()
         || bundle_arg.is_some();
@@ -217,18 +247,20 @@ pub fn maybe_run_cli(args: &[String]) -> CliOutcome {
         if !url.trim().is_empty() {
             UpdateSource::ManifestUrl(url)
         } else {
-            UpdateSource::GitHubRepo(
-                repo_arg
+            UpdateSource::GitHubRepo {
+                repo: repo_arg
                     .or_else(|| std::env::var("PR_OPTI_REPO").ok())
                     .unwrap_or_else(|| DEFAULT_GITHUB_REPO.to_string()),
-            )
+                channel,
+            }
         }
     } else {
-        UpdateSource::GitHubRepo(
-            repo_arg
+        UpdateSource::GitHubRepo {
+            repo: repo_arg
                 .or_else(|| std::env::var("PR_OPTI_REPO").ok())
                 .unwrap_or_else(|| DEFAULT_GITHUB_REPO.to_string()),
-        )
+            channel,
+        }
     };
 
     if cmd == "vulkan-check" {
@@ -256,6 +288,11 @@ pub fn maybe_run_cli(args: &[String]) -> CliOutcome {
     if cmd == "check-update" {
         match fetch_manifest(&source) {
             Ok(m) => {
+                println!(
+                    "Release channel:        {} (manifest: {})",
+                    channel.as_str(),
+                    m.effective_channel().as_str()
+                );
                 println!("Latest PR Opti version: v{}", m.version);
                 if let Some(qv) = m.effective_qol_version() {
                     println!("Latest PR QoL version:  v{}", qv);
@@ -296,7 +333,13 @@ pub fn maybe_run_cli(args: &[String]) -> CliOutcome {
             eprintln!("Manifest does not include a manager binary for this platform.");
             return CliOutcome::Exit(1);
         };
-        if compare_versions(&bin.version, APP_VERSION) != std::cmp::Ordering::Greater {
+        let cmp = compare_versions(&bin.version, APP_VERSION);
+        let allow_stable_switch = channel == ReleaseChannel::Stable
+            && is_prerelease_version(APP_VERSION)
+            && !is_prerelease_version(&bin.version)
+            && cmp == std::cmp::Ordering::Less
+            && (explicit_channel || allow_unverified);
+        if cmp != std::cmp::Ordering::Greater && !allow_stable_switch {
             println!("{} is already up to date (v{}).", APP_NAME, APP_VERSION);
             return CliOutcome::Exit(0);
         }
@@ -413,6 +456,16 @@ pub fn maybe_run_cli(args: &[String]) -> CliOutcome {
                 allow_unverified,
             ) {
                 Ok(lines) => {
+                    if matches!(
+                        source,
+                        UpdateSource::GitHubRepo { .. } | UpdateSource::ManifestUrl(_)
+                    ) {
+                        let cache_channel = match source {
+                            UpdateSource::GitHubRepo { channel, .. } => channel,
+                            _ => manifest.effective_channel(),
+                        };
+                        write_update_cache(&game_dir, &manifest, cache_channel);
+                    }
                     for line in lines {
                         println!("{}", line);
                     }
@@ -580,6 +633,7 @@ OPTIONS:
   --path <dir>            PR:BF2 installation directory (auto-detected if omitted)
   --out <file.zip>        (diag) Output path for support bundle ZIP (default: pr-opti-support-bundle.zip)
   --repo <owner/repo>     GitHub repository (default: {repo})
+  --channel <stable|beta> Release channel for GitHub Releases (default: stable; or PR_OPTI_CHANNEL)
   --manifest-url <url>    Custom manifest.json URL (http/https/file)
   --local-dir <dir>       Install from local built DLL directory (e.g. runtime/build)
   --bundle <zip>          Install from a local pr-opti-runtime-*.zip bundle
@@ -762,6 +816,14 @@ mod tests {
             "--opti-only".to_string(),
         ];
         assert!(matches!(maybe_run_cli(&swallowed), CliOutcome::Exit(2)));
+
+        let bad_channel = vec![
+            "pr-opti-manager".to_string(),
+            "check-update".to_string(),
+            "--channel".to_string(),
+            "nightly".to_string(),
+        ];
+        assert!(matches!(maybe_run_cli(&bad_channel), CliOutcome::Exit(2)));
 
         let gui_with_path = vec![
             "pr-opti-manager".to_string(),

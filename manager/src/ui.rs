@@ -21,7 +21,10 @@ use crate::installer::{
     inspect_install, install_components, resolve_target_path, uninstall_components,
     ComponentHealth, InstallComponents, InstallReport,
 };
-use crate::manifest::{compare_versions, ManagerBinaryInfo, ReleaseManifest, UpdateSource};
+use crate::manifest::{
+    compare_versions, is_prerelease_version, ManagerBinaryInfo, ReleaseChannel, ReleaseManifest,
+    UpdateSource,
+};
 use crate::platform::{
     catch_worker_panic, is_elevated, probe_dir_writable, relaunch_as_admin, DirWriteAccess,
 };
@@ -425,7 +428,10 @@ impl ManagerApp {
                 if r.is_empty() {
                     return Err("GitHub repository is empty (expected owner/repo).".to_string());
                 }
-                Ok(UpdateSource::GitHubRepo(r.to_string()))
+                Ok(UpdateSource::GitHubRepo {
+                    repo: r.to_string(),
+                    channel: self.prefs.release_channel,
+                })
             }
             SourceKind::CustomManifestUrl => {
                 let u = self.prefs.custom_manifest_url.trim();
@@ -991,15 +997,21 @@ impl ManagerApp {
                 WorkerMsg::ManifestFetched(Ok(m)) => {
                     let version_label = m.version.clone();
                     self.push_log(format!(
-                        "Loaded release manifest v{} ({})",
-                        m.version, m.released_at
+                        "Loaded release manifest v{} [{}] ({})",
+                        m.version,
+                        m.effective_channel().as_str(),
+                        m.released_at
                     ));
                     if matches!(
                         self.prefs.source_kind,
                         SourceKind::GitHub | SourceKind::CustomManifestUrl
                     ) {
                         let game_dir = self.game_dir_path();
-                        write_update_cache(&game_dir, &m);
+                        let cache_channel = match self.prefs.source_kind {
+                            SourceKind::GitHub => self.prefs.release_channel,
+                            _ => m.effective_channel(),
+                        };
+                        write_update_cache(&game_dir, &m, cache_channel);
                     }
                     self.manifest = Some(m);
                     self.manifest_error = None;
@@ -1017,18 +1029,20 @@ impl ManagerApp {
                             SourceKind::GitHub | SourceKind::CustomManifestUrl
                         );
                     if allow_auto_self_update {
-                        if let Some(mgr_update) = self.available_manager_update() {
-                            self.auto_self_update_attempted = true;
-                            self.push_log(format!(
-                                "Auto-updating {} to v{}...",
-                                APP_NAME, mgr_update.version
-                            ));
-                            self.trigger_self_update(mgr_update);
-                            continue;
+                        if let Some((mgr_update, is_channel_switch)) = self.available_manager_update() {
+                            if !is_channel_switch {
+                                self.auto_self_update_attempted = true;
+                                self.push_log(format!(
+                                    "Auto-updating {} to v{}...",
+                                    APP_NAME, mgr_update.version
+                                ));
+                                self.trigger_self_update(mgr_update);
+                                continue;
+                            }
                         }
                     }
 
-                    if let Some(mgr_update) = self.available_manager_update() {
+                    if let Some((mgr_update, _)) = self.available_manager_update() {
                         self.status_banner = Some((
                             ACCENT_BLUE,
                             Strings::status_mgr_avail(lang, APP_NAME, &mgr_update.version),
@@ -1170,13 +1184,22 @@ impl ManagerApp {
         }
     }
 
-    fn available_manager_update(&self) -> Option<ManagerBinaryInfo> {
+    /// Returns `(binary_info, is_channel_switch_downgrade)` when a newer Manager release is
+    /// available, or when running a pre-release Manager build and switching back to Stable.
+    fn available_manager_update(&self) -> Option<(ManagerBinaryInfo, bool)> {
         let m = self.manifest.as_ref()?;
         let bin = m.current_platform_manager_binary()?;
-        if compare_versions(&bin.version, APP_VERSION) == std::cmp::Ordering::Greater {
-            Some(bin.clone())
-        } else {
-            None
+        match compare_versions(&bin.version, APP_VERSION) {
+            std::cmp::Ordering::Greater => Some((bin.clone(), false)),
+            std::cmp::Ordering::Less
+                if self.prefs.source_kind == SourceKind::GitHub
+                    && self.prefs.release_channel == ReleaseChannel::Stable
+                    && is_prerelease_version(APP_VERSION)
+                    && !is_prerelease_version(&bin.version) =>
+            {
+                Some((bin.clone(), true))
+            }
+            _ => None,
         }
     }
 
@@ -1287,6 +1310,18 @@ impl eframe::App for ManagerApp {
                                         Color32::from_rgb(60, 69, 61),
                                         ACCENT_GOLD,
                                     );
+                                    if (self.prefs.source_kind == SourceKind::GitHub
+                                        && self.prefs.release_channel == ReleaseChannel::Beta)
+                                        || is_prerelease_version(APP_VERSION)
+                                    {
+                                        rect_tag(
+                                            ui,
+                                            s.tag_beta,
+                                            AMBER_BG,
+                                            AMBER_BD,
+                                            ACCENT_GOLD,
+                                        );
+                                    }
                                     if self.is_elevated {
                                         rect_tag(
                                             ui,
@@ -1376,7 +1411,7 @@ impl eframe::App for ManagerApp {
             }
             if let Some(m) = &self.manifest {
                 let ver = m.version.clone();
-                if let Some(mgr_upd) = self.available_manager_update() {
+                if let Some((mgr_upd, _)) = self.available_manager_update() {
                     self.status_banner = Some((
                         ACCENT_BLUE,
                         Strings::status_mgr_avail(self.lang(), APP_NAME, &mgr_upd.version),
@@ -1675,15 +1710,24 @@ impl eframe::App for ManagerApp {
                 // Optional manager self-update banner
                 let mut do_restart_admin = false;
                 let mut pending_self_update: Option<ManagerBinaryInfo> = None;
-                if let Some(mgr_update) = self.available_manager_update() {
+                if let Some((mgr_update, is_channel_switch)) = self.available_manager_update() {
                     let needs_admin_for_self_update =
                         cfg!(windows) && !self.is_elevated && !self.exe_write_access.is_writable();
-                    let mgr_banner_title = Strings::mgr_update_avail(
-                        self.lang(),
-                        APP_NAME,
-                        &mgr_update.version,
-                        APP_VERSION,
-                    );
+                    let mgr_banner_title = if is_channel_switch {
+                        Strings::mgr_switch_stable_avail(
+                            self.lang(),
+                            APP_NAME,
+                            &mgr_update.version,
+                            APP_VERSION,
+                        )
+                    } else {
+                        Strings::mgr_update_avail(
+                            self.lang(),
+                            APP_NAME,
+                            &mgr_update.version,
+                            APP_VERSION,
+                        )
+                    };
                     let busy_none = self.busy.is_none();
                     egui::Frame::NONE
                         .inner_margin(egui::Margin {
@@ -1694,9 +1738,16 @@ impl eframe::App for ManagerApp {
                         })
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            full_width_card(ui, BLUE_BG, BLUE_BD, |ui| {
+                            let (card_bg, card_bd, title_col) = if is_channel_switch {
+                                (AMBER_BG, AMBER_BD, ACCENT_GOLD)
+                            } else {
+                                (BLUE_BG, BLUE_BD, ACCENT_BLUE)
+                            };
+                            full_width_card(ui, card_bg, card_bd, |ui| {
                                 let btn_lbl = if needs_admin_for_self_update {
                                     s.btn_restart_as_admin
+                                } else if is_channel_switch {
+                                    s.switch_and_restart
                                 } else {
                                     s.update_and_restart
                                 };
@@ -1711,7 +1762,7 @@ impl eframe::App for ManagerApp {
                                                 RichText::new(&mgr_banner_title)
                                                     .family(semibold_family())
                                                     .size(12.0)
-                                                    .color(ACCENT_BLUE),
+                                                    .color(title_col),
                                             )
                                             .wrap(),
                                         );
@@ -2639,8 +2690,16 @@ impl ManagerApp {
         ui.add_space(10.0);
 
         // 2. Release Source box (collapsible by default in GitHub mode)
+        let channel_label = match self.prefs.release_channel {
+            ReleaseChannel::Stable => s.channel_stable,
+            ReleaseChannel::Beta => s.channel_beta,
+        };
         let source_summary = match self.prefs.source_kind {
-            SourceKind::GitHub => format!("GitHub: {}", self.prefs.github_repo.trim()),
+            SourceKind::GitHub => format!(
+                "GitHub: {} ({})",
+                self.prefs.github_repo.trim(),
+                channel_label
+            ),
             SourceKind::LocalDir => s.src_local_dir.to_string(),
             SourceKind::LocalZip => s.src_local_zip.to_string(),
             SourceKind::CustomManifestUrl => s.src_custom_url.to_string(),
@@ -2657,6 +2716,7 @@ impl ManagerApp {
         };
 
         let mut toggle_source = false;
+        let mut channel_changed = false;
         let expanded = self.update_source_expanded;
         section_box(
             ui,
@@ -2671,7 +2731,25 @@ impl ManagerApp {
             |ui| {
                 if !expanded {
                     ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing.x = 14.0;
+                        ui.spacing_mut().item_spacing.x = 12.0;
+                        if self.prefs.source_kind == SourceKind::GitHub {
+                            ui.label(RichText::new(s.lbl_channel).size(12.0).color(TEXT_SECONDARY));
+                            channel_changed |= ui
+                                .radio_value(
+                                    &mut self.prefs.release_channel,
+                                    ReleaseChannel::Stable,
+                                    s.channel_stable,
+                                )
+                                .changed();
+                            channel_changed |= ui
+                                .radio_value(
+                                    &mut self.prefs.release_channel,
+                                    ReleaseChannel::Beta,
+                                    s.channel_beta,
+                                )
+                                .on_hover_text(s.channel_beta_tip)
+                                .changed();
+                        }
                         if matches!(
                             self.prefs.source_kind,
                             SourceKind::GitHub | SourceKind::CustomManifestUrl
@@ -2808,6 +2886,26 @@ impl ManagerApp {
                                     self.set_error(format!("Failed to open {}: {}", url, e));
                                 }
                             }
+                        });
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 12.0;
+                            ui.label(RichText::new(s.lbl_channel).color(TEXT_SECONDARY));
+                            channel_changed |= ui
+                                .radio_value(
+                                    &mut self.prefs.release_channel,
+                                    ReleaseChannel::Stable,
+                                    s.channel_stable,
+                                )
+                                .changed();
+                            channel_changed |= ui
+                                .radio_value(
+                                    &mut self.prefs.release_channel,
+                                    ReleaseChannel::Beta,
+                                    s.channel_beta,
+                                )
+                                .on_hover_text(s.channel_beta_tip)
+                                .changed();
                         });
                     }
                     SourceKind::LocalDir => {
@@ -2963,6 +3061,9 @@ impl ManagerApp {
                                 ACCENT_GOLD,
                             );
                         }
+                        if m.effective_channel() == ReleaseChannel::Beta {
+                            rect_tag(ui, s.tag_beta, AMBER_BG, AMBER_BD, ACCENT_GOLD);
+                        }
                         if !m.released_at.is_empty() {
                             ui.label(
                                 RichText::new(&m.released_at)
@@ -2991,6 +3092,16 @@ impl ManagerApp {
         );
         if toggle_source {
             self.update_source_expanded = !self.update_source_expanded;
+        }
+        if channel_changed {
+            self.manifest = None;
+            self.manifest_error = None;
+            self.prefs.save();
+            self.push_log(format!(
+                "Switched release channel to {}",
+                self.prefs.release_channel.as_str()
+            ));
+            self.trigger_check_updates(false);
         }
 
         // 3. Activity log
@@ -6458,12 +6569,24 @@ fn format_comp_status(
             installed,
             available,
         } => {
-            let text = if installed == available {
-                format!("{} · v{} ({})", s.st_update, installed, s.st_new_build)
+            if compare_versions(available, installed) == std::cmp::Ordering::Less {
+                (
+                    format!("{} · v{} -> v{}", s.st_switch, installed, available),
+                    AMBER_BG,
+                    AMBER_BD,
+                    ACCENT_GOLD,
+                    s.btn_switch,
+                    true,
+                    true,
+                )
             } else {
-                format!("{} · v{} -> v{}", s.st_update, installed, available)
-            };
-            (text, BLUE_BG, BLUE_BD, ACCENT_BLUE, s.btn_update, true, true)
+                let text = if installed == available {
+                    format!("{} · v{} ({})", s.st_update, installed, s.st_new_build)
+                } else {
+                    format!("{} · v{} -> v{}", s.st_update, installed, available)
+                };
+                (text, BLUE_BG, BLUE_BD, ACCENT_BLUE, s.btn_update, true, true)
+            }
         }
         ComponentHealth::ModifiedExternally { version, details } => (
             format!("{} · v{} ({})", s.st_modified, version, details),

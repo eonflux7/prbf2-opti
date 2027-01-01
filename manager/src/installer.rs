@@ -18,7 +18,7 @@ use crate::detect::{
     find_file_ci, inspect_game_dir, is_prbf2_running, is_propti_d3d9_loader_file, GameBinaryCheck,
 };
 use crate::hash::sha256_file;
-use crate::manifest::{compare_versions, ReleaseManifest};
+use crate::manifest::{compare_versions, ReleaseChannel, ReleaseManifest};
 use crate::platform::{
     copy_file_atomic, format_io_error, probe_dir_writable, remove_file_safe, rename_safe,
     write_atomic,
@@ -85,6 +85,8 @@ fn migrate_qol_config(cfg: &mut PrQolConfig, from_version: u32, log: &mut Vec<St
 pub struct InstalledState {
     pub schema_version: u32,
     pub version: String,
+    #[serde(default)]
+    pub channel: Option<ReleaseChannel>,
     #[serde(default)]
     pub opti_version: Option<String>,
     #[serde(default)]
@@ -185,6 +187,7 @@ pub struct StagedPayload {
     pub version: String,
     pub qol_version: Option<String>,
     pub openal_version: Option<String>,
+    pub channel: ReleaseChannel,
     pub source_desc: String,
     pub dll_bytes: BTreeMap<String, Vec<u8>>,
     pub dll_hashes: BTreeMap<String, String>,
@@ -889,6 +892,7 @@ pub fn install_components(
     let new_state = InstalledState {
         schema_version: 2,
         version: summary_ver,
+        channel: Some(payload.channel),
         opti_version: opti_version.clone(),
         qol_version: qol_version.clone(),
         openal_version: openal_version.clone(),
@@ -1319,6 +1323,7 @@ mod tests {
             version: "0.1.0".to_string(),
             qol_version: None,
             openal_version: None,
+            channel: ReleaseChannel::Stable,
             source_desc: "test".to_string(),
             dll_bytes,
             dll_hashes,
@@ -1384,6 +1389,7 @@ mod tests {
         let legacy_state = InstalledState {
             schema_version: 2,
             version: "1.3.0".to_string(),
+            channel: Some(ReleaseChannel::Stable),
             opti_version: Some("1.3.0".to_string()),
             qol_version: None,
             openal_version: None,
@@ -1413,6 +1419,7 @@ mod tests {
             version: "1.3.1".to_string(),
             qol_version: None,
             openal_version: None,
+            channel: ReleaseChannel::Stable,
             source_desc: "test".to_string(),
             dll_bytes,
             dll_hashes,
@@ -1451,6 +1458,7 @@ mod tests {
             version: "1.0.0a".to_string(),
             qol_version: Some("0.1.0".to_string()),
             openal_version: None,
+            channel: ReleaseChannel::Stable,
             source_desc: "test".to_string(),
             dll_bytes,
             dll_hashes,
@@ -1517,6 +1525,7 @@ mod tests {
             version: "0.1.0".to_string(),
             qol_version: None,
             openal_version: None,
+            channel: ReleaseChannel::Stable,
             source_desc: "test".to_string(),
             dll_bytes,
             dll_hashes,
@@ -1549,6 +1558,7 @@ mod tests {
             version: "1.0.0a".to_string(),
             qol_version: None,
             openal_version: Some("1.26.0".to_string()),
+            channel: ReleaseChannel::Stable,
             source_desc: "test".to_string(),
             dll_bytes,
             dll_hashes,
@@ -1600,6 +1610,7 @@ mod tests {
             version: "1.2.1".to_string(),
             qol_version: Some("0.4.1".to_string()),
             openal_version: None,
+            channel: ReleaseChannel::Stable,
             source_desc: "test".to_string(),
             dll_bytes,
             dll_hashes,
@@ -1652,6 +1663,7 @@ mod tests {
             version: "1.4.4".to_string(),
             qol_version: Some("0.5.2".to_string()),
             openal_version: None,
+            channel: ReleaseChannel::Stable,
             source_desc: "test".to_string(),
             dll_bytes,
             dll_hashes,
@@ -1729,6 +1741,7 @@ mod tests {
             version: "1.0.0".to_string(),
             qol_version: None,
             openal_version: None,
+            channel: ReleaseChannel::Stable,
             source_desc: "test".to_string(),
             dll_bytes,
             dll_hashes,

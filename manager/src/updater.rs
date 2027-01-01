@@ -7,12 +7,12 @@ use std::process::Command;
 use std::time::Duration;
 
 use crate::constants::{
-    github_latest_manifest_url, APP_NAME, APP_VERSION, MANAGED_DLLS, OPTIONAL_DLLS,
-    UPDATE_CACHE_FILE_NAME,
+    github_beta_manifest_url, github_latest_manifest_url, APP_NAME, APP_VERSION, MANAGED_DLLS,
+    OPTIONAL_DLLS, UPDATE_CACHE_FILE_NAME,
 };
 use crate::hash::sha256_bytes;
 use crate::installer::StagedPayload;
-use crate::manifest::{ManagerBinaryInfo, ReleaseManifest, UpdateSource};
+use crate::manifest::{ManagerBinaryInfo, ReleaseChannel, ReleaseManifest, UpdateSource};
 
 fn http_agent() -> ureq::Agent {
     ureq::AgentBuilder::new()
@@ -83,7 +83,7 @@ pub(crate) fn read_to_end_capped<R: Read>(
 fn source_requires_hashes(source: &UpdateSource) -> bool {
     matches!(
         source,
-        UpdateSource::GitHubRepo(_) | UpdateSource::ManifestUrl(_)
+        UpdateSource::GitHubRepo { .. } | UpdateSource::ManifestUrl(_)
     )
 }
 
@@ -129,18 +129,33 @@ pub fn fetch_manifest(source: &UpdateSource) -> Result<ReleaseManifest, String> 
     match source {
         UpdateSource::LocalDir(dir) => ReleaseManifest::from_local_dir(dir),
         UpdateSource::LocalZip(zip_path) => ReleaseManifest::from_local_zip(zip_path),
-        UpdateSource::GitHubRepo(repo) => {
-            let url = github_latest_manifest_url(repo);
-            fetch_manifest_url(&url)
-        }
+        UpdateSource::GitHubRepo { repo, channel } => match channel {
+            ReleaseChannel::Stable => {
+                let url = github_latest_manifest_url(repo);
+                fetch_manifest_url(&url)
+            }
+            ReleaseChannel::Beta => {
+                let beta_url = github_beta_manifest_url(repo);
+                match fetch_manifest_url_detailed(&beta_url) {
+                    Ok(m) => Ok(m),
+                    Err(ManifestFetchError::NotFound(_)) => {
+                        // Graceful fallback when no beta-channel pointer has been published yet.
+                        let stable_url = github_latest_manifest_url(repo);
+                        fetch_manifest_url(&stable_url)
+                    }
+                    Err(ManifestFetchError::Other(e)) => Err(e),
+                }
+            }
+        },
         UpdateSource::ManifestUrl(url) => fetch_manifest_url(url),
     }
 }
 
 /// Write the lightweight `.pr_opti_update_cache.json` shared with `d3d9.dll`'s
-/// in-game status banner so `PRBF2.exe` can skip redundant GitHub requests.
+/// in-game status banner so `PRBF2.exe` can skip redundant GitHub requests and
+/// track the user's selected release channel.
 /// Best-effort: silently ignored if `game_dir` is missing or not writable.
-pub fn write_update_cache(game_dir: &Path, manifest: &ReleaseManifest) {
+pub fn write_update_cache(game_dir: &Path, manifest: &ReleaseManifest, channel: ReleaseChannel) {
     if !game_dir.is_dir() {
         return;
     }
@@ -158,6 +173,7 @@ pub fn write_update_cache(game_dir: &Path, manifest: &ReleaseManifest) {
     }
     let payload = serde_json::json!({
         "checked_at": checked_at,
+        "channel": channel.as_str(),
         "version": ver,
         "qol_version": qol_ver,
     });
@@ -240,28 +256,57 @@ fn format_ureq_error(action: &str, url: &str, err: ureq::Error) -> String {
     }
 }
 
+enum ManifestFetchError {
+    NotFound(String),
+    Other(String),
+}
+
 fn fetch_manifest_url(url: &str) -> Result<ReleaseManifest, String> {
+    fetch_manifest_url_detailed(url).map_err(|e| match e {
+        ManifestFetchError::NotFound(s) | ManifestFetchError::Other(s) => s,
+    })
+}
+
+fn fetch_manifest_url_detailed(url: &str) -> Result<ReleaseManifest, ManifestFetchError> {
     if url.starts_with("file://") {
-        let path = file_url_to_path(url)?;
-        let mut file = fs::File::open(&path)
-            .map_err(|e| crate::platform::format_io_error("Failed reading", &path, &e))?;
-        let bytes = read_to_end_capped(&mut file, MAX_MANIFEST_BYTES, "manifest")?;
-        let text = String::from_utf8(bytes)
-            .map_err(|e| format!("Manifest at {url} is not valid UTF-8: {e}"))?;
-        return serde_json::from_str(&text)
-            .map_err(|e| format!("Invalid manifest JSON at {}: {}", url, e));
+        let path = file_url_to_path(url).map_err(ManifestFetchError::Other)?;
+        let mut file = fs::File::open(&path).map_err(|e| {
+            let msg = crate::platform::format_io_error("Failed reading", &path, &e);
+            if e.kind() == std::io::ErrorKind::NotFound {
+                ManifestFetchError::NotFound(msg)
+            } else {
+                ManifestFetchError::Other(msg)
+            }
+        })?;
+        let bytes = read_to_end_capped(&mut file, MAX_MANIFEST_BYTES, "manifest")
+            .map_err(ManifestFetchError::Other)?;
+        let text = String::from_utf8(bytes).map_err(|e| {
+            ManifestFetchError::Other(format!("Manifest at {url} is not valid UTF-8: {e}"))
+        })?;
+        return serde_json::from_str(&text).map_err(|e| {
+            ManifestFetchError::Other(format!("Invalid manifest JSON at {}: {}", url, e))
+        });
     }
 
-    let resp = http_agent()
-        .get(url)
-        .call()
-        .map_err(|e| format_ureq_error("Failed fetching manifest", url, e))?;
+    let resp = http_agent().get(url).call().map_err(|e| {
+        let is_404 = matches!(e, ureq::Error::Status(404, _));
+        let msg = format_ureq_error("Failed fetching manifest", url, e);
+        if is_404 {
+            ManifestFetchError::NotFound(msg)
+        } else {
+            ManifestFetchError::Other(msg)
+        }
+    })?;
 
-    let bytes = read_to_end_capped(resp.into_reader(), MAX_MANIFEST_BYTES, "manifest")?;
-    let text =
-        String::from_utf8(bytes).map_err(|e| format!("Failed reading manifest response: {}", e))?;
+    let bytes = read_to_end_capped(resp.into_reader(), MAX_MANIFEST_BYTES, "manifest")
+        .map_err(ManifestFetchError::Other)?;
+    let text = String::from_utf8(bytes).map_err(|e| {
+        ManifestFetchError::Other(format!("Failed reading manifest response: {}", e))
+    })?;
 
-    serde_json::from_str(&text).map_err(|e| format!("Invalid manifest JSON from {}: {}", url, e))
+    serde_json::from_str(&text).map_err(|e| {
+        ManifestFetchError::Other(format!("Invalid manifest JSON from {}: {}", url, e))
+    })
 }
 
 pub fn stage_payload(
@@ -296,6 +341,7 @@ pub fn stage_payload(
                 version: manifest.version.clone(),
                 qol_version: manifest.effective_qol_version().map(str::to_string),
                 openal_version: manifest.effective_openal_version().map(str::to_string),
+                channel: manifest.effective_channel(),
                 source_desc: format!("local:{}", dir.display()),
                 dll_bytes,
                 dll_hashes,
@@ -313,14 +359,14 @@ pub fn stage_payload(
                 MAX_ZIP_ENTRY_BYTES,
             )
         }
-        UpdateSource::GitHubRepo(_) | UpdateSource::ManifestUrl(_) => {
+        UpdateSource::GitHubRepo { .. } | UpdateSource::ManifestUrl(_) => {
             let url = &manifest.runtime.url;
             if url.is_empty() {
                 return Err("Manifest does not contain a runtime bundle URL".to_string());
             }
             let require_hashes = source_requires_hashes(source);
             let allow_file = source_allows_file_urls(source);
-            let require_https = matches!(source, UpdateSource::GitHubRepo(_));
+            let require_https = matches!(source, UpdateSource::GitHubRepo { .. });
             let zip_data = download_bytes(url, allow_file, require_https)?;
             verify_sha256(
                 &sha256_bytes(&zip_data),
@@ -435,6 +481,7 @@ fn extract_and_verify_zip(
         version: manifest.version.clone(),
         qol_version: manifest.effective_qol_version().map(str::to_string),
         openal_version: manifest.effective_openal_version().map(str::to_string),
+        channel: manifest.effective_channel(),
         source_desc,
         dll_bytes,
         dll_hashes,
@@ -613,6 +660,7 @@ mod tests {
     fn test_manifest(files: BTreeMap<String, String>) -> ReleaseManifest {
         ReleaseManifest {
             schema_version: 1,
+            channel: ReleaseChannel::Stable,
             version: "1.4.3".to_string(),
             qol_version: "0.5.1".to_string(),
             openal_version: String::new(),
@@ -709,9 +757,14 @@ mod tests {
 
     #[test]
     fn source_requires_hashes_only_for_remote_sources() {
-        assert!(source_requires_hashes(&UpdateSource::GitHubRepo(
-            "owner/repo".to_string()
-        )));
+        assert!(source_requires_hashes(&UpdateSource::GitHubRepo {
+            repo: "owner/repo".to_string(),
+            channel: ReleaseChannel::Stable,
+        }));
+        assert!(source_requires_hashes(&UpdateSource::GitHubRepo {
+            repo: "owner/repo".to_string(),
+            channel: ReleaseChannel::Beta,
+        }));
         assert!(source_requires_hashes(&UpdateSource::ManifestUrl(
             "https://example.invalid/manifest.json".to_string()
         )));

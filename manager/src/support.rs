@@ -519,6 +519,18 @@ fn export_support_bundle_inner(
     let mut summary = String::new();
     summary.push_str("=== PR Opti Support Bundle Diagnostics ===\n");
     summary.push_str(&format!("Manager:       {} v{}\n", APP_NAME, APP_VERSION));
+    let configured_channel = crate::settings::AppPreferences::load().release_channel;
+    summary.push_str(&format!(
+        "Channel:       configured={}",
+        configured_channel.as_str()
+    ));
+    if let Some(inst_ch) = report
+        .and_then(|r| r.state.as_ref())
+        .and_then(|s| s.channel)
+    {
+        summary.push_str(&format!(", installed={}", inst_ch.as_str()));
+    }
+    summary.push('\n');
     summary.push_str(&format!(
         "Host OS/Arch:  {} / {}\n",
         std::env::consts::OS,

@@ -1077,6 +1077,7 @@ bool jsonExtractTopInt64(const char* json, size_t len, const char* key, int64_t&
 struct UpdateCacheData {
     bool valid = false;
     int64_t checkedAt = 0;
+    char channel[16] = {};
     char version[32] = {};
     char qolVersion[32] = {};
 };
@@ -1094,26 +1095,32 @@ UpdateCacheData readUpdateCacheFile(const wchar_t* path) {
 
     int64_t ts = 0;
     if (!jsonExtractTopInt64(buf, n, "checked_at", ts) || ts <= 0) return out;
+    char ch[16] = {};
     char ver[32] = {};
     char qolVer[32] = {};
+    jsonExtractTopString(buf, n, "channel", ch, sizeof(ch));
     jsonExtractTopString(buf, n, "version", ver, sizeof(ver));
     jsonExtractTopString(buf, n, "qol_version", qolVer, sizeof(qolVer));
     if (ver[0] == '\0' && qolVer[0] == '\0') return out;
 
     out.valid = true;
     out.checkedAt = ts;
+    copyStrTrunc(out.channel, sizeof(out.channel), ch);
     copyStrTrunc(out.version, sizeof(out.version), ver);
     copyStrTrunc(out.qolVersion, sizeof(out.qolVersion), qolVer);
     return out;
 }
 
-bool writeUpdateCacheFile(const wchar_t* path, int64_t checkedAt, const char* ver, const char* qolVer) {
+bool writeUpdateCacheFile(const wchar_t* path, int64_t checkedAt, const char* channel,
+                          const char* ver, const char* qolVer) {
     if (!path || !path[0]) return false;
     std::FILE* fp = _wfopen(path, L"wb");
     if (!fp) return false;
+    const char* ch = (channel && channel[0]) ? channel : "stable";
     std::fprintf(fp,
-                 "{\n  \"checked_at\": %lld,\n  \"version\": \"%s\",\n  \"qol_version\": \"%s\"\n}\n",
+                 "{\n  \"checked_at\": %lld,\n  \"channel\": \"%s\",\n  \"version\": \"%s\",\n  \"qol_version\": \"%s\"\n}\n",
                  static_cast<long long>(checkedAt),
+                 ch,
                  ver ? ver : "",
                  qolVer ? qolVer : "");
     std::fclose(fp);
@@ -1314,7 +1321,27 @@ DWORD WINAPI updateCheckThreadProc(LPVOID) {
     bool fromCache = false;
     bool haveRemote = false;
 
-    if (best.valid && nowSec > 0 &&
+    // Resolve active channel: PR_OPTI_CHANNEL env -> cached channel from Manager -> prerelease heuristic.
+    bool useBetaChannel = (std::strchr(PR_OPTI_VERSION_STR, '-') != nullptr);
+    if (best.valid && best.channel[0] != '\0') {
+        useBetaChannel = (_stricmp(best.channel, "beta") == 0);
+    }
+    wchar_t envChannel[32] = {};
+    bool envChannelOverride = false;
+    if (getEnvW(L"PR_OPTI_CHANNEL", envChannel, 32)) {
+        if (equalsIgnoreCaseW(envChannel, L"beta")) {
+            useBetaChannel = true;
+            envChannelOverride = true;
+        } else if (equalsIgnoreCaseW(envChannel, L"stable")) {
+            useBetaChannel = false;
+            envChannelOverride = true;
+        }
+    }
+    const char* activeChannel = useBetaChannel ? "beta" : "stable";
+    const bool cacheChannelMatches = !envChannelOverride ||
+                                     (best.channel[0] != '\0' && _stricmp(best.channel, activeChannel) == 0);
+
+    if (best.valid && cacheChannelMatches && nowSec > 0 &&
         best.checkedAt <= nowSec + 3600 &&
         (nowSec - best.checkedAt) < ttlSecs) {
         copyStrTrunc(remoteOptiVer, sizeof(remoteOptiVer), best.version);
@@ -1323,14 +1350,22 @@ DWORD WINAPI updateCheckThreadProc(LPVOID) {
         haveRemote = true;
     } else {
         wchar_t urlW[512] = {};
+        wchar_t fallbackUrlW[512] = {};
         wchar_t envUrl[512] = {};
         wchar_t envRepo[160] = {};
         if (getEnvW(L"PR_OPTI_MANIFEST_URL", envUrl, 512)) {
             std::swprintf(urlW, 512, L"%ls", envUrl);
-        } else if (getEnvW(L"PR_OPTI_REPO", envRepo, 160) && isValidRepoSlugW(envRepo)) {
-            std::swprintf(urlW, 512, L"https://github.com/%ls/releases/latest/download/manifest.json", envRepo);
         } else {
-            std::swprintf(urlW, 512, L"https://github.com/eonflux7/prbf2-opti/releases/latest/download/manifest.json");
+            const wchar_t* repoW = L"eonflux7/prbf2-opti";
+            if (getEnvW(L"PR_OPTI_REPO", envRepo, 160) && isValidRepoSlugW(envRepo)) {
+                repoW = envRepo;
+            }
+            if (useBetaChannel) {
+                std::swprintf(urlW, 512, L"https://github.com/%ls/releases/download/beta-channel/manifest.json", repoW);
+                std::swprintf(fallbackUrlW, 512, L"https://github.com/%ls/releases/latest/download/manifest.json", repoW);
+            } else {
+                std::swprintf(urlW, 512, L"https://github.com/%ls/releases/latest/download/manifest.json", repoW);
+            }
         }
 
         // Stack-safe heap allocation via HeapAlloc (d3d9.dll avoids libstdc++)
@@ -1338,7 +1373,12 @@ DWORD WINAPI updateCheckThreadProc(LPVOID) {
         char* body = static_cast<char*>(HeapAlloc(GetProcessHeap(), 0, kBufCap));
         if (body) {
             size_t bodyLen = 0;
-            if (fetchManifestHttps(urlW, body, kBufCap, bodyLen) && bodyLen > 0) {
+            bool fetched = fetchManifestHttps(urlW, body, kBufCap, bodyLen) && bodyLen > 0;
+            if (!fetched && fallbackUrlW[0] != L'\0') {
+                bodyLen = 0;
+                fetched = fetchManifestHttps(fallbackUrlW, body, kBufCap, bodyLen) && bodyLen > 0;
+            }
+            if (fetched) {
                 jsonExtractTopString(body, bodyLen, "version", remoteOptiVer, sizeof(remoteOptiVer));
                 jsonExtractTopString(body, bodyLen, "qol_version", remoteQolVer, sizeof(remoteQolVer));
                 if (remoteOptiVer[0] != '\0' || remoteQolVer[0] != '\0') {
@@ -1346,11 +1386,11 @@ DWORD WINAPI updateCheckThreadProc(LPVOID) {
                     if (nowSec > 0) {
                         bool saved = false;
                         if (gameCachePath[0] != L'\0') {
-                            saved = writeUpdateCacheFile(gameCachePath, nowSec, remoteOptiVer, remoteQolVer);
+                            saved = writeUpdateCacheFile(gameCachePath, nowSec, activeChannel, remoteOptiVer, remoteQolVer);
                         }
                         if (!saved && ladCacheDir[0] != L'\0' && ladCachePath[0] != L'\0' &&
                             ensureDirRecursiveW(ladCacheDir)) {
-                            writeUpdateCacheFile(ladCachePath, nowSec, remoteOptiVer, remoteQolVer);
+                            writeUpdateCacheFile(ladCachePath, nowSec, activeChannel, remoteOptiVer, remoteQolVer);
                         }
                     }
                 }

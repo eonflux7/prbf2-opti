@@ -2,8 +2,9 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 
-use crate::constants::DEFAULT_GITHUB_REPO;
+use crate::constants::{APP_VERSION, DEFAULT_GITHUB_REPO};
 use crate::i18n::Language;
+use crate::manifest::{is_prerelease_version, ReleaseChannel};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SourceKind {
@@ -25,6 +26,8 @@ pub struct AppPreferences {
     pub prefs_version: u32,
     pub game_dir: String,
     pub source_kind: SourceKind,
+    #[serde(default)]
+    pub release_channel: ReleaseChannel,
     pub github_repo: String,
     pub custom_manifest_url: String,
     pub local_dir: String,
@@ -62,10 +65,22 @@ impl Default for AppPreferences {
             SourceKind::GitHub
         };
 
+        let release_channel = std::env::var("PR_OPTI_CHANNEL")
+            .ok()
+            .and_then(|s| ReleaseChannel::parse(&s).ok())
+            .unwrap_or_else(|| {
+                if is_prerelease_version(APP_VERSION) {
+                    ReleaseChannel::Beta
+                } else {
+                    ReleaseChannel::Stable
+                }
+            });
+
         Self {
             prefs_version: CURRENT_PREFS_VERSION,
             game_dir: String::new(),
             source_kind,
+            release_channel,
             github_repo,
             custom_manifest_url,
             local_dir: detected_local
@@ -253,5 +268,26 @@ mod tests {
         }"#;
         let (prefs, _) = AppPreferences::from_json_str(json);
         assert_eq!(prefs.language, Language::Ru);
+        assert_eq!(prefs.release_channel, ReleaseChannel::Stable);
+    }
+
+    #[test]
+    fn persists_selected_release_channel() {
+        let json = r#"{
+            "prefs_version": 2,
+            "game_dir": "C:\\PRBF2",
+            "source_kind": "GitHub",
+            "release_channel": "beta",
+            "github_repo": "eonflux7/prbf2-opti",
+            "custom_manifest_url": "",
+            "local_dir": "",
+            "local_zip": "",
+            "wine_prefix": "",
+            "allow_unverified_game": false,
+            "auto_check_on_startup": true,
+            "auto_update_manager_on_startup": true
+        }"#;
+        let (prefs, _) = AppPreferences::from_json_str(json);
+        assert_eq!(prefs.release_channel, ReleaseChannel::Beta);
     }
 }

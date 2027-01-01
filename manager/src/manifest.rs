@@ -44,12 +44,48 @@ pub struct ManagerReleases {
     pub linux_x64: Option<ManagerBinaryInfo>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReleaseChannel {
+    #[default]
+    Stable,
+    Beta,
+}
+
+impl ReleaseChannel {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Stable => "stable",
+            Self::Beta => "beta",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "stable" | "release" | "latest" => Ok(Self::Stable),
+            "beta" | "prerelease" | "pre-release" | "preview" => Ok(Self::Beta),
+            other => Err(format!(
+                "Invalid release channel '{}' (expected 'stable' or 'beta').",
+                other
+            )),
+        }
+    }
+}
+
+/// Returns `true` for SemVer pre-release versions such as `1.7.0-beta.1` or `0.5.0-rc.1`.
+pub fn is_prerelease_version(ver: &str) -> bool {
+    ver.trim().contains('-')
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReleaseManifest {
     pub schema_version: u32,
-    /// PR Opti runtime version (e.g. `1.0.0a`).
+    /// Release channel (`stable` or `beta`). Defaults to `stable` in legacy manifests.
+    #[serde(default)]
+    pub channel: ReleaseChannel,
+    /// PR Opti runtime version (e.g. `1.6.6` or `1.7.0-beta.1`).
     pub version: String,
-    /// Independent PR QoL runtime version (e.g. `0.1.0`). Empty in legacy manifests.
+    /// Independent PR QoL runtime version (e.g. `0.7.4`). Empty in legacy manifests.
     #[serde(default)]
     pub qol_version: String,
     /// Optional OpenAL Soft version (defaults to `OPENAL_SOFT_VERSION` when `BF2OpenAL.dll` is present).
@@ -68,7 +104,10 @@ pub struct ReleaseManifest {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateSource {
-    GitHubRepo(String),
+    GitHubRepo {
+        repo: String,
+        channel: ReleaseChannel,
+    },
     ManifestUrl(String),
     LocalDir(PathBuf),
     LocalZip(PathBuf),
@@ -114,8 +153,15 @@ impl ReleaseManifest {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "0.1.0-local".to_string());
 
+        let channel = if is_prerelease_version(&version) {
+            ReleaseChannel::Beta
+        } else {
+            ReleaseChannel::Stable
+        };
+
         Ok(Self {
             schema_version: 1,
+            channel,
             version,
             qol_version,
             openal_version: String::new(),
@@ -198,8 +244,15 @@ impl ReleaseManifest {
             .and_then(|stem| stem.rsplit_once("-v").map(|(_, v)| v.to_string()))
             .unwrap_or_else(|| "0.0.0-localzip".to_string());
 
+        let channel = if is_prerelease_version(&version) {
+            ReleaseChannel::Beta
+        } else {
+            ReleaseChannel::Stable
+        };
+
         Ok(Self {
             schema_version: 1,
+            channel,
             version: version.clone(),
             qol_version: version,
             openal_version: String::new(),
@@ -213,6 +266,14 @@ impl ReleaseManifest {
             },
             manager: None,
         })
+    }
+
+    pub fn effective_channel(&self) -> ReleaseChannel {
+        if self.channel == ReleaseChannel::Beta || is_prerelease_version(&self.version) {
+            ReleaseChannel::Beta
+        } else {
+            ReleaseChannel::Stable
+        }
     }
 
     pub fn effective_qol_version(&self) -> Option<&str> {
@@ -316,9 +377,23 @@ mod tests {
         assert_eq!(compare_versions("0.2.0", "0.1.9"), Ordering::Greater);
         assert_eq!(compare_versions("v1.0.0", "1.0.0"), Ordering::Equal);
         assert_eq!(compare_versions("1.0.0", "1.0.0-beta.1"), Ordering::Greater);
+        assert_eq!(compare_versions("1.0.0-beta.2", "1.0.0-beta.1"), Ordering::Greater);
         assert_eq!(compare_versions("1.0.0", "1.0.0a"), Ordering::Greater);
         assert_eq!(compare_versions("1.0.0b", "1.0.0a"), Ordering::Greater);
         assert_eq!(compare_versions("1.0.0a", "0.9.9"), Ordering::Greater);
         assert_eq!(compare_versions("0.1.0", "0.1.1"), Ordering::Less);
+    }
+
+    #[test]
+    fn release_channel_parsing_and_prerelease_detection() {
+        assert_eq!(ReleaseChannel::parse("stable"), Ok(ReleaseChannel::Stable));
+        assert_eq!(ReleaseChannel::parse("BETA"), Ok(ReleaseChannel::Beta));
+        assert_eq!(ReleaseChannel::parse("prerelease"), Ok(ReleaseChannel::Beta));
+        assert!(ReleaseChannel::parse("nightly").is_err());
+
+        assert!(is_prerelease_version("1.7.0-beta.1"));
+        assert!(is_prerelease_version("0.5.0-rc.1"));
+        assert!(!is_prerelease_version("1.6.6"));
+        assert!(!is_prerelease_version("1.0.0a"));
     }
 }

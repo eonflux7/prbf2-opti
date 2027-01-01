@@ -14,7 +14,8 @@ fn main() {
     }
 
     let version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.4.1".to_string());
-    let parts: Vec<u32> = version
+    let core_version = version.split('-').next().unwrap_or(&version);
+    let parts: Vec<u32> = core_version
         .split('.')
         .take(3)
         .map(|p| p.parse::<u32>().unwrap_or(0))

@@ -42,11 +42,24 @@ def read_cargo_manager_version(cargo_toml: Path) -> str:
     return str(data.get("package", {}).get("version", "")).strip()
 
 
+def detect_channel(version: str, channel_arg: str) -> str:
+    ch = channel_arg.strip().lower()
+    if ch in ("stable", "beta"):
+        return ch
+    return "beta" if "-" in version else "stable"
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Build release zip + manifest.json for PR Opti Manager")
     ap.add_argument("--version", default="", help="PR Opti runtime version without leading v (default: read runtime/VERSION)")
     ap.add_argument("--qol-version", default="", help="PR QoL runtime version without leading v (default: read runtime/pr_qol/VERSION)")
     ap.add_argument("--manager-version", default="", help="Manager version without leading v (default: read manager/Cargo.toml)")
+    ap.add_argument(
+        "--channel",
+        default="auto",
+        choices=("auto", "stable", "beta"),
+        help="Release channel recorded in manifest.json (default: auto-detect 'beta' when version contains '-', else 'stable')",
+    )
     ap.add_argument("--repo", default="eonflux7/prbf2-opti", help="GitHub owner/repo slug")
     ap.add_argument("--runtime-dir", default="runtime/build", help="Directory containing built DLLs")
     ap.add_argument("--manager-dist", default="manager/dist", help="Directory containing built manager binaries")
@@ -65,6 +78,7 @@ def main() -> int:
         raise SystemExit("Missing --version and no runtime/VERSION or runtime/build/version.txt found")
 
     version = raw_version.lstrip("vV")
+    channel = detect_channel(version, args.channel)
     raw_qol_version = args.qol_version.strip()
     if not raw_qol_version:
         for candidate in (Path(args.runtime_dir) / "qol_version.txt", Path("runtime/pr_qol/VERSION")):
@@ -142,6 +156,7 @@ def main() -> int:
 
     manifest = {
         "schema_version": 1,
+        "channel": channel,
         "version": version,
         "qol_version": qol_version,
         "released_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d"),

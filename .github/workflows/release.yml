@@ -7,9 +7,18 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Version without leading v (e.g. 0.1.0)"
+        description: "Version without leading v (e.g. 1.7.0 or 1.7.0-beta.1)"
         required: true
         type: string
+      channel:
+        description: "Release channel (auto detects 'beta' when version contains '-')"
+        required: false
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - stable
+          - beta
 
 permissions:
   contents: write
@@ -120,14 +129,34 @@ jobs:
           name: manager-windows
           path: manager/dist
       - name: Package release assets & manifest.json
+        id: pkg
         run: |
           TAG="${GITHUB_REF_NAME}"
+          CHANNEL="auto"
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             TAG="v${{ inputs.version }}"
+            CHANNEL="${{ inputs.channel }}"
           fi
           VER="${TAG#v}"
+          if [ "$CHANNEL" = "auto" ]; then
+            case "$VER" in
+              *-*) CHANNEL="beta" ;;
+              *)   CHANNEL="stable" ;;
+            esac
+          fi
+          IS_PRERELEASE="false"
+          if [ "$CHANNEL" = "beta" ]; then
+            IS_PRERELEASE="true"
+          fi
+          {
+            echo "tag=$TAG"
+            echo "version=$VER"
+            echo "channel=$CHANNEL"
+            echo "is_prerelease=$IS_PRERELEASE"
+          } >> "$GITHUB_OUTPUT"
           python3 manager/scripts/package_release.py \
             --version "$VER" \
+            --channel "$CHANNEL" \
             --repo "${{ github.repository }}" \
             --runtime-dir runtime/build \
             --manager-dist manager/dist \
@@ -136,6 +165,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          prerelease: ${{ steps.pkg.outputs.is_prerelease == 'true' }}
           generate_release_notes: true
           files: |
             dist/release/manifest.json
@@ -144,3 +174,76 @@ jobs:
             dist/release/pr-opti-symbols-*.zip
             dist/release/pr-opti-manager-linux-x64
             dist/release/pr-opti-manager-windows-x64.exe
+      - name: Update rolling beta-channel manifest pointer
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NEW_TAG: ${{ steps.pkg.outputs.tag }}
+          NEW_VER: ${{ steps.pkg.outputs.version }}
+          NEW_CHANNEL: ${{ steps.pkg.outputs.channel }}
+          REPO: ${{ github.repository }}
+        run: |
+          SHOULD_UPDATE="true"
+          if [ "$NEW_CHANNEL" = "stable" ] && gh release view beta-channel --repo "$REPO" >/dev/null 2>&1; then
+            EXISTING_JSON="$(gh release download beta-channel --repo "$REPO" -p manifest.json -O - 2>/dev/null || true)"
+            if [ -n "$EXISTING_JSON" ]; then
+              SHOULD_UPDATE="$(NEW_VER="$NEW_VER" EXISTING_JSON="$EXISTING_JSON" python3 - <<'PY'
+          import json, os, re
+
+          def parse_ver(s: str):
+              s = s.strip().lstrip("vV")
+              core, _, dash_pre = s.partition("-")
+              nums, trailing = [], []
+              for part in core.split("."):
+                  m = re.match(r"^(\d+)(.*)$", part)
+                  if m:
+                      nums.append(int(m.group(1)))
+                      if m.group(2):
+                          trailing.append(m.group(2))
+                  else:
+                      nums.append(0)
+                      trailing.append(part)
+              ta = "".join(trailing)
+              pre = "-".join(p for p in (ta, dash_pre) if p)
+              return (nums, pre == "", pre)
+
+          def cmp_ver(a: str, b: str) -> int:
+              an, a_st, a_pre = parse_ver(a)
+              bn, b_st, b_pre = parse_ver(b)
+              n = max(len(an), len(bn))
+              for i in range(n):
+                  av = an[i] if i < len(an) else 0
+                  bv = bn[i] if i < len(bn) else 0
+                  if av != bv:
+                      return -1 if av < bv else 1
+              if a_st != b_st:
+                  return 1 if a_st else -1
+              return -1 if a_pre < b_pre else (1 if a_pre > b_pre else 0)
+
+          try:
+              existing_ver = str(json.loads(os.environ["EXISTING_JSON"]).get("version", ""))
+          except Exception:
+              existing_ver = ""
+          new_ver = os.environ["NEW_VER"]
+          print("true" if (not existing_ver or cmp_ver(new_ver, existing_ver) >= 0) else "false")
+          PY
+          )"
+            fi
+          fi
+
+          if [ "$SHOULD_UPDATE" != "true" ]; then
+            echo "Keeping existing beta-channel pointer (newer prerelease already published than stable $NEW_TAG)"
+            exit 0
+          fi
+
+          NOTES="Rolling manifest pointer for PR Opti Manager Beta channel. Currently points to ${NEW_TAG} (${NEW_CHANNEL})."
+          if gh release view beta-channel --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload beta-channel dist/release/manifest.json --repo "$REPO" --clobber
+            gh release edit beta-channel --repo "$REPO" --prerelease --title "Beta Channel Pointer" --notes "$NOTES"
+          else
+            gh release create beta-channel dist/release/manifest.json \
+              --repo "$REPO" \
+              --prerelease \
+              --title "Beta Channel Pointer" \
+              --notes "$NOTES"
+          fi
