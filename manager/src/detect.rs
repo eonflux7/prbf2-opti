@@ -21,6 +21,7 @@ pub struct GameBinaryCheck {
     pub d3d9_is_propti_loader: bool,
     pub d3d9_chain_present: bool,
     pub d3d9_chain_is_reshade: bool,
+    pub d3d9_chain_is_dxvk: bool,
     pub d3d9_dxvk_dll_sha256: Option<String>,
     pub dxvk_conf_present: bool,
     pub bf2openal_dll_sha256: Option<String>,
@@ -85,6 +86,9 @@ pub fn inspect_game_dir(dir: &Path, extra_targets: &[CompatibleTarget]) -> GameB
     let d3d9_chain_is_reshade = d3d9_chain_path
         .as_deref()
         .is_some_and(is_reshade_dll_file);
+    let d3d9_chain_is_dxvk = d3d9_chain_path
+        .as_deref()
+        .is_some_and(is_dxvk_dll_file);
     let d3d9_dxvk_dll_sha256 = find_file_ci(dir, DLL_D3D9_DXVK)
         .as_deref()
         .and_then(|p| sha256_file(p).ok());
@@ -139,6 +143,7 @@ pub fn inspect_game_dir(dir: &Path, extra_targets: &[CompatibleTarget]) -> GameB
         d3d9_is_propti_loader,
         d3d9_chain_present,
         d3d9_chain_is_reshade,
+        d3d9_chain_is_dxvk,
         d3d9_dxvk_dll_sha256,
         dxvk_conf_present,
         bf2openal_dll_sha256,
@@ -191,7 +196,6 @@ pub fn is_reshade_dll_file(path: &Path) -> bool {
 }
 
 /// Detect whether a DLL file is DXVK (valid PE header + DXVK D3D9/Vulkan markers).
-#[allow(dead_code)]
 pub fn is_dxvk_dll_file(path: &Path) -> bool {
     let Some(bytes) = read_capped_bytes(path, MAX_RESHADE_SCAN_BYTES) else {
         return false;

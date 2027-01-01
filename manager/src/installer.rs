@@ -15,7 +15,8 @@ use crate::constants::{
 };
 use crate::qol_ini::PrQolConfig;
 use crate::detect::{
-    find_file_ci, inspect_game_dir, is_prbf2_running, is_propti_d3d9_loader_file, GameBinaryCheck,
+    find_file_ci, inspect_game_dir, is_prbf2_running, is_propti_d3d9_loader_file,
+    is_reshade_dll_file, GameBinaryCheck,
 };
 use crate::hash::sha256_file;
 use crate::manifest::{compare_versions, ReleaseChannel, ReleaseManifest};
@@ -666,21 +667,56 @@ pub fn install_components(
                 || is_propti_d3d9_loader_file(&existing_d3d9_path);
 
             if !is_ours {
-                if find_file_ci(game_dir, DLL_D3D9_CHAIN).is_some() {
-                    return Err(format!(
-                        "Found third-party d3d9.dll, but {} already exists. Please resolve manually before installing.",
+                if let Some(existing_chain_path) = find_file_ci(game_dir, DLL_D3D9_CHAIN) {
+                    if is_reshade_dll_file(&existing_d3d9_path)
+                        && is_reshade_dll_file(&existing_chain_path)
+                    {
+                        let nonce = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_nanos())
+                            .unwrap_or(0);
+                        let backup_chain_path = game_dir.join(format!(
+                            ".{}.propti.{}.{}.bak",
+                            DLL_D3D9_CHAIN,
+                            std::process::id(),
+                            nonce
+                        ));
+                        if backup_chain_path.exists() {
+                            let _ = remove_file_safe(&backup_chain_path);
+                        }
+                        rename_safe(&existing_chain_path, &backup_chain_path)?;
+                        if let Err(e) = rename_safe(&existing_d3d9_path, &existing_chain_path) {
+                            let _ = rename_safe(&backup_chain_path, &existing_chain_path);
+                            return Err(e);
+                        }
+                        rollback.chain_upgrade_backup = Some((
+                            backup_chain_path,
+                            existing_chain_path,
+                            existing_d3d9_path,
+                        ));
+                        chained_existing_d3d9 = true;
+                        chained_d3d9_sha256 = Some(cur_hash);
+                        log.push(format!(
+                            "Updated chained ReShade {} from newer d3d9.dll",
+                            DLL_D3D9_CHAIN
+                        ));
+                    } else {
+                        return Err(format!(
+                            "Found third-party d3d9.dll, but {} already exists. Please resolve manually before installing.",
+                            DLL_D3D9_CHAIN
+                        ));
+                    }
+                } else {
+                    let chain_path = game_dir.join(DLL_D3D9_CHAIN);
+                    rename_safe(&existing_d3d9_path, &chain_path)?;
+                    rollback.chained_rename = Some((chain_path, existing_d3d9_path));
+                    chained_existing_d3d9 = true;
+                    chained_d3d9_sha256 = Some(cur_hash);
+                    log.push(format!(
+                        "Detected existing third-party d3d9.dll -> chained as {}",
                         DLL_D3D9_CHAIN
                     ));
                 }
-                let chain_path = game_dir.join(DLL_D3D9_CHAIN);
-                rename_safe(&existing_d3d9_path, &chain_path)?;
-                rollback.chained_rename = Some((chain_path, existing_d3d9_path));
-                chained_existing_d3d9 = true;
-                chained_d3d9_sha256 = Some(cur_hash);
-                log.push(format!(
-                    "Detected existing third-party d3d9.dll -> chained as {}",
-                    DLL_D3D9_CHAIN
-                ));
             } else if prev_state.is_none() {
                 log.push(
                     "Detected existing PR Opti d3d9.dll loader -> replacing cleanly (not chaining)"
@@ -842,6 +878,32 @@ pub fn install_components(
         return Err(e);
     }
 
+    // 4b. Refresh managed dxvk.conf in-place if managed DXVK is already installed (e.g. Repair/Update).
+    if find_file_ci(game_dir, DLL_D3D9_DXVK).is_some() {
+        if let Some(conf_path) = find_file_ci(game_dir, DXVK_CONF_FILE_NAME) {
+            if crate::dxvk::is_managed_dxvk_conf(&conf_path) {
+                let prev_bytes = fs::read(&conf_path).ok();
+                match crate::dxvk::sync_managed_dxvk_conf(game_dir) {
+                    Ok(true) => {
+                        if let Some(prev) = prev_bytes {
+                            rollback
+                                .written_files
+                                .push((conf_path, RollbackEntry::RestoreBytes(prev)));
+                        }
+                        log.push(format!("Updated managed {}", DXVK_CONF_FILE_NAME));
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        log.push(format!(
+                            "Warning: failed updating managed {}: {}",
+                            DXVK_CONF_FILE_NAME, e
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
     // 5. Persist merged per-component manager state.
     let opti_version = if components.opti {
         Some(payload.version.clone())
@@ -911,6 +973,7 @@ pub fn install_components(
         rollback.revert();
         return Err(e);
     }
+    rollback.commit();
 
     let mut summary = Vec::new();
     if components.opti {
@@ -1152,7 +1215,6 @@ pub fn uninstall_components(
     // 3. Check whether any component still needs the shared d3d9.dll loader or manager state
     let opti_still_present = find_file_ci(game_dir, DLL_PR_OPTI).is_some();
     let qol_still_present = find_file_ci(game_dir, DLL_PR_QOL).is_some();
-    let any_d3d9_remaining = opti_still_present || qol_still_present;
     let openal_still_managed = state
         .as_ref()
         .and_then(|s| s.effective_openal_version())
@@ -1161,6 +1223,7 @@ pub fn uninstall_components(
         .as_ref()
         .and_then(|s| s.effective_dxvk_version())
         .is_some();
+    let any_d3d9_remaining = opti_still_present || qol_still_present || dxvk_still_managed;
 
     if !any_d3d9_remaining {
         if let Some(d3d9_path) = find_file_ci(game_dir, DLL_D3D9) {
@@ -1262,10 +1325,19 @@ enum RollbackEntry {
 #[derive(Default)]
 struct InstallRollback {
     chained_rename: Option<(PathBuf, PathBuf)>, // (chain_path, original_d3d9_path)
+    chain_upgrade_backup: Option<(PathBuf, PathBuf, PathBuf)>, // (backup_path, chain_path, orig_d3d9_path)
     written_files: Vec<(PathBuf, RollbackEntry)>,
 }
 
 impl InstallRollback {
+    fn commit(&mut self) {
+        if let Some((backup_path, _, _)) = self.chain_upgrade_backup.take() {
+            let _ = remove_file_safe(&backup_path);
+        }
+        self.chained_rename = None;
+        self.written_files.clear();
+    }
+
     fn revert(&mut self) {
         for (path, entry) in self.written_files.drain(..).rev() {
             match entry {
@@ -1275,6 +1347,14 @@ impl InstallRollback {
                 RollbackEntry::RemoveCreated => {
                     let _ = remove_file_safe(&path);
                 }
+            }
+        }
+        if let Some((backup_path, chain_path, orig_path)) = self.chain_upgrade_backup.take() {
+            if chain_path.is_file() && !orig_path.exists() {
+                let _ = rename_safe(&chain_path, &orig_path);
+            }
+            if backup_path.is_file() && !chain_path.exists() {
+                let _ = rename_safe(&backup_path, &chain_path);
             }
         }
         if let Some((chain_path, orig_path)) = self.chained_rename.take() {
@@ -1753,6 +1833,150 @@ mod tests {
         assert!(!dir.join(DLL_D3D9_CHAIN).exists());
         assert_eq!(fs::read(dir.join(DLL_D3D9)).unwrap(), b"reshade-d3d9-bytes");
         assert!(!dir.join(STATE_FILE_NAME).exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn make_fake_pe(marker: &[u8]) -> Vec<u8> {
+        let mut buf = vec![0u8; 0x80];
+        buf[0..2].copy_from_slice(b"MZ");
+        let pe_off: u32 = 0x40;
+        buf[0x3C..0x40].copy_from_slice(&pe_off.to_le_bytes());
+        buf[0x40..0x44].copy_from_slice(b"PE\0\0");
+        buf[0x44..0x46].copy_from_slice(&0x014Cu16.to_le_bytes());
+        buf.extend_from_slice(marker);
+        buf
+    }
+
+    #[test]
+    fn reshade_upgrade_over_chained_d3d9_and_conflict_rejection() {
+        let dir = make_temp_dir("reshade_upgrade");
+        fs::write(dir.join("PRBF2.exe"), b"fake-exe").unwrap();
+        fs::write(dir.join("RendDX9.dll"), b"fake-rend").unwrap();
+
+        let old_reshade = make_fake_pe(b"ReShadeVersion 6.0.0 old");
+        let new_reshade = make_fake_pe(b"ReShadeVersion 6.5.0 new");
+        fs::write(dir.join(DLL_D3D9_CHAIN), &old_reshade).unwrap();
+        fs::write(dir.join(DLL_D3D9), &new_reshade).unwrap();
+
+        let mut dll_bytes = BTreeMap::new();
+        let mut dll_hashes = BTreeMap::new();
+        for (name, content) in [
+            (DLL_PR_OPTI, b"opti-v1".as_slice()),
+            (DLL_D3D9, b"loader-d3d9-PR_OPTI_REAL_D3D9".as_slice()),
+        ] {
+            dll_bytes.insert(name.to_string(), content.to_vec());
+            dll_hashes.insert(name.to_string(), sha256_bytes(content));
+        }
+        let payload = StagedPayload {
+            version: "1.0.0".to_string(),
+            qol_version: None,
+            openal_version: None,
+            channel: ReleaseChannel::Stable,
+            source_desc: "test".to_string(),
+            dll_bytes,
+            dll_hashes,
+        };
+
+        let log = install_components(&dir, &payload, InstallComponents::OPTI_ONLY, &[], true).unwrap();
+        assert!(log
+            .iter()
+            .any(|l| l.contains("Updated chained ReShade d3d9_chain.dll from newer d3d9.dll")));
+        assert_eq!(fs::read(dir.join(DLL_D3D9_CHAIN)).unwrap(), new_reshade);
+        assert_eq!(
+            fs::read(dir.join(DLL_D3D9)).unwrap(),
+            b"loader-d3d9-PR_OPTI_REAL_D3D9"
+        );
+        let st = load_state(&dir).unwrap();
+        assert!(st.chained_existing_d3d9);
+        assert_eq!(
+            st.chained_d3d9_sha256.as_deref(),
+            Some(sha256_bytes(&new_reshade).as_str())
+        );
+        // No leftover .bak file
+        let has_bak = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().ends_with(".bak"));
+        assert!(!has_bak);
+
+        // Non-ReShade conflict must still error and preserve both files
+        let dir2 = make_temp_dir("reshade_conflict");
+        fs::write(dir2.join("PRBF2.exe"), b"fake-exe").unwrap();
+        fs::write(dir2.join("RendDX9.dll"), b"fake-rend").unwrap();
+        let non_reshade = make_fake_pe(b"some-other-d3d9-wrapper");
+        fs::write(dir2.join(DLL_D3D9_CHAIN), &old_reshade).unwrap();
+        fs::write(dir2.join(DLL_D3D9), &non_reshade).unwrap();
+        let err = install_components(&dir2, &payload, InstallComponents::OPTI_ONLY, &[], true)
+            .expect_err("non-ReShade conflict must fail");
+        assert!(err.contains("already exists"));
+        assert_eq!(fs::read(dir2.join(DLL_D3D9_CHAIN)).unwrap(), old_reshade);
+        assert_eq!(fs::read(dir2.join(DLL_D3D9)).unwrap(), non_reshade);
+
+        // Rollback on failure during ReShade upgrade restores both old chain and new d3d9.dll
+        let dir3 = make_temp_dir("reshade_upgrade_rollback");
+        fs::write(dir3.join("PRBF2.exe"), b"fake-exe").unwrap();
+        fs::write(dir3.join("RendDX9.dll"), b"fake-rend").unwrap();
+        fs::write(dir3.join(DLL_D3D9_CHAIN), &old_reshade).unwrap();
+        fs::write(dir3.join(DLL_D3D9), &new_reshade).unwrap();
+        fs::create_dir(dir3.join(INI_FILE_NAME)).unwrap();
+        assert!(install_components(&dir3, &payload, InstallComponents::OPTI_ONLY, &[], true).is_err());
+        assert_eq!(fs::read(dir3.join(DLL_D3D9_CHAIN)).unwrap(), old_reshade);
+        assert_eq!(fs::read(dir3.join(DLL_D3D9)).unwrap(), new_reshade);
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir2);
+        let _ = fs::remove_dir_all(&dir3);
+    }
+
+    #[test]
+    fn partial_uninstall_keeps_d3d9_while_dxvk_managed_then_dxvk_uninstall_cleans_up() {
+        let dir = make_temp_dir("partial_uninstall_dxvk");
+        fs::write(dir.join("PRBF2.exe"), b"fake-exe").unwrap();
+        fs::write(dir.join("RendDX9.dll"), b"fake-rend").unwrap();
+        let reshade = make_fake_pe(b"ReShadeVersion 6.0.0");
+        fs::write(dir.join(DLL_D3D9), &reshade).unwrap();
+
+        let mut dll_bytes = BTreeMap::new();
+        let mut dll_hashes = BTreeMap::new();
+        for (name, content) in [
+            (DLL_PR_OPTI, b"opti-v1".as_slice()),
+            (DLL_PR_QOL, b"qol-v1".as_slice()),
+            (DLL_D3D9, b"loader-d3d9-PR_OPTI_REAL_D3D9".as_slice()),
+        ] {
+            dll_bytes.insert(name.to_string(), content.to_vec());
+            dll_hashes.insert(name.to_string(), sha256_bytes(content));
+        }
+        let payload = StagedPayload {
+            version: "1.0.0".to_string(),
+            qol_version: Some("1.0.0".to_string()),
+            openal_version: None,
+            channel: ReleaseChannel::Stable,
+            source_desc: "test".to_string(),
+            dll_bytes,
+            dll_hashes,
+        };
+        install_components(&dir, &payload, InstallComponents::BOTH, &[], true).unwrap();
+
+        let dxvk_dll = make_fake_pe(b"d3d9.maxFrameLatency");
+        let dxvk_hash = sha256_bytes(&dxvk_dll);
+        crate::dxvk::install_dxvk_bytes(&dir, &dxvk_dll, &dxvk_hash, "2.7.1", &[], true).unwrap();
+
+        // Uninstall PR Opti & PR QoL individually while DXVK is managed: loader must stay!
+        uninstall_components(&dir, InstallComponents::OPTI_ONLY, false).unwrap();
+        assert!(dir.join(DLL_D3D9).is_file());
+        uninstall_components(&dir, InstallComponents::QOL_ONLY, false).unwrap();
+        assert!(dir.join(DLL_D3D9).is_file());
+        assert!(dir.join(DLL_D3D9_DXVK).is_file());
+        assert!(load_state(&dir).is_some());
+
+        // Now uninstall DXVK: removes d3d9_dxvk.dll, managed dxvk.conf, loader d3d9.dll, restores chain, removes state
+        crate::dxvk::uninstall_dxvk(&dir).unwrap();
+        assert!(!dir.join(DLL_D3D9_DXVK).exists());
+        assert!(!dir.join(DXVK_CONF_FILE_NAME).exists());
+        assert!(!dir.join(DLL_D3D9_CHAIN).exists());
+        assert_eq!(fs::read(dir.join(DLL_D3D9)).unwrap(), reshade);
+        assert!(load_state(&dir).is_none());
 
         let _ = fs::remove_dir_all(&dir);
     }

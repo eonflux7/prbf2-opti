@@ -26,6 +26,7 @@
 #include <cstring>
 #include <string_view>
 
+#include "loader_status.h"
 #include "memory_opt.h"
 #include "overlap_opt.h"
 #include "pr_offsets.h"
@@ -172,15 +173,13 @@ inline int32_t comDeviceCreateTexture(void* dev, uint32_t w, uint32_t h, uint32_
 // State & originals
 uint8_t* g_rendBase = nullptr;
 LogFn g_logFn = nullptr;
-int g_va2Mode = 0; // 0=off, 1=auto (borderless/windowed/Wine), 2=force
+int g_va2Mode = 0; // 0=off, 1=auto (borderless/windowed), 2=force
 bool g_psmHooked = false;
 bool g_va2Hooked = false;
 bool g_stagingHooked = false;
 bool g_unlockHooked = false;
 uint8_t* g_texVaStubPage = nullptr;
 size_t g_texVaStubUsed = 0u;
-bool g_wineChecked = false;
-bool g_isWine = false;
 void* g_poolSafetyDev = nullptr;
 bool g_poolSafetyAllowed = false;
 bool g_loggedExclusiveFsPause = false;
@@ -217,19 +216,27 @@ std::atomic<uint64_t> g_statStagingHits{0u};
 std::atomic<uint64_t> g_statStagingMisses{0u};
 std::atomic<uint64_t> g_statStagingFreed{0u};
 
-bool isWineHost() noexcept {
-    if (!g_wineChecked) {
-        HMODULE ntdll = GetModuleHandleA("ntdll.dll");
-        g_isWine = (ntdll != nullptr && GetProcAddress(ntdll, "wine_get_version") != nullptr);
-        g_wineChecked = true;
+bool isDxvkActive() noexcept {
+    if (HMODULE loader = GetModuleHandleA("d3d9.dll")) {
+        auto fn = reinterpret_cast<prloader::FnGetLoaderStatus>(
+            reinterpret_cast<void*>(GetProcAddress(loader, "PrLoader_GetStatus")));
+        if (fn) {
+            if (const prloader::LoaderStatus* st = fn()) {
+                if (st->structSize >= sizeof(prloader::LoaderStatus) &&
+                    st->abiVersion == prloader::kLoaderStatusAbiVersion &&
+                    st->d3dBackend[0] != '\0') {
+                    return std::strncmp(st->d3dBackend, "DXVK", 4) == 0;
+                }
+            }
+        }
     }
-    return g_isWine;
+    return GetModuleHandleA("d3d9_dxvk.dll") != nullptr ||
+           GetModuleHandleA("winevulkan.dll") != nullptr;
 }
 
 bool isDeviceSafeForDefaultPool(void* dev) noexcept {
     if (g_va2Mode <= 0 || !dev) return false;
     if (g_va2Mode >= 2) return true;
-    if (isWineHost()) return true;
     if (dev == g_poolSafetyDev) return g_poolSafetyAllowed;
 
     bool allowed = false;
@@ -246,8 +253,14 @@ bool isDeviceSafeForDefaultPool(void* dev) noexcept {
     if (!allowed && !g_loggedExclusiveFsPause) {
         g_loggedExclusiveFsPause = true;
         if (g_logFn) {
-            g_logFn("tex_va_opt: VA2 auto-paused in Windows exclusive fullscreen (Windowed=0) to preserve fast Alt-Tab "
-                    "(enable Borderless mode for D3DPOOL_DEFAULT VA savings, or set default_pool_textures=2 to force)");
+            if (isDxvkActive()) {
+                g_logFn("tex_va_opt: VA2 auto-paused in exclusive fullscreen (Windowed=0) to preserve fast Alt-Tab; "
+                        "enable Borderless mode (borderless=1 in pr_qol.ini) to unlock critical 32-bit VA headroom under DXVK, "
+                        "or set default_pool_textures=2 to force");
+            } else {
+                g_logFn("tex_va_opt: VA2 auto-paused in exclusive fullscreen (Windowed=0) to preserve fast Alt-Tab "
+                        "(enable Borderless mode for D3DPOOL_DEFAULT VA savings, or set default_pool_textures=2 to force)");
+            }
         }
     }
     return allowed;

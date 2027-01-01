@@ -410,6 +410,29 @@ fn export_support_bundle_inner(
         }
     }
 
+    // 1c2. Collect PRBF2_d3d9.log (DXVK D3D9 log) from game_dir if present
+    if let Some(dxvk_log) = find_file_ci(game_dir, "PRBF2_d3d9.log") {
+        match read_text_tail_capped(&dxvk_log, MAX_THIRD_PARTY_LOG_BYTES) {
+            Ok((text, truncated)) => {
+                let arc_name = "logs/PRBF2_d3d9.log".to_string();
+                zip.start_file(&arc_name, opts)
+                    .map_err(|e| format!("ZIP error adding {}: {}", arc_name, e))?;
+                let scrubbed = sanitize_text_for_report(&text);
+                zip.write_all(scrubbed.as_bytes())
+                    .map_err(|e| format!("ZIP write error on {}: {}", arc_name, e))?;
+                log_locations.push(format!(
+                    "PRBF2_d3d9.log: included ({} bytes{}, source=game_dir)",
+                    scrubbed.len(),
+                    if truncated { ", tail-capped" } else { "" }
+                ));
+                included.push(arc_name);
+            }
+            Err(e) => {
+                log_locations.push(format!("PRBF2_d3d9.log: failed to read ({})", e));
+            }
+        }
+    }
+
     // 1d. Collect up to 2 most-recent native PRBF2 minidumps from Documents/ProjectReality/dmp
     // (PRBF2.exe WinMain __except writes bf2_v*.dmp here even if older DLLs missed the exception).
     {
@@ -594,7 +617,7 @@ fn export_support_bundle_inner(
             ));
         }
         summary.push_str(&format!(
-            "  flags: stock_memory={} stock_openal={} openal_soft={} propti_d3d9={} {}_present={} d3d9_chain_reshade={} dxvk_conf={}\n",
+            "  flags: stock_memory={} stock_openal={} openal_soft={} propti_d3d9={} {}_present={} d3d9_chain_reshade={} d3d9_chain_dxvk={} dxvk_conf={}\n",
             rep.check.is_stock_memory_dll,
             rep.check.is_stock_bf2openal_dll,
             rep.check.bf2openal_is_openal_soft,
@@ -602,6 +625,7 @@ fn export_support_bundle_inner(
             DLL_D3D9_CHAIN,
             rep.check.d3d9_chain_present,
             rep.check.d3d9_chain_is_reshade,
+            rep.check.d3d9_chain_is_dxvk,
             rep.check.dxvk_conf_present
         ));
     }
@@ -610,8 +634,29 @@ fn export_support_bundle_inner(
     summary.push_str("\n--- Display & Graphics Backend ---\n");
     let vk_preflight = probe_vulkan_support();
     summary.push_str(&format!("Vulkan Preflight:  {}\n", vk_preflight.summary_line()));
+    for adapter in &vk_preflight.adapters {
+        summary.push_str(&format!(
+            "Vulkan Adapter:    {} (v{}, discrete={}, integrated={}, cpu={}, has_gpl={}, has_maintenance5={})\n",
+            adapter.name,
+            adapter.api_version_string(),
+            adapter.is_discrete,
+            adapter.is_integrated,
+            adapter.is_cpu,
+            adapter.has_gpl,
+            adapter.has_maintenance5
+        ));
+    }
     if let Some(rep) = report {
-        let configured_backend = if rep.check.d3d9_dxvk_dll_sha256.is_some() {
+        let configured_backend = if matches!(vk_preflight.status, VulkanSupportStatus::LinuxNativeWine) {
+            if rep.check.d3d9_dxvk_dll_sha256.is_some() {
+                format!(
+                    "DXVK (Wine / Proton native; Windows {} skipped at runtime)",
+                    DLL_D3D9_DXVK
+                )
+            } else {
+                "DXVK (Wine / Proton native)".to_string()
+            }
+        } else if rep.check.d3d9_dxvk_dll_sha256.is_some() {
             let ver = rep
                 .state
                 .as_ref()
@@ -625,8 +670,8 @@ fn export_support_bundle_inner(
             } else {
                 format!("DXVK ({}, v{})", DLL_D3D9_DXVK, ver)
             }
-        } else if matches!(vk_preflight.status, VulkanSupportStatus::LinuxNativeWine) {
-            "DXVK (Wine / Proton native)".to_string()
+        } else if rep.check.d3d9_chain_is_dxvk {
+            format!("DXVK (manual, chained via {})", DLL_D3D9_CHAIN)
         } else if rep.check.d3d9_chain_is_reshade {
             format!("D3D9 + ReShade ({})", DLL_D3D9_CHAIN)
         } else if rep.check.d3d9_chain_present {
@@ -764,6 +809,7 @@ mod tests {
         fs::create_dir_all(&pr_bin).unwrap();
         fs::write(pr_bin.join("PRLauncher.log"), b"PRLauncher started\n").unwrap();
         fs::write(dir.join("ReShade.log"), b"INFO | Initializing crosire's ReShade\n").unwrap();
+        fs::write(dir.join("PRBF2_d3d9.log"), b"info:  DXVK v2.7.1\n").unwrap();
 
         let report = inspect_install(&dir, None);
         let zip_path = dir.join("bundle.zip");
@@ -783,6 +829,7 @@ mod tests {
         assert!(res.included_files.iter().any(|f| f == "logs/pr_opti_crash.log"));
         assert!(res.included_files.iter().any(|f| f == "logs/PRLauncher.log"));
         assert!(res.included_files.iter().any(|f| f == "logs/ReShade.log"));
+        assert!(res.included_files.iter().any(|f| f == "logs/PRBF2_d3d9.log"));
         assert!(res.included_files.iter().any(|f| f == "config/pr_opti.ini"));
 
         let f = File::open(&zip_path).unwrap();

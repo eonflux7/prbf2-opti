@@ -18,6 +18,7 @@ The bundle automatically collects (from both your PR:BF2 folder and the `%LOCALA
 - `d3d9_loader.log` / `d3d9_loader.prev.log` (DLL loader chain, GPU adapter & driver version, `LoadLibrary` errors)
 - `PRLauncher.log` (from `mods/pr/bin/`, if present, for launcher hook/linking diagnostics)
 - `ReShade.log` (from your PR:BF2 folder, if present, for chained ReShade hook diagnostics)
+- `PRBF2_d3d9.log` (from your PR:BF2 folder, if present, for DXVK D3D9 diagnostics)
 - `pr_opti_crash.log` / `pr_opti_crash.prev.log` and `pr_opti_crash.dmp` / `pr_opti_crash.prev.dmp` (if the game crashed with an unhandled exception; crash reports automatically rotate to `.prev` for one clean session and clear on the next clean launch)
 - `pr_opti.ini`, `pr_qol.ini`, `.pr_opti_state.json`, and full SHA-256 verification of installed DLLs (usernames in paths are automatically scrubbed from text logs and summaries)
 
@@ -43,10 +44,16 @@ Your PR:BF2 folder is inside a Windows-protected directory (such as `C:\Program 
 - **PR:BF2 binary updated (`PRBF2.exe` / `RendDX9.dll` hash mismatch):** Both `pr_opti.dll` and `pr_qol.dll` automatically stand down cleanly on unverified game binaries to avoid half-patched crashes. Check PR Opti Manager for an updated release. (Advanced testers can set `allow_unverified=1` in `pr_opti.ini` / `pr_qol.ini`.)
 
 ### ReShade, DXVK, or Third-Party Overlays (RTSS / Discord / Steam / NVIDIA / AMD)
-- **Managed DXVK on Windows (`d3d9_dxvk.dll`):** PR Opti Manager's main screen provides an opt-in **DXVK** toggle (after a Vulkan 1.3 + GPL preflight check) that installs official 32-bit DXVK as `d3d9_dxvk.dll` alongside a managed `dxvk.conf` without touching `d3d9_chain.dll`. Set `PR_OPTI_NO_DXVK=1` to bypass DXVK temporarily; if `d3d9_dxvk.dll` fails to create a D3D9 interface on launch, `d3d9.dll` automatically falls back to system `d3d9.dll`.
+- **Managed DXVK on Windows (`d3d9_dxvk.dll`):** PR Opti Manager's main screen provides an opt-in **DXVK** toggle (after a Vulkan 1.3 + `VK_KHR_maintenance5` + GPL preflight check) that installs official 32-bit DXVK as `d3d9_dxvk.dll` alongside a managed `dxvk.conf` without touching `d3d9_chain.dll`. Set `PR_OPTI_NO_DXVK=1` to bypass DXVK temporarily; if `d3d9_dxvk.dll` fails to create a D3D9 interface or reports 0 Vulkan adapters on launch, `d3d9.dll` automatically falls back to system `d3d9.dll`.
 - **DXVK + ReShade coexistence:** D3D9 ReShade chained in `d3d9_chain.dll` hooks `System32\d3d9.dll` by name and is automatically skipped when `d3d9_dxvk.dll` is active. To use ReShade together with DXVK on Windows, remove D3D9 ReShade and install **ReShade for Vulkan** instead (or disable DXVK to keep using D3D9 ReShade).
 - **Existing `d3d9.dll` (ReShade / DXVK / dgVoodoo2):** PR Opti Manager automatically renames your pre-existing `d3d9.dll` to `d3d9_chain.dll` and chains through it. For ReShade (without `[PROXY] EnableProxyLibrary=1`), `d3d9.dll` automatically preloads system `d3d9.dll` before `d3d9_chain.dll` so ReShade hooks system Direct3D9 cleanly in function-hook mode. Check `d3d9_loader.log` (or the main-menu status overlay / Support Bundle) to confirm the active backend and display mode.
 - **Overlays:** If you experience crashes on launch or Alt-Tab, temporarily disable RivaTuner (RTSS), MSI Afterburner, Discord, or NVIDIA/AMD overlays to check for D3D9 hook conflicts (loaded overlays are automatically listed under `overlays_or_ext=[...]` in `pr_opti.log`).
+- **Windows High-DPI (125%–200% scaling) & Borderless:** Managed `dxvk.conf` keeps `d3d9.dpiAware = False` because `PRBF2.exe` creates its window before `Direct3DCreate9` (late DPI-awareness causes clipping/mismatch). For crisp native 1440p/4K Borderless with DirectFlip/MPO, right-click `PRBF2.exe` → **Properties → Compatibility → Change high DPI settings → Override high DPI scaling behavior → Application** (`HIGHDPIAWARE`).
+- **NVIDIA Overlay (`Alt+Z`), Statistics Overlay Freeze & DXVK:**
+  - When using Windows DXVK, open **NVIDIA Control Panel / NVIDIA App → Manage 3D settings → Program Settings → `PRBF2.exe`** and set **Vulkan/OpenGL present method** to **Prefer layered on DXGI Swapchain**.
+  - For Borderless `Alt+Z` capture, enable **Desktop Capture** inside the NVIDIA overlay privacy settings, and make sure `PRBF2.exe` and the NVIDIA overlay run at matching elevation (avoid running one as Administrator and the other non-elevated due to UIPI).
+  - If the NVIDIA statistics overlay freezes after Alt-Tab, this is an upstream NVIDIA App / FrameView SDK (`FvContainer.exe`) + Windows MPO issue. Workarounds: restart the **NVIDIA FrameView SDK Service** or toggle the overlay off/on, test disabling MPO/HAGS, or use RTSS / the in-game FPS counter.
+- **Latent VSync (`pacer_mode = 2`):** Requires **VSync ON** at the primary display's refresh rate. It automatically falls back to standard pacing on mixed-Hz secondary monitors; avoid combining `pacer_mode = 2` with VRR + VSync OFF.
 
 ### Isolating a Crash or Visual/Input Issue (Fast Bisect)
 You can quickly narrow down which component or feature is involved without uninstalling:

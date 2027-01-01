@@ -2,13 +2,12 @@ use std::path::PathBuf;
 
 use crate::constants::{
     APP_NAME, APP_VERSION, DEFAULT_GITHUB_REPO, DXVK_DOWNLOAD_URL, DXVK_TARBALL_SHA256,
-    DXVK_VERSION, OPENAL_SOFT_VERSION, QOL_INI_FILE_NAME,
+    DXVK_VERSION, OPENAL_SOFT_VERSION,
 };
-use crate::detect::{discover_pr_installs, find_file_ci};
+use crate::detect::discover_pr_installs;
 use crate::dxvk::{
     download_dxvk_d3d9, install_dxvk_bytes, probe_vulkan_support, uninstall_dxvk,
 };
-use crate::qol_ini::PrQolConfig;
 use crate::hash::short_hash;
 use crate::installer::{
     inspect_install, install_components, uninstall_components, InstallComponents, InstallHealth,
@@ -275,11 +274,12 @@ pub fn maybe_run_cli(args: &[String]) -> CliOutcome {
                 "other"
             };
             println!(
-                "  - {} [Vulkan {}, {}, GPL={}]",
+                "  - {} [Vulkan {}, {}, GPL={}, maint5={}]",
                 adapter.name,
                 adapter.api_version_string(),
                 kind,
-                adapter.has_gpl
+                adapter.has_gpl,
+                adapter.has_maintenance5
             );
         }
         return CliOutcome::Exit(0);
@@ -413,6 +413,9 @@ pub fn maybe_run_cli(args: &[String]) -> CliOutcome {
             if report.check.d3d9_chain_is_reshade {
                 println!("Note:        D3D9 ReShade detected in d3d9_chain.dll");
             }
+            if report.check.d3d9_chain_is_dxvk {
+                println!("Note:        Manual DXVK detected in d3d9_chain.dll");
+            }
             println!("Overall:     {:?}", report.health);
             match report.health {
                 InstallHealth::InvalidDirectory => CliOutcome::Exit(1),
@@ -543,10 +546,11 @@ pub fn maybe_run_cli(args: &[String]) -> CliOutcome {
                 );
                 return CliOutcome::Exit(1);
             }
-            let borderless = borderless_flag
-                || find_file_ci(&game_dir, QOL_INI_FILE_NAME)
-                    .and_then(|p| PrQolConfig::load_from_file(&p).ok())
-                    .is_some_and(|c| c.borderless);
+            if borderless_flag {
+                eprintln!(
+                    "Note: --borderless is deprecated and ignored (managed dxvk.conf always sets d3d9.deviceLossOnFocusLoss = True)."
+                );
+            }
             let (dll_bytes, dll_sha256) =
                 match download_dxvk_d3d9(DXVK_DOWNLOAD_URL, Some(DXVK_TARBALL_SHA256)) {
                     Ok(v) => v,
@@ -560,7 +564,6 @@ pub fn maybe_run_cli(args: &[String]) -> CliOutcome {
                 &dll_bytes,
                 &dll_sha256,
                 DXVK_VERSION,
-                borderless,
                 &[],
                 allow_unverified,
             ) {
@@ -642,7 +645,7 @@ OPTIONS:
   --openal-only           Install/update/uninstall OpenAL Soft v{oal} (BF2OpenAL.dll) only
   --with-openal           Include OpenAL Soft (BF2OpenAL.dll) (default on full install; combine with --opti-only/--qol-only)
   --no-openal             Skip OpenAL Soft (BF2OpenAL.dll) on full install/update/uninstall
-  --borderless            (dxvk-install) Configure managed dxvk.conf for borderless windowed mode
+  --borderless            (deprecated no-op; managed dxvk.conf always keeps deviceLossOnFocusLoss = True)
   --allow-unverified      Allow installing onto unverified PRBF2.exe / RendDX9.dll
   --purge-config          (uninstall) Also remove .ini and .log files for uninstalled component(s)
   -h, --help              Show this help message

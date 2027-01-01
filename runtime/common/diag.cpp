@@ -1,4 +1,5 @@
 #include "diag.h"
+#include "loader_status.h"
 #include "srw_lock.h"
 #include "timing.h"
 
@@ -1251,6 +1252,26 @@ void logEnvironmentCensus(LogFn logFn, HMODULE selfMod) {
 
     std::vector<std::string> conflicts;
     std::vector<std::string> notable;
+    bool dxvkActive = false;
+    bool dxvkFromLoader = false;
+    if (HMODULE loaderMod = GetModuleHandleA("d3d9.dll")) {
+        auto fn = reinterpret_cast<prloader::FnGetLoaderStatus>(
+            reinterpret_cast<void*>(GetProcAddress(loaderMod, "PrLoader_GetStatus")));
+        if (fn) {
+            if (const prloader::LoaderStatus* st = fn()) {
+                if (st->structSize >= sizeof(prloader::LoaderStatus) &&
+                    st->abiVersion == prloader::kLoaderStatusAbiVersion &&
+                    st->d3dBackend[0] != '\0') {
+                    dxvkFromLoader = true;
+                    dxvkActive = (std::strncmp(st->d3dBackend, "DXVK", 4) == 0);
+                }
+            }
+        }
+    }
+    if (!dxvkFromLoader) {
+        dxvkActive = (GetModuleHandleA("d3d9_dxvk.dll") != nullptr ||
+                      GetModuleHandleA("winevulkan.dll") != nullptr);
+    }
     int totalMods = 0;
 
     MODULEENTRY32W me{};
@@ -1265,6 +1286,9 @@ void logEnvironmentCensus(LogFn logFn, HMODULE selfMod) {
 
             bool isConflict = false;
             for (const char* pat : kConflictPatterns) {
+                if (dxvkActive && std::strcmp(pat, "vulkan-1") == 0) {
+                    continue;
+                }
                 if (nameLow.find(pat) != std::string::npos) {
                     isConflict = true;
                     break;
@@ -1276,6 +1300,8 @@ void logEnvironmentCensus(LogFn logFn, HMODULE selfMod) {
 
             if (nameLow == "rhooks.dll" || nameLow == "bf2openal.dll" ||
                 nameLow == "d3d9.dll" || nameLow == "d3d9_chain.dll" ||
+                nameLow == "d3d9_dxvk.dll" ||
+                (dxvkActive && nameLow == "vulkan-1.dll") ||
                 nameLow == "pr_opti.dll" || nameLow == "pr_qol.dll" ||
                 nameLow == "memory.dll") {
                 auto fp = inspectModule(me.hModule, false);

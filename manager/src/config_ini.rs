@@ -45,7 +45,7 @@ pub struct PrOptiConfig {
     pub skip_geom_preload: bool,
     pub sound_obstruction_cache: bool,
     pub reclaim_memory: bool,
-    pub default_pool_textures: bool,
+    pub default_pool_textures: i32, // 0 = off, 1 = auto (default), 2 = force
 
     // Visual polish (opt-in by default)
     pub smooth_lod: bool,
@@ -107,7 +107,7 @@ impl PrOptiConfig {
             skip_geom_preload: true,
             sound_obstruction_cache: true,
             reclaim_memory: true,
-            default_pool_textures: true,
+            default_pool_textures: 1,
             smooth_lod: false,
             smooth_lod_ms: 250,
             terrain_detail_lod: false,
@@ -225,7 +225,12 @@ impl PrOptiConfig {
                 }
                 "reclaim_memory" | "va_reclaim" => cfg.reclaim_memory = parse_bool(v),
                 "default_pool_textures" | "va_default_pool" => {
-                    cfg.default_pool_textures = parse_bool(v)
+                    cfg.default_pool_textures = match v.to_ascii_lowercase().as_str() {
+                        "0" | "off" | "false" | "no" | "disabled" => 0,
+                        "1" | "auto" | "true" | "yes" | "on" | "default" => 1,
+                        "2" | "force" | "always" => 2,
+                        _ => cfg.default_pool_textures,
+                    };
                 }
                 "smooth_lod" | "lod_fade" => cfg.smooth_lod = parse_bool(v),
                 "smooth_lod_ms" | "lod_fade_ms" => {
@@ -312,7 +317,7 @@ impl PrOptiConfig {
         out.push_str(&format!("reclaim_memory={}\n", b(self.reclaim_memory)));
         out.push_str(&format!(
             "default_pool_textures={}\n\n",
-            b(self.default_pool_textures)
+            self.default_pool_textures.clamp(0, 2)
         ));
 
         out.push_str("# Visual polish (opt-in by default)\n");
@@ -365,7 +370,7 @@ mod tests {
         cfg.shader_fx_cache = false;
         cfg.throttle_shader_load_ui = false;
         cfg.fast_disconnect = false;
-        cfg.default_pool_textures = false;
+        cfg.default_pool_textures = 2;
         cfg.smooth_lod = true;
         cfg.smooth_lod_ms = 300;
         cfg.terrain_detail_lod = true;
@@ -411,12 +416,38 @@ mod tests {
         assert!(!parsed.skip_geom_preload);
         assert!(!parsed.sound_obstruction_cache);
         assert!(!parsed.reclaim_memory);
-        assert!(!parsed.default_pool_textures);
+        assert_eq!(parsed.default_pool_textures, 0);
         assert!(parsed.smooth_lod);
         assert_eq!(parsed.smooth_lod_ms, 350);
         assert!(parsed.terrain_detail_lod);
         assert_eq!(parsed.threads, 16);
         assert!(parsed.extra_lines.is_empty());
+    }
+
+    #[test]
+    fn default_pool_textures_tristate_round_trip() {
+        for (input, expected, serialized) in [
+            ("default_pool_textures = 0\n", 0, "default_pool_textures=0\n"),
+            ("default_pool_textures = 1\n", 1, "default_pool_textures=1\n"),
+            ("default_pool_textures = 2\n", 2, "default_pool_textures=2\n"),
+            ("default_pool_textures = off\n", 0, "default_pool_textures=0\n"),
+            ("default_pool_textures = auto\n", 1, "default_pool_textures=1\n"),
+            ("default_pool_textures = force\n", 2, "default_pool_textures=2\n"),
+            ("default_pool_textures = always\n", 2, "default_pool_textures=2\n"),
+            ("default_pool_textures = true\n", 1, "default_pool_textures=1\n"),
+            ("default_pool_textures = invalid\n", 1, "default_pool_textures=1\n"),
+        ] {
+            let parsed = PrOptiConfig::parse(input);
+            assert_eq!(parsed.default_pool_textures, expected, "input: {}", input);
+            let out = parsed.serialize();
+            assert!(
+                out.contains(serialized),
+                "expected {:?} in serialized output for {:?}",
+                serialized,
+                input
+            );
+            assert_eq!(PrOptiConfig::parse(&out).default_pool_textures, expected);
+        }
     }
 
     #[test]

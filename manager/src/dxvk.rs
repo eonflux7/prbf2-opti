@@ -6,14 +6,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use flate2::read::GzDecoder;
 
 use crate::constants::{
-    APP_NAME, APP_VERSION, DLL_D3D9_DXVK, DLL_PR_OPTI, DLL_PR_QOL, DXVK_CONF_FILE_NAME,
-    DXVK_MANAGED_MARKER, STATE_FILE_NAME, UPDATE_CACHE_FILE_NAME,
+    APP_NAME, APP_VERSION, DLL_D3D9, DLL_D3D9_CHAIN, DLL_D3D9_DXVK, DLL_PR_OPTI, DLL_PR_QOL,
+    DXVK_CONF_FILE_NAME, DXVK_MANAGED_MARKER, DXVK_VERSION, STATE_FILE_NAME,
+    UPDATE_CACHE_FILE_NAME,
 };
-use crate::detect::{find_file_ci, inspect_game_dir, is_prbf2_running};
-use crate::hash::sha256_bytes;
+use crate::detect::{find_file_ci, inspect_game_dir, is_prbf2_running, is_propti_d3d9_loader_file};
+use crate::hash::{sha256_bytes, sha256_file};
 use crate::installer::{load_state_result, resolve_target_path, save_state, InstalledState};
 use crate::manifest::CompatibleTarget;
-use crate::platform::{probe_dir_writable, read_text_lossy, remove_file_safe, write_atomic};
+use crate::platform::{probe_dir_writable, read_text_lossy, remove_file_safe, rename_safe, write_atomic};
 
 const MAX_TARBALL_DOWNLOAD_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_TAR_DECOMPRESSED_BYTES: u64 = 64 * 1024 * 1024;
@@ -29,6 +30,7 @@ pub struct VulkanAdapterInfo {
     pub is_discrete: bool,
     pub is_cpu: bool,
     pub has_gpl: bool,
+    pub has_maintenance5: bool,
 }
 
 impl VulkanAdapterInfo {
@@ -44,10 +46,12 @@ impl VulkanAdapterInfo {
 #[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VulkanSupportStatus {
-    /// Vulkan 1.3+ and VK_EXT_graphics_pipeline_library supported (recommended).
+    /// Vulkan 1.3+, VK_KHR_maintenance5, and VK_EXT_graphics_pipeline_library supported (recommended).
     Eligible { adapter: VulkanAdapterInfo },
-    /// Vulkan 1.3+ supported, but without GPL (works with first-load shader compile stutter).
+    /// Vulkan 1.3+ and VK_KHR_maintenance5 supported, but without GPL (minor first-load shader stutter).
     EligibleNoGpl { adapter: VulkanAdapterInfo },
+    /// Vulkan 1.3+ supported, but missing VK_KHR_maintenance5 required by DXVK 2.7.1.
+    MissingMaintenance5 { best: VulkanAdapterInfo },
     /// Vulkan driver found, but best GPU is below Vulkan 1.3.
     UnsupportedVersion { best: VulkanAdapterInfo },
     /// No Vulkan 1.3 loader or no Vulkan-capable physical device found.
@@ -91,10 +95,17 @@ impl VulkanPreflight {
                 adapter.api_version_string(),
                 adapter.name
             ),
-            VulkanSupportStatus::UnsupportedVersion { best } => format!(
-                "Vulkan {} found on {}, but DXVK 2.7 requires Vulkan 1.3+",
+            VulkanSupportStatus::MissingMaintenance5 { best } => format!(
+                "Vulkan {} found on {}, but missing VK_KHR_maintenance5 (required by DXVK {}; update GPU driver)",
                 best.api_version_string(),
-                best.name
+                best.name,
+                DXVK_VERSION
+            ),
+            VulkanSupportStatus::UnsupportedVersion { best } => format!(
+                "Vulkan {} found on {}, but DXVK {} requires Vulkan 1.3+",
+                best.api_version_string(),
+                best.name,
+                DXVK_VERSION
             ),
             VulkanSupportStatus::NoVulkanDriver { reason } => {
                 format!("Vulkan unavailable: {}", reason)
@@ -114,6 +125,7 @@ fn select_vulkan_status(adapters: &[VulkanAdapterInfo]) -> VulkanSupportStatus {
         .max_by_key(|a| {
             (
                 a.supports_vulkan_1_3(),
+                a.has_maintenance5,
                 a.has_gpl,
                 a.is_discrete,
                 a.api_major,
@@ -129,13 +141,20 @@ fn select_vulkan_status(adapters: &[VulkanAdapterInfo]) -> VulkanSupportStatus {
                 "No Vulkan-capable GPU was reported by the driver".to_string()
             },
         },
-        Some(adapter) if adapter.supports_vulkan_1_3() && adapter.has_gpl => {
+        Some(adapter)
+            if adapter.supports_vulkan_1_3() && adapter.has_maintenance5 && adapter.has_gpl =>
+        {
             VulkanSupportStatus::Eligible {
                 adapter: adapter.clone(),
             }
         }
-        Some(adapter) if adapter.supports_vulkan_1_3() => VulkanSupportStatus::EligibleNoGpl {
-            adapter: adapter.clone(),
+        Some(adapter) if adapter.supports_vulkan_1_3() && adapter.has_maintenance5 => {
+            VulkanSupportStatus::EligibleNoGpl {
+                adapter: adapter.clone(),
+            }
+        }
+        Some(best) if best.supports_vulkan_1_3() => VulkanSupportStatus::MissingMaintenance5 {
+            best: best.clone(),
         },
         Some(best) => VulkanSupportStatus::UnsupportedVersion { best: best.clone() },
     }
@@ -456,6 +475,7 @@ mod windows_vulkan {
                 let is_cpu = props.device_type == VK_PHYSICAL_DEVICE_TYPE_CPU;
 
                 let mut has_gpl = false;
+                let mut has_maintenance5 = false;
                 let mut ext_count: u32 = 0;
                 if enum_exts(dev, ptr::null(), &mut ext_count, ptr::null_mut()) == VK_SUCCESS
                     && ext_count > 0
@@ -473,8 +493,12 @@ mod windows_vulkan {
                         exts.truncate(ext_count as usize);
                         for ext in &exts {
                             if let Ok(cstr) = CStr::from_bytes_until_nul(&ext.extension_name) {
-                                if cstr.to_bytes() == b"VK_EXT_graphics_pipeline_library" {
-                                    has_gpl = true;
+                                match cstr.to_bytes() {
+                                    b"VK_EXT_graphics_pipeline_library" => has_gpl = true,
+                                    b"VK_KHR_maintenance5" => has_maintenance5 = true,
+                                    _ => {}
+                                }
+                                if has_gpl && has_maintenance5 {
                                     break;
                                 }
                             }
@@ -495,6 +519,7 @@ mod windows_vulkan {
                     is_discrete,
                     is_cpu,
                     has_gpl,
+                    has_maintenance5,
                 });
             }
 
@@ -684,18 +709,19 @@ pub fn download_dxvk_d3d9(
 }
 
 /// Render the PR Opti Manager-managed `dxvk.conf` tuned for PR:BF2 (D3D9 -> Vulkan).
-pub fn render_managed_dxvk_conf(borderless: bool) -> String {
+pub fn render_managed_dxvk_conf() -> String {
     format!(
         "{marker}\n\
          # Opt-in DXVK configuration for Project Reality: BF2 (D3D9 -> Vulkan).\n\
          # Remove the first line above if you want PR Opti Manager to preserve your own custom dxvk.conf.\n\
          \n\
-         d3d9.maxFrameLatency = 1\n\
-         dxvk.latencySleep = True\n\
+         # PRBF2.exe creates its window before Direct3DCreate9; late SetProcessDPIAware()\n\
+         # causes Hi-DPI clipping/mismatch. Use Windows HIGHDPIAWARE compat flag for native Hi-DPI.\n\
+         d3d9.dpiAware = False\n\
          d3d9.countLosableResources = False\n\
-         d3d9.deviceLossOnFocusLoss = {loss}\n",
+         # Only triggers in exclusive fullscreen; False causes an infinite 100ms Reset() hang loop.\n\
+         d3d9.deviceLossOnFocusLoss = True\n",
         marker = DXVK_MANAGED_MARKER,
-        loss = if borderless { "False" } else { "True" },
     )
 }
 
@@ -712,9 +738,8 @@ pub fn is_managed_dxvk_conf(path: &Path) -> bool {
 }
 
 /// Update `dxvk.conf` in-place when `d3d9_dxvk.dll` is installed and `dxvk.conf` is manager-owned.
-/// Returns `Ok(true)` if `dxvk.conf` was updated, `Ok(false)` if untouched.
-#[allow(dead_code)]
-pub fn sync_managed_dxvk_conf(game_dir: &Path, borderless: bool) -> Result<bool, String> {
+/// Returns `Ok(true)` if `dxvk.conf` was updated, `Ok(false)` if untouched or already up to date.
+pub fn sync_managed_dxvk_conf(game_dir: &Path) -> Result<bool, String> {
     if find_file_ci(game_dir, DLL_D3D9_DXVK).is_none() {
         return Ok(false);
     }
@@ -724,7 +749,13 @@ pub fn sync_managed_dxvk_conf(game_dir: &Path, borderless: bool) -> Result<bool,
     if !is_managed_dxvk_conf(&conf_path) {
         return Ok(false);
     }
-    write_atomic(&conf_path, render_managed_dxvk_conf(borderless).as_bytes())?;
+    let desired = render_managed_dxvk_conf();
+    if let Ok(existing) = read_text_lossy(&conf_path) {
+        if existing.strip_prefix('\u{FEFF}').unwrap_or(&existing) == desired {
+            return Ok(false);
+        }
+    }
+    write_atomic(&conf_path, desired.as_bytes())?;
     Ok(true)
 }
 
@@ -734,7 +765,6 @@ pub fn install_dxvk_bytes(
     dll_bytes: &[u8],
     dll_sha256: &str,
     version: &str,
-    borderless: bool,
     manifest_targets: &[CompatibleTarget],
     allow_unverified_game: bool,
 ) -> Result<Vec<String>, String> {
@@ -773,10 +803,10 @@ pub fn install_dxvk_bytes(
 
     let conf_path = resolve_target_path(game_dir, DXVK_CONF_FILE_NAME);
     if !conf_path.is_file() {
-        write_atomic(&conf_path, render_managed_dxvk_conf(borderless).as_bytes())?;
+        write_atomic(&conf_path, render_managed_dxvk_conf().as_bytes())?;
         log.push(format!("Created managed {}", DXVK_CONF_FILE_NAME));
     } else if is_managed_dxvk_conf(&conf_path) {
-        write_atomic(&conf_path, render_managed_dxvk_conf(borderless).as_bytes())?;
+        write_atomic(&conf_path, render_managed_dxvk_conf().as_bytes())?;
         log.push(format!("Updated managed {}", DXVK_CONF_FILE_NAME));
     } else {
         log.push(format!(
@@ -886,14 +916,70 @@ pub fn uninstall_dxvk(game_dir: &Path) -> Result<Vec<String>, String> {
         }
     };
 
+    let opti_still_present = find_file_ci(game_dir, DLL_PR_OPTI).is_some()
+        || state
+            .as_ref()
+            .and_then(|s| s.effective_opti_version())
+            .is_some();
+    let qol_still_present = find_file_ci(game_dir, DLL_PR_QOL).is_some()
+        || state
+            .as_ref()
+            .and_then(|s| s.effective_qol_version())
+            .is_some();
+    let any_d3d9_remaining = opti_still_present || qol_still_present;
+
+    if !any_d3d9_remaining {
+        let mut removed_d3d9 = false;
+        if let Some(d3d9_path) = find_file_ci(game_dir, DLL_D3D9) {
+            let should_remove = match &state {
+                Some(st) => {
+                    let cur = sha256_file(&d3d9_path).ok();
+                    st.installed_hashes
+                        .get(DLL_D3D9)
+                        .zip(cur.as_deref())
+                        .is_some_and(|(exp, c)| exp.eq_ignore_ascii_case(c))
+                        || is_propti_d3d9_loader_file(&d3d9_path)
+                }
+                None => is_propti_d3d9_loader_file(&d3d9_path),
+            };
+            if should_remove {
+                remove_file_safe(&d3d9_path)?;
+                removed_d3d9 = true;
+                log.push(format!("Removed {}", DLL_D3D9));
+            }
+        }
+        let mut restored_chain = false;
+        if state.as_ref().is_some_and(|s| s.chained_existing_d3d9) {
+            if let Some(chain_path) = find_file_ci(game_dir, DLL_D3D9_CHAIN) {
+                let target = game_dir.join(DLL_D3D9);
+                if !target.exists() {
+                    rename_safe(&chain_path, &target)?;
+                    restored_chain = true;
+                    log.push(format!("Restored {} -> {}", DLL_D3D9_CHAIN, DLL_D3D9));
+                }
+            } else {
+                restored_chain = true;
+            }
+        }
+        if let Some(st) = state.as_mut() {
+            if removed_d3d9 || find_file_ci(game_dir, DLL_D3D9).is_none() {
+                st.installed_hashes.remove(DLL_D3D9);
+            }
+            if restored_chain {
+                st.chained_existing_d3d9 = false;
+                st.chained_d3d9_sha256 = None;
+            }
+        }
+    }
+
     if let Some(st) = state.as_mut() {
         st.dxvk_version = None;
         st.installed_hashes.remove(DLL_D3D9_DXVK);
-        let any_remaining = st.effective_opti_version().is_some()
+        let openal_still_managed = st.effective_openal_version().is_some();
+        let any_remaining = any_d3d9_remaining
+            || st.effective_opti_version().is_some()
             || st.effective_qol_version().is_some()
-            || st.effective_openal_version().is_some()
-            || find_file_ci(game_dir, DLL_PR_OPTI).is_some()
-            || find_file_ci(game_dir, DLL_PR_QOL).is_some();
+            || openal_still_managed;
         if !any_remaining {
             let state_path = game_dir.join(STATE_FILE_NAME);
             if state_path.is_file() {
@@ -1013,14 +1099,15 @@ mod tests {
         let dir = make_temp_dir("dxvk_conf");
         let conf_path = dir.join(DXVK_CONF_FILE_NAME);
 
-        let managed_fs = render_managed_dxvk_conf(false);
-        assert!(managed_fs.starts_with(DXVK_MANAGED_MARKER));
-        assert!(managed_fs.contains("d3d9.deviceLossOnFocusLoss = True"));
-        fs::write(&conf_path, &managed_fs).unwrap();
+        let managed = render_managed_dxvk_conf();
+        assert!(managed.starts_with(DXVK_MANAGED_MARKER));
+        assert!(managed.contains("d3d9.dpiAware = False"));
+        assert!(managed.contains("d3d9.countLosableResources = False"));
+        assert!(managed.contains("d3d9.deviceLossOnFocusLoss = True"));
+        assert!(!managed.contains("d3d9.maxFrameLatency"));
+        assert!(!managed.contains("dxvk.latencySleep"));
+        fs::write(&conf_path, &managed).unwrap();
         assert!(is_managed_dxvk_conf(&conf_path));
-
-        let managed_bl = render_managed_dxvk_conf(true);
-        assert!(managed_bl.contains("d3d9.deviceLossOnFocusLoss = False"));
 
         fs::write(&conf_path, "d3d9.maxFrameLatency = 2\n").unwrap();
         assert!(!is_managed_dxvk_conf(&conf_path));
@@ -1038,7 +1125,7 @@ mod tests {
         let hash = sha256_bytes(&dll);
 
         // 1. Fresh install creates managed dxvk.conf and tracks state
-        let log = install_dxvk_bytes(&dir, &dll, &hash, "2.7.1", false, &[], true).unwrap();
+        let log = install_dxvk_bytes(&dir, &dll, &hash, "2.7.1", &[], true).unwrap();
         assert!(dir.join(DLL_D3D9_DXVK).is_file());
         assert!(is_managed_dxvk_conf(&dir.join(DXVK_CONF_FILE_NAME)));
         assert!(log.iter().any(|l| l.contains("Created managed dxvk.conf")));
@@ -1049,11 +1136,21 @@ mod tests {
             ComponentHealth::UpToDate { ref version } if version == "2.7.1"
         ));
 
-        // Sync managed dxvk.conf to borderless=true
-        assert!(sync_managed_dxvk_conf(&dir, true).unwrap());
-        assert!(fs::read_to_string(dir.join(DXVK_CONF_FILE_NAME))
-            .unwrap()
-            .contains("d3d9.deviceLossOnFocusLoss = False"));
+        // Legacy managed dxvk.conf is refreshed on sync
+        fs::write(
+            dir.join(DXVK_CONF_FILE_NAME),
+            format!(
+                "{}\nd3d9.maxFrameLatency = 1\ndxvk.latencySleep = True\nd3d9.deviceLossOnFocusLoss = False\n",
+                DXVK_MANAGED_MARKER
+            ),
+        )
+        .unwrap();
+        assert!(sync_managed_dxvk_conf(&dir).unwrap());
+        let synced = fs::read_to_string(dir.join(DXVK_CONF_FILE_NAME)).unwrap();
+        assert!(synced.contains("d3d9.deviceLossOnFocusLoss = True"));
+        assert!(synced.contains("d3d9.dpiAware = False"));
+        assert!(!synced.contains("d3d9.maxFrameLatency"));
+        assert!(!synced.contains("dxvk.latencySleep"));
 
         // Uninstall removes both d3d9_dxvk.dll and managed dxvk.conf, plus empty state
         uninstall_dxvk(&dir).unwrap();
@@ -1064,8 +1161,8 @@ mod tests {
         // 2. Custom dxvk.conf is preserved on both install and uninstall
         fs::write(dir.join(DXVK_CONF_FILE_NAME), "# my custom dxvk.conf\nd3d9.maxFrameLatency = 3\n")
             .unwrap();
-        install_dxvk_bytes(&dir, &dll, &hash, "2.7.1", true, &[], true).unwrap();
-        assert!(!sync_managed_dxvk_conf(&dir, false).unwrap());
+        install_dxvk_bytes(&dir, &dll, &hash, "2.7.1", &[], true).unwrap();
+        assert!(!sync_managed_dxvk_conf(&dir).unwrap());
         assert_eq!(
             fs::read_to_string(dir.join(DXVK_CONF_FILE_NAME)).unwrap(),
             "# my custom dxvk.conf\nd3d9.maxFrameLatency = 3\n"
@@ -1078,7 +1175,7 @@ mod tests {
     }
 
     #[test]
-    fn select_vulkan_status_prefers_1_3_with_gpl_and_excludes_cpu() {
+    fn select_vulkan_status_requires_1_3_and_maintenance5_and_excludes_cpu() {
         let old_gpu = VulkanAdapterInfo {
             name: "Old GPU".to_string(),
             api_major: 1,
@@ -1088,6 +1185,7 @@ mod tests {
             is_discrete: true,
             is_cpu: false,
             has_gpl: false,
+            has_maintenance5: false,
         };
         let cpu_sw = VulkanAdapterInfo {
             name: "llvmpipe".to_string(),
@@ -1098,6 +1196,7 @@ mod tests {
             is_discrete: false,
             is_cpu: true,
             has_gpl: true,
+            has_maintenance5: true,
         };
         // CPU software Vulkan driver must NOT override an older hardware GPU.
         assert!(matches!(
@@ -1109,6 +1208,48 @@ mod tests {
             VulkanSupportStatus::NoVulkanDriver { .. }
         ));
 
+        let no_maint5 = VulkanAdapterInfo {
+            name: "Old Driver GPU".to_string(),
+            api_major: 1,
+            api_minor: 3,
+            api_patch: 250,
+            is_integrated: false,
+            is_discrete: true,
+            is_cpu: false,
+            has_gpl: true,
+            has_maintenance5: false,
+        };
+        let maint5_preflight = VulkanPreflight {
+            status: select_vulkan_status(&[old_gpu.clone(), no_maint5]),
+            adapters: Vec::new(),
+        };
+        assert!(matches!(
+            maint5_preflight.status,
+            VulkanSupportStatus::MissingMaintenance5 { .. }
+        ));
+        assert!(!maint5_preflight.is_eligible());
+
+        let igpu_no_gpl = VulkanAdapterInfo {
+            name: "AMD Radeon 680M".to_string(),
+            api_major: 1,
+            api_minor: 3,
+            api_patch: 270,
+            is_integrated: true,
+            is_discrete: false,
+            is_cpu: false,
+            has_gpl: false,
+            has_maintenance5: true,
+        };
+        let no_gpl_preflight = VulkanPreflight {
+            status: select_vulkan_status(&[old_gpu.clone(), igpu_no_gpl]),
+            adapters: Vec::new(),
+        };
+        assert!(matches!(
+            no_gpl_preflight.status,
+            VulkanSupportStatus::EligibleNoGpl { .. }
+        ));
+        assert!(no_gpl_preflight.is_eligible());
+
         let igpu_gpl = VulkanAdapterInfo {
             name: "AMD Radeon 780M".to_string(),
             api_major: 1,
@@ -1118,6 +1259,7 @@ mod tests {
             is_discrete: false,
             is_cpu: false,
             has_gpl: true,
+            has_maintenance5: true,
         };
         let status = select_vulkan_status(&[old_gpu, igpu_gpl]);
         let preflight = VulkanPreflight {

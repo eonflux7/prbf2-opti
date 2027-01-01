@@ -78,17 +78,17 @@ using FnPrOptiInit = int(WINAPI*)();
 using FnPrOptiShutdown = void(WINAPI*)();
 using FnPrQolOnDirect3DCreate9 = void(WINAPI*)(IDirect3D9*);
 
-FnDirect3DCreate9 pDirect3DCreate9 = nullptr;
-FnDirect3DCreate9Ex pDirect3DCreate9Ex = nullptr;
-FnD3DPERF_BeginEvent pD3DPERF_BeginEvent = nullptr;
-FnD3DPERF_EndEvent pD3DPERF_EndEvent = nullptr;
-FnD3DPERF_GetStatus pD3DPERF_GetStatus = nullptr;
-FnD3DPERF_QueryRepeatFrame pD3DPERF_QueryRepeatFrame = nullptr;
-FnD3DPERF_SetMarker pD3DPERF_SetMarker = nullptr;
-FnD3DPERF_SetOptions pD3DPERF_SetOptions = nullptr;
-FnD3DPERF_SetRegion pD3DPERF_SetRegion = nullptr;
-FnDebugSetMute pDebugSetMute = nullptr;
-FnEnableMaxWinShim pEnableMaxWinShim = nullptr;
+std::atomic<FnDirect3DCreate9> pDirect3DCreate9{nullptr};
+std::atomic<FnDirect3DCreate9Ex> pDirect3DCreate9Ex{nullptr};
+std::atomic<FnD3DPERF_BeginEvent> pD3DPERF_BeginEvent{nullptr};
+std::atomic<FnD3DPERF_EndEvent> pD3DPERF_EndEvent{nullptr};
+std::atomic<FnD3DPERF_GetStatus> pD3DPERF_GetStatus{nullptr};
+std::atomic<FnD3DPERF_QueryRepeatFrame> pD3DPERF_QueryRepeatFrame{nullptr};
+std::atomic<FnD3DPERF_SetMarker> pD3DPERF_SetMarker{nullptr};
+std::atomic<FnD3DPERF_SetOptions> pD3DPERF_SetOptions{nullptr};
+std::atomic<FnD3DPERF_SetRegion> pD3DPERF_SetRegion{nullptr};
+std::atomic<FnDebugSetMute> pDebugSetMute{nullptr};
+std::atomic<FnEnableMaxWinShim> pEnableMaxWinShim{nullptr};
 FnPrQolOnDirect3DCreate9 pPrQolOnDirect3DCreate9 = nullptr;
 
 bool equalsIgnoreCaseW(const wchar_t* a, const wchar_t* b) {
@@ -311,7 +311,39 @@ struct ChainDllInfo {
     bool hasDirect3DCreate9 = false;
     bool isReShade = false;
     bool isMultiApiHookDll = false;
+    bool isDxvk = false;
 };
+
+bool equalsIgnoreCaseA(const char* a, const char* b) {
+    if (!a || !b) return false;
+    while (*a && *b) {
+        if (std::tolower(static_cast<unsigned char>(*a)) !=
+            std::tolower(static_cast<unsigned char>(*b))) {
+            return false;
+        }
+        ++a;
+        ++b;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+bool bytesContainAscii(const uint8_t* haystack, size_t haystackLen, const char* needle) {
+    if (!haystack || !needle) return false;
+    const size_t needleLen = std::strlen(needle);
+    if (needleLen == 0 || haystackLen < needleLen) return false;
+    const uint8_t first = static_cast<uint8_t>(needle[0]);
+    const uint8_t* p = haystack;
+    size_t remaining = haystackLen - needleLen + 1;
+    while (remaining > 0) {
+        const auto* hit = static_cast<const uint8_t*>(std::memchr(p, first, remaining));
+        if (!hit) return false;
+        if (std::memcmp(hit, needle, needleLen) == 0) return true;
+        const size_t adv = static_cast<size_t>(hit - p) + 1;
+        p += adv;
+        remaining -= adv;
+    }
+    return false;
+}
 
 size_t peRvaToOffset(uint32_t rva,
                      const IMAGE_NT_HEADERS32* nt,
@@ -328,7 +360,7 @@ size_t peRvaToOffset(uint32_t rva,
                                   : s.SizeOfRawData;
         if (rva >= s.VirtualAddress && (rva - s.VirtualAddress) < span) {
             const uint32_t rel = rva - s.VirtualAddress;
-            if (rel < s.SizeOfRawData && s.PointerToRawData <= fileSize - rel) {
+            if (rel < s.SizeOfRawData && rel <= fileSize && s.PointerToRawData <= fileSize - rel) {
                 return static_cast<size_t>(s.PointerToRawData) + static_cast<size_t>(rel);
             }
             return static_cast<size_t>(-1);
@@ -370,6 +402,7 @@ ChainDllInfo inspectChainDllExports(const wchar_t* path) {
     bool hasD3D11 = false;
     bool hasDxgi = false;
     bool hasOpengl = false;
+    bool hasVulkanImport = false;
 
     const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
     if (dos->e_magic == IMAGE_DOS_SIGNATURE &&
@@ -431,11 +464,48 @@ ChainDllInfo inspectChainDllExports(const wchar_t* path) {
                         }
                     }
                 }
+                if (nt->OptionalHeader.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_IMPORT) {
+                    const IMAGE_DATA_DIRECTORY& impDirRef =
+                        nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+                    if (impDirRef.VirtualAddress != 0 && impDirRef.Size >= sizeof(IMAGE_IMPORT_DESCRIPTOR)) {
+                        const size_t impOff = peRvaToOffset(impDirRef.VirtualAddress, nt, sections,
+                                                            numSections, fileSize);
+                        if (impOff != static_cast<size_t>(-1) && impOff < fileSize &&
+                            sizeof(IMAGE_IMPORT_DESCRIPTOR) <= fileSize - impOff) {
+                            const size_t maxDescs = (fileSize - impOff) / sizeof(IMAGE_IMPORT_DESCRIPTOR);
+                            const size_t cap = maxDescs < 512u ? maxDescs : 512u;
+                            const auto* descs =
+                                reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(base + impOff);
+                            for (size_t i = 0; i < cap; ++i) {
+                                if (descs[i].Name == 0 && descs[i].FirstThunk == 0 &&
+                                    descs[i].OriginalFirstThunk == 0) {
+                                    break;
+                                }
+                                if (descs[i].Name == 0) continue;
+                                const size_t nameOff = peRvaToOffset(descs[i].Name, nt, sections,
+                                                                     numSections, fileSize);
+                                if (nameOff == static_cast<size_t>(-1) || nameOff >= fileSize) continue;
+                                const char* dllName = reinterpret_cast<const char*>(base + nameOff);
+                                const size_t maxLen = (fileSize - nameOff) < 128u ? (fileSize - nameOff) : 128u;
+                                if (std::memchr(dllName, '\0', maxLen) == nullptr) continue;
+                                if (equalsIgnoreCaseA(dllName, "vulkan-1.dll")) {
+                                    hasVulkanImport = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
 
     info.isMultiApiHookDll = info.hasDirect3DCreate9 && hasD3D11 && hasDxgi && hasOpengl;
+    if (info.validPe && !info.isReShade && !info.isMultiApiHookDll && info.hasDirect3DCreate9) {
+        info.isDxvk = hasVulkanImport ||
+                      (fileSize <= 64u * 1024u * 1024u &&
+                       bytesContainAscii(base, fileSize, "d3d9.maxFrameLatency"));
+    }
 
     UnmapViewOfFile(base);
     CloseHandle(mapping);
@@ -531,17 +601,17 @@ bool isLoadedReShadeModule(HMODULE m) {
 }
 
 void resolveRealD3D9Exports(HMODULE mod) {
-    pDirect3DCreate9 = reinterpret_cast<FnDirect3DCreate9>(reinterpret_cast<void*>(GetProcAddress(mod, "Direct3DCreate9")));
-    pDirect3DCreate9Ex = reinterpret_cast<FnDirect3DCreate9Ex>(reinterpret_cast<void*>(GetProcAddress(mod, "Direct3DCreate9Ex")));
-    pD3DPERF_BeginEvent = reinterpret_cast<FnD3DPERF_BeginEvent>(reinterpret_cast<void*>(GetProcAddress(mod, "D3DPERF_BeginEvent")));
-    pD3DPERF_EndEvent = reinterpret_cast<FnD3DPERF_EndEvent>(reinterpret_cast<void*>(GetProcAddress(mod, "D3DPERF_EndEvent")));
-    pD3DPERF_GetStatus = reinterpret_cast<FnD3DPERF_GetStatus>(reinterpret_cast<void*>(GetProcAddress(mod, "D3DPERF_GetStatus")));
-    pD3DPERF_QueryRepeatFrame = reinterpret_cast<FnD3DPERF_QueryRepeatFrame>(reinterpret_cast<void*>(GetProcAddress(mod, "D3DPERF_QueryRepeatFrame")));
-    pD3DPERF_SetMarker = reinterpret_cast<FnD3DPERF_SetMarker>(reinterpret_cast<void*>(GetProcAddress(mod, "D3DPERF_SetMarker")));
-    pD3DPERF_SetOptions = reinterpret_cast<FnD3DPERF_SetOptions>(reinterpret_cast<void*>(GetProcAddress(mod, "D3DPERF_SetOptions")));
-    pD3DPERF_SetRegion = reinterpret_cast<FnD3DPERF_SetRegion>(reinterpret_cast<void*>(GetProcAddress(mod, "D3DPERF_SetRegion")));
-    pDebugSetMute = reinterpret_cast<FnDebugSetMute>(reinterpret_cast<void*>(GetProcAddress(mod, "DebugSetMute")));
-    pEnableMaxWinShim = reinterpret_cast<FnEnableMaxWinShim>(reinterpret_cast<void*>(GetProcAddress(mod, "Direct3D9EnableMaximizedWindowedModeShim")));
+    pDirect3DCreate9.store(reinterpret_cast<FnDirect3DCreate9>(reinterpret_cast<void*>(GetProcAddress(mod, "Direct3DCreate9"))), std::memory_order_release);
+    pDirect3DCreate9Ex.store(reinterpret_cast<FnDirect3DCreate9Ex>(reinterpret_cast<void*>(GetProcAddress(mod, "Direct3DCreate9Ex"))), std::memory_order_release);
+    pD3DPERF_BeginEvent.store(reinterpret_cast<FnD3DPERF_BeginEvent>(reinterpret_cast<void*>(GetProcAddress(mod, "D3DPERF_BeginEvent"))), std::memory_order_release);
+    pD3DPERF_EndEvent.store(reinterpret_cast<FnD3DPERF_EndEvent>(reinterpret_cast<void*>(GetProcAddress(mod, "D3DPERF_EndEvent"))), std::memory_order_release);
+    pD3DPERF_GetStatus.store(reinterpret_cast<FnD3DPERF_GetStatus>(reinterpret_cast<void*>(GetProcAddress(mod, "D3DPERF_GetStatus"))), std::memory_order_release);
+    pD3DPERF_QueryRepeatFrame.store(reinterpret_cast<FnD3DPERF_QueryRepeatFrame>(reinterpret_cast<void*>(GetProcAddress(mod, "D3DPERF_QueryRepeatFrame"))), std::memory_order_release);
+    pD3DPERF_SetMarker.store(reinterpret_cast<FnD3DPERF_SetMarker>(reinterpret_cast<void*>(GetProcAddress(mod, "D3DPERF_SetMarker"))), std::memory_order_release);
+    pD3DPERF_SetOptions.store(reinterpret_cast<FnD3DPERF_SetOptions>(reinterpret_cast<void*>(GetProcAddress(mod, "D3DPERF_SetOptions"))), std::memory_order_release);
+    pD3DPERF_SetRegion.store(reinterpret_cast<FnD3DPERF_SetRegion>(reinterpret_cast<void*>(GetProcAddress(mod, "D3DPERF_SetRegion"))), std::memory_order_release);
+    pDebugSetMute.store(reinterpret_cast<FnDebugSetMute>(reinterpret_cast<void*>(GetProcAddress(mod, "DebugSetMute"))), std::memory_order_release);
+    pEnableMaxWinShim.store(reinterpret_cast<FnEnableMaxWinShim>(reinterpret_cast<void*>(GetProcAddress(mod, "Direct3D9EnableMaximizedWindowedModeShim"))), std::memory_order_release);
 }
 
 void reportBackendInternal(const char* backend);
@@ -552,7 +622,32 @@ bool isWineHost() {
     return ntdll && GetProcAddress(ntdll, "wine_get_version") != nullptr;
 }
 
-bool fallbackFromDxvkToSystemD3D9() {
+void ensureDxvkConfigFileEnv(const wchar_t* modDir) {
+    if (!modDir || !modDir[0]) return;
+    wchar_t existing[kPathCap] = {};
+    if (GetEnvironmentVariableW(L"DXVK_CONFIG_FILE", existing, static_cast<DWORD>(kPathCap)) > 0) {
+        return;
+    }
+    wchar_t confPath[kPathCap] = {};
+    if (!joinPathW(confPath, kPathCap, modDir, L"dxvk.conf")) return;
+    DWORD attrs = GetFileAttributesW(confPath);
+    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        if (SetEnvironmentVariableW(L"DXVK_CONFIG_FILE", confPath)) {
+            char confUtf8[kPathCap * 2] = {};
+            wideToUtf8Buf(confPath, confUtf8, sizeof(confUtf8));
+            loaderLog("dxvk: set DXVK_CONFIG_FILE=\"%s\"", confUtf8);
+        }
+    }
+}
+
+void updateWineDxvkBackendTag() {
+    if (isWineHost() && !g_realD3D9IsDxvk.load(std::memory_order_acquire) &&
+        GetModuleHandleA("winevulkan.dll") != nullptr) {
+        reportBackendInternal("DXVK (Wine)");
+    }
+}
+
+bool fallbackFromDxvkToSystemD3D9(const char* reason) {
     AcquireSRWLockExclusive(&g_dxvkFallbackLock);
     if (!g_realD3D9IsDxvk.load(std::memory_order_acquire)) {
         const bool alreadyOk = g_dxvkFallbackSucceeded.load(std::memory_order_acquire);
@@ -560,11 +655,13 @@ bool fallbackFromDxvkToSystemD3D9() {
         return alreadyOk;
     }
 
+    const char* why = (reason && reason[0]) ? reason : "Direct3DCreate9 failed";
     char sysPathUtf8[kPathCap * 2] = {};
     HMODULE sysMod = loadSystemD3D9(sysPathUtf8, sizeof(sysPathUtf8));
     if (!sysMod || GetProcAddress(sysMod, "Direct3DCreate9") == nullptr) {
         const DWORD err = GetLastError();
-        loaderLog("ERROR: d3d9_dxvk.dll Direct3DCreate9 failed and fallback to system \"%s\" failed (err=%lu)",
+        loaderLog("ERROR: DXVK backend failed (%s) and fallback to system \"%s\" failed (err=%lu)",
+                  why,
                   sysPathUtf8[0] ? sysPathUtf8 : "d3d9.dll",
                   static_cast<unsigned long>(err));
         if (sysMod) {
@@ -580,8 +677,8 @@ bool fallbackFromDxvkToSystemD3D9() {
     g_dxvkFallbackSucceeded.store(true, std::memory_order_release);
     g_realD3D9IsDxvk.store(false, std::memory_order_release);
     reportBackendInternal("D3D9 (fallback)");
-    loaderLog("WARN: d3d9_dxvk.dll Direct3DCreate9 returned NULL (unsupported Vulkan driver?); falling back to system \"%s\" (%p)",
-              sysPathUtf8, sysMod);
+    loaderLog("WARN: DXVK backend failed (%s; unsupported GPU/Vulkan driver?); falling back to system \"%s\" (%p)",
+              why, sysPathUtf8, sysMod);
     ReleaseSRWLockExclusive(&g_dxvkFallbackLock);
     return true;
 }
@@ -621,8 +718,13 @@ BOOL CALLBACK initRealD3D9Callback(PINIT_ONCE, PVOID, PVOID*) {
                 wchar_t noDxvkEnv[16] = {};
                 const bool noDxvk = getEnvW(L"PR_OPTI_NO_DXVK", noDxvkEnv, 16) &&
                                     noDxvkEnv[0] == L'1' && noDxvkEnv[1] == L'\0';
+                wchar_t forceDxvkEnv[16] = {};
+                const bool forceDxvk = getEnvW(L"PR_OPTI_FORCE_DXVK", forceDxvkEnv, 16) &&
+                                       forceDxvkEnv[0] == L'1' && forceDxvkEnv[1] == L'\0';
                 if (noDxvk) {
                     loaderLog("real d3d9: skipped d3d9_dxvk.dll (PR_OPTI_NO_DXVK=1)");
+                } else if (isWineHost() && !forceDxvk) {
+                    loaderLog("real d3d9: skipped Windows d3d9_dxvk.dll under Wine/Proton (using prefix D3D9/DXVK; set PR_OPTI_FORCE_DXVK=1 to override)");
                 } else {
                     bool skippedD3D9ReShade = false;
                     wchar_t chainPath[kPathCap] = {};
@@ -637,6 +739,7 @@ BOOL CALLBACK initRealD3D9Callback(PINIT_ONCE, PVOID, PVOID*) {
                         }
                     }
 
+                    ensureDxvkConfigFileEnv(modDir);
                     HMODULE m = LoadLibraryW(dxvkPath);
                     if (m && m != g_selfModule) {
                         if (GetProcAddress(m, "Direct3DCreate9") != nullptr) {
@@ -684,6 +787,9 @@ BOOL CALLBACK initRealD3D9Callback(PINIT_ONCE, PVOID, PVOID*) {
                     // lets ReShade install its inline hooks synchronously inside DllMain, and
                     // forwarding through System32\d3d9.dll enters ReShade cleanly while keeping
                     // unhooked exports (D3DPERF_*, Direct3D9EnableMaximizedWindowedModeShim) intact.
+                    if (isWineHost()) {
+                        ensureDxvkConfigFileEnv(modDir);
+                    }
                     char sysPathUtf8[kPathCap * 2] = {};
                     HMODULE sysD3D9 = loadSystemD3D9(sysPathUtf8, sizeof(sysPathUtf8));
                     if (sysD3D9) {
@@ -718,6 +824,9 @@ BOOL CALLBACK initRealD3D9Callback(PINIT_ONCE, PVOID, PVOID*) {
                                   static_cast<unsigned long>(GetLastError()));
                     }
                 } else {
+                    if (chainInfo.isDxvk || isWineHost()) {
+                        ensureDxvkConfigFileEnv(modDir);
+                    }
                     HMODULE m = LoadLibraryW(chainPath);
                     if (m && m != g_selfModule) {
                         if (isLoadedReShadeModule(m) && !hasReShadeExplicitProxy(modDir)) {
@@ -738,8 +847,14 @@ BOOL CALLBACK initRealD3D9Callback(PINIT_ONCE, PVOID, PVOID*) {
                             }
                         } else if (GetProcAddress(m, "Direct3DCreate9") != nullptr) {
                             g_realD3D9 = m;
-                            reportBackendInternal("Chained D3D9");
-                            loaderLog("real d3d9: chained sibling d3d9_chain.dll (%p)", m);
+                            if (chainInfo.isDxvk) {
+                                g_realD3D9IsDxvk.store(true, std::memory_order_release);
+                                reportBackendInternal("DXVK (chained)");
+                                loaderLog("real d3d9: chained DXVK d3d9_chain.dll (%p)", m);
+                            } else {
+                                reportBackendInternal("Chained D3D9");
+                                loaderLog("real d3d9: chained sibling d3d9_chain.dll (%p)", m);
+                            }
                         } else {
                             loaderLog("WARN: d3d9_chain.dll missing Direct3DCreate9 export; falling back to system d3d9.dll");
                             FreeLibrary(m);
@@ -754,6 +869,12 @@ BOOL CALLBACK initRealD3D9Callback(PINIT_ONCE, PVOID, PVOID*) {
     }
 
     if (!g_realD3D9) {
+        if (isWineHost()) {
+            wchar_t modDir[kPathCap] = {};
+            if (getModuleDirW(g_selfModule, modDir, kPathCap)) {
+                ensureDxvkConfigFileEnv(modDir);
+            }
+        }
         char fullUtf8[kPathCap * 2] = {};
         HMODULE m = loadSystemD3D9(fullUtf8, sizeof(fullUtf8));
         if (m) {
@@ -773,12 +894,12 @@ BOOL CALLBACK initRealD3D9Callback(PINIT_ONCE, PVOID, PVOID*) {
     if (!g_realD3D9) return FALSE;
 
     resolveRealD3D9Exports(g_realD3D9);
-    return pDirect3DCreate9 != nullptr ? TRUE : FALSE;
+    return pDirect3DCreate9.load(std::memory_order_acquire) != nullptr ? TRUE : FALSE;
 }
 
 bool ensureRealD3D9() {
     InitOnceExecuteOnce(&g_realInitOnce, initRealD3D9Callback, nullptr, nullptr);
-    return pDirect3DCreate9 != nullptr;
+    return pDirect3DCreate9.load(std::memory_order_acquire) != nullptr;
 }
 
 void copyStrTrunc(char* dst, size_t dstCap, const char* src) {
@@ -1661,16 +1782,27 @@ IDirect3D9* WINAPI Direct3DCreate9(UINT SDKVersion) {
     ensureOptDllLoaded();
     ensureQolDllLoaded();
     ensureUpdateCheckStarted();
-    IDirect3D9* d3d = pDirect3DCreate9(SDKVersion);
-    if (!d3d && g_realD3D9IsDxvk.load(std::memory_order_acquire) &&
-        fallbackFromDxvkToSystemD3D9() && pDirect3DCreate9) {
-        d3d = pDirect3DCreate9(SDKVersion);
+    auto fn = pDirect3DCreate9.load(std::memory_order_acquire);
+    if (!fn) return nullptr;
+    IDirect3D9* d3d = fn(SDKVersion);
+    if (g_realD3D9IsDxvk.load(std::memory_order_acquire)) {
+        const UINT adapters = d3d ? d3d->GetAdapterCount() : 0u;
+        if (!d3d || adapters == 0u) {
+            const char* reason = d3d ? "Direct3DCreate9 returned 0 Vulkan adapters"
+                                     : "Direct3DCreate9 returned NULL";
+            if (d3d) {
+                d3d->Release();
+                d3d = nullptr;
+            }
+            if (fallbackFromDxvkToSystemD3D9(reason)) {
+                if (auto fallbackFn = pDirect3DCreate9.load(std::memory_order_acquire)) {
+                    d3d = fallbackFn(SDKVersion);
+                }
+            }
+        }
     }
     if (d3d) {
-        if (isWineHost() && !g_realD3D9IsDxvk.load(std::memory_order_acquire) &&
-            GetModuleHandleA("winevulkan.dll") != nullptr) {
-            reportBackendInternal("DXVK (Wine)");
-        }
+        updateWineDxvkBackendTag();
         logGpuAdapterOnce(d3d);
         notifyQolDirect3DCreate9(d3d);
     } else if (isTargetGameProcess()) {
@@ -1680,17 +1812,35 @@ IDirect3D9* WINAPI Direct3DCreate9(UINT SDKVersion) {
 }
 
 HRESULT WINAPI Direct3DCreate9Ex(UINT SDKVersion, IDirect3D9Ex** ppD3D) {
-    if (!ensureRealD3D9() || !pDirect3DCreate9Ex) return D3DERR_NOTAVAILABLE;
+    if (!ensureRealD3D9()) return D3DERR_NOTAVAILABLE;
+    auto fnEx = pDirect3DCreate9Ex.load(std::memory_order_acquire);
+    if (!fnEx) return D3DERR_NOTAVAILABLE;
     ensureOptDllLoaded();
     ensureQolDllLoaded();
     ensureUpdateCheckStarted();
-    HRESULT hr = pDirect3DCreate9Ex(SDKVersion, ppD3D);
-    if (ppD3D && (FAILED(hr) || !*ppD3D) &&
-        g_realD3D9IsDxvk.load(std::memory_order_acquire) &&
-        fallbackFromDxvkToSystemD3D9() && pDirect3DCreate9Ex) {
-        hr = pDirect3DCreate9Ex(SDKVersion, ppD3D);
+    HRESULT hr = fnEx(SDKVersion, ppD3D);
+    if (ppD3D && g_realD3D9IsDxvk.load(std::memory_order_acquire)) {
+        const bool created = (SUCCEEDED(hr) && *ppD3D);
+        const UINT adapters = created ? (*ppD3D)->GetAdapterCount() : 0u;
+        if (!created || adapters == 0u) {
+            const char* reason = created ? "Direct3DCreate9Ex returned 0 Vulkan adapters"
+                                         : "Direct3DCreate9Ex failed";
+            if (created) {
+                (*ppD3D)->Release();
+                *ppD3D = nullptr;
+                hr = D3DERR_NOTAVAILABLE;
+            }
+            if (fallbackFromDxvkToSystemD3D9(reason)) {
+                if (auto fallbackFnEx = pDirect3DCreate9Ex.load(std::memory_order_acquire)) {
+                    hr = fallbackFnEx(SDKVersion, ppD3D);
+                } else {
+                    hr = D3DERR_NOTAVAILABLE;
+                }
+            }
+        }
     }
     if (SUCCEEDED(hr) && ppD3D && *ppD3D) {
+        updateWineDxvkBackendTag();
         logGpuAdapterOnce(*ppD3D);
         notifyQolDirect3DCreate9(*ppD3D);
     } else if (isTargetGameProcess()) {
@@ -1701,43 +1851,61 @@ HRESULT WINAPI Direct3DCreate9Ex(UINT SDKVersion, IDirect3D9Ex** ppD3D) {
 }
 
 int WINAPI D3DPERF_BeginEvent(D3DCOLOR col, LPCWSTR wszName) {
-    if (ensureRealD3D9() && pD3DPERF_BeginEvent) return pD3DPERF_BeginEvent(col, wszName);
+    if (ensureRealD3D9()) {
+        if (auto fn = pD3DPERF_BeginEvent.load(std::memory_order_acquire)) return fn(col, wszName);
+    }
     return 0;
 }
 
 int WINAPI D3DPERF_EndEvent() {
-    if (ensureRealD3D9() && pD3DPERF_EndEvent) return pD3DPERF_EndEvent();
+    if (ensureRealD3D9()) {
+        if (auto fn = pD3DPERF_EndEvent.load(std::memory_order_acquire)) return fn();
+    }
     return 0;
 }
 
 DWORD WINAPI D3DPERF_GetStatus() {
-    if (ensureRealD3D9() && pD3DPERF_GetStatus) return pD3DPERF_GetStatus();
+    if (ensureRealD3D9()) {
+        if (auto fn = pD3DPERF_GetStatus.load(std::memory_order_acquire)) return fn();
+    }
     return 0;
 }
 
 BOOL WINAPI D3DPERF_QueryRepeatFrame() {
-    if (ensureRealD3D9() && pD3DPERF_QueryRepeatFrame) return pD3DPERF_QueryRepeatFrame();
+    if (ensureRealD3D9()) {
+        if (auto fn = pD3DPERF_QueryRepeatFrame.load(std::memory_order_acquire)) return fn();
+    }
     return FALSE;
 }
 
 void WINAPI D3DPERF_SetMarker(D3DCOLOR col, LPCWSTR wszName) {
-    if (ensureRealD3D9() && pD3DPERF_SetMarker) pD3DPERF_SetMarker(col, wszName);
+    if (ensureRealD3D9()) {
+        if (auto fn = pD3DPERF_SetMarker.load(std::memory_order_acquire)) fn(col, wszName);
+    }
 }
 
 void WINAPI D3DPERF_SetOptions(DWORD dwOptions) {
-    if (ensureRealD3D9() && pD3DPERF_SetOptions) pD3DPERF_SetOptions(dwOptions);
+    if (ensureRealD3D9()) {
+        if (auto fn = pD3DPERF_SetOptions.load(std::memory_order_acquire)) fn(dwOptions);
+    }
 }
 
 void WINAPI D3DPERF_SetRegion(D3DCOLOR col, LPCWSTR wszName) {
-    if (ensureRealD3D9() && pD3DPERF_SetRegion) pD3DPERF_SetRegion(col, wszName);
+    if (ensureRealD3D9()) {
+        if (auto fn = pD3DPERF_SetRegion.load(std::memory_order_acquire)) fn(col, wszName);
+    }
 }
 
 void WINAPI DebugSetMute() {
-    if (ensureRealD3D9() && pDebugSetMute) pDebugSetMute();
+    if (ensureRealD3D9()) {
+        if (auto fn = pDebugSetMute.load(std::memory_order_acquire)) fn();
+    }
 }
 
 int WINAPI Direct3D9EnableMaximizedWindowedModeShim(UINT a) {
-    if (ensureRealD3D9() && pEnableMaxWinShim) return pEnableMaxWinShim(a);
+    if (ensureRealD3D9()) {
+        if (auto fn = pEnableMaxWinShim.load(std::memory_order_acquire)) return fn(a);
+    }
     return 0;
 }
 

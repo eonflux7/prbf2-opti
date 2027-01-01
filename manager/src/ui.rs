@@ -12,8 +12,8 @@ use crate::constants::{
 };
 use crate::detect::discover_pr_installs;
 use crate::dxvk::{
-    download_dxvk_d3d9, install_dxvk_bytes, probe_vulkan_support, sync_managed_dxvk_conf,
-    uninstall_dxvk, VulkanPreflight, VulkanSupportStatus,
+    download_dxvk_d3d9, install_dxvk_bytes, probe_vulkan_support, uninstall_dxvk, VulkanPreflight,
+    VulkanSupportStatus,
 };
 use crate::hash::short_hash;
 use crate::i18n::{strings, Language, SettingText, Strings, EN};
@@ -632,11 +632,6 @@ impl ManagerApp {
         let qol_path = resolve_target_path(&dir, QOL_INI_FILE_NAME);
         match self.qol_cfg.save_to_file(&qol_path) {
             Ok(()) => {
-                match sync_managed_dxvk_conf(&dir, self.qol_cfg.borderless) {
-                    Ok(true) => self.push_log("Updated managed dxvk.conf to match borderless setting".to_string()),
-                    Ok(false) => {}
-                    Err(e) => self.push_log(format!("Warning: failed syncing managed dxvk.conf: {}", e)),
-                }
                 self.qol_dirty = false;
                 self.qol_load_error = None;
                 self.active_error_banner = None;
@@ -896,7 +891,6 @@ impl ManagerApp {
             return;
         }
 
-        let borderless = self.qol_cfg.borderless;
         let allow_unverified = self.prefs.allow_unverified_game;
         let targets = self
             .manifest
@@ -935,7 +929,6 @@ impl ManagerApp {
                     &bytes,
                     &sha,
                     DXVK_VERSION,
-                    borderless,
                     &targets,
                     allow_unverified,
                 )
@@ -2345,6 +2338,10 @@ impl ManagerApp {
                 .report
                 .as_ref()
                 .is_some_and(|r| r.check.d3d9_chain_is_reshade);
+            let dxvk_chained_manual = self
+                .report
+                .as_ref()
+                .is_some_and(|r| r.check.d3d9_chain_is_dxvk);
             let loader_installed = self
                 .report
                 .as_ref()
@@ -2436,7 +2433,7 @@ impl ManagerApp {
                         } else {
                             disable_w
                         }
-                    } else if !is_linux_wine {
+                    } else if !is_linux_wine && !dxvk_chained_manual {
                         enable_w
                     } else {
                         0.0
@@ -2547,6 +2544,25 @@ impl ManagerApp {
                                             .wrap(),
                                         );
                                     }
+                                    VulkanSupportStatus::MissingMaintenance5 { best } => {
+                                        ui.add_space(5.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            let lbl = format!(
+                                                "{} — {}",
+                                                s.dxvk_missing_maint5_tag, best.name
+                                            );
+                                            rect_tag(ui, &lbl, RED_BG, RED_BD, ACCENT_RED);
+                                        });
+                                        ui.add_space(2.0);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(s.dxvk_missing_maint5_note)
+                                                    .size(11.0)
+                                                    .color(TEXT_MUTED),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
                                     VulkanSupportStatus::UnsupportedVersion { best } => {
                                         ui.add_space(5.0);
                                         ui.horizontal_wrapped(|ui| {
@@ -2639,6 +2655,16 @@ impl ManagerApp {
                         });
 
                     // Coexistence callouts
+                    if dxvk_chained_manual && !dxvk_installed {
+                        ui.add_space(7.0);
+                        callout_banner(
+                            ui,
+                            BLUE_BG,
+                            BLUE_BD,
+                            Color32::from_rgb(184, 220, 250),
+                            s.dxvk_manual_chain_note,
+                        );
+                    }
                     if reshade_chained && (!is_linux_wine || dxvk_installed) {
                         ui.add_space(7.0);
                         callout_banner(
@@ -3512,7 +3538,7 @@ impl ManagerApp {
                     self.ini_cfg.shader_fx_cache,
                     self.ini_cfg.fast_ui_tex_load,
                     self.ini_cfg.fast_disconnect,
-                    self.ini_cfg.default_pool_textures,
+                    self.ini_cfg.default_pool_textures != 0,
                     self.ini_cfg.deferred_shaders,
                 ];
                 let visible: Vec<usize> = (0..13)
@@ -3534,22 +3560,64 @@ impl ManagerApp {
                                 row_spacer(ui);
                             }
                             let st = s.opti_load[idx];
-                            let val = match idx {
-                                0 => &mut self.ini_cfg.fast_gamespy_check,
-                                1 => &mut self.ini_cfg.skip_first_shader_reload,
-                                2 => &mut self.ini_cfg.single_read_cfx,
-                                3 => &mut self.ini_cfg.fast_archive_index,
-                                4 => &mut self.ini_cfg.fast_console,
-                                5 => &mut self.ini_cfg.tex_prefetch,
-                                6 => &mut self.ini_cfg.fast_hud_init,
-                                7 => &mut self.ini_cfg.fast_cpu_probe,
-                                8 => &mut self.ini_cfg.shader_fx_cache,
-                                9 => &mut self.ini_cfg.fast_ui_tex_load,
-                                10 => &mut self.ini_cfg.fast_disconnect,
-                                11 => &mut self.ini_cfg.default_pool_textures,
-                                _ => &mut self.ini_cfg.deferred_shaders,
-                            };
-                            changed |= setting_toggle(ui, val, st.title, st.desc, KEYS[idx]);
+                            if idx == 11 {
+                                let pool_label = match self.ini_cfg.default_pool_textures {
+                                    0 => s.combo_pool_off,
+                                    2 => s.combo_pool_force,
+                                    _ => s.combo_pool_auto,
+                                };
+                                setting_row_with_control(
+                                    ui,
+                                    st.title,
+                                    st.desc,
+                                    KEYS[idx],
+                                    RIGHT_CONTROL_W,
+                                    |ui| {
+                                        egui::ComboBox::from_id_salt("opti_default_pool_combo")
+                                            .width(RIGHT_CONTROL_W)
+                                            .selected_text(pool_label)
+                                            .show_ui(ui, |ui| {
+                                                changed |= ui
+                                                    .selectable_value(
+                                                        &mut self.ini_cfg.default_pool_textures,
+                                                        1,
+                                                        s.combo_pool_auto,
+                                                    )
+                                                    .changed();
+                                                changed |= ui
+                                                    .selectable_value(
+                                                        &mut self.ini_cfg.default_pool_textures,
+                                                        2,
+                                                        s.combo_pool_force,
+                                                    )
+                                                    .changed();
+                                                changed |= ui
+                                                    .selectable_value(
+                                                        &mut self.ini_cfg.default_pool_textures,
+                                                        0,
+                                                        s.combo_pool_off,
+                                                    )
+                                                    .changed();
+                                            });
+                                    },
+                                );
+                            } else {
+                                let val = match idx {
+                                    0 => &mut self.ini_cfg.fast_gamespy_check,
+                                    1 => &mut self.ini_cfg.skip_first_shader_reload,
+                                    2 => &mut self.ini_cfg.single_read_cfx,
+                                    3 => &mut self.ini_cfg.fast_archive_index,
+                                    4 => &mut self.ini_cfg.fast_console,
+                                    5 => &mut self.ini_cfg.tex_prefetch,
+                                    6 => &mut self.ini_cfg.fast_hud_init,
+                                    7 => &mut self.ini_cfg.fast_cpu_probe,
+                                    8 => &mut self.ini_cfg.shader_fx_cache,
+                                    9 => &mut self.ini_cfg.fast_ui_tex_load,
+                                    10 => &mut self.ini_cfg.fast_disconnect,
+                                    _ => &mut self.ini_cfg.deferred_shaders,
+                                };
+                                changed |= setting_toggle(ui, val, st.title, st.desc, KEYS[idx]);
+                            }
                         }
                     });
                 }
@@ -5299,7 +5367,14 @@ impl ManagerApp {
                         ));
                     }
                     if rep.check.d3d9_chain_present {
-                        let chain_tag = if rep.check.d3d9_chain_is_reshade {
+                        let chain_tag = if rep.check.d3d9_chain_is_dxvk {
+                            (
+                                s.tag_chained_dxvk.to_string(),
+                                GREEN_BG,
+                                GREEN_BD,
+                                ACCENT_GREEN,
+                            )
+                        } else if rep.check.d3d9_chain_is_reshade {
                             (
                                 s.tag_chained_reshade.to_string(),
                                 AMBER_BG,
@@ -5417,7 +5492,8 @@ impl ManagerApp {
                     VulkanSupportStatus::Eligible { .. } => ACCENT_GREEN,
                     VulkanSupportStatus::EligibleNoGpl { .. } => ACCENT_GOLD,
                     VulkanSupportStatus::LinuxNativeWine => ACCENT_BLUE,
-                    VulkanSupportStatus::UnsupportedVersion { .. }
+                    VulkanSupportStatus::MissingMaintenance5 { .. }
+                    | VulkanSupportStatus::UnsupportedVersion { .. }
                     | VulkanSupportStatus::NoVulkanDriver { .. } => ACCENT_RED,
                 };
                 ui.horizontal_wrapped(|ui| {
