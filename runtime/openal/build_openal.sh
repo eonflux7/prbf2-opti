@@ -131,6 +131,7 @@ Patches applied (see runtime/openal/patches/):
   - 0001-eax-no-sends-for-multichannel-sources.patch (stereo music/ambient stays dry under EAX)
   - 0002-bf2-stopped-looping-unqueue.patch (retail BF2Audio.dll stopped-looping unqueue compat)
   - 0003-libcxx-unique-ptr-deref-lambda.patch (libc++ 23 std::views::transform deref compat)
+  - 0004-bf2-balanced-eax-obstruction-and-air.patch (balanced APC/tank EAX obstruction & outdoor air absorption)
 License text: OpenAL-Soft-COPYING.txt
 EOF
 

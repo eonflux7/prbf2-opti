@@ -1,0 +1,62 @@
+PR-Opti balanced EAX obstruction & air-absorption change to OpenAL Soft 1.25.2.
+
+Two retail BF2Audio.dll + PR:BF2 EAX DSP defects are corrected here without
+hooking BF2Audio.dll (preserving full rhooks.dll coexistence):
+
+1. Enclosed vehicle obstruction cliff (listenerObstruction = 0.995):
+   PR vehicle tweaks set listenerObstruction up to 0.995 for Software Audio's
+   linear 1 - 0.85*k (-16.2 dB flat) formula. Under EAX, retail BF2Audio.dll
+   skips broadband AL_GAIN attenuation, hardcodes flObstructionLFRatio = 0.0,
+   and sends 20*log10(1 - k) = -46 dB to lObstruction. That leaves <200 Hz
+   engine bass at 0 dB (+16 dB louder than vanilla) while crushing 1-5 kHz
+   enemy cannon/HMG armor impacts and HRTF pinna cues by -18 to -46 dB.
+   On-foot wall obstruction caps at 0.5 (-602 mB) and stays untouched. Beyond
+   -602 mB (enclosed vehicles and mandown/dead), split lObstruction smoothly
+   into broadband LF attenuation (~-15.8 dB at 0.995, matching vanilla) plus a
+   gentler -10 dB HF low-pass shelf so interiors stay warmly muffled while
+   incoming hits and HRTF directionality remain clear and strictly fair vs
+   vanilla Software Audio.
+
+2. Over-aggressive 5x distant air absorption (30-300 m):
+   Retail BF2Audio.dll multiplies flAirAbsorptionFactor by 5.0, reaching
+   -30 dB at 200 m and -60 dB at 300 m over PR's engagement ranges. Scaling
+   the EAX air absorption factor by 0.30 (max 1.5) preserves natural distance
+   softening (-9 dB at 200 m, -22 dB at 300 m) without turning distant gunfire
+   and armor into underwater thumps.
+
+This change is licensed under the same terms as OpenAL Soft (GNU Library
+General Public License, version 2 or any later version).
+
+--- a/al/source.cpp
++++ b/al/source.cpp
+@@ -4055,6 +4055,21 @@
+     auto gain_mb = gsl::narrow_cast<float>(source.mObstruction.lObstruction)
+         * source.mObstruction.flObstructionLFRatio;
+     auto gainhf_mb = gsl::narrow_cast<float>(source.mObstruction.lObstruction);
++    if(source.mObstruction.flObstructionLFRatio == 0.0f && source.mObstruction.lObstruction < -602)
++    {
++        const auto obs_mb = gsl::narrow_cast<float>(source.mObstruction.lObstruction);
++        const auto p = std::clamp(1.0f - std::pow(10.0f, obs_mb / 2000.0f), 0.5f, 1.0f);
++        const auto excess = (p - 0.5f) * 2.0f;
++        auto lf_mb = -1600.0f * excess;
++        if(obs_mb < -5500.0f)
++        {
++            const auto deep = std::min(1.0f, (-obs_mb - 5500.0f) / 4500.0f);
++            lf_mb -= 1000.0f * deep;
++        }
++        const auto rel_hf_mb = -600.0f - 400.0f * excess;
++        gain_mb = lf_mb;
++        gainhf_mb = lf_mb + rel_hf_mb;
++    }
+ 
+     for(const auto i : std::views::iota(0_uz, std::size_t{EAX_MAX_FXSLOTS}))
+     {
+@@ -4199,7 +4214,7 @@
+ 
+ void al::Source::eax_set_efx_air_absorption_factor()
+ {
+-    mAirAbsorptionFactor = mEax.source.flAirAbsorptionFactor;
++    mAirAbsorptionFactor = mEax.source.flAirAbsorptionFactor * 0.30f;
+ }
+ 
+ void al::Source::eax_set_efx_dry_gain_hf_auto()

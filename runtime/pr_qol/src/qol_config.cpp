@@ -224,6 +224,7 @@ void applyKeyValue(QolConfig& cfg, const std::string& rawKey, const std::string&
         int req = parseInt(v, cfg.audioHrtfId);
         cfg.audioHrtfId = (req < 0) ? -1 : std::clamp(req, 0, 64);
     }
+    else if (k == "audio_eax") cfg.audioEax = parseBool(v);
     else if (k == "audio_limiter") cfg.audioLimiter = parseBool(v);
     else if (k == "borderless") cfg.borderless = parseBool(v);
     else if (k == "flash_on_load") cfg.flashOnLoad = parseBool(v);

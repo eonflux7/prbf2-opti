@@ -4308,17 +4308,18 @@ impl ManagerApp {
                 let s_hrtf = matches_setting(&q, s.qol_audio[0], EN.qol_audio[0], "audio_hrtf");
                 let s_hid = self.qol_cfg.audio_hrtf != 2
                     && matches_setting(&q, s.qol_audio[1], EN.qol_audio[1], "audio_hrtf_id");
+                let s_eax = matches_setting(&q, s.qol_audio[2], EN.qol_audio[2], "audio_eax");
                 let s_mv =
-                    matches_setting(&q, s.qol_audio[2], EN.qol_audio[2], "audio_max_voices");
+                    matches_setting(&q, s.qol_audio[3], EN.qol_audio[3], "audio_max_voices");
                 let s_rl =
-                    matches_setting(&q, s.qol_audio[3], EN.qol_audio[3], "audio_render_listener");
-                let s_lim = matches_setting(&q, s.qol_audio[4], EN.qol_audio[4], "audio_limiter");
-                let s_hp = matches_setting(&q, s.qol_audio[5], EN.qol_audio[5], "audio_hotplug");
+                    matches_setting(&q, s.qol_audio[4], EN.qol_audio[4], "audio_render_listener");
+                let s_lim = matches_setting(&q, s.qol_audio[5], EN.qol_audio[5], "audio_limiter");
+                let s_hp = matches_setting(&q, s.qol_audio[6], EN.qol_audio[6], "audio_hotplug");
                 let s_dop =
-                    matches_setting(&q, s.qol_audio[6], EN.qol_audio[6], "fix_audio_doppler");
-                let s_ram = matches_setting(&q, s.qol_audio[7], EN.qol_audio[7], "fix_audio_ram");
+                    matches_setting(&q, s.qol_audio[7], EN.qol_audio[7], "fix_audio_doppler");
+                let s_ram = matches_setting(&q, s.qol_audio[8], EN.qol_audio[8], "fix_audio_ram");
 
-                if s_hrtf || s_hid || s_mv || s_rl || s_lim || s_hp || s_dop || s_ram {
+                if s_hrtf || s_hid || s_eax || s_mv || s_rl || s_lim || s_hp || s_dop || s_ram {
                     any_shown = true;
                     section_box(
                         ui,
@@ -4436,6 +4437,19 @@ impl ManagerApp {
                                 );
                                 n += 1;
                             }
+                            if s_eax {
+                                if n > 0 {
+                                    row_spacer(ui);
+                                }
+                                changed |= setting_toggle(
+                                    ui,
+                                    &mut self.qol_cfg.audio_eax,
+                                    s.qol_audio[2].title,
+                                    s.qol_audio[2].desc,
+                                    "audio_eax",
+                                );
+                                n += 1;
+                            }
                             if s_mv {
                                 if n > 0 {
                                     row_spacer(ui);
@@ -4448,8 +4462,8 @@ impl ManagerApp {
                                 };
                                 setting_row_with_control(
                                     ui,
-                                    s.qol_audio[2].title,
-                                    s.qol_audio[2].desc,
+                                    s.qol_audio[3].title,
+                                    s.qol_audio[3].desc,
                                     "audio_max_voices",
                                     RIGHT_CONTROL_W,
                                     |ui| {
@@ -4482,8 +4496,8 @@ impl ManagerApp {
                                 changed |= setting_toggle(
                                     ui,
                                     &mut self.qol_cfg.audio_render_listener,
-                                    s.qol_audio[3].title,
-                                    s.qol_audio[3].desc,
+                                    s.qol_audio[4].title,
+                                    s.qol_audio[4].desc,
                                     "audio_render_listener",
                                 );
                                 n += 1;
@@ -4495,8 +4509,8 @@ impl ManagerApp {
                                 changed |= setting_toggle(
                                     ui,
                                     &mut self.qol_cfg.audio_limiter,
-                                    s.qol_audio[4].title,
-                                    s.qol_audio[4].desc,
+                                    s.qol_audio[5].title,
+                                    s.qol_audio[5].desc,
                                     "audio_limiter",
                                 );
                                 n += 1;
@@ -4508,8 +4522,8 @@ impl ManagerApp {
                                 changed |= setting_toggle(
                                     ui,
                                     &mut self.qol_cfg.audio_hotplug,
-                                    s.qol_audio[5].title,
-                                    s.qol_audio[5].desc,
+                                    s.qol_audio[6].title,
+                                    s.qol_audio[6].desc,
                                     "audio_hotplug",
                                 );
                                 n += 1;
@@ -4521,8 +4535,8 @@ impl ManagerApp {
                                 changed |= setting_toggle(
                                     ui,
                                     &mut self.qol_cfg.fix_audio_doppler,
-                                    s.qol_audio[6].title,
-                                    s.qol_audio[6].desc,
+                                    s.qol_audio[7].title,
+                                    s.qol_audio[7].desc,
                                     "fix_audio_doppler",
                                 );
                                 n += 1;
@@ -4534,8 +4548,8 @@ impl ManagerApp {
                                 changed |= setting_toggle(
                                     ui,
                                     &mut self.qol_cfg.fix_audio_ram,
-                                    s.qol_audio[7].title,
-                                    s.qol_audio[7].desc,
+                                    s.qol_audio[8].title,
+                                    s.qol_audio[8].desc,
                                     "fix_audio_ram",
                                 );
                             }

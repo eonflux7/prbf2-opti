@@ -73,6 +73,7 @@ struct QolConfig {
     int audioMaxVoices = 128;        // 0 = vanilla (16/32/32/128 cap); 32..128 = lift retail voice cap (auto-clamped by provider)
     int audioHrtf = 0;               // OpenAL Soft HRTF mode: 0 = auto/alsoft.ini, 1 = on (headphones), 2 = off (speakers)
     int audioHrtfId = -1;            // -1 = default/alsoft.ini; >=0 = select specific ALC_HRTF_ID_SOFT profile index
+    bool audioEax = false;           // 0 = off (default, vanilla parity + HRTF), 1 = on (EAX 3.0 environmental audio)
     bool audioLimiter = true;        // OpenAL Soft output peak limiter (prevents artillery/explosion clipping)
 
     // Phase 5: Alt-Tab & opt-in ergonomics

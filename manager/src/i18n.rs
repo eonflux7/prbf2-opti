@@ -264,7 +264,7 @@ pub struct Strings {
     pub oal_detected_banner: &'static str,
     pub oal_stock_banner: &'static str,
     pub btn_open_install: &'static str,
-    pub qol_audio: [SettingText; 8],
+    pub qol_audio: [SettingText; 9],
     pub combo_hrtf_auto: &'static str,
     pub combo_hrtf_on: &'static str,
     pub combo_hrtf_on_rec: &'static str,
@@ -736,12 +736,13 @@ pub const EN: Strings = Strings {
 
     qol_sec_audio: "Audio & OpenAL Soft 3D Engine",
     qol_sec_audio_sub: "Binaural HRTF, 128 voices, listener smoothing & hot-plug",
-    oal_detected_banner: "OpenAL Soft BF2OpenAL.dll detected — HRTF, EAX 3.0/5.0, peak limiter & live hot-plug are active.",
+    oal_detected_banner: "OpenAL Soft BF2OpenAL.dll detected — HRTF, peak limiter, hot-plug & optional balanced EAX 3.0 are ready.",
     oal_stock_banner: "Stock Creative 2005 BF2OpenAL.dll detected — install OpenAL Soft on the Install tab to reduce audio frametime spikes and enable HRTF & peak limiter.",
     btn_open_install: "Open Install",
     qol_audio: [
         SettingText { title: "OpenAL Soft binaural HRTF", desc: "3D directional headphone spatialization (requires OpenAL Soft BF2OpenAL.dll)." },
         SettingText { title: "HRTF profile ID", desc: "-1 = default / alsoft.ini; 0–64 = specific OpenAL Soft ALC_HRTF_ID_SOFT index." },
+        SettingText { title: "EAX 3.0 environmental audio (reverb & muffling)", desc: "Off by default for vanilla-parity clarity + HRTF. On enables indoor reverb, outdoor air absorption & balanced APC/tank muffling (requires OpenAL Soft)." },
         SettingText { title: "Simultaneous 3D audio voices", desc: "Lifts retail High preset's 32-voice cap to prevent gunfire & explosions cutting out." },
         SettingText { title: "Render-rate 3D listener orientation", desc: "Updates listener head rotation every render frame, eliminating 33ms HRTF stepping on 120-240Hz displays." },
         SettingText { title: "OpenAL Soft output peak limiter", desc: "Prevents harsh digital clipping during dense artillery barrages and vehicle explosions." },
@@ -1154,12 +1155,13 @@ pub const PT: Strings = Strings {
 
     qol_sec_audio: "Áudio e Motor 3D OpenAL Soft",
     qol_sec_audio_sub: "HRTF binaural, 128 vozes, suavização do ouvinte e hot-plug",
-    oal_detected_banner: "OpenAL Soft BF2OpenAL.dll detectada — HRTF, EAX 3.0/5.0, limitador de pico e hot-plug estão ativos.",
+    oal_detected_banner: "OpenAL Soft BF2OpenAL.dll detectada — HRTF, limitador de pico, hot-plug e EAX 3.0 balanceado opcional estão prontos.",
     oal_stock_banner: "BF2OpenAL.dll Creative 2005 original detectada — instale o OpenAL Soft na aba Instalar para reduzir travamentos de áudio e habilitar HRTF.",
     btn_open_install: "Ir p/ Instalar",
     qol_audio: [
         SettingText { title: "HRTF binaural do OpenAL Soft", desc: "Espacialização 3D direcional para fones de ouvido (requer OpenAL Soft BF2OpenAL.dll)." },
         SettingText { title: "ID do perfil HRTF", desc: "-1 = padrão / alsoft.ini; 0–64 = índice específico ALC_HRTF_ID_SOFT." },
+        SettingText { title: "Áudio ambiental EAX 3.0 (reverberação e abafamento)", desc: "Desligado por padrão para clareza original + HRTF. Ligado ativa reverberação interna, absorção do ar e abafamento balanceado em blindados (requer OpenAL Soft)." },
         SettingText { title: "Vozes de áudio 3D simultâneas", desc: "Eleva o limite de 32 vozes do perfil Alto para evitar corte de tiros e explosões." },
         SettingText { title: "Orientação 3D do ouvinte na taxa de quadros", desc: "Atualiza a rotação da cabeça a cada quadro, eliminando degraus de 33ms em 120-240Hz." },
         SettingText { title: "Limitador de pico de saída do OpenAL Soft", desc: "Evita distorção digital severa em barragens de artilharia e explosões próximas." },
@@ -1572,12 +1574,13 @@ pub const RU: Strings = Strings {
 
     qol_sec_audio: "Звук и 3D-движок OpenAL Soft",
     qol_sec_audio_sub: "Бинауральный HRTF, 128 каналов, сглаживание слушателя и hot-plug",
-    oal_detected_banner: "Обнаружен OpenAL Soft BF2OpenAL.dll — HRTF, EAX 3.0/5.0, лимитер пиков и hot-plug активны.",
+    oal_detected_banner: "Обнаружен OpenAL Soft BF2OpenAL.dll — HRTF, пиковый лимитер, hot-plug и опциональный сбалансированный EAX 3.0 готовы.",
     oal_stock_banner: "Обнаружен оригинальный Creative 2005 BF2OpenAL.dll — установите OpenAL Soft на вкладке «Установка» для HRTF и устранения фризов звука.",
     btn_open_install: "К установке",
     qol_audio: [
         SettingText { title: "Бинауральный HRTF (OpenAL Soft)", desc: "Точное 3D-позиционирование звука для наушников (требуется OpenAL Soft BF2OpenAL.dll)." },
         SettingText { title: "ID профиля HRTF", desc: "-1 = по умолчанию / alsoft.ini; 0–64 = конкретный индекс ALC_HRTF_ID_SOFT." },
+        SettingText { title: "Объёмный звук EAX 3.0 (реверберация и приглушение)", desc: "Выкл по умолчанию для ванильной чёткости + HRTF. Вкл добавляет реверберацию помещений, поглощение звука воздухом и сбалансированное приглушение в бронетехнике (нужен OpenAL Soft)." },
         SettingText { title: "Одновременные 3D-голоса звука", desc: "Снимает лимит 32 голосов (High), чтобы выстрелы и взрывы не пропадали в бою." },
         SettingText { title: "Поворот 3D-слушателя на частоте рендера", desc: "Обновляет ориентацию головы каждый кадр, убирая ступеньки HRTF 33мс на 120-240Гц." },
         SettingText { title: "Пиковый лимитер выхода OpenAL Soft", desc: "Убирает резкий цифровой клиппинг при артналётах и взрывах техники." },

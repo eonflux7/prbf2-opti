@@ -30,8 +30,22 @@ using FnBfSoundOpen        = int (__thiscall*)(void* thisPtr, int quality, const
 using FnBfSoundUpdate4     = void(__thiscall*)(void* thisPtr, int steps, const Mat4f* listener,
                                                const Vec3f* velocity, uint32_t windActive);
 using FnBfSoundGetEngine   = void*(__thiscall*)(void* thisPtr);
+using FnSoundEngineGetEax  = int  (__thiscall*)(void* soundEngine);
 using FnSoundEngineSetMaxV = void(__thiscall*)(void* soundEngine, int maxVoices);
 using FnRaSetCamMat        = void(__thiscall*)(void* thisPtr, const Mat4f* camMat);
+
+// Retail PRBF2.exe (MSVC 7.1 / VC71) std::string layout verified at 0x007DE2CE:
+// +0x00 allocator/pad (4B), +0x04 inline SSO buf[16] or heap ptr, +0x14 size, +0x18 cap.
+struct Vc71String {
+    uint32_t alval;
+    union {
+        char buf[16];
+        const char* ptr;
+    } bx;
+    uint32_t size;
+    uint32_t cap;
+};
+static_assert(sizeof(Vc71String) == 28, "VC71 std::string size mismatch");
 
 // OpenAL / OpenAL Soft dynamic API types & constants (zero link-time dependency, zero BF2Audio.dll hooks)
 using FnAlcGetCurrentContext   = void*       (__cdecl*)();
@@ -96,6 +110,7 @@ bool g_audioRenderListener = true;
 int  g_audioMaxVoices      = 128;
 int  g_audioHrtf           = 0;      // 0 = auto/alsoft.ini, 1 = on, 2 = off
 int  g_audioHrtfId         = -1;     // -1 = default/alsoft.ini, >= 0 = ALC_HRTF_ID_SOFT index
+bool g_audioEax            = false;  // 0 = off (vanilla parity + HRTF), 1 = on (EAX 3.0)
 bool g_audioLimiter        = true;
 
 // Listener teleport/velocity guard state (BfSound::update runs non-reentrantly)
@@ -158,8 +173,11 @@ std::atomic<uint32_t> g_hotplugEvents{0};
 std::atomic<uint32_t> g_openalReopens{0};
 std::atomic<uint32_t> g_bfSoundOpenCalls{0};
 std::atomic<uint32_t> g_voiceCapLifts{0};
+std::atomic<uint32_t> g_eaxRemaps{0};
 std::atomic<int>      g_lastEffectiveVoices{-1};
+std::atomic<int>      g_lastEaxVersion{-1};
 std::atomic<bool>     g_bootVoiceLiftChecked{false};
+std::atomic<bool>     g_bootEaxSyncChecked{false};
 std::atomic<uint64_t> g_renderListenerUpdates{0};
 std::atomic<uint64_t> g_renderListenerResets{0};
 
@@ -243,6 +261,68 @@ int readEffectiveSoundEngineVoices(void* bfSound) {
     if (!se || !isReadable(reinterpret_cast<const uint8_t*>(se) + 0x154, sizeof(int))) return -1;
     int v = *reinterpret_cast<const int*>(reinterpret_cast<const uint8_t*>(se) + 0x154);
     return (v >= 0 && v <= 1024) ? v : -1;
+}
+
+int readSoundEngineEaxVersion(void* bfSound) {
+    void* se = getSoundEnginePtr(bfSound);
+    if (!se || !isReadable(se, sizeof(void*))) return -1;
+    void** vtbl = *reinterpret_cast<void***>(se);
+    // ISoundEngine::getEaxVersion() is vtable slot 44 (+0xB0) in retail BF2Audio.dll
+    if (!isReadable(vtbl, 45 * sizeof(void*))) return -1;
+    auto fnGetEax = reinterpret_cast<FnSoundEngineGetEax>(vtbl[0xB0 / 4]);
+    if (!fnGetEax) return -1;
+    int v = fnGetEax(se);
+    return (v >= 0 && v <= 10) ? v : -1;
+}
+
+std::string readVc71String(const void* ptr) {
+    if (!ptr || !isReadable(ptr, sizeof(Vc71String))) return {};
+    const auto* s = reinterpret_cast<const Vc71String*>(ptr);
+    if (s->size > 256 || s->cap < s->size) return {};
+    const char* data = (s->cap >= 16) ? s->bx.ptr : s->bx.buf;
+    if (!data || !isReadable(data, s->size)) return {};
+    return std::string(data, s->size);
+}
+
+Vc71String makeVc71SsoString(const std::string& text) {
+    Vc71String out{};
+    const size_t n = std::min<size_t>(text.size(), 15);
+    std::memcpy(out.bx.buf, text.data(), n);
+    out.bx.buf[n] = '\0';
+    out.size = static_cast<uint32_t>(n);
+    out.cap = 15;
+    return out;
+}
+
+// Map retail OpenALProvider code/name to matching non-EAX or EAX variant:
+//   0 ("Software Audio + EAX") <-> 6 ("Software Audio")
+//   2 ("Hardware Audio + EAX") <-> 1 ("Hardware Audio")
+//   4 ("System OpenAL + EAX")  <-> 3 ("System OpenAL")
+//   5 ("Safe Mode") unchanged.
+std::string remapProviderForEax(const std::string& provider, bool wantEax) {
+    if (provider.size() == 1) {
+        const char c = provider[0];
+        if (!wantEax) {
+            if (c == '0') return "6";
+            if (c == '2') return "1";
+            if (c == '4') return "3";
+        } else {
+            if (c == '6') return "0";
+            if (c == '1') return "2";
+            if (c == '3') return "4";
+        }
+        return provider;
+    }
+    if (!wantEax) {
+        if (provider == "Software Audio + EAX") return "6";
+        if (provider == "Hardware Audio + EAX") return "1";
+        if (provider == "System OpenAL + EAX") return "3";
+    } else {
+        if (provider == "Software Audio") return "0";
+        if (provider == "Hardware Audio") return "2";
+        if (provider == "System OpenAL") return "4";
+    }
+    return provider;
 }
 
 // If PRBF2.exe called BfSound::open() before d3d9.dll loaded pr_qol.dll (e.g. default
@@ -641,9 +721,10 @@ void syncOpenAlSoftDevice(bool forceReset, bool fromMainThread = false) {
         }
     }
 
-    // Read effective BF2Audio.dll SoundEngine voice cap only on the main thread
+    // Read effective BF2Audio.dll SoundEngine voice cap & active EAX version on main thread
     // (never invoke engine virtual methods from background monitor threads).
     int effVoices = g_lastEffectiveVoices.load(std::memory_order_relaxed);
+    int eaxVer = g_lastEaxVersion.load(std::memory_order_relaxed);
     if (fromMainThread && g_exeBase) {
         void* bfSound = *reinterpret_cast<void**>(g_exeBase + proffsets::exe::kGlobal_BF2Sound);
         int v = readEffectiveSoundEngineVoices(bfSound);
@@ -651,15 +732,20 @@ void syncOpenAlSoftDevice(bool forceReset, bool fromMainThread = false) {
             effVoices = v;
             g_lastEffectiveVoices.store(effVoices, std::memory_order_relaxed);
         }
+        int ev = readSoundEngineEaxVersion(bfSound);
+        if (ev >= 0) {
+            eaxVer = ev;
+            g_lastEaxVersion.store(eaxVer, std::memory_order_relaxed);
+        }
     }
 
     g_lastHrtfStatus.store(hrtfStatus, std::memory_order_relaxed);
     g_configuredDevice.store(h.dev, std::memory_order_release);
 
     if (g_logFn) {
-        g_logFn("audio_openal: module=%s vendor=\"%s\" renderer=\"%s\" version=\"%s\" device=\"%s\" freq=%dHz sources=%d+%d eff_voices=%d eax3=%d eax5=%d hrtf_req=%s(id=%d) reset_ok=%d hrtf_status=%s hrtf_name=\"%s\"(avail=%d) limiter=%d resampler=\"%s\" dist_model=%s doppler=%.2f sos=%.1f reopen_ext=%d",
+        g_logFn("audio_openal: module=%s vendor=\"%s\" renderer=\"%s\" version=\"%s\" device=\"%s\" freq=%dHz sources=%d+%d eff_voices=%d eax_ver=%d eax_cap=%d/%d hrtf_req=%s(id=%d) reset_ok=%d hrtf_status=%s hrtf_name=\"%s\"(avail=%d) limiter=%d resampler=\"%s\" dist_model=%s doppler=%.2f sos=%.1f reopen_ext=%d",
                 h.moduleName, vendor, renderer, version, devSpec, freq, monoSrc, stereoSrc, effVoices,
-                eax3, eax5, hrtfReqName(g_audioHrtf), g_audioHrtfId, resetOk ? 1 : 0,
+                eaxVer, eax3, eax5, hrtfReqName(g_audioHrtf), g_audioHrtfId, resetOk ? 1 : 0,
                 hrtfStatusName(hrtfStatus), hrtfName, numHrtf, limiterState, resamplerName,
                 distanceModelName(distModel), dopplerFactor, speedOfSound, hasReopenExt ? 1 : 0);
 
@@ -756,6 +842,18 @@ int __fastcall hookBfSoundOpen(void* thisPtr, void* /*edx*/,
         g_voiceCapLifts.fetch_add(1, std::memory_order_relaxed);
     }
 
+    const std::string reqProvider = readVc71String(providerStr);
+    const std::string mappedProvider = reqProvider.empty()
+        ? reqProvider
+        : remapProviderForEax(reqProvider, g_audioEax);
+    Vc71String mappedVcStr{};
+    const void* useProviderPtr = providerStr;
+    if (!mappedProvider.empty() && mappedProvider != reqProvider && mappedProvider.size() <= 15) {
+        mappedVcStr = makeVc71SsoString(mappedProvider);
+        useProviderPtr = &mappedVcStr;
+        g_eaxRemaps.fetch_add(1, std::memory_order_relaxed);
+    }
+
     int rc = 0;
     {
         ScopedAtomicFlag openingGuard(g_bfSoundOpening);
@@ -773,8 +871,9 @@ int __fastcall hookBfSoundOpen(void* thisPtr, void* /*edx*/,
         g_configuredDevice.store(nullptr, std::memory_order_release);
         g_hotplugReopenPending.store(false, std::memory_order_release);
         g_bootVoiceLiftChecked.store(false, std::memory_order_release);
+        g_bootEaxSyncChecked.store(true, std::memory_order_release);
 
-        rc = g_origBfSoundOpen(thisPtr, quality, providerStr, useVoices);
+        rc = g_origBfSoundOpen(thisPtr, quality, useProviderPtr, useVoices);
         if (g_openalCsInit) LeaveCriticalSection(&g_openalCs);
     }
 
@@ -782,14 +881,58 @@ int __fastcall hookBfSoundOpen(void* thisPtr, void* /*edx*/,
     if (effVoices >= 0) {
         g_lastEffectiveVoices.store(effVoices, std::memory_order_relaxed);
     }
+    int eaxVer = readSoundEngineEaxVersion(thisPtr);
+    if (eaxVer >= 0) {
+        g_lastEaxVersion.store(eaxVer, std::memory_order_relaxed);
+    }
     if (g_logFn) {
-        g_logFn("audio_voices: BfSound::open(quality=%d, req=%d -> use=%d) rc=%d effective_voices=%d",
-                quality, maxVoices, useVoices, rc, effVoices);
+        g_logFn("audio_voices: BfSound::open(quality=%d, prov=\"%s\"->\"%s\", req=%d -> use=%d) rc=%d effective_voices=%d eax_ver=%d",
+                quality, reqProvider.c_str(), mappedProvider.c_str(),
+                maxVoices, useVoices, rc, effVoices, eaxVer);
     }
 
     // Immediately configure OpenAL Soft HRTF, limiter & render-rate listener pointers
     syncOpenAlSoftDevice(false, true);
     return rc;
+}
+
+// Retail PRBF2.exe opens BfSound at startup (with hidden Audio.con setEnableEAX 1) BEFORE
+// RendDX9.dll triggers Direct3DCreate9 -> d3d9.dll -> pr_qol.dll. Re-sync the boot provider
+// once on the main thread when the active EAX state disagrees with audio_eax.
+void maybeSyncBootEaxProvider(void* bfSound) {
+    if (!bfSound || !g_origBfSoundOpen) return;
+    if (g_bootEaxSyncChecked.exchange(true, std::memory_order_acq_rel)) return;
+
+    void* se = getSoundEnginePtr(bfSound);
+    if (!se || !isReadable(se, 0x158)) return;
+    const uint8_t initialized = *reinterpret_cast<const uint8_t*>(reinterpret_cast<const uint8_t*>(se) + 0x04);
+    if (!initialized) return;
+
+    const int curEaxVer = readSoundEngineEaxVersion(bfSound);
+    if (curEaxVer >= 0) {
+        g_lastEaxVersion.store(curEaxVer, std::memory_order_relaxed);
+    }
+
+    // BfSound::m_providerName sits at +0x44 (verified at PRBF2.exe 0x007DE2BB)
+    const std::string curProv = readVc71String(reinterpret_cast<const uint8_t*>(bfSound) + 0x44);
+    if (curProv.empty()) return;
+    const std::string mapped = remapProviderForEax(curProv, g_audioEax);
+    if (mapped.empty() || mapped == curProv) return;
+
+    int quality = *reinterpret_cast<const int*>(reinterpret_cast<const uint8_t*>(se) + 0x08);
+    quality = std::clamp(quality, 0, 2);
+    int curVoices = readEffectiveSoundEngineVoices(bfSound);
+    int reqVoices = (curVoices > 0) ? curVoices : 32;
+    if (g_audioMaxVoices > 0 && reqVoices < g_audioMaxVoices) {
+        reqVoices = g_audioMaxVoices;
+    }
+
+    if (g_logFn) {
+        g_logFn("audio_eax: boot provider \"%s\" (eax_ver=%d) disagrees with audio_eax=%d; switching to \"%s\"",
+                curProv.c_str(), curEaxVer, g_audioEax ? 1 : 0, mapped.c_str());
+    }
+    Vc71String curVcStr = makeVc71SsoString(curProv);
+    hookBfSoundOpen(bfSound, nullptr, quality, &curVcStr, reqVoices);
 }
 
 bool applyBfSoundOpenHook(uintptr_t exeBase, LogFn logFn) {
@@ -819,6 +962,7 @@ void __fastcall hookBfSoundUpdate4(void* thisPtr, void* /*edx*/, int steps,
     if (g_hotplugReopenPending.exchange(false, std::memory_order_acq_rel)) {
         tryReopenOpenAlSoftDevice();
     }
+    maybeSyncBootEaxProvider(thisPtr);
     if (g_configuredDevice.load(std::memory_order_acquire) == nullptr) {
         syncOpenAlSoftDevice(false, true);
     }
@@ -1101,6 +1245,7 @@ void installAudioQol(uintptr_t exeBase, uintptr_t rendBase, const QolConfig& cfg
     g_audioMaxVoices = cfg.audioMaxVoices;
     g_audioHrtf = cfg.audioHrtf;
     g_audioHrtfId = cfg.audioHrtfId;
+    g_audioEax = cfg.audioEax;
     g_audioLimiter = cfg.audioLimiter;
 
     LARGE_INTEGER freq{};
@@ -1114,6 +1259,12 @@ void installAudioQol(uintptr_t exeBase, uintptr_t rendBase, const QolConfig& cfg
 
     if (exeBase) {
         applyBfSoundOpenHook(exeBase, logFn);
+        // Sync boot EAX provider immediately on main thread (before menu/level sound loading
+        // and before audioMonitorThread spawns) if PRBF2.exe already opened BfSound at startup.
+        void** pBfSound = reinterpret_cast<void**>(exeBase + proffsets::exe::kGlobal_BF2Sound);
+        if (isReadable(pBfSound, sizeof(void*)) && *pBfSound) {
+            maybeSyncBootEaxProvider(*pBfSound);
+        }
     }
 
     if (exeBase && (cfg.fixAudioDoppler || cfg.audioRenderListener)) {
@@ -1162,12 +1313,14 @@ void shutdownAudioQol() {
 
 void logAudioQolStats(LogFn logFn) {
     if (!logFn) return;
-    logFn("audio_stats: doppler_teleport_clamps=%u doppler_speed_clamps=%u hotplug_events=%u openal_reopens=%u bfsound_opens=%u voice_lifts=%u effective_voices=%d render_listener_updates=%llu render_listener_resets=%llu openal_soft=%d hrtf_resets=%u hrtf_status=%s",
+    logFn("audio_stats: doppler_teleport_clamps=%u doppler_speed_clamps=%u hotplug_events=%u openal_reopens=%u bfsound_opens=%u eax_remaps=%u eax_ver=%d voice_lifts=%u effective_voices=%d render_listener_updates=%llu render_listener_resets=%llu openal_soft=%d hrtf_resets=%u hrtf_status=%s",
           g_dopplerTeleportClamps.load(std::memory_order_relaxed),
           g_dopplerSpeedClamps.load(std::memory_order_relaxed),
           g_hotplugEvents.load(std::memory_order_relaxed),
           g_openalReopens.load(std::memory_order_relaxed),
           g_bfSoundOpenCalls.load(std::memory_order_relaxed),
+          g_eaxRemaps.load(std::memory_order_relaxed),
+          g_lastEaxVersion.load(std::memory_order_relaxed),
           g_voiceCapLifts.load(std::memory_order_relaxed),
           g_lastEffectiveVoices.load(std::memory_order_relaxed),
           static_cast<unsigned long long>(g_renderListenerUpdates.load(std::memory_order_relaxed)),

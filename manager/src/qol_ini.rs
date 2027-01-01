@@ -71,6 +71,7 @@ pub struct PrQolConfig {
     pub audio_max_voices: i32,       // 0 = vanilla (16/32/32/128 cap); 16..=128 = lifted voice cap
     pub audio_hrtf: i32,             // 0 = auto/alsoft.ini, 1 = on (headphones), 2 = off (speakers)
     pub audio_hrtf_id: i32,          // -1 = default/alsoft.ini; 0..=64 = specific ALC_HRTF_ID_SOFT index
+    pub audio_eax: bool,             // false = off (default, vanilla parity + HRTF), true = on (EAX 3.0)
     pub audio_limiter: bool,
 
     // Phase 5: Alt-Tab & opt-in ergonomics
@@ -164,6 +165,7 @@ impl PrQolConfig {
             audio_max_voices: 128,
             audio_hrtf: 0,
             audio_hrtf_id: -1,
+            audio_eax: false,
             audio_limiter: true,
             borderless: false,
             flash_on_load: true,
@@ -215,6 +217,7 @@ impl PrQolConfig {
         c.audio_max_voices = 0;
         c.audio_hrtf = 0;
         c.audio_hrtf_id = -1;
+        c.audio_eax = false;
         c.audio_limiter = false;
         c.zoom_sens_scale = false;
         c.zoom_sens_coeff = 0.0;
@@ -415,6 +418,7 @@ impl PrQolConfig {
                         cfg.audio_hrtf_id = if n < 0 { -1 } else { n.clamp(0, 64) };
                     }
                 }
+                "audio_eax" => cfg.audio_eax = parse_bool(v),
                 "audio_limiter" => cfg.audio_limiter = parse_bool(v),
                 "borderless" => cfg.borderless = parse_bool(v),
                 "flash_on_load" => cfg.flash_on_load = parse_bool(v),
@@ -631,6 +635,7 @@ impl PrQolConfig {
             self.audio_hrtf_id.clamp(0, 64)
         };
         out.push_str(&format!("audio_hrtf_id = {}\n", hid));
+        out.push_str(&format!("audio_eax = {}\n", b(self.audio_eax)));
         out.push_str(&format!("audio_limiter = {}\n\n", b(self.audio_limiter)));
 
         out.push_str("; Phase 5: Alt-Tab & opt-in ergonomics\n");
@@ -784,6 +789,7 @@ mod tests {
         cfg.audio_max_voices = 96;
         cfg.audio_hrtf = 2;
         cfg.audio_hrtf_id = 1;
+        cfg.audio_eax = true;
         cfg.audio_limiter = true;
         cfg.borderless = true;
         cfg.unfocused_volume = 0.25;
@@ -861,6 +867,7 @@ mod tests {
             assert_eq!(cfg.shadow_map_size, 0);
             assert!(!cfg.shadow_stabilize);
             assert_eq!(cfg.audio_hrtf, 0);
+            assert!(!cfg.audio_eax);
         }
     }
 
