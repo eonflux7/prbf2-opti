@@ -795,11 +795,21 @@ void copyStrTrunc(char* dst, size_t dstCap, const char* src) {
     dst[i] = '\0';
 }
 
+const char* resolveInitialChannel() {
+    wchar_t envChannel[32] = {};
+    if (getEnvW(L"PR_OPTI_CHANNEL", envChannel, 32)) {
+        if (equalsIgnoreCaseW(envChannel, L"beta")) return "beta";
+        if (equalsIgnoreCaseW(envChannel, L"stable")) return "stable";
+    }
+    return (std::strchr(PR_OPTI_VERSION_STR, '-') != nullptr) ? "beta" : "stable";
+}
+
 BOOL CALLBACK initStatusCallback(PINIT_ONCE, PVOID, PVOID*) {
     std::memset(&g_status, 0, sizeof(g_status));
     g_status.structSize = static_cast<uint32_t>(sizeof(g_status));
     g_status.abiVersion = prloader::kLoaderStatusAbiVersion;
     copyStrTrunc(g_status.loaderVersion, sizeof(g_status.loaderVersion), PR_OPTI_VERSION_STR);
+    copyStrTrunc(g_status.releaseChannel, sizeof(g_status.releaseChannel), resolveInitialChannel());
     g_status.overlayMode = prloader::kOverlayMenu;
     g_status.checkUpdates = 1;
 
@@ -871,6 +881,17 @@ void reportBackendInternal(const char* backend) {
     AcquireSRWLockExclusive(&g_statusLock);
     if (std::strcmp(g_status.d3dBackend, backend) != 0) {
         copyStrTrunc(g_status.d3dBackend, sizeof(g_status.d3dBackend), backend);
+        InterlockedIncrement(&g_status.statusSeq);
+    }
+    ReleaseSRWLockExclusive(&g_statusLock);
+}
+
+void reportChannelInternal(const char* channel) {
+    if (!channel || !channel[0]) return;
+    ensureStatusInit();
+    AcquireSRWLockExclusive(&g_statusLock);
+    if (std::strcmp(g_status.releaseChannel, channel) != 0) {
+        copyStrTrunc(g_status.releaseChannel, sizeof(g_status.releaseChannel), channel);
         InterlockedIncrement(&g_status.statusSeq);
     }
     ReleaseSRWLockExclusive(&g_statusLock);
@@ -1338,6 +1359,7 @@ DWORD WINAPI updateCheckThreadProc(LPVOID) {
         }
     }
     const char* activeChannel = useBetaChannel ? "beta" : "stable";
+    reportChannelInternal(activeChannel);
     const bool cacheChannelMatches = !envChannelOverride ||
                                      (best.channel[0] != '\0' && _stricmp(best.channel, activeChannel) == 0);
 
@@ -1458,7 +1480,34 @@ BOOL CALLBACK startUpdateCheckCallback(PINIT_ONCE, PVOID, PVOID*) {
         return TRUE;
     }
     if (InterlockedCompareExchange(&g_status.checkUpdates, 0, 0) == 0) {
-        loaderLog("update check: disabled by config");
+        // Still reflect the Manager's saved stable/beta channel in the overlay even when
+        // background network update checks are disabled.
+        wchar_t modDir[kPathCap] = {};
+        wchar_t gameCachePath[kPathCap] = {};
+        wchar_t lad[kPathCap] = {};
+        wchar_t ladCacheDir[kPathCap] = {};
+        wchar_t ladCachePath[kPathCap] = {};
+        if (getModuleDirW(g_selfModule, modDir, kPathCap)) {
+            joinPathW(gameCachePath, kPathCap, modDir, L".pr_opti_update_cache.json");
+        }
+        if (getEnvW(L"LOCALAPPDATA", lad, kPathCap) &&
+            joinPathW(ladCacheDir, kPathCap, lad, L"PROpti")) {
+            joinPathW(ladCachePath, kPathCap, ladCacheDir, L"update_cache.json");
+        }
+        UpdateCacheData c1 = readUpdateCacheFile(gameCachePath);
+        UpdateCacheData c2 = readUpdateCacheFile(ladCachePath);
+        const UpdateCacheData& best = (c1.valid && (!c2.valid || c1.checkedAt >= c2.checkedAt)) ? c1 : c2;
+        bool useBeta = (std::strchr(PR_OPTI_VERSION_STR, '-') != nullptr);
+        if (best.valid && best.channel[0] != '\0') {
+            useBeta = (_stricmp(best.channel, "beta") == 0);
+        }
+        wchar_t envCh[32] = {};
+        if (getEnvW(L"PR_OPTI_CHANNEL", envCh, 32)) {
+            if (equalsIgnoreCaseW(envCh, L"beta")) useBeta = true;
+            else if (equalsIgnoreCaseW(envCh, L"stable")) useBeta = false;
+        }
+        reportChannelInternal(useBeta ? "beta" : "stable");
+        loaderLog("update check: disabled by config (channel=%s)", useBeta ? "beta" : "stable");
         return TRUE;
     }
     const LONG optiState = InterlockedCompareExchange(&g_status.opti.state, 0, 0);

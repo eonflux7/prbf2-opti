@@ -83,6 +83,9 @@ struct LoaderStatus {
     // Active D3D9 backend and display mode (published by d3d9.dll loader & pr_qol.dll)
     char d3dBackend[32];          // e.g. "D3D9", "DXVK", "DXVK (Wine)", "D3D9 + ReShade"
     char displayMode[32];         // e.g. "Borderless", "Windowed", "Fullscreen"
+
+    // Active release channel (published by d3d9.dll loader: "stable" or "beta")
+    char releaseChannel[16];
 };
 
 #ifdef _WIN32

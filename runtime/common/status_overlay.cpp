@@ -1,11 +1,12 @@
 #include "status_overlay.h"
 
 #include <d3d9.h>
-#include <d3dx9core.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -30,45 +31,160 @@ using FnGetConsoleActive = bool (__attribute__((thiscall)) *)(void* consoleObj);
 using FnVc71StrCtorCStr = propti::VC71String* (__attribute__((thiscall)) *)(propti::VC71String* s, const char* cstr);
 using FnVc71StrDtor = void (__attribute__((thiscall)) *)(propti::VC71String* s);
 
-using FnD3DXCreateFontW = HRESULT (WINAPI *)(
-    LPDIRECT3DDEVICE9 pDevice,
-    INT Height,
-    UINT Width,
-    UINT Weight,
-    UINT MipLevels,
-    BOOL Italic,
-    DWORD CharSet,
-    DWORD OutputPrecision,
-    DWORD Quality,
-    DWORD PitchAndFamily,
-    LPCWSTR pFaceName,
-    LPD3DXFONT* ppFont);
-using FnD3DXCreateSprite = HRESULT (WINAPI *)(LPDIRECT3DDEVICE9 pDevice, LPD3DXSPRITE* ppSprite);
+// Micro-HUD 5x7 color palette (ARGB)
+constexpr uint32_t kColShadow = 0xE0000000u; // crisp 1px drop shadow
+constexpr uint32_t kColLabel  = 0xFFE6EDF5u; // off-white module names
+constexpr uint32_t kColVer    = 0xFF9FB0C4u; // muted steel for version numbers
+constexpr uint32_t kColOk     = 0xFF4ADE80u; // emerald green ([OK])
+constexpr uint32_t kColUpDate = 0xFF6EE7B7u; // soft mint green (up to date)
+constexpr uint32_t kColMuted  = 0xFF8293A8u; // subtle cool slate (backend / [stable])
+constexpr uint32_t kColWarn   = 0xFFFFCA4Fu; // warm amber ([WARN], [beta], updates)
+constexpr uint32_t kColError  = 0xFFFF6B6Bu; // soft red ([ERR])
 
-// Colors (ARGB)
-constexpr uint32_t kColShadow = 0xDC000000u;
-constexpr uint32_t kColLabel  = 0xFFE6EDF5u; // crisp off-white
-constexpr uint32_t kColOk     = 0xFF4ADE80u; // clean emerald green
-constexpr uint32_t kColUpDate = 0xFF6EE7B7u; // soft mint green ("Up to date")
-constexpr uint32_t kColMuted  = 0xFF94A3B8u; // subtle slate gray
-constexpr uint32_t kColWarn   = 0xFFFFCA4Fu; // warm amber (warnings & updates)
-constexpr uint32_t kColError  = 0xFFFF6B6Bu; // soft red (hard errors)
+// Self-contained printable ASCII 5x8 (5x7 + row 7 descenders) bitmap pixel font.
+// Bits 4..0 (0x10 = col 0 .. 0x01 = col 4) encode each 5px row.
+constexpr uint8_t kGlyphFirst = 0x20u; // ' '
+constexpr uint8_t kGlyphLast  = 0x7Eu; // '~'
+constexpr size_t  kGlyphCount = static_cast<size_t>(kGlyphLast - kGlyphFirst + 1u);
+constexpr int     kGlyphW     = 5;
+constexpr int     kGlyphH     = 8;
+constexpr int     kGlyphAdv   = 6;  // 5px glyph + 1px spacing
+constexpr int     kLineStep   = 11; // 8px glyph height + 3px leading
 
-struct BannerLine {
-    std::string prefix;
-    uint32_t prefixColor = kColLabel;
-    std::string badge;
-    uint32_t badgeColor = kColOk;
-    std::string suffix;
-    uint32_t suffixColor = kColLabel;
-    std::string full;
-    int wPre = 0;
-    int wBdg = 0;
-    int wSuf = 0;
-    int measuredFontPx = 0;
+// Atlas layout: 16 cols x 6 rows of 8x10 cells inside 128x64 (1px transparent gutter on all sides)
+constexpr int kAtlasW     = 128;
+constexpr int kAtlasH     = 64;
+constexpr int kAtlasCols  = 16;
+constexpr int kAtlasCellW = 8;
+constexpr int kAtlasCellH = 10;
+
+// clang-format off
+constexpr uint8_t kFont5x8[kGlyphCount][kGlyphH] = {
+    {0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00}, // ' ' (0x20)
+    {0x04,0x04,0x04,0x04,0x04,0x00,0x04,0x00}, // '!' (0x21)
+    {0x0A,0x0A,0x0A,0x00,0x00,0x00,0x00,0x00}, // '"' (0x22)
+    {0x0A,0x0A,0x1F,0x0A,0x1F,0x0A,0x0A,0x00}, // '#' (0x23)
+    {0x04,0x0F,0x14,0x0E,0x05,0x1E,0x04,0x00}, // '$' (0x24)
+    {0x18,0x19,0x02,0x04,0x08,0x13,0x03,0x00}, // '%' (0x25)
+    {0x08,0x14,0x14,0x08,0x15,0x12,0x0D,0x00}, // '&' (0x26)
+    {0x04,0x04,0x08,0x00,0x00,0x00,0x00,0x00}, // ''' (0x27)
+    {0x02,0x04,0x08,0x08,0x08,0x04,0x02,0x00}, // '(' (0x28)
+    {0x08,0x04,0x02,0x02,0x02,0x04,0x08,0x00}, // ')' (0x29)
+    {0x00,0x04,0x15,0x0E,0x15,0x04,0x00,0x00}, // '*' (0x2A)
+    {0x00,0x04,0x04,0x1F,0x04,0x04,0x00,0x00}, // '+' (0x2B)
+    {0x00,0x00,0x00,0x00,0x00,0x04,0x04,0x08}, // ',' (0x2C)
+    {0x00,0x00,0x00,0x1F,0x00,0x00,0x00,0x00}, // '-' (0x2D)
+    {0x00,0x00,0x00,0x00,0x00,0x04,0x04,0x00}, // '.' (0x2E)
+    {0x01,0x01,0x02,0x04,0x08,0x10,0x10,0x00}, // '/' (0x2F)
+    {0x0E,0x13,0x15,0x15,0x19,0x11,0x0E,0x00}, // '0' (0x30)
+    {0x04,0x0C,0x04,0x04,0x04,0x04,0x0E,0x00}, // '1' (0x31)
+    {0x0E,0x11,0x01,0x06,0x08,0x10,0x1F,0x00}, // '2' (0x32)
+    {0x0E,0x11,0x01,0x06,0x01,0x11,0x0E,0x00}, // '3' (0x33)
+    {0x02,0x06,0x0A,0x12,0x1F,0x02,0x02,0x00}, // '4' (0x34)
+    {0x1F,0x10,0x1E,0x01,0x01,0x11,0x0E,0x00}, // '5' (0x35)
+    {0x0E,0x10,0x1E,0x11,0x11,0x11,0x0E,0x00}, // '6' (0x36)
+    {0x1F,0x01,0x02,0x04,0x08,0x08,0x08,0x00}, // '7' (0x37)
+    {0x0E,0x11,0x11,0x0E,0x11,0x11,0x0E,0x00}, // '8' (0x38)
+    {0x0E,0x11,0x11,0x0F,0x01,0x02,0x0C,0x00}, // '9' (0x39)
+    {0x00,0x00,0x04,0x00,0x00,0x04,0x00,0x00}, // ':' (0x3A)
+    {0x00,0x00,0x04,0x00,0x00,0x04,0x04,0x08}, // ';' (0x3B)
+    {0x02,0x04,0x08,0x10,0x08,0x04,0x02,0x00}, // '<' (0x3C)
+    {0x00,0x00,0x1F,0x00,0x1F,0x00,0x00,0x00}, // '=' (0x3D)
+    {0x08,0x04,0x02,0x01,0x02,0x04,0x08,0x00}, // '>' (0x3E)
+    {0x0E,0x11,0x01,0x06,0x04,0x00,0x04,0x00}, // '?' (0x3F)
+    {0x0E,0x11,0x17,0x15,0x17,0x10,0x0E,0x00}, // '@' (0x40)
+    {0x0E,0x11,0x11,0x1F,0x11,0x11,0x11,0x00}, // 'A' (0x41)
+    {0x1E,0x11,0x11,0x1E,0x11,0x11,0x1E,0x00}, // 'B' (0x42)
+    {0x0E,0x11,0x10,0x10,0x10,0x11,0x0E,0x00}, // 'C' (0x43)
+    {0x1E,0x11,0x11,0x11,0x11,0x11,0x1E,0x00}, // 'D' (0x44)
+    {0x1F,0x10,0x10,0x1E,0x10,0x10,0x1F,0x00}, // 'E' (0x45)
+    {0x1F,0x10,0x10,0x1E,0x10,0x10,0x10,0x00}, // 'F' (0x46)
+    {0x0E,0x11,0x10,0x17,0x11,0x11,0x0E,0x00}, // 'G' (0x47)
+    {0x11,0x11,0x11,0x1F,0x11,0x11,0x11,0x00}, // 'H' (0x48)
+    {0x0E,0x04,0x04,0x04,0x04,0x04,0x0E,0x00}, // 'I' (0x49)
+    {0x07,0x02,0x02,0x02,0x12,0x12,0x0C,0x00}, // 'J' (0x4A)
+    {0x11,0x12,0x14,0x18,0x14,0x12,0x11,0x00}, // 'K' (0x4B)
+    {0x10,0x10,0x10,0x10,0x10,0x10,0x1F,0x00}, // 'L' (0x4C)
+    {0x11,0x1B,0x15,0x11,0x11,0x11,0x11,0x00}, // 'M' (0x4D)
+    {0x11,0x19,0x15,0x13,0x11,0x11,0x11,0x00}, // 'N' (0x4E)
+    {0x0E,0x11,0x11,0x11,0x11,0x11,0x0E,0x00}, // 'O' (0x4F)
+    {0x1E,0x11,0x11,0x1E,0x10,0x10,0x10,0x00}, // 'P' (0x50)
+    {0x0E,0x11,0x11,0x11,0x15,0x12,0x0D,0x00}, // 'Q' (0x51)
+    {0x1E,0x11,0x11,0x1E,0x14,0x12,0x11,0x00}, // 'R' (0x52)
+    {0x0F,0x10,0x10,0x0E,0x01,0x01,0x1E,0x00}, // 'S' (0x53)
+    {0x1F,0x04,0x04,0x04,0x04,0x04,0x04,0x00}, // 'T' (0x54)
+    {0x11,0x11,0x11,0x11,0x11,0x11,0x0E,0x00}, // 'U' (0x55)
+    {0x11,0x11,0x11,0x11,0x11,0x0A,0x04,0x00}, // 'V' (0x56)
+    {0x11,0x11,0x11,0x11,0x15,0x1B,0x11,0x00}, // 'W' (0x57)
+    {0x11,0x11,0x0A,0x04,0x0A,0x11,0x11,0x00}, // 'X' (0x58)
+    {0x11,0x11,0x0A,0x04,0x04,0x04,0x04,0x00}, // 'Y' (0x59)
+    {0x1F,0x01,0x02,0x04,0x08,0x10,0x1F,0x00}, // 'Z' (0x5A)
+    {0x0E,0x08,0x08,0x08,0x08,0x08,0x0E,0x00}, // '[' (0x5B)
+    {0x10,0x10,0x08,0x04,0x02,0x01,0x01,0x00}, // '\' (0x5C)
+    {0x0E,0x02,0x02,0x02,0x02,0x02,0x0E,0x00}, // ']' (0x5D)
+    {0x04,0x0A,0x11,0x00,0x00,0x00,0x00,0x00}, // '^' (0x5E)
+    {0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x1F}, // '_' (0x5F)
+    {0x08,0x04,0x02,0x00,0x00,0x00,0x00,0x00}, // '`' (0x60)
+    {0x00,0x00,0x0E,0x01,0x0F,0x11,0x0F,0x00}, // 'a' (0x61)
+    {0x10,0x10,0x1E,0x11,0x11,0x11,0x1E,0x00}, // 'b' (0x62)
+    {0x00,0x00,0x0E,0x11,0x10,0x11,0x0E,0x00}, // 'c' (0x63)
+    {0x01,0x01,0x0F,0x11,0x11,0x11,0x0F,0x00}, // 'd' (0x64)
+    {0x00,0x00,0x0E,0x11,0x1F,0x10,0x0E,0x00}, // 'e' (0x65)
+    {0x06,0x09,0x08,0x1E,0x08,0x08,0x08,0x00}, // 'f' (0x66)
+    {0x00,0x00,0x0F,0x11,0x11,0x0F,0x01,0x0E}, // 'g' (0x67)
+    {0x10,0x10,0x1E,0x11,0x11,0x11,0x11,0x00}, // 'h' (0x68)
+    {0x04,0x00,0x0C,0x04,0x04,0x04,0x0E,0x00}, // 'i' (0x69)
+    {0x02,0x00,0x06,0x02,0x02,0x02,0x12,0x0C}, // 'j' (0x6A)
+    {0x10,0x10,0x12,0x14,0x18,0x14,0x12,0x00}, // 'k' (0x6B)
+    {0x0C,0x04,0x04,0x04,0x04,0x04,0x0E,0x00}, // 'l' (0x6C)
+    {0x00,0x00,0x1A,0x15,0x15,0x11,0x11,0x00}, // 'm' (0x6D)
+    {0x00,0x00,0x1E,0x11,0x11,0x11,0x11,0x00}, // 'n' (0x6E)
+    {0x00,0x00,0x0E,0x11,0x11,0x11,0x0E,0x00}, // 'o' (0x6F)
+    {0x00,0x00,0x1E,0x11,0x11,0x1E,0x10,0x10}, // 'p' (0x70)
+    {0x00,0x00,0x0F,0x11,0x11,0x0F,0x01,0x01}, // 'q' (0x71)
+    {0x00,0x00,0x16,0x19,0x10,0x10,0x10,0x00}, // 'r' (0x72)
+    {0x00,0x00,0x0F,0x10,0x0E,0x01,0x1E,0x00}, // 's' (0x73)
+    {0x08,0x08,0x1E,0x08,0x08,0x09,0x06,0x00}, // 't' (0x74)
+    {0x00,0x00,0x11,0x11,0x11,0x11,0x0F,0x00}, // 'u' (0x75)
+    {0x00,0x00,0x11,0x11,0x11,0x0A,0x04,0x00}, // 'v' (0x76)
+    {0x00,0x00,0x11,0x11,0x15,0x15,0x0A,0x00}, // 'w' (0x77)
+    {0x00,0x00,0x11,0x0A,0x04,0x0A,0x11,0x00}, // 'x' (0x78)
+    {0x00,0x00,0x11,0x11,0x11,0x0F,0x01,0x0E}, // 'y' (0x79)
+    {0x00,0x00,0x1F,0x02,0x04,0x08,0x1F,0x00}, // 'z' (0x7A)
+    {0x02,0x04,0x04,0x08,0x04,0x04,0x02,0x00}, // '{' (0x7B)
+    {0x04,0x04,0x04,0x04,0x04,0x04,0x04,0x00}, // '|' (0x7C)
+    {0x08,0x04,0x04,0x02,0x04,0x04,0x08,0x00}, // '}' (0x7D)
+    {0x00,0x00,0x08,0x15,0x02,0x00,0x00,0x00}, // '~' (0x7E)
+};
+// clang-format on
+
+struct BannerSeg {
+    std::string text;
+    uint32_t color = kColLabel;
 };
 
+constexpr size_t kMaxLineSegs = 4;
 constexpr size_t kMaxBannerLines = 6;
+
+struct BannerLine {
+    BannerSeg segs[kMaxLineSegs];
+    size_t segCount = 0;
+    std::string full;
+    uint32_t fallbackColor = kColLabel;
+};
+
+struct OverlayVert {
+    float x;
+    float y;
+    float z;
+    float rhw;
+    D3DCOLOR color;
+    float u;
+    float v;
+};
+
+constexpr DWORD kOverlayFvf = D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1;
+constexpr size_t kMaxQuads = 1024; // up to 512 non-space glyphs x 2 (shadow + fg)
 
 uintptr_t g_exeBase = 0;
 uintptr_t g_rendBase = 0;
@@ -81,24 +197,20 @@ FnVc71StrDtor g_strDtor = nullptr;
 prdiag::LogFn g_logFn = nullptr;
 bool g_firstDrawLogged = false;
 
-// Chained StateManager device lifecycle vtable hooks (for ID3DXFont/ID3DXSprite OnLostDevice/OnResetDevice)
+// Chained StateManager device lifecycle vtable hooks
 bool g_manageDeviceHooks = true;
+bool g_deviceHooksInstalled = false;
 uintptr_t* g_lostSlot = nullptr;
 uintptr_t* g_resetSlot = nullptr;
 FnStateMgrDeviceEvent g_origOnLost = nullptr;
 FnStateMgrDeviceEvent g_origOnReset = nullptr;
 
-// D3DX9 TrueType font + sprite batcher (dynamically resolved from already-loaded d3dx9_43.dll)
-bool g_d3dxProbed = false;
-FnD3DXCreateFontW g_fnCreateFontW = nullptr;
-FnD3DXCreateSprite g_fnCreateSprite = nullptr;
-IDirect3DDevice9* g_d3dxDev = nullptr;
-ID3DXFont* g_d3dxFont = nullptr;
-ID3DXSprite* g_d3dxSprite = nullptr;
-int g_d3dxFontPx = 0;
-bool g_d3dxDeviceLost = false;
-bool g_d3dxUnavailable = false;
-DWORD g_d3dxNextRetryTick = 0;
+// Self-contained D3DPOOL_MANAGED 5x8 bitmap font atlas (zero d3dx9/GDI dependency)
+IDirect3DDevice9* g_atlasDev = nullptr;
+IDirect3DTexture9* g_atlasTex = nullptr;
+bool g_deviceLost = false;
+DWORD g_atlasNextRetryTick = 0;
+OverlayVert g_verts[kMaxQuads * 6];
 
 prloader::LoaderStatus* g_loaderStatus = nullptr;
 prloader::LoaderStatus g_fallbackStatus{};
@@ -120,7 +232,10 @@ prloader::LoaderStatus* queryLoaderStatus() {
         reinterpret_cast<void*>(GetProcAddress(hD3d9, "PrLoader_GetStatus")));
     if (!fnGet) return nullptr;
     prloader::LoaderStatus* st = fnGet();
-    if (!st || st->structSize < sizeof(prloader::LoaderStatus) ||
+    constexpr uint32_t kMinStructSize =
+        static_cast<uint32_t>(offsetof(prloader::LoaderStatus, displayMode) +
+                              sizeof(prloader::LoaderStatus::displayMode));
+    if (!st || st->structSize < kMinStructSize ||
         st->abiVersion != prloader::kLoaderStatusAbiVersion) {
         return nullptr;
     }
@@ -141,65 +256,102 @@ void copyTrunc(char* dst, size_t cap, const char* src) {
     dst[i] = '\0';
 }
 
-void pushLine(std::string prefix, uint32_t prefixColor,
-              std::string badge = {}, uint32_t badgeColor = kColOk,
-              std::string suffix = {}, uint32_t suffixColor = kColLabel) {
-    if (g_lineCount >= kMaxBannerLines) return;
-    if (prefix.empty() && badge.empty() && suffix.empty()) return;
-    BannerLine& dst = g_lines[g_lineCount++];
-    dst.prefix = std::move(prefix);
-    dst.prefixColor = prefixColor;
-    dst.badge = std::move(badge);
-    dst.badgeColor = badgeColor;
-    dst.suffix = std::move(suffix);
-    dst.suffixColor = suffixColor;
-    dst.full.clear();
-    dst.full.reserve(dst.prefix.size() + dst.badge.size() + dst.suffix.size());
-    dst.full.append(dst.prefix);
-    dst.full.append(dst.badge);
-    dst.full.append(dst.suffix);
-    dst.wPre = 0;
-    dst.wBdg = 0;
-    dst.wSuf = 0;
-    dst.measuredFontPx = 0;
+std::string toLowerAscii(const char* src) {
+    std::string out;
+    if (!src) return out;
+    for (const unsigned char* p = reinterpret_cast<const unsigned char*>(src); *p != '\0'; ++p) {
+        out.push_back(static_cast<char>(std::tolower(*p)));
+    }
+    return out;
 }
 
-void appendModuleLine(const char* label, const prloader::ModuleStatus& mod) {
+bool isBetaChannel(const prloader::LoaderStatus* st) {
+    if (st) {
+        constexpr uint32_t kNeedChannelSize =
+            static_cast<uint32_t>(offsetof(prloader::LoaderStatus, releaseChannel) +
+                                  sizeof(prloader::LoaderStatus::releaseChannel));
+        if (st->structSize >= kNeedChannelSize && st->releaseChannel[0] != '\0') {
+            return _stricmp(st->releaseChannel, "beta") == 0;
+        }
+    }
+    const std::string envCh = prdiag::getEnvUtf8(L"PR_OPTI_CHANNEL");
+    if (!envCh.empty()) {
+        if (_stricmp(envCh.c_str(), "beta") == 0) return true;
+        if (_stricmp(envCh.c_str(), "stable") == 0) return false;
+    }
+    if (st) {
+        if (std::strchr(st->opti.version, '-') != nullptr) return true;
+        if (std::strchr(st->qol.version, '-') != nullptr) return true;
+        if (std::strchr(st->loaderVersion, '-') != nullptr) return true;
+    }
+    return false;
+}
+
+BannerLine* beginLine(uint32_t fallbackColor = kColLabel) {
+    if (g_lineCount >= kMaxBannerLines) return nullptr;
+    BannerLine& dst = g_lines[g_lineCount++];
+    dst.segCount = 0;
+    dst.full.clear();
+    dst.fallbackColor = fallbackColor;
+    return &dst;
+}
+
+void addSeg(BannerLine* ln, std::string text, uint32_t color) {
+    if (!ln || text.empty() || ln->segCount >= kMaxLineSegs) return;
+    ln->full.append(text);
+    BannerSeg& seg = ln->segs[ln->segCount++];
+    seg.text = std::move(text);
+    seg.color = color;
+}
+
+void appendModuleLine(const char* paddedName, const prloader::ModuleStatus& mod, size_t verColWidth) {
     const LONG st = InterlockedCompareExchange(const_cast<volatile LONG*>(&mod.state), 0, 0);
     if (st == prloader::kModNotPresent) return;
 
-    std::string prefix(label);
+    const bool isDisabled = (st == prloader::kModDisabled);
+    uint32_t fbCol = kColOk;
+    if (isDisabled) fbCol = kColMuted;
+    else if (st == prloader::kModWarn) fbCol = kColWarn;
+    else if (st == prloader::kModError) fbCol = kColError;
+
+    BannerLine* ln = beginLine(fbCol);
+    if (!ln) return;
+
+    addSeg(ln, paddedName, isDisabled ? kColMuted : kColLabel);
+
+    std::string ver;
     if (mod.version[0] != '\0') {
-        prefix += " v";
-        prefix += mod.version;
+        ver = toLowerAscii(mod.version);
     }
-    prefix += " ";
+    if (verColWidth > 0) {
+        const size_t pad = (ver.size() < verColWidth) ? (verColWidth - ver.size()) : 0u;
+        ver.append(pad + 2u, ' ');
+        addSeg(ln, std::move(ver), isDisabled ? kColMuted : kColVer);
+    }
 
     switch (st) {
         case prloader::kModOk:
-            pushLine(std::move(prefix), kColLabel, "OK", kColOk);
+            addSeg(ln, "[OK]", kColOk);
             break;
         case prloader::kModDisabled:
-            pushLine(std::move(prefix), kColMuted, "(disabled)", kColMuted);
+            addSeg(ln, "[OFF]", kColMuted);
             break;
-        case prloader::kModWarn: {
-            std::string suf;
+        case prloader::kModWarn:
+            addSeg(ln, "[WARN]", kColWarn);
             if (mod.detail[0] != '\0') {
-                suf = ": ";
+                std::string suf = " ";
                 suf += mod.detail;
+                addSeg(ln, std::move(suf), kColWarn);
             }
-            pushLine(std::move(prefix), kColLabel, "WARN", kColWarn, std::move(suf), kColWarn);
             break;
-        }
-        case prloader::kModError: {
-            std::string suf;
+        case prloader::kModError:
+            addSeg(ln, "[ERR]", kColError);
             if (mod.detail[0] != '\0') {
-                suf = ": ";
+                std::string suf = " ";
                 suf += mod.detail;
+                addSeg(ln, std::move(suf), kColError);
             }
-            pushLine(std::move(prefix), kColLabel, "ERROR", kColError, std::move(suf), kColError);
             break;
-        }
         default:
             break;
     }
@@ -219,59 +371,100 @@ void refreshCachedLines(prloader::LoaderStatus* st) {
     g_cachedUpdateState = uState;
     g_lineCount = 0;
 
-    appendModuleLine("PR Opti", st->opti);
-    appendModuleLine("PR QoL", st->qol);
+    // Align version column cleanly across pr_opti and pr_qol (even when one is a longer -beta.1 tag)
+    size_t verColWidth = 0;
+    if (InterlockedCompareExchange(&st->opti.state, 0, 0) != prloader::kModNotPresent) {
+        verColWidth = std::max(verColWidth, std::strlen(st->opti.version));
+    }
+    if (InterlockedCompareExchange(&st->qol.state, 0, 0) != prloader::kModNotPresent) {
+        verColWidth = std::max(verColWidth, std::strlen(st->qol.version));
+    }
+
+    appendModuleLine("pr_opti  ", st->opti, verColWidth);
+    appendModuleLine("pr_qol   ", st->qol, verColWidth);
+
+    const bool beta = isBetaChannel(st);
+    const char* chTag = beta ? "[beta]" : "[stable]";
+    const uint32_t chCol = beta ? kColWarn : kColMuted;
 
     const char* backendStr = (st->d3dBackend[0] != '\0') ? st->d3dBackend : "";
     const char* displayStr = (st->displayMode[0] != '\0') ? st->displayMode : g_probedDisplayMode;
-    if (backendStr[0] != '\0' || displayStr[0] != '\0') {
+    const LONG checkEnabled = InterlockedCompareExchange(&st->checkUpdates, 0, 0);
+
+    if (backendStr[0] != '\0' || displayStr[0] != '\0' || checkEnabled == 0) {
         std::string info;
         if (backendStr[0] != '\0') {
-            info += backendStr;
+            info += toLowerAscii(backendStr);
         }
         if (displayStr[0] != '\0') {
-            if (!info.empty()) info += " | ";
-            info += displayStr;
+            if (!info.empty()) info += " / ";
+            info += toLowerAscii(displayStr);
         }
-        pushLine(std::move(info), kColMuted);
+        BannerLine* ln = beginLine(kColMuted);
+        if (ln) {
+            if (checkEnabled == 0) {
+                if (!info.empty()) {
+                    info += "  ";
+                    addSeg(ln, std::move(info), kColMuted);
+                }
+                addSeg(ln, chTag, chCol);
+            } else {
+                addSeg(ln, std::move(info), kColMuted);
+            }
+        }
     }
 
-    const LONG checkEnabled = InterlockedCompareExchange(&st->checkUpdates, 0, 0);
     if (checkEnabled != 0) {
         switch (uState) {
             case prloader::kUpdateChecking:
-                pushLine("Checking for updates...", kColMuted);
+                if (BannerLine* ln = beginLine(kColMuted)) {
+                    addSeg(ln, "checking updates...  ", kColMuted);
+                    addSeg(ln, chTag, chCol);
+                }
                 break;
             case prloader::kUpdateUpToDate:
-                pushLine("Up to date", kColUpDate);
+                if (BannerLine* ln = beginLine(kColUpDate)) {
+                    addSeg(ln, "up to date  ", kColUpDate);
+                    addSeg(ln, chTag, chCol);
+                }
                 break;
             case prloader::kUpdateAvailable: {
                 const bool hasOpti = (st->latestOptiVersion[0] != '\0');
                 const bool hasQol = (st->latestQolVersion[0] != '\0');
-                if (hasOpti && hasQol) {
-                    std::string u = "v";
-                    u += st->latestOptiVersion;
-                    u += " / QoL v";
-                    u += st->latestQolVersion;
-                    pushLine("Update: ", kColWarn, std::move(u), kColWarn);
-                    pushLine("Run PR Opti Manager", kColMuted);
-                } else if (hasOpti) {
-                    std::string u = "PR Opti v";
-                    u += st->latestOptiVersion;
-                    pushLine("Update: ", kColWarn, std::move(u), kColWarn);
-                    pushLine("Run PR Opti Manager", kColMuted);
-                } else if (hasQol) {
-                    std::string u = "PR QoL v";
-                    u += st->latestQolVersion;
-                    pushLine("Update: ", kColWarn, std::move(u), kColWarn);
-                    pushLine("Run PR Opti Manager", kColMuted);
+                if (hasOpti || hasQol) {
+                    if (BannerLine* ln = beginLine(kColWarn)) {
+                        std::string u = "update ";
+                        u += chTag;
+                        u += ": ";
+                        if (hasOpti && hasQol) {
+                            u += toLowerAscii(st->latestOptiVersion);
+                            u += " / qol ";
+                            u += toLowerAscii(st->latestQolVersion);
+                        } else if (hasOpti) {
+                            u += "pr_opti ";
+                            u += toLowerAscii(st->latestOptiVersion);
+                        } else {
+                            u += "pr_qol ";
+                            u += toLowerAscii(st->latestQolVersion);
+                        }
+                        addSeg(ln, std::move(u), kColWarn);
+                    }
+                    if (BannerLine* ln = beginLine(kColVer)) {
+                        addSeg(ln, "> run pr opti manager", kColVer);
+                    }
                 }
                 break;
             }
             case prloader::kUpdateFailed:
-                pushLine("Update check offline", kColMuted);
+                if (BannerLine* ln = beginLine(kColMuted)) {
+                    addSeg(ln, "update check offline  ", kColMuted);
+                    addSeg(ln, chTag, chCol);
+                }
                 break;
             default:
+                if (BannerLine* ln = beginLine(chCol)) {
+                    addSeg(ln, chTag, chCol);
+                }
                 break;
         }
     }
@@ -362,20 +555,12 @@ bool getViewportSize(float& outW, float& outH) {
     return true;
 }
 
-void releaseD3dxResources() {
-    if (g_d3dxFont) {
-        g_d3dxFont->Release();
-        g_d3dxFont = nullptr;
+void releaseAtlasResources() {
+    if (g_atlasTex) {
+        g_atlasTex->Release();
+        g_atlasTex = nullptr;
     }
-    if (g_d3dxSprite) {
-        g_d3dxSprite->Release();
-        g_d3dxSprite = nullptr;
-    }
-    g_d3dxDev = nullptr;
-    g_d3dxFontPx = 0;
-    for (size_t i = 0; i < kMaxBannerLines; ++i) {
-        g_lines[i].measuredFontPx = 0;
-    }
+    g_atlasDev = nullptr;
 }
 
 PR_HOOK_ALIGN void __attribute__((thiscall)) hookStateMgrOnLost(void* self) {
@@ -433,174 +618,315 @@ void restoreDeviceLifecycleHooks() {
     }
 }
 
-bool ensureD3dxFont(IDirect3DDevice9* dev, int desiredPx) {
-    if (g_d3dxUnavailable || g_d3dxDeviceLost || !dev) return false;
-    if (!g_d3dxProbed) {
-        g_d3dxProbed = true;
-        HMODULE hD3dx = GetModuleHandleA("d3dx9_43.dll");
-        if (!hD3dx) hD3dx = GetModuleHandleA("d3dx9_25.dll");
-        if (hD3dx) {
-            g_fnCreateFontW = reinterpret_cast<FnD3DXCreateFontW>(
-                reinterpret_cast<void*>(GetProcAddress(hD3dx, "D3DXCreateFontW")));
-            g_fnCreateSprite = reinterpret_cast<FnD3DXCreateSprite>(
-                reinterpret_cast<void*>(GetProcAddress(hD3dx, "D3DXCreateSprite")));
-        }
-        if (!g_fnCreateFontW || !g_fnCreateSprite) {
-            g_d3dxUnavailable = true;
-            return false;
-        }
+bool ensureBitmapAtlas(IDirect3DDevice9* dev) {
+    if (g_deviceLost || !dev) return false;
+    if (!g_deviceHooksInstalled) {
+        g_deviceHooksInstalled = true;
         if (g_manageDeviceHooks) {
             installDeviceLifecycleHooks();
         }
     }
-
-    if (g_d3dxFont && g_d3dxSprite && g_d3dxDev == dev && g_d3dxFontPx == desiredPx) {
+    if (g_atlasTex && g_atlasDev == dev) {
         return true;
     }
 
     const DWORD now = GetTickCount();
-    if (g_d3dxNextRetryTick != 0 && static_cast<int32_t>(now - g_d3dxNextRetryTick) < 0) {
+    if (g_atlasNextRetryTick != 0 && static_cast<int32_t>(now - g_atlasNextRetryTick) < 0) {
         return false;
     }
 
-    releaseD3dxResources();
+    releaseAtlasResources();
 
-    ID3DXSprite* spr = nullptr;
-    if (FAILED(g_fnCreateSprite(dev, &spr)) || !spr) {
-        g_d3dxNextRetryTick = now + 1000u;
+    IDirect3DTexture9* tex = nullptr;
+    HRESULT hr = dev->CreateTexture(
+        static_cast<UINT>(kAtlasW), static_cast<UINT>(kAtlasH), 1,
+        0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &tex, nullptr);
+    if (FAILED(hr) || !tex) {
+        g_atlasNextRetryTick = now + 1000u;
         return false;
     }
 
-    ID3DXFont* fnt = nullptr;
-    // Use negative height (em-height) + FW_BOLD + ANTIALIASED_QUALITY for razor-sharp
-    // sans-serif text matching PR's modern UI on both Windows and Wine/DXVK.
-    HRESULT hr = g_fnCreateFontW(
-        dev, -desiredPx, 0, FW_BOLD, 1, FALSE,
-        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
-        DEFAULT_PITCH | FF_SWISS, L"Arial", &fnt);
-    if (FAILED(hr) || !fnt) {
-        spr->Release();
-        g_d3dxNextRetryTick = now + 1000u;
+    D3DLOCKED_RECT lr{};
+    if (FAILED(tex->LockRect(0, &lr, nullptr, 0)) || !lr.pBits) {
+        tex->Release();
+        g_atlasNextRetryTick = now + 1000u;
         return false;
     }
 
-    g_d3dxNextRetryTick = 0;
-    g_d3dxDev = dev;
-    g_d3dxSprite = spr;
-    g_d3dxFont = fnt;
-    g_d3dxFontPx = desiredPx;
+    auto* base = static_cast<uint8_t*>(lr.pBits);
+    for (int y = 0; y < kAtlasH; ++y) {
+        std::memset(base + y * lr.Pitch, 0, static_cast<size_t>(kAtlasW) * 4u);
+    }
+
+    for (size_t gi = 0; gi < kGlyphCount; ++gi) {
+        const int col = static_cast<int>(gi % kAtlasCols);
+        const int row = static_cast<int>(gi / kAtlasCols);
+        const int ox = col * kAtlasCellW + 1; // 1px transparent gutter
+        const int oy = row * kAtlasCellH + 1;
+        for (int r = 0; r < kGlyphH; ++r) {
+            const uint8_t bits = kFont5x8[gi][r];
+            if (bits == 0) continue;
+            auto* dstRow = reinterpret_cast<uint32_t*>(base + (oy + r) * lr.Pitch);
+            for (int c = 0; c < kGlyphW; ++c) {
+                if ((bits & (0x10u >> c)) != 0u) {
+                    dstRow[ox + c] = 0xFFFFFFFFu;
+                }
+            }
+        }
+    }
+
+    tex->UnlockRect(0);
+
+    g_atlasNextRetryTick = 0;
+    g_atlasDev = dev;
+    g_atlasTex = tex;
     return true;
 }
 
-int measureD3dxSegment(ID3DXFont* font, const std::string& text) {
-    if (text.empty()) return 0;
-    const int len = static_cast<int>(text.size());
-    RECT rc{0, 0, 0, 0};
-    // DT_CALCRECT omits trailing space width in GDI/D3DX unless we measure with a sentinel;
-    // append '|' and subtract '|' width when trailing space is present so "PR Opti v1.5.3 " keeps its gap.
-    if (text.back() == ' ') {
-        std::string tmp = text;
-        tmp.push_back('|');
-        RECT rcWith{0, 0, 0, 0};
-        RECT rcBar{0, 0, 0, 0};
-        font->DrawTextA(nullptr, tmp.c_str(), static_cast<int>(tmp.size()), &rcWith,
-                        DT_LEFT | DT_SINGLELINE | DT_CALCRECT | DT_NOCLIP, 0);
-        font->DrawTextA(nullptr, "|", 1, &rcBar,
-                        DT_LEFT | DT_SINGLELINE | DT_CALCRECT | DT_NOCLIP, 0);
-        return std::max(0L, rcWith.right - rcBar.right);
+// Saves and restores the exact subset of D3D9 pipeline state touched by our single
+// DrawPrimitiveUP call (avoiding D3DPOOL_DEFAULT IDirect3DStateBlock9 allocations).
+struct D3D9OverlayStateGuard {
+    static constexpr D3DRENDERSTATETYPE kRsKeys[] = {
+        D3DRS_ZENABLE,
+        D3DRS_ZWRITEENABLE,
+        D3DRS_ALPHABLENDENABLE,
+        D3DRS_SRCBLEND,
+        D3DRS_DESTBLEND,
+        D3DRS_SEPARATEALPHABLENDENABLE,
+        D3DRS_ALPHATESTENABLE,
+        D3DRS_CULLMODE,
+        D3DRS_FILLMODE,
+        D3DRS_LIGHTING,
+        D3DRS_FOGENABLE,
+        D3DRS_SCISSORTESTENABLE,
+        D3DRS_STENCILENABLE,
+        D3DRS_SRGBWRITEENABLE,
+        D3DRS_COLORWRITEENABLE,
+        D3DRS_CLIPPING,
+    };
+    static constexpr D3DTEXTURESTAGESTATETYPE kTss0Keys[] = {
+        D3DTSS_COLOROP,
+        D3DTSS_COLORARG1,
+        D3DTSS_COLORARG2,
+        D3DTSS_ALPHAOP,
+        D3DTSS_ALPHAARG1,
+        D3DTSS_ALPHAARG2,
+        D3DTSS_TEXCOORDINDEX,
+        D3DTSS_TEXTURETRANSFORMFLAGS,
+    };
+    static constexpr D3DSAMPLERSTATETYPE kSamp0Keys[] = {
+        D3DSAMP_MINFILTER,
+        D3DSAMP_MAGFILTER,
+        D3DSAMP_MIPFILTER,
+        D3DSAMP_ADDRESSU,
+        D3DSAMP_ADDRESSV,
+        D3DSAMP_SRGBTEXTURE,
+    };
+
+    IDirect3DDevice9* dev = nullptr;
+    IDirect3DVertexShader9* prevVs = nullptr;
+    IDirect3DPixelShader9* prevPs = nullptr;
+    IDirect3DVertexDeclaration9* prevDecl = nullptr;
+    DWORD prevFvf = 0;
+    IDirect3DVertexBuffer9* prevVb0 = nullptr;
+    UINT prevVb0Off = 0;
+    UINT prevVb0Stride = 0;
+    IDirect3DBaseTexture9* prevTex0 = nullptr;
+    DWORD prevRs[sizeof(kRsKeys) / sizeof(kRsKeys[0])] = {};
+    DWORD prevTss0[sizeof(kTss0Keys) / sizeof(kTss0Keys[0])] = {};
+    DWORD prevTss1ColorOp = D3DTOP_DISABLE;
+    DWORD prevTss1AlphaOp = D3DTOP_DISABLE;
+    DWORD prevSamp0[sizeof(kSamp0Keys) / sizeof(kSamp0Keys[0])] = {};
+
+    explicit D3D9OverlayStateGuard(IDirect3DDevice9* d, IDirect3DTexture9* atlasTex) : dev(d) {
+        dev->GetVertexShader(&prevVs);
+        dev->GetPixelShader(&prevPs);
+        dev->GetVertexDeclaration(&prevDecl);
+        dev->GetFVF(&prevFvf);
+        dev->GetStreamSource(0, &prevVb0, &prevVb0Off, &prevVb0Stride);
+        dev->GetTexture(0, &prevTex0);
+
+        for (size_t i = 0; i < sizeof(kRsKeys) / sizeof(kRsKeys[0]); ++i) {
+            dev->GetRenderState(kRsKeys[i], &prevRs[i]);
+        }
+        for (size_t i = 0; i < sizeof(kTss0Keys) / sizeof(kTss0Keys[0]); ++i) {
+            dev->GetTextureStageState(0, kTss0Keys[i], &prevTss0[i]);
+        }
+        dev->GetTextureStageState(1, D3DTSS_COLOROP, &prevTss1ColorOp);
+        dev->GetTextureStageState(1, D3DTSS_ALPHAOP, &prevTss1AlphaOp);
+        for (size_t i = 0; i < sizeof(kSamp0Keys) / sizeof(kSamp0Keys[0]); ++i) {
+            dev->GetSamplerState(0, kSamp0Keys[i], &prevSamp0[i]);
+        }
+
+        dev->SetVertexShader(nullptr);
+        dev->SetPixelShader(nullptr);
+        dev->SetVertexDeclaration(nullptr);
+        dev->SetFVF(kOverlayFvf);
+        dev->SetTexture(0, atlasTex);
+
+        dev->SetRenderState(D3DRS_ZENABLE, D3DZB_FALSE);
+        dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+        dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+        dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+        dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+        dev->SetRenderState(D3DRS_SEPARATEALPHABLENDENABLE, FALSE);
+        dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+        dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+        dev->SetRenderState(D3DRS_FILLMODE, D3DFILL_SOLID);
+        dev->SetRenderState(D3DRS_LIGHTING, FALSE);
+        dev->SetRenderState(D3DRS_FOGENABLE, FALSE);
+        dev->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+        dev->SetRenderState(D3DRS_STENCILENABLE, FALSE);
+        dev->SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE);
+        dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0x0Fu);
+        dev->SetRenderState(D3DRS_CLIPPING, FALSE);
+
+        dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE);
+        dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+        dev->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
+        dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_MODULATE);
+        dev->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
+        dev->SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_DIFFUSE);
+        dev->SetTextureStageState(0, D3DTSS_TEXCOORDINDEX, 0);
+        dev->SetTextureStageState(0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE);
+        dev->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+        dev->SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
+
+        dev->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+        dev->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+        dev->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+        dev->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+        dev->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+        dev->SetSamplerState(0, D3DSAMP_SRGBTEXTURE, FALSE);
     }
-    font->DrawTextA(nullptr, text.c_str(), len, &rc, DT_LEFT | DT_SINGLELINE | DT_CALCRECT | DT_NOCLIP, 0);
-    return static_cast<int>(rc.right);
+
+    ~D3D9OverlayStateGuard() {
+        for (size_t i = 0; i < sizeof(kSamp0Keys) / sizeof(kSamp0Keys[0]); ++i) {
+            dev->SetSamplerState(0, kSamp0Keys[i], prevSamp0[i]);
+        }
+        dev->SetTextureStageState(1, D3DTSS_ALPHAOP, prevTss1AlphaOp);
+        dev->SetTextureStageState(1, D3DTSS_COLOROP, prevTss1ColorOp);
+        for (size_t i = 0; i < sizeof(kTss0Keys) / sizeof(kTss0Keys[0]); ++i) {
+            dev->SetTextureStageState(0, kTss0Keys[i], prevTss0[i]);
+        }
+        for (size_t i = 0; i < sizeof(kRsKeys) / sizeof(kRsKeys[0]); ++i) {
+            dev->SetRenderState(kRsKeys[i], prevRs[i]);
+        }
+
+        dev->SetTexture(0, prevTex0);
+        if (prevTex0) prevTex0->Release();
+
+        dev->SetStreamSource(0, prevVb0, prevVb0Off, prevVb0Stride);
+        if (prevVb0) prevVb0->Release();
+
+        if (prevDecl) {
+            dev->SetVertexDeclaration(prevDecl);
+            prevDecl->Release();
+        } else {
+            dev->SetFVF(prevFvf);
+        }
+
+        dev->SetVertexShader(prevVs);
+        if (prevVs) prevVs->Release();
+
+        dev->SetPixelShader(prevPs);
+        if (prevPs) prevPs->Release();
+    }
+};
+
+inline void emitGlyphQuad(size_t& quadCount, char ch, int px, int py, int scale, D3DCOLOR color) {
+    if (quadCount >= kMaxQuads) return;
+    const unsigned char uc = static_cast<unsigned char>(ch);
+    if (uc <= kGlyphFirst || uc > kGlyphLast) return;
+
+    const size_t gi = static_cast<size_t>(uc - kGlyphFirst);
+    const int col = static_cast<int>(gi % kAtlasCols);
+    const int row = static_cast<int>(gi / kAtlasCols);
+    const float u0 = static_cast<float>(col * kAtlasCellW + 1) / static_cast<float>(kAtlasW);
+    const float v0 = static_cast<float>(row * kAtlasCellH + 1) / static_cast<float>(kAtlasH);
+    const float u1 = static_cast<float>(col * kAtlasCellW + 1 + kGlyphW) / static_cast<float>(kAtlasW);
+    const float v1 = static_cast<float>(row * kAtlasCellH + 1 + kGlyphH) / static_cast<float>(kAtlasH);
+
+    // D3D9 half-pixel center offset ensures exact 1:1 texel-to-pixel alignment with D3DTEXF_POINT.
+    const float x0 = static_cast<float>(px) - 0.5f;
+    const float y0 = static_cast<float>(py) - 0.5f;
+    const float x1 = x0 + static_cast<float>(kGlyphW * scale);
+    const float y1 = y0 + static_cast<float>(kGlyphH * scale);
+
+    OverlayVert* v = &g_verts[quadCount * 6u];
+    v[0] = {x0, y0, 0.0f, 1.0f, color, u0, v0};
+    v[1] = {x1, y0, 0.0f, 1.0f, color, u1, v0};
+    v[2] = {x1, y1, 0.0f, 1.0f, color, u1, v1};
+    v[3] = {x0, y0, 0.0f, 1.0f, color, u0, v0};
+    v[4] = {x1, y1, 0.0f, 1.0f, color, u1, v1};
+    v[5] = {x0, y1, 0.0f, 1.0f, color, u0, v1};
+    ++quadCount;
 }
 
-void drawD3dxSegment(ID3DXFont* font, ID3DXSprite* sprite, int x, int y, int shadowOff,
-                     uint32_t argb, const std::string& text) {
-    if (text.empty()) return;
-    const int len = static_cast<int>(text.size());
-    RECT rcS{x + shadowOff, y + shadowOff, x + shadowOff + 2000, y + shadowOff + 200};
-    font->DrawTextA(sprite, text.c_str(), len, &rcS, DT_LEFT | DT_SINGLELINE | DT_NOCLIP, kColShadow);
-    RECT rc{x, y, x + 2000, y + 200};
-    font->DrawTextA(sprite, text.c_str(), len, &rc, DT_LEFT | DT_SINGLELINE | DT_NOCLIP, argb);
-}
-
-bool drawWithD3dx(float vpW, float vpH, bool inGameNow) {
+bool drawWithBitmapFont(float vpW, float vpH, bool inGameNow) {
     IDirect3DDevice9* dev = getRendererDevice();
-    if (!dev) return false;
+    if (!dev || !ensureBitmapAtlas(dev)) return false;
 
-    // Resolution-aware crisp em-height: ~14px @ 720p, ~17px @ 900p, ~20px @ 1080p, ~27px @ 1440p, ~40px @ 4K
-    const int fontPx = std::clamp(static_cast<int>(std::lround(vpH * 0.0185f)), 13, 42);
-    if (!ensureD3dxFont(dev, fontPx)) return false;
+    // Integer scaling: crisp 1x at 720p-1440p, 2x at 4K (2160p), 3x at 6K+.
+    const int scale = (vpH >= 3200.0f) ? 3 : ((vpH >= 1800.0f) ? 2 : 1);
+    const int charAdv = kGlyphAdv * scale;
+    const int lineStep = kLineStep * scale;
+    const int shadowOff = scale;
 
+    const int menuStartX = static_cast<int>(std::lround(vpH * 0.033f));
+    const int menuStartY = static_cast<int>(std::lround(vpH * 0.232f));
+    const int gameMarginX = static_cast<int>(std::lround(vpH * 0.016f));
+    const int gameStartY = static_cast<int>(std::lround(vpH * 0.014f));
+    const int vpWi = static_cast<int>(std::lround(vpW));
+
+    size_t quadCount = 0;
+
+    // Pass 1: 1px drop shadow quads (emitted before foreground so adjacent lines never clip glyphs)
     for (size_t i = 0; i < g_lineCount; ++i) {
-        BannerLine& ln = g_lines[i];
-        if (ln.measuredFontPx != fontPx) {
-            ln.wPre = measureD3dxSegment(g_d3dxFont, ln.prefix);
-            ln.wBdg = measureD3dxSegment(g_d3dxFont, ln.badge);
-            ln.wSuf = measureD3dxSegment(g_d3dxFont, ln.suffix);
-            ln.measuredFontPx = fontPx;
-        }
-    }
-
-    const int lineStep = static_cast<int>(std::ceil(static_cast<float>(fontPx) * 1.32f));
-    const int shadowOff = std::max(1, fontPx / 16);
-
-    if (FAILED(g_d3dxSprite->Begin(D3DXSPRITE_ALPHABLEND))) {
-        return false;
-    }
-
-    if (!inGameNow) {
-        // Main Menu: tucked cleanly below "PROJECT REALITY v1.9.0.1" inside the dark left sidebar.
-        const int startX = static_cast<int>(std::lround(vpH * 0.033f));
-        const int startY = static_cast<int>(std::lround(vpH * 0.232f));
-        for (size_t i = 0; i < g_lineCount; ++i) {
-            const BannerLine& ln = g_lines[i];
-            int cx = startX;
-            const int cy = startY + static_cast<int>(i) * lineStep;
-            if (!ln.prefix.empty()) {
-                drawD3dxSegment(g_d3dxFont, g_d3dxSprite, cx, cy, shadowOff, ln.prefixColor, ln.prefix);
-                cx += ln.wPre;
-            }
-            if (!ln.badge.empty()) {
-                drawD3dxSegment(g_d3dxFont, g_d3dxSprite, cx, cy, shadowOff, ln.badgeColor, ln.badge);
-                cx += ln.wBdg;
-            }
-            if (!ln.suffix.empty()) {
-                drawD3dxSegment(g_d3dxFont, g_d3dxSprite, cx, cy, shadowOff, ln.suffixColor, ln.suffix);
-            }
-        }
-    } else {
-        // In-game (when ~ console is open or status_overlay=always): clean top-right corner.
-        const int marginX = static_cast<int>(std::lround(vpH * 0.016f));
-        const int startY = static_cast<int>(std::lround(vpH * 0.014f));
-        for (size_t i = 0; i < g_lineCount; ++i) {
-            const BannerLine& ln = g_lines[i];
-            int cx = std::max(8, static_cast<int>(std::lround(vpW)) - marginX - (ln.wPre + ln.wBdg + ln.wSuf));
-            const int cy = startY + static_cast<int>(i) * lineStep;
-            if (!ln.prefix.empty()) {
-                drawD3dxSegment(g_d3dxFont, g_d3dxSprite, cx, cy, shadowOff, ln.prefixColor, ln.prefix);
-                cx += ln.wPre;
-            }
-            if (!ln.badge.empty()) {
-                drawD3dxSegment(g_d3dxFont, g_d3dxSprite, cx, cy, shadowOff, ln.badgeColor, ln.badge);
-                cx += ln.wBdg;
-            }
-            if (!ln.suffix.empty()) {
-                drawD3dxSegment(g_d3dxFont, g_d3dxSprite, cx, cy, shadowOff, ln.suffixColor, ln.suffix);
+        const BannerLine& ln = g_lines[i];
+        const int lineW = static_cast<int>(ln.full.size()) * charAdv;
+        int cx = inGameNow ? std::max(8, vpWi - gameMarginX - lineW) : menuStartX;
+        const int cy = (inGameNow ? gameStartY : menuStartY) + static_cast<int>(i) * lineStep;
+        for (size_t s = 0; s < ln.segCount; ++s) {
+            for (char ch : ln.segs[s].text) {
+                emitGlyphQuad(quadCount, ch, cx + shadowOff, cy + shadowOff, scale, kColShadow);
+                cx += charAdv;
             }
         }
     }
 
-    g_d3dxSprite->End();
+    // Pass 2: foreground colored bitmap glyphs
+    for (size_t i = 0; i < g_lineCount; ++i) {
+        const BannerLine& ln = g_lines[i];
+        const int lineW = static_cast<int>(ln.full.size()) * charAdv;
+        int cx = inGameNow ? std::max(8, vpWi - gameMarginX - lineW) : menuStartX;
+        const int cy = (inGameNow ? gameStartY : menuStartY) + static_cast<int>(i) * lineStep;
+        for (size_t s = 0; s < ln.segCount; ++s) {
+            const uint32_t col = ln.segs[s].color;
+            for (char ch : ln.segs[s].text) {
+                emitGlyphQuad(quadCount, ch, cx, cy, scale, col);
+                cx += charAdv;
+            }
+        }
+    }
+
+    if (quadCount == 0) return true;
+
+    {
+        D3D9OverlayStateGuard guard(dev, g_atlasTex);
+        dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, static_cast<UINT>(quadCount * 2u),
+                             g_verts, sizeof(OverlayVert));
+    }
 
     if (!g_firstDrawLogged && g_logFn) {
         g_firstDrawLogged = true;
-        g_logFn("status_overlay: first draw (backend=d3dx9 vp=%.0fx%.0f fontPx=%d lines=%u in_game=%d)",
-                vpW, vpH, fontPx, static_cast<unsigned>(g_lineCount), inGameNow ? 1 : 0);
+        g_logFn("status_overlay: first draw (backend=bitmap5x7 vp=%.0fx%.0f scale=%dx lines=%u in_game=%d)",
+                vpW, vpH, scale, static_cast<unsigned>(g_lineCount), inGameNow ? 1 : 0);
     }
     return true;
 }
 
-// Fallback when d3dx9_43.dll is unavailable: unscaled (1.0x) native FontPorted (zero atlas bleed).
+// Fallback when texture creation fails transiently: unscaled (1.0x) native FontPorted.
 void drawWithFontPortedFallback(void* writer, float vpW, float vpH, bool inGameNow) {
     if (!writer || !g_strCtor || !g_strDtor) return;
     const auto* writerBytes = reinterpret_cast<const uint8_t*>(writer);
@@ -630,7 +956,7 @@ void drawWithFontPortedFallback(void* writer, float vpW, float vpH, bool inGameN
         }
         const float y = startY + static_cast<float>(i) * lineStep;
         fnDraw(font, x + 1.0f, y + 1.0f, &s, kColShadow);
-        fnDraw(font, x, y, &s, ln.badge.empty() ? ln.prefixColor : ln.badgeColor);
+        fnDraw(font, x, y, &s, ln.fallbackColor);
         g_strDtor(&s);
     }
 
@@ -677,7 +1003,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookDebugTextWriterMgrDraw(void* mg
     refreshCachedLines(st);
     if (g_lineCount == 0) return;
 
-    if (!drawWithD3dx(vpW, vpH, inGameNow)) {
+    if (!drawWithBitmapFont(vpW, vpH, inGameNow)) {
         drawWithFontPortedFallback(writer, vpW, vpH, inGameNow);
     }
 }
@@ -760,6 +1086,8 @@ void installStatusOverlay(prloader::ModuleId moduleId,
         slot.state = static_cast<LONG>(fallbackState);
         copyTrunc(slot.version, sizeof(slot.version), fallbackVersion);
         copyTrunc(slot.detail, sizeof(slot.detail), fallbackDetail);
+        copyTrunc(g_fallbackStatus.releaseChannel, sizeof(g_fallbackStatus.releaseChannel),
+                  (fallbackVersion && std::strchr(fallbackVersion, '-') != nullptr) ? "beta" : "stable");
         g_fallbackStatus.statusSeq = 1;
         g_loaderStatus = &g_fallbackStatus;
     }
@@ -833,32 +1161,18 @@ void installStatusOverlay(prloader::ModuleId moduleId,
 }
 
 void onDeviceLost() {
-    if (g_d3dxDeviceLost) return;
-    g_d3dxDeviceLost = true;
-    if (g_d3dxSprite) g_d3dxSprite->OnLostDevice();
-    if (g_d3dxFont) g_d3dxFont->OnLostDevice();
+    g_deviceLost = true;
 }
 
 void onDeviceReset() {
     g_probedDisplayDev = nullptr;
-    g_d3dxNextRetryTick = 0;
-    if (!g_d3dxDeviceLost) return;
-    bool resetOk = true;
-    if (g_d3dxSprite && FAILED(g_d3dxSprite->OnResetDevice())) {
-        resetOk = false;
-    }
-    if (g_d3dxFont && FAILED(g_d3dxFont->OnResetDevice())) {
-        resetOk = false;
-    }
-    if (!resetOk) {
-        releaseD3dxResources();
-    }
-    g_d3dxDeviceLost = false;
+    g_atlasNextRetryTick = 0;
+    g_deviceLost = false;
 }
 
 void shutdownStatusOverlay() {
     restoreDeviceLifecycleHooks();
-    releaseD3dxResources();
+    releaseAtlasResources();
     if (g_hookInstalled && g_vtableSlot && g_origDraw) {
         propti::ScopedProtect guard(g_vtableSlot, sizeof(uintptr_t), PAGE_READWRITE);
         if (guard.ok()) {
