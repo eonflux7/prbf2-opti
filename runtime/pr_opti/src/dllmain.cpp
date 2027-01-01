@@ -55,6 +55,19 @@ FnStateMgrOnLostDevice g_origStateMgrOnLostDevice = nullptr;
 using FnStateMgrOnResetDevice = void (__attribute__((thiscall)) *)(void* self);
 FnStateMgrOnResetDevice g_origStateMgrOnResetDevice = nullptr;
 
+using FnFileMgrUnmountAll = void (__attribute__((thiscall)) *)(void* self);
+FnFileMgrUnmountAll g_origFallbackUnmountAll = nullptr;
+
+PR_HOOK_ALIGN void __fastcall hookFallbackUnmountAll(void* self, void* /*edx*/) {
+    propti::joinOverlapSound();
+    if (g_origFallbackUnmountAll) {
+        g_origFallbackUnmountAll(self);
+    }
+    propti::notifyLevelReset();
+}
+
+bool installFallbackLevelResetHook(HMODULE exeMod);
+
 PR_HOOK_ALIGN void __attribute__((thiscall)) hookStateMgrOnLostDevice(void* self) {
     propti::notifyDeviceLost();
     if (g_origStateMgrOnLostDevice) {
@@ -84,10 +97,10 @@ PR_PRINTF_ATTR(1, 2) void logLine(const char* fmt, ...) {
     va_end(ap);
 }
 
-void logAllStatsOnce() {
+void logAllStatsOnce(bool detaching) {
     if (g_statsLogged.exchange(true, std::memory_order_acq_rel)) return;
     propti::logMemoryOptStats(&logLine);
-    propti::logLoadOptStats(&logLine);
+    propti::logLoadOptStats(&logLine, detaching);
     propti::logDisconnectOptStats(&logLine);
     propti::logTexVaOptStats(&logLine);
     propti::logFileIndexStats(&logLine);
@@ -287,6 +300,9 @@ PR_HOOK_ALIGN BOOL CALLBACK initOnceCallback(PINIT_ONCE, PVOID, PVOID*) {
             propti::installOverlapHooks(exeMod, rendMod, g_cfg, &logLine);
         }
     }
+    if (!g_cfg.optFastArchiveIndex && !g_cfg.optSimOpt && exeMod) {
+        installFallbackLevelResetHook(exeMod);
+    }
 
     g_trackingInitMismatches = false;
 
@@ -333,24 +349,88 @@ PR_HOOK_ALIGN BOOL CALLBACK initOnceCallback(PINIT_ONCE, PVOID, PVOID*) {
     return TRUE;
 }
 
+bool installFallbackLevelResetHook(HMODULE exeMod) {
+    if (!exeMod || g_origFallbackUnmountAll) return false;
+    auto* exeBase = reinterpret_cast<uint8_t*>(exeMod);
+    void** vt = reinterpret_cast<void**>(exeBase + proffsets::exe::kVtable_FileManager);
+    const size_t slotIdx = 0x84u / 4u;
+    const uintptr_t expected = reinterpret_cast<uintptr_t>(exeBase + proffsets::exe::kFn_FileMgr_UnmountAll);
+    void* orig = nullptr;
+    if (!propti::patchVtableSlot(vt, slotIdx, expected,
+                                 reinterpret_cast<const void*>(&hookFallbackUnmountAll),
+                                 &orig, &logLine, "FileManager::unmountAll (level_reset fallback)")) {
+        return false;
+    }
+    g_origFallbackUnmountAll = reinterpret_cast<FnFileMgrUnmountAll>(orig);
+    logLine("level_reset fallback hook installed on FileManager::unmountAll");
+    return true;
+}
+
 bool installStateMgrResetVtableHook(HMODULE rendMod) {
     if (!rendMod) return false;
     auto* rendBase = reinterpret_cast<uint8_t*>(rendMod);
     void** lostSlot = reinterpret_cast<void**>(rendBase + proffsets::renddx9::kVtableSlot_StateMgr_OnLostDevice);
     const uintptr_t expectedLost = reinterpret_cast<uintptr_t>(rendBase + proffsets::renddx9::kFn_StateMgr_OnLostDevice);
     void* origLost = nullptr;
-    if (propti::patchVtableSlotAt(lostSlot, expectedLost,
-                                  reinterpret_cast<const void*>(&hookStateMgrOnLostDevice),
-                                  &origLost, &logLine, "StateManager::onLostDevice")) {
-        g_origStateMgrOnLostDevice = reinterpret_cast<FnStateMgrOnLostDevice>(origLost);
+    bool lostPatched = false;
+    if (propti::isReadable(lostSlot, sizeof(void*))) {
+        void* curLost = *lostSlot;
+        if (!curLost) {
+            logLine("skip vslot StateManager::onLostDevice: null target at %p", lostSlot);
+        } else if (curLost == reinterpret_cast<void*>(&hookStateMgrOnLostDevice)) {
+            logLine("StateManager::onLostDevice already hooked at %p", lostSlot);
+        } else {
+            if (reinterpret_cast<uintptr_t>(curLost) != expectedLost) {
+                logLine("chaining vslot StateManager::onLostDevice: existing=%p != retail=%p (e.g. pr_qol/overlay)",
+                        curLost, reinterpret_cast<void*>(expectedLost));
+            }
+            if (propti::patchVtableSlotAt(lostSlot, 0,
+                                          reinterpret_cast<const void*>(&hookStateMgrOnLostDevice),
+                                          &origLost, &logLine, "StateManager::onLostDevice")) {
+                g_origStateMgrOnLostDevice = reinterpret_cast<FnStateMgrOnLostDevice>(origLost);
+                lostPatched = true;
+            }
+        }
+    } else {
+        logLine("skip vslot StateManager::onLostDevice: unreadable slot %p", lostSlot);
     }
+
+    auto rollbackLostIfNeeded = [&]() {
+        if (lostPatched) {
+            if (!propti::patchVtableSlotAt(lostSlot, 0, origLost, nullptr,
+                                           &logLine, "StateManager::onLostDevice rollback")) {
+                logLine("WARN: failed to roll back StateManager::onLostDevice at %p", lostSlot);
+            }
+            g_origStateMgrOnLostDevice = nullptr;
+        }
+    };
 
     void** slot = reinterpret_cast<void**>(rendBase + proffsets::renddx9::kVtableSlot_StateMgr_OnResetDevice);
     const uintptr_t expected = reinterpret_cast<uintptr_t>(rendBase + proffsets::renddx9::kFn_StateMgr_OnResetDevice);
+    if (!propti::isReadable(slot, sizeof(void*))) {
+        logLine("skip vslot StateManager::onResetDevice: unreadable slot %p", slot);
+        rollbackLostIfNeeded();
+        return false;
+    }
+    void* curReset = *slot;
+    if (!curReset) {
+        logLine("skip vslot StateManager::onResetDevice: null target at %p", slot);
+        rollbackLostIfNeeded();
+        return false;
+    }
+    if (curReset == reinterpret_cast<void*>(&hookStateMgrOnResetDevice)) {
+        logLine("StateManager::onResetDevice already hooked at %p", slot);
+        return g_origStateMgrOnResetDevice != nullptr;
+    }
+    if (reinterpret_cast<uintptr_t>(curReset) != expected) {
+        logLine("chaining vslot StateManager::onResetDevice: existing=%p != retail=%p (e.g. pr_qol/overlay)",
+                curReset, reinterpret_cast<void*>(expected));
+    }
     void* orig = nullptr;
-    if (!propti::patchVtableSlotAt(slot, expected,
+    if (!propti::patchVtableSlotAt(slot, 0,
                                    reinterpret_cast<const void*>(&hookStateMgrOnResetDevice),
                                    &orig, &logLine, "StateManager::onResetDevice")) {
+        rollbackLostIfNeeded();
         return false;
     }
     g_origStateMgrOnResetDevice = reinterpret_cast<FnStateMgrOnResetDevice>(orig);
@@ -369,8 +449,9 @@ void shutdownOnce(bool inDllMain) {
         // Under OS loader lock (DllMain DLL_PROCESS_DETACH): never call g_pool.stop()
         // (WaitForSingleObject deadlocks because DLL_THREAD_DETACH needs the loader lock),
         // never call COM Release(), and flush stats via the heap/CRT-free raw Win32 path.
+        g_pool.abandonForProcessExit();
         g_log.setDetaching(true);
-        logAllStatsOnce();
+        logAllStatsOnce(true);
         return;
     }
     prstatus::shutdownStatusOverlay();
@@ -383,7 +464,7 @@ void shutdownOnce(bool inDllMain) {
     propti::lodfade::resetDeviceCaches();
     propti::resetHudOptCaches();
     propti::drainMemoryOptDeferredFrees();
-    logAllStatsOnce();
+    logAllStatsOnce(false);
 }
 
 } // namespace
@@ -435,6 +516,8 @@ void unbindDirectDeviceResources() {
         dev->SetStreamSource(stream, nullptr, 0, 0);
     }
     dev->SetIndices(nullptr);
+    dev->SetVertexShader(nullptr);
+    dev->SetPixelShader(nullptr);
 }
 
 void notifyDeviceLost() {
@@ -443,12 +526,13 @@ void notifyDeviceLost() {
     if (n <= 32) {
         logLine("event: device_lost #%u", static_cast<unsigned>(n));
     }
-    unbindDirectDeviceResources();
     resetOverlapCaches();
+    unbindDirectDeviceResources();
     resetRaShaderCaches();
     lodfade::resetDeviceCaches();
     resetTerrainCaches();
     resetEnqueueCaches();
+    resetObjectDrawerCaches();
     resetOverGrowthCaches();
     resetHudOptCaches();
     resetFrameCaches();

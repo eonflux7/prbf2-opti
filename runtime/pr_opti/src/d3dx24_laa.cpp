@@ -96,6 +96,7 @@ std::atomic<uint32_t> g_d3dx24LowMallocs{0};
 std::atomic<uint32_t> g_d3dx24LowHeapAllocs{0};
 std::atomic<uint32_t> g_d3dx24LowVaAllocs{0};
 std::atomic<uint32_t> g_d3dx24HighSeen{0};
+std::atomic<uint32_t> g_d3dx24LiveCrtCount{0};
 
 bool isBelow2Gb(const void* p, size_t sz) noexcept {
     if (!p) return false;
@@ -141,7 +142,9 @@ void* allocD3dx24CrtLow(size_t req, DWORD heapFlags) noexcept {
     if (!p) return nullptr;
     if (!isBelow2Gb(p, req)) g_d3dx24HighSeen.fetch_add(1, std::memory_order_relaxed);
     AcquireSRWLockExclusive(&g_d3dx24Lock);
-    g_d3dx24Tracker->crtAllocs[p] = req;
+    if (g_d3dx24Tracker->crtAllocs.insert_or_assign(p, req).second) {
+        g_d3dx24LiveCrtCount.fetch_add(1u, std::memory_order_relaxed);
+    }
     ReleaseSRWLockExclusive(&g_d3dx24Lock);
     g_d3dx24LowMallocs.fetch_add(1, std::memory_order_relaxed);
     return p;
@@ -154,6 +157,7 @@ bool freeD3dx24CrtLow(void* p) noexcept {
     auto it = g_d3dx24Tracker->crtAllocs.find(p);
     if (it != g_d3dx24Tracker->crtAllocs.end()) {
         g_d3dx24Tracker->crtAllocs.erase(it);
+        g_d3dx24LiveCrtCount.fetch_sub(1u, std::memory_order_relaxed);
         HeapFree(g_d3dx24LowHeap, 0, p);
         owned = true;
     }
@@ -243,7 +247,9 @@ PR_HOOK_ALIGN void* __cdecl hookD3dx24Realloc(void* p, size_t sz) {
             if (np) {
                 if (np != p) {
                     g_d3dx24Tracker->crtAllocs.erase(it);
-                    g_d3dx24Tracker->crtAllocs[np] = sz;
+                    if (!g_d3dx24Tracker->crtAllocs.insert_or_assign(np, sz).second) {
+                        g_d3dx24LiveCrtCount.fetch_sub(1u, std::memory_order_relaxed);
+                    }
                 } else {
                     it->second = sz;
                 }
@@ -628,12 +634,7 @@ bool installD3dx24LaaHooks(uintptr_t rendBase, LogFn logFn) {
 
 void logD3dx24LaaStats(LogFn logFn) {
     if (!logFn || !g_d3dx24LaaApplied) return;
-    size_t liveCrt = 0u;
-    if (g_d3dx24Tracker) {
-        AcquireSRWLockShared(&g_d3dx24Lock);
-        liveCrt = g_d3dx24Tracker->crtAllocs.size();
-        ReleaseSRWLockShared(&g_d3dx24Lock);
-    }
+    const uint32_t liveCrt = g_d3dx24LiveCrtCount.load(std::memory_order_relaxed);
     logFn("d3dx9_24_laa stats: calls=%u lowMalloc=%u lowHeap=%u lowVa=%u liveCrt=%u highSeen=%u",
           static_cast<unsigned>(g_d3dx24Calls.load(std::memory_order_relaxed)),
           static_cast<unsigned>(g_d3dx24LowMallocs.load(std::memory_order_relaxed)),

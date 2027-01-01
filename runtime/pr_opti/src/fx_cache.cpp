@@ -107,7 +107,14 @@ uint64_t g_fxCacheDiskFileSize = 0;
 uint32_t g_fxCacheDiskGen = 0;
 uint64_t g_fxCacheWriteSeq = 0;
 bool g_fxCacheDirty = false;
-std::atomic<uint32_t> g_l10LoadedEntries{0};
+std::atomic<uint32_t> g_fxCacheAtomicEntries{0};
+std::atomic<uint64_t> g_fxCacheAtomicLogicalBytes{0};
+std::atomic<uint32_t> g_fxCacheAtomicLoaded{0};
+
+inline void syncFxCacheStatAtomicsLocked() noexcept {
+    g_fxCacheAtomicEntries.store(static_cast<uint32_t>(g_fxCache.size()), std::memory_order_relaxed);
+    g_fxCacheAtomicLogicalBytes.store(static_cast<uint64_t>(g_fxCacheLogicalBytes), std::memory_order_relaxed);
+}
 
 void evictRecordLocked(FxCacheRecord& rec) {
     if (!rec.mem || !rec.hasDiskLoc || rec.diskGen != g_fxCacheDiskGen) return;
@@ -155,6 +162,7 @@ void storeFxCacheEntryLocked(const Hash128& key, std::vector<IncludeDep>&& deps,
         rec.entryVersion = ++g_fxCacheWriteSeq;
         g_fxCacheLogicalBytes = baseLogical + blobSize;
         g_fxCacheResidentBytes = baseResident + blobSize;
+        syncFxCacheStatAtomicsLocked();
         g_fxCacheDirty = true;
     } else {
         if (g_fxCache.size() >= kFxCacheMaxEntries ||
@@ -172,6 +180,7 @@ void storeFxCacheEntryLocked(const Hash128& key, std::vector<IncludeDep>&& deps,
         g_fxCacheLogicalBytes += blobSize;
         g_fxCacheResidentBytes += blobSize;
         g_fxCache.emplace(key, std::move(rec));
+        syncFxCacheStatAtomicsLocked();
         g_fxCacheDirty = true;
     }
     if (g_fxCacheResidentBytes > kFxCacheEvictThresholdBytes) {
@@ -571,6 +580,7 @@ void loadFxCacheFromDisk(LoadOptLogFn logFn) {
 
         if (g_fxCache.emplace(key, std::move(rec)).second) {
             g_fxCacheLogicalBytes += blobSize;
+            syncFxCacheStatAtomicsLocked();
             ++loaded;
         }
     }
@@ -578,7 +588,7 @@ void loadFxCacheFromDisk(LoadOptLogFn logFn) {
 
     g_fxCacheDiskFileSize = fileSize;
     g_fxCacheDiskGen = 1u;
-    g_l10LoadedEntries.store(loaded, std::memory_order_relaxed);
+    g_fxCacheAtomicLoaded.store(loaded, std::memory_order_relaxed);
     if (logFn) {
         logFn("L10 shader_fx_cache: loaded %u entries (%.1f KB total, %.1f KB resident) from %s",
               static_cast<unsigned>(loaded),
@@ -681,6 +691,7 @@ void flushFxCacheToDiskUnderFlushLock() {
             if (g_fxCache.empty()) {
                 g_fxCacheDirty = false;
             }
+            syncFxCacheStatAtomicsLocked();
             LeaveCriticalSection(&g_fxCacheCs);
 
             size_t dst = 0u;
@@ -950,15 +961,9 @@ void fxCacheFlush() {
 }
 
 void fxCacheGetStats(size_t& outEntries, size_t& outTotalBytes, uint32_t& outLoadedEntries) {
-    outEntries = 0u;
-    outTotalBytes = 0u;
-    if (g_fxCacheCsInit) {
-        EnterCriticalSection(&g_fxCacheCs);
-        outEntries = g_fxCache.size();
-        outTotalBytes = g_fxCacheLogicalBytes;
-        LeaveCriticalSection(&g_fxCacheCs);
-    }
-    outLoadedEntries = g_l10LoadedEntries.load(std::memory_order_relaxed);
+    outEntries = static_cast<size_t>(g_fxCacheAtomicEntries.load(std::memory_order_relaxed));
+    outTotalBytes = static_cast<size_t>(g_fxCacheAtomicLogicalBytes.load(std::memory_order_relaxed));
+    outLoadedEntries = g_fxCacheAtomicLoaded.load(std::memory_order_relaxed);
 }
 
 uint32_t fxCacheGetD3dxTimestamp() noexcept {

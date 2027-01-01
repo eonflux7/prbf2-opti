@@ -128,8 +128,10 @@ inline bool patchVtableSlotAt(void** slot, uintptr_t expectedTarget, const void*
         if (logFn) logFn("skip vslot %s: VirtualProtect failed at %p", name, slot);
         return false;
     }
+    if (outOrig) *outOrig = cur;
+    std::atomic_thread_fence(std::memory_order_release);
     void* prev = InterlockedExchangePointer(slot, const_cast<void*>(newTarget));
-    if (outOrig) *outOrig = prev;
+    if (outOrig && prev != cur) *outOrig = prev;
     return true;
 }
 

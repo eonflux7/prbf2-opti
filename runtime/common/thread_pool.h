@@ -20,6 +20,9 @@ public:
 
     void start(uint32_t numWorkers);
     void stop();
+    // Process-exit teardown under OS loader lock: drop impl_/workerCount_ without locking,
+    // waiting on handles, freeing TLS, or deleting impl_ so ~ThreadPool() is a no-op.
+    void abandonForProcessExit() noexcept;
 
     uint32_t workerCount() const { return workerCount_; }
     bool active() const { return workerCount_ > 0; }

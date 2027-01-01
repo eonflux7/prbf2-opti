@@ -292,6 +292,11 @@ void ThreadPool::stop() {
     workerCount_ = 0;
 }
 
+void ThreadPool::abandonForProcessExit() noexcept {
+    impl_ = nullptr;
+    workerCount_ = 0;
+}
+
 void ThreadPool::parallelFor(uint32_t count, uint32_t minGrain, SliceFn fn, void* userCtx) {
     if (count == 0 || !fn) return;
     if (!impl_ || workerCount_ == 0 || minGrain == 0 || (count / 2) < minGrain) {

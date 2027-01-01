@@ -7,6 +7,7 @@
 #include <string_view>
 #include <vector>
 
+#include "fx_cache.h"
 #include "lifecycle.h"
 #include "overlap_opt.h"
 #include "pr_offsets.h"
@@ -64,14 +65,13 @@ thread_local int t_arcExclDepth = 0;
 
 struct ArcSharedGuard {
     bool acquired = false;
+    bool held = false;
     ArcSharedGuard() noexcept {
-        if (t_arcExclDepth == 0 && t_arcSharedDepth == 0) {
-            AcquireSRWLockShared(&g_arcRwLock);
-            acquired = true;
-        }
-        ++t_arcSharedDepth;
+        reacquire();
     }
     void release() noexcept {
+        if (!held) return;
+        held = false;
         --t_arcSharedDepth;
         if (acquired) {
             ReleaseSRWLockShared(&g_arcRwLock);
@@ -79,17 +79,16 @@ struct ArcSharedGuard {
         }
     }
     void reacquire() noexcept {
+        if (held) return;
         if (t_arcExclDepth == 0 && t_arcSharedDepth == 0) {
             AcquireSRWLockShared(&g_arcRwLock);
             acquired = true;
         }
         ++t_arcSharedDepth;
+        held = true;
     }
     ~ArcSharedGuard() noexcept {
-        --t_arcSharedDepth;
-        if (acquired) {
-            ReleaseSRWLockShared(&g_arcRwLock);
-        }
+        release();
     }
     ArcSharedGuard(const ArcSharedGuard&) = delete;
     ArcSharedGuard& operator=(const ArcSharedGuard&) = delete;
@@ -694,8 +693,17 @@ void invalidateAll(bool invalidatePrefetch = true) {
     g_snapshot = nullptr;
     g_indexDirty.store(true, std::memory_order_release);
     clearLooseCaches(true);
+    fxCacheResetSession();
     if (invalidatePrefetch) {
         invalidatePrefetchCdCache();
+    }
+}
+
+// Guard against calling joinOverlapSound() while holding g_arcRwLock (g_soundLane may
+// enter hookOpen and wait on g_arcRwLock). Top-level mutators always join before locking.
+inline void joinOverlapSoundIfUnlocked() noexcept {
+    if (t_arcExclDepth == 0 && t_arcSharedDepth == 0) {
+        joinOverlapSound();
     }
 }
 
@@ -824,9 +832,13 @@ PR_HOOK_ALIGN void* __fastcall hookOpen(void* self, void* /*edx*/, const VC71Str
 }
 
 PR_HOOK_ALIGN bool __fastcall hookFileExists(void* self, void* /*edx*/, const VC71String* name) {
-    if (!name) return g_origFileExists(self, name);
+    if (!name) {
+        joinOverlapSoundIfUnlocked();
+        return g_origFileExists(self, name);
+    }
     if (self != g_fileMgr || t_arcExclDepth > 0) {
         g_existsFallbacks.fetch_add(1, std::memory_order_relaxed);
+        joinOverlapSoundIfUnlocked();
         return g_origFileExists(self, name);
     }
 
@@ -834,6 +846,7 @@ PR_HOOK_ALIGN bool __fastcall hookFileExists(void* self, void* /*edx*/, const VC
     size_t rawLen = 0u;
     if (!readVc71StringView(name, raw, rawLen)) {
         g_existsFallbacks.fetch_add(1, std::memory_order_relaxed);
+        joinOverlapSoundIfUnlocked();
         return g_origFileExists(self, name);
     }
 
@@ -841,6 +854,7 @@ PR_HOOK_ALIGN bool __fastcall hookFileExists(void* self, void* /*edx*/, const VC
     bool canArc = false;
     if (!normalizeVirtualPath(raw, rawLen, norm, canArc)) {
         g_existsFallbacks.fetch_add(1, std::memory_order_relaxed);
+        joinOverlapSoundIfUnlocked();
         return g_origFileExists(self, name);
     }
 
@@ -873,6 +887,7 @@ PR_HOOK_ALIGN bool __fastcall hookFileExists(void* self, void* /*edx*/, const VC
     }
 
     g_existsFallbacks.fetch_add(1, std::memory_order_relaxed);
+    joinOverlapSoundIfUnlocked();
     bool exists = g_origFileExists(self, name);
     if (!exists && canArc) {
         EnterCriticalSection(&g_looseCs);
@@ -889,6 +904,7 @@ PR_HOOK_ALIGN VC71String* __fastcall hookGetFilePath(
     if (!outRet || !inPath || !g_fnStrCtor || !g_fnStrCtorCStr ||
         self != g_fileMgr || t_arcExclDepth > 0) {
         g_pathFallbacks.fetch_add(1, std::memory_order_relaxed);
+        joinOverlapSoundIfUnlocked();
         return g_origGetFilePath(self, outRet, inPath, ignoreArchives);
     }
 
@@ -896,6 +912,7 @@ PR_HOOK_ALIGN VC71String* __fastcall hookGetFilePath(
     size_t rawLen = 0u;
     if (!readVc71StringView(inPath, raw, rawLen)) {
         g_pathFallbacks.fetch_add(1, std::memory_order_relaxed);
+        joinOverlapSoundIfUnlocked();
         return g_origGetFilePath(self, outRet, inPath, ignoreArchives);
     }
 
@@ -903,6 +920,7 @@ PR_HOOK_ALIGN VC71String* __fastcall hookGetFilePath(
     bool canArc = false;
     if (!normalizeVirtualPath(raw, rawLen, norm, canArc) || !canArc) {
         g_pathFallbacks.fetch_add(1, std::memory_order_relaxed);
+        joinOverlapSoundIfUnlocked();
         return g_origGetFilePath(self, outRet, inPath, ignoreArchives);
     }
 
@@ -942,6 +960,7 @@ PR_HOOK_ALIGN VC71String* __fastcall hookGetFilePath(
     }
 
     g_pathFallbacks.fetch_add(1, std::memory_order_relaxed);
+    joinOverlapSoundIfUnlocked();
     VC71String* ret = g_origGetFilePath(self, outRet, inPath, ignoreArchives);
     if (ret && isReadable(ret, sizeof(VC71String))) {
         if (ret->size == 0u) {
@@ -968,36 +987,42 @@ PR_HOOK_ALIGN VC71String* __fastcall hookGetFilePath(
 }
 
 PR_HOOK_ALIGN bool __fastcall hookDeleteFile(void* self, void* /*edx*/, const VC71String* name) {
+    joinOverlapSoundIfUnlocked();
     invalidateLooseOnly();
     bool r = g_origDeleteFile(self, name);
     invalidateLooseOnly();
     return r;
 }
 PR_HOOK_ALIGN bool __fastcall hookMoveFile(void* self, void* /*edx*/, const VC71String* from, const VC71String* to) {
+    joinOverlapSoundIfUnlocked();
     invalidateLooseOnly();
     bool r = g_origMoveFile(self, from, to);
     invalidateLooseOnly();
     return r;
 }
 PR_HOOK_ALIGN bool __fastcall hookCopyFile(void* self, void* /*edx*/, const VC71String* from, const VC71String* to, bool overwrite) {
+    joinOverlapSoundIfUnlocked();
     invalidateLooseOnly();
     bool r = g_origCopyFile(self, from, to, overwrite);
     invalidateLooseOnly();
     return r;
 }
 PR_HOOK_ALIGN bool __fastcall hookWriteFile(void* self, void* /*edx*/, const VC71String* name, const void* buf, uint32_t sz, bool append) {
+    joinOverlapSoundIfUnlocked();
     invalidateLooseOnly();
     bool r = g_origWriteFile(self, name, buf, sz, append);
     invalidateLooseOnly();
     return r;
 }
 PR_HOOK_ALIGN void* __fastcall hookMountArchive(void* self, void* /*edx*/, const VC71String* arcName, const VC71String* mountPath, bool cc) {
+    joinOverlapSound();
     ArcExclGuard arcGuard;
     void* r = g_origMountArchive(self, arcName, mountPath, cc);
     invalidateAll();
     return r;
 }
 PR_HOOK_ALIGN bool __fastcall hookUnmountArchive(void* self, void* /*edx*/, const VC71String* name) {
+    joinOverlapSound();
     ArcExclGuard arcGuard;
     // Retail FileManager::unmountArchive unconditionally returns true for wildcard ("*...")
     // patterns even when nothing matched; check actual m_archives count delta before invalidating.
@@ -1020,6 +1045,7 @@ PR_HOOK_ALIGN bool __fastcall hookUnmountArchive(void* self, void* /*edx*/, cons
     return r;
 }
 PR_HOOK_ALIGN void __fastcall hookUnmountAll(void* self, void* /*edx*/) {
+    joinOverlapSound();
     {
         ArcExclGuard arcGuard;
         g_origUnmountAll(self);
@@ -1029,14 +1055,17 @@ PR_HOOK_ALIGN void __fastcall hookUnmountAll(void* self, void* /*edx*/) {
     propti::notifyLevelReset();
 }
 PR_HOOK_ALIGN void __fastcall hookAddPath(void* self, void* /*edx*/, const VC71String* path) {
+    joinOverlapSoundIfUnlocked();
     g_origAddPath(self, path);
     invalidateLooseOnly();
 }
 PR_HOOK_ALIGN void __fastcall hookRemovePath(void* self, void* /*edx*/, const VC71String* path) {
+    joinOverlapSoundIfUnlocked();
     g_origRemovePath(self, path);
     invalidateLooseOnly();
 }
 PR_HOOK_ALIGN void __fastcall hookRemoveAllPaths(void* self, void* /*edx*/) {
+    joinOverlapSoundIfUnlocked();
     g_origRemoveAllPaths(self);
     invalidateLooseOnly();
 }

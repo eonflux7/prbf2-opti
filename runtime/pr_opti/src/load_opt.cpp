@@ -261,12 +261,20 @@ void fillL2bSnapshot(ShaderL2bSnapshot& out) {
     out.cfxCacheTag[sizeof(out.cfxCacheTag) - 1u] = '\0';
 }
 
-void logFxReadSamples(LoadOptLogFn logFn) {
-    if (!logFn || g_fxReadSampleCount == 0u) return;
+void logFxReadSamplesImpl(LoadOptLogFn logFn, bool detaching) {
+    if (!logFn) return;
+    if (detaching) {
+        if (!TryAcquireSRWLockShared(&g_diagLock)) return;
+    } else {
+        AcquireSRWLockShared(&g_diagLock);
+    }
+    const uint32_t cnt = g_fxReadSampleCount;
+    if (cnt == 0u) {
+        ReleaseSRWLockShared(&g_diagLock);
+        return;
+    }
     char line[768];
     size_t pos = 0u;
-    AcquireSRWLockShared(&g_diagLock);
-    const uint32_t cnt = g_fxReadSampleCount;
     for (uint32_t i = 0u; i < cnt && pos + 32u < sizeof(line); ++i) {
         pos += static_cast<size_t>(std::snprintf(
             line + pos, sizeof(line) - pos, "%s%s(len=%u)",
@@ -276,6 +284,10 @@ void logFxReadSamples(LoadOptLogFn logFn) {
     }
     ReleaseSRWLockShared(&g_diagLock);
     logFn("L2b fx_read samples(%u): %s", static_cast<unsigned>(cnt), line);
+}
+
+void logFxReadSamples(LoadOptLogFn logFn) {
+    logFxReadSamplesImpl(logFn, false);
 }
 
 bool installSingleReadCfx(uintptr_t rendBase, LoadOptLogFn logFn) {
@@ -1263,8 +1275,10 @@ void flushLoadOptCaches() {
     fxCacheFlush();
 }
 
-void logLoadOptStats(LoadOptLogFn logFn) {
-    flushLoadOptCaches();
+void logLoadOptStats(LoadOptLogFn logFn, bool detaching) {
+    if (!detaching) {
+        flushLoadOptCaches();
+    }
     if (!logFn) return;
     const int64_t freq = qpcFreq();
     const double toMs = freq > 0 ? (1000.0 / static_cast<double>(freq)) : 0.0;
@@ -1286,7 +1300,7 @@ void logLoadOptStats(LoadOptLogFn logFn) {
               static_cast<unsigned>(g_fxReadsStm.load(std::memory_order_relaxed)),
               static_cast<unsigned>(g_fxReadsSm.load(std::memory_order_relaxed)),
               static_cast<unsigned>(g_fxReadsOther.load(std::memory_order_relaxed)));
-        logFxReadSamples(logFn);
+        logFxReadSamplesImpl(logFn, detaching);
     }
     logShaderDiagStats(logFn);
     if (g_l10aApplied || g_l10bApplied) {
