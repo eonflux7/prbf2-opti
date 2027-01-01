@@ -30,9 +30,15 @@ using FnPsmApplySettings  = void (__attribute__((thiscall)) *)(void*, const void
 using FnPsmQueueReclass   = void (__attribute__((thiscall)) *)(void*, void*);
 using FnTerrainWorldBegin = void (__attribute__((thiscall)) *)(void*);
 
-using FnSoundUpdateDemo   = void (__attribute__((thiscall)) *)(void*, int, const Mat4*, const Vec3*, bool);
-using FnCalcRoomRatio     = float (__attribute__((thiscall)) *)(void*, const Vec3*);
-using FnBfSoundEvaluate   = float (__attribute__((thiscall)) *)(void*, void*, const Vec3*);
+using FnSoundUpdateDemo     = void (__attribute__((thiscall)) *)(void*, int, const Mat4*, const Vec3*, bool);
+using FnSoundHandleEvent    = void (__attribute__((thiscall)) *)(void*, uint32_t, uint32_t, void*, void*);
+using FnHudMgrPaint         = void (__attribute__((thiscall)) *)(void*);
+using FnCalcRoomRatio       = float (__attribute__((thiscall)) *)(void*, const Vec3*);
+using FnBfSoundEvaluate     = float (__attribute__((thiscall)) *)(void*, void*, const Vec3*);
+using FnRenderViewSetFar    = void (__attribute__((thiscall)) *)(void*, float);
+using FnRenderViewGetFar    = float (__attribute__((thiscall)) *)(void*);
+using FnType1ResolveGeom    = void (__attribute__((thiscall)) *)(void*);
+using FnRendererRenderScene = uint8_t (__attribute__((thiscall)) *)(void*, double, const void*, void*);
 
 // WindManager vtable RVAs (verified in retail PRBF2.exe v1.9.0.1 at 0x00920470).
 constexpr uintptr_t kVtable_WindManager         = 0x520470; // 0x00920470
@@ -56,18 +62,9 @@ struct WindAffectorTreeNode {
 };
 
 // ObjectManager spatial-query vtable slots sharing non-thread-safe scratch std::vector at [this+0x60].
-// Verified in retail PRBF2.exe (vtable 0x009202E0): all 6 return integer/bool in EAX/AL (never ST0).
-using FnObjMgrQuery4  = uint32_t (__attribute__((thiscall)) *)(
-    void*, uint32_t, uint32_t, uint32_t, uint32_t);
-using FnObjMgrQuery5  = uint32_t (__attribute__((thiscall)) *)(
-    void*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
-using FnObjMgrQuery7  = uint32_t (__attribute__((thiscall)) *)(
-    void*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
-using FnObjMgrQuery9  = uint32_t (__attribute__((thiscall)) *)(
-    void*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
-using FnObjMgrQuery12 = uint32_t (__attribute__((thiscall)) *)(
-    void*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
-    uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+// Verified in retail PRBF2.exe (vtable 0x009202E0): all 20 return void or bool in AL/EAX (never ST0).
+constexpr size_t    kNumObjMgrGuards = 20u;
+void*               g_origObjMgrGuards[kNumObjMgrGuards] = {};
 
 bool g_enabled = false;
 bool g_logEnabled = false;
@@ -77,26 +74,54 @@ LogFn g_logFn = nullptr;
 AsyncLane g_psmLane;
 AsyncLane g_soundLane;
 
-FnPsmUpdate         g_origPsmUpdate = nullptr;
-FnPsmOnPathDraw     g_origPsmOnPathDraw = nullptr;
-FnPsmCreateInst     g_origPsmCreateInst = nullptr;
-FnPsmRemoveInst     g_origPsmRemoveInst = nullptr;
-FnPsmVoid           g_origPsmClearAll = nullptr;
-FnPsmVoid           g_origPsmTogglePause = nullptr;
-FnPsmApplySettings  g_origPsmApplySettings = nullptr;
-FnPsmVoid           g_origPsmClearMeshList = nullptr;
-FnPsmQueueReclass   g_origPsmQueueReclass = nullptr;
+// Lock-elision counter: >0 strictly while at least one async lane has an unjoined submitted job.
+std::atomic<uint32_t> g_asyncOverlapActive{0u};
+std::atomic<DWORD>    g_psmSubmitTid{0u};
+std::atomic<DWORD>    g_soundSubmitTid{0u};
+std::atomic<bool>     g_psmSubmitted{false};
+std::atomic<bool>     g_soundSubmitted{false};
 
-FnTerrainWorldBegin g_origTerrainWorldBegin = nullptr;
+// P0-3: Track active g_psmLane worker thread ID so RenderView::setFarPlane/getFarPlane
+// intercept off-main-thread mutations without touching shared viewDup.
+std::atomic<DWORD>    g_psmWorkerTid{0u};
+void*                 g_psmFarOverrideView = nullptr;
+float                 g_psmFarOverrideVal  = 0.0f;
+
+// P0-4: Deferred Type1 particle geometry resolutions recorded only by g_psmLane
+// and drained strictly on the main thread after joinPsmIfNeeded().
+constexpr size_t      kMaxDeferredType1Descs = 64u;
+void*                 g_deferredType1Descs[kMaxDeferredType1Descs] = {};
+size_t                g_deferredType1Count = 0u;
+
+// P2-1: Secondary Renderer::renderScene recursion guard (main-thread-only).
+uint32_t              g_renderSceneDepth = 0u;
+
+FnPsmUpdate           g_origPsmUpdate = nullptr;
+FnPsmOnPathDraw       g_origPsmOnPathDraw = nullptr;
+FnPsmCreateInst       g_origPsmCreateInst = nullptr;
+FnPsmRemoveInst       g_origPsmRemoveInst = nullptr;
+FnPsmVoid             g_origPsmClearAll = nullptr;
+FnPsmVoid             g_origPsmTogglePause = nullptr;
+FnPsmApplySettings    g_origPsmApplySettings = nullptr;
+FnPsmVoid             g_origPsmClearMeshList = nullptr;
+FnPsmQueueReclass     g_origPsmQueueReclass = nullptr;
+FnRenderViewSetFar    g_origRenderViewSetFarPlane = nullptr;
+FnRenderViewGetFar    g_origRenderViewGetFarPlane = nullptr;
+FnType1ResolveGeom    g_origType1ResolveGeom = nullptr;
+FnRendererRenderScene g_origRendererRenderScene = nullptr;
+
+FnTerrainWorldBegin   g_origTerrainWorldBegin = nullptr;
 void** g_hookedTerrainVtbl = nullptr;
 void** g_lastRejectedTerrainVtbl = nullptr;
 bool g_terrainHooked = false;
 
-FnSoundUpdateDemo   g_origSoundUpdateDemo = nullptr;
-constexpr size_t    kNumSoundGuards = 19u;
-void*               g_origSoundGuards[kNumSoundGuards] = {};
-FnCalcRoomRatio     g_origCalcRoomRatio = nullptr;
-bool                g_roomRatioHooked = false;
+FnSoundUpdateDemo     g_origSoundUpdateDemo = nullptr;
+FnSoundHandleEvent    g_origSoundHandleEvent = nullptr;
+FnHudMgrPaint         g_origHudMgrPaint = nullptr;
+constexpr size_t      kNumSoundGuards = 30u;
+void*                 g_origSoundGuards[kNumSoundGuards] = {};
+FnCalcRoomRatio       g_origCalcRoomRatio = nullptr;
+bool                  g_roomRatioHooked = false;
 
 FnWindMgrGetWind    g_origWindMgrGetWind = nullptr;
 FnWindMgrMutateAff  g_origWindMgrAddAffector = nullptr;
@@ -361,13 +386,6 @@ PR_HOOK_ALIGN float __attribute__((thiscall)) hookBfSoundEvaluate(
     return occ;
 }
 
-FnObjMgrQuery7      g_origObjMgrQuery3C = nullptr;
-FnObjMgrQuery4      g_origObjMgrQuery64 = nullptr;
-FnObjMgrQuery12     g_origObjMgrTestRay = nullptr;
-FnObjMgrQuery7      g_origObjMgrQuery6C = nullptr;
-FnObjMgrQuery9      g_origObjMgrQuery70 = nullptr;
-FnObjMgrQuery5      g_origObjMgrQuery74 = nullptr;
-
 struct PsmJobCtx {
     void* self;
     float dt;
@@ -418,6 +436,8 @@ inline void recordWorkerTicks(int64_t dtTicks, std::atomic<int64_t>& totalTicks,
 
 void runPsmJob(void* raw) {
     auto* job = static_cast<PsmJobCtx*>(raw);
+    g_psmFarOverrideView = nullptr;
+    g_psmWorkerTid.store(GetCurrentThreadId(), std::memory_order_release);
     if (g_logEnabled) {
         const int64_t t0 = qpcNow();
         g_origPsmUpdate(job->self, job->dt);
@@ -425,6 +445,8 @@ void runPsmJob(void* raw) {
     } else {
         g_origPsmUpdate(job->self, job->dt);
     }
+    g_psmWorkerTid.store(0u, std::memory_order_release);
+    g_psmFarOverrideView = nullptr;
 }
 
 void runSoundJob(void* raw) {
@@ -441,12 +463,33 @@ void runSoundJob(void* raw) {
     }
 }
 
-inline int64_t joinLaneIfNeeded(AsyncLane& lane, std::atomic<uint64_t>& joinWaits,
+inline void markLaneSubmitted(std::atomic<DWORD>& submitTid, std::atomic<bool>& submittedFlag) noexcept {
+    submitTid.store(GetCurrentThreadId(), std::memory_order_release);
+    if (!submittedFlag.exchange(true, std::memory_order_acq_rel)) {
+        g_asyncOverlapActive.fetch_add(1u, std::memory_order_release);
+    }
+}
+
+inline void markLaneJoined(std::atomic<DWORD>& submitTid, std::atomic<bool>& submittedFlag) noexcept {
+    if (GetCurrentThreadId() == submitTid.load(std::memory_order_acquire) &&
+        submittedFlag.exchange(false, std::memory_order_acq_rel)) {
+        g_asyncOverlapActive.fetch_sub(1u, std::memory_order_release);
+    }
+}
+
+inline int64_t joinLaneIfNeeded(AsyncLane& lane, std::atomic<DWORD>& submitTid, std::atomic<bool>& submittedFlag,
+                                std::atomic<uint64_t>& joinWaits,
                                 std::atomic<int64_t>& ticksWait, std::atomic<int64_t>& maxTicksWait) {
     if (!lane.active() || lane.isSameThread()) return 0;
-    if (!lane.isBusy()) return 0;
+    if (!lane.isBusy()) {
+        markLaneJoined(submitTid, submittedFlag);
+        return 0;
+    }
     const int64_t t0 = qpcNow();
     const int res = lane.join();
+    if (res >= 0) {
+        markLaneJoined(submitTid, submittedFlag);
+    }
     if (res <= 0) return 0;
     joinWaits.fetch_add(1u, std::memory_order_relaxed);
     const int64_t dt = qpcNow() - t0;
@@ -460,28 +503,101 @@ inline int64_t joinLaneIfNeeded(AsyncLane& lane, std::atomic<uint64_t>& joinWait
 }
 
 inline int64_t joinPsmIfNeeded() {
-    return joinLaneIfNeeded(g_psmLane, g_statPsmJoinWaits,
-                            g_ticksPsmJoinWait, g_maxTicksPsmJoinWait);
+    return joinLaneIfNeeded(g_psmLane, g_psmSubmitTid, g_psmSubmitted,
+                            g_statPsmJoinWaits, g_ticksPsmJoinWait, g_maxTicksPsmJoinWait);
 }
 
 inline int64_t joinSoundIfNeeded() {
-    return joinLaneIfNeeded(g_soundLane, g_statSoundJoinWaits,
-                            g_ticksSoundJoinWait, g_maxTicksSoundJoinWait);
+    return joinLaneIfNeeded(g_soundLane, g_soundSubmitTid, g_soundSubmitted,
+                            g_statSoundJoinWaits, g_ticksSoundJoinWait, g_maxTicksSoundJoinWait);
+}
+
+// P0-3: RenderView::setFarPlane / getFarPlane hooks prevent g_psmLane from mutating shared viewDup.
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookRenderViewSetFarPlane(void* self, float farZ) {
+    const DWORD ptid = g_psmWorkerTid.load(std::memory_order_relaxed);
+    if (ptid != 0u && GetCurrentThreadId() == ptid) {
+        g_psmFarOverrideView = self;
+        g_psmFarOverrideVal = farZ;
+        return;
+    }
+    g_origRenderViewSetFarPlane(self, farZ);
+}
+
+PR_HOOK_ALIGN float __attribute__((thiscall)) hookRenderViewGetFarPlane(void* self) {
+    const DWORD ptid = g_psmWorkerTid.load(std::memory_order_relaxed);
+    if (ptid != 0u && GetCurrentThreadId() == ptid && self == g_psmFarOverrideView) {
+        return g_psmFarOverrideVal;
+    }
+    return g_origRenderViewGetFarPlane(self);
+}
+
+// P0-4: Defer off-main-thread ParticleSystemTemplateType1::resolveGeometry calls to main thread.
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookType1ResolveGeometry(void* desc) {
+    const DWORD ptid = g_psmWorkerTid.load(std::memory_order_relaxed);
+    if (ptid != 0u && GetCurrentThreadId() == ptid) {
+        if (desc) {
+            for (size_t i = 0u; i < g_deferredType1Count; ++i) {
+                if (g_deferredType1Descs[i] == desc) return;
+            }
+            if (g_deferredType1Count < kMaxDeferredType1Descs) {
+                g_deferredType1Descs[g_deferredType1Count++] = desc;
+            }
+        }
+        return;
+    }
+    if (g_origType1ResolveGeom) {
+        g_origType1ResolveGeom(desc);
+    }
+}
+
+inline void drainDeferredType1Descs() {
+    if (__builtin_expect(g_deferredType1Count == 0u, 1)) return;
+    const size_t n = g_deferredType1Count;
+    g_deferredType1Count = 0u;
+    if (!g_origType1ResolveGeom) return;
+    for (size_t i = 0u; i < n; ++i) {
+        auto* desc = static_cast<uint8_t*>(g_deferredType1Descs[i]);
+        g_deferredType1Descs[i] = nullptr;
+        if (!desc || !isReadable(desc, 0x90u)) continue;
+        if (*reinterpret_cast<void* const*>(desc + 0x8C) == nullptr) {
+            g_origType1ResolveGeom(desc);
+        }
+    }
+}
+
+void preResolveType1ForTemplate(void* tmpl, int depth = 0) {
+    if (!tmpl || !g_origType1ResolveGeom || depth > 4) return;
+    if (!isReadable(tmpl, 0x90u)) return;
+    void** vt = vtblOf(tmpl);
+    if (!vt || !isReadable(&vt[3], sizeof(void*))) return;
+    using FnGetSystemType = uint32_t (__attribute__((thiscall)) *)(void*);
+    const uint32_t sysType = reinterpret_cast<FnGetSystemType>(vt[3])(tmpl);
+    auto* bytes = static_cast<uint8_t*>(tmpl);
+    if (sysType == 1u) {
+        if (*reinterpret_cast<void* const*>(bytes + 0x8C) == nullptr) {
+            g_origType1ResolveGeom(tmpl);
+        }
+    } else if (sysType == 3u) {
+        void* child = *reinterpret_cast<void* const*>(bytes + 0x88);
+        if (child) {
+            preResolveType1ForTemplate(child, depth + 1);
+        }
+    }
 }
 
 // Centralized lock for ObjectManager's non-thread-safe embedded scratch std::vector at [this+0x60].
-// Serializes concurrent spatial queries across main thread, g_psmLane, and g_soundLane without
-// stalling entire worker lanes or risking AB-BA deadlocks when g_psmLane & g_soundLane overlap.
+// Fast-path lock elision: ZERO CriticalSection overhead outside active async overlap!
 struct ObjMgrScratchGuard {
     bool locked;
-    ObjMgrScratchGuard() noexcept : locked(g_objMgrLockInit) {
-        if (locked) {
-            if (!TryEnterCriticalSection(&g_objMgrLock)) {
-                if (g_logEnabled) {
-                    g_statOmLockContend.fetch_add(1u, std::memory_order_relaxed);
-                }
-                EnterCriticalSection(&g_objMgrLock);
+    ObjMgrScratchGuard() noexcept : locked(false) {
+        if (!g_objMgrLockInit) return;
+        if (g_asyncOverlapActive.load(std::memory_order_acquire) == 0u) return;
+        locked = true;
+        if (!TryEnterCriticalSection(&g_objMgrLock)) {
+            if (g_logEnabled) {
+                g_statOmLockContend.fetch_add(1u, std::memory_order_relaxed);
             }
+            EnterCriticalSection(&g_objMgrLock);
         }
     }
     ~ObjMgrScratchGuard() noexcept {
@@ -491,45 +607,27 @@ struct ObjMgrScratchGuard {
     }
 };
 
-PR_HOOK_ALIGN uint32_t __attribute__((thiscall)) hookObjMgrQuery3C(
-    void* self, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4,
-    uint32_t a5, uint32_t a6, uint32_t a7) {
+template <size_t Idx, typename Ret, typename... Args>
+PR_HOOK_ALIGN Ret __attribute__((thiscall)) objMgrGuardThunk(void* self, Args... args) {
+    static_assert(Idx < kNumObjMgrGuards, "ObjMgr guard index out of range");
     ObjMgrScratchGuard guard;
-    return g_origObjMgrQuery3C(self, a1, a2, a3, a4, a5, a6, a7);
+    using Fn = Ret (__attribute__((thiscall)) *)(void*, Args...);
+    return reinterpret_cast<Fn>(g_origObjMgrGuards[Idx])(self, args...);
 }
 
-PR_HOOK_ALIGN uint32_t __attribute__((thiscall)) hookObjMgrQuery64(
-    void* self, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4) {
-    ObjMgrScratchGuard guard;
-    return g_origObjMgrQuery64(self, a1, a2, a3, a4);
-}
+struct ObjMgrGuardDesc {
+    size_t slot;
+    uintptr_t rva;
+    bool allowChain;
+    const void* thunk;
+    const char* name;
+};
 
-PR_HOOK_ALIGN uint32_t __attribute__((thiscall)) hookObjMgrTestRay(
-    void* self, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4,
-    uint32_t a5, uint32_t a6, uint32_t a7, uint32_t a8,
-    uint32_t a9, uint32_t a10, uint32_t a11, uint32_t a12) {
-    ObjMgrScratchGuard guard;
-    return g_origObjMgrTestRay(self, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12);
-}
-
-PR_HOOK_ALIGN uint32_t __attribute__((thiscall)) hookObjMgrQuery6C(
-    void* self, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4,
-    uint32_t a5, uint32_t a6, uint32_t a7) {
-    ObjMgrScratchGuard guard;
-    return g_origObjMgrQuery6C(self, a1, a2, a3, a4, a5, a6, a7);
-}
-
-PR_HOOK_ALIGN uint32_t __attribute__((thiscall)) hookObjMgrQuery70(
-    void* self, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4,
-    uint32_t a5, uint32_t a6, uint32_t a7, uint32_t a8, uint32_t a9) {
-    ObjMgrScratchGuard guard;
-    return g_origObjMgrQuery70(self, a1, a2, a3, a4, a5, a6, a7, a8, a9);
-}
-
-PR_HOOK_ALIGN uint32_t __attribute__((thiscall)) hookObjMgrQuery74(
-    void* self, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4, uint32_t a5) {
-    ObjMgrScratchGuard guard;
-    return g_origObjMgrQuery74(self, a1, a2, a3, a4, a5);
+// P0-2: Join g_soundLane before BF2HudManager::paint() so all 3D audio work is complete
+// before minimap/HUD reads or Present() WndProc events dispatch into BfSound::handleEvent.
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookHudMgrPaint(void* self) {
+    joinSoundIfNeeded();
+    g_origHudMgrPaint(self);
 }
 
 // ---------------------------------------------------------------------------
@@ -663,11 +761,12 @@ void preRefreshDirtyEmitterOwners(void* psmSelf) noexcept {
 }
 
 void launchPendingSoundAsync() {
-    if (!g_pendingSound.valid || g_stage2LaunchedThisFrame) return;
+    if (!g_pendingSound.valid || g_stage2LaunchedThisFrame || g_renderSceneDepth > 0u) return;
     joinSoundIfNeeded();
     g_activeSound = g_pendingSound;
     g_pendingSound.valid = false;
     g_stage2LaunchedThisFrame = true;
+    markLaneSubmitted(g_soundSubmitTid, g_soundSubmitted);
     g_soundLane.submit(&runSoundJob, &g_activeSound);
     ++g_statSoundAsync;
 }
@@ -744,23 +843,45 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookPsmUpdate(void* self, float dt)
     g_stage2LaunchedThisFrame = false;
 
     joinPsmIfNeeded();
+    drainDeferredType1Descs();
     // Always join any prior-frame g_soundLane before preRefreshDirtyEmitterOwners runs on main
     // thread (1-cycle acquire load when idle; safety barrier if geomStreamTick was skipped).
     joinSoundIfNeeded();
     // Only run PSM::update asynchronously when both ObjectDrawer::enqueue (or deferred WindMgr+Type3)
     // AND GeomStreamTick (end-of-renderFrame, covering beginScene failure / Alt-Tab early exits)
-    // guarantee join barriers.
-    if (g_psmLane.active() && g_enqueueBarrierActive && g_renderEndBarrierActive) {
-        if (g_psmDeferredJoinActive) {
-            preRefreshDirtyEmitterOwners(self);
-        }
+    // guarantee join barriers, and never during a secondary Renderer::renderScene pass.
+    if (g_psmLane.active() && g_enqueueBarrierActive && g_renderEndBarrierActive &&
+        g_renderSceneDepth == 0u) {
+        // P1-1: Unconditionally pre-refresh dirty emitter/affector owners before submitting.
+        preRefreshDirtyEmitterOwners(self);
         g_psmJob.self = self;
         g_psmJob.dt = dt;
+        markLaneSubmitted(g_psmSubmitTid, g_psmSubmitted);
         g_psmLane.submit(&runPsmJob, &g_psmJob);
         ++g_statPsmAsync;
     } else {
         g_origPsmUpdate(self, dt);
     }
+}
+
+PR_HOOK_ALIGN uint8_t __attribute__((thiscall)) hookRendererRenderScene(
+    void* self, double time, const void* flags, void* drawObject) {
+    joinPsmIfNeeded();
+    drainDeferredType1Descs();
+    if (g_pendingSound.valid) {
+        flushPendingSoundSync();
+    }
+    joinSoundIfNeeded();
+    ++g_renderSceneDepth;
+    const uint8_t ok = g_origRendererRenderScene(self, time, flags, drawObject);
+    if (g_renderSceneDepth > 0u) --g_renderSceneDepth;
+    joinPsmIfNeeded();
+    drainDeferredType1Descs();
+    if (g_pendingSound.valid) {
+        flushPendingSoundSync();
+    }
+    joinSoundIfNeeded();
+    return ok;
 }
 
 PR_HOOK_ALIGN void __attribute__((thiscall)) hookPsmOnPathDraw(void* self, bool firstPerson, bool secondPass) {
@@ -769,12 +890,23 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookPsmOnPathDraw(void* self, bool 
     // LightManager::gatherLightsForSphere calls, and any ObjectManager spatial query is
     // serialized by g_objMgrLock.
     joinPsmIfNeeded();
+    drainDeferredType1Descs();
     g_origPsmOnPathDraw(self, firstPerson, secondPass);
 }
 
 PR_HOOK_ALIGN void* __attribute__((thiscall)) hookPsmCreateInstance(void* self, void* tmpl) {
+    // ParticleInstanceType3::emit spawns child particles directly on g_psmLane;
+    // never drain or pre-resolve geometry off the main thread (hookType1ResolveGeometry defers it).
+    if (g_psmLane.isSameThread()) {
+        return g_origPsmCreateInst(self, tmpl);
+    }
     joinPsmIfNeeded();
-    return g_origPsmCreateInst(self, tmpl);
+    drainDeferredType1Descs();
+    preResolveType1ForTemplate(tmpl, 0);
+    void* inst = g_origPsmCreateInst(self, tmpl);
+    // In case ParticleInstanceType3 ctor lazily resolved its child template at +0x88:
+    preResolveType1ForTemplate(tmpl, 0);
+    return inst;
 }
 
 PR_HOOK_ALIGN void __attribute__((thiscall)) hookPsmRemoveInstance(void* self, void* inst) {
@@ -937,6 +1069,15 @@ struct OalListenerState {
 };
 
 alignas(64) SRWLOCK g_oalLock = SRWLOCK_INIT;
+struct SrwExclusiveGuard {
+    SRWLOCK* lock;
+    explicit SrwExclusiveGuard(SRWLOCK& l) noexcept : lock(&l) {
+        AcquireSRWLockExclusive(lock);
+    }
+    ~SrwExclusiveGuard() noexcept {
+        ReleaseSRWLockExclusive(lock);
+    }
+};
 OalSourceEntry   g_oalSources[kOalSourceSlots] = {};
 uint32_t         g_oalSourceCount = 0u;
 OalListenerState g_oalListener{};
@@ -1071,6 +1212,7 @@ void invalidateOalSourceLocked(OalUint source) noexcept {
 PR_HOOK_ALIGN void __cdecl hookAlSourcef(OalUint source, OalEnum param, OalFloat value) {
     auto fn = reinterpret_cast<FnAlSourcef>(g_origAlSourcef.load(std::memory_order_acquire));
     if (!fn) return;
+    SrwExclusiveGuard guard(g_oalLock);
     if (source == 0u || !std::isfinite(value) ||
         (param == kAl_Gain && value < 0.0f) ||
         (param == kAl_Pitch && value <= 0.0f)) {
@@ -1098,8 +1240,6 @@ PR_HOOK_ALIGN void __cdecl hookAlSourcef(OalUint source, OalEnum param, OalFloat
             return;
     }
 
-    bool skip = false;
-    AcquireSRWLockExclusive(&g_oalLock);
     OalSourceEntry* e = findOrCreateOalSourceLocked(source);
     if (e) {
         float* field = nullptr;
@@ -1119,19 +1259,14 @@ PR_HOOK_ALIGN void __cdecl hookAlSourcef(OalUint source, OalEnum param, OalFloat
         if (field) {
             if ((e->mask & bit) != 0u &&
                 (approx ? gainOrPitchNearEqual(*field, value) : floatBitsEqual(*field, value))) {
-                skip = true;
-            } else {
-                *field = value;
-                e->mask |= bit;
+                g_statOalSkip.fetch_add(1u, std::memory_order_relaxed);
+                return;
             }
+            *field = value;
+            e->mask |= bit;
         }
     }
-    ReleaseSRWLockExclusive(&g_oalLock);
 
-    if (skip) {
-        g_statOalSkip.fetch_add(1u, std::memory_order_relaxed);
-        return;
-    }
     g_statOalCall.fetch_add(1u, std::memory_order_relaxed);
     fn(source, param, value);
 }
@@ -1139,6 +1274,7 @@ PR_HOOK_ALIGN void __cdecl hookAlSourcef(OalUint source, OalEnum param, OalFloat
 PR_HOOK_ALIGN void __cdecl hookAlSourcefv(OalUint source, OalEnum param, const OalFloat* values) {
     auto fn = reinterpret_cast<FnAlSourcefv>(g_origAlSourcefv.load(std::memory_order_acquire));
     if (!fn) return;
+    SrwExclusiveGuard guard(g_oalLock);
     if (source == 0u || !values ||
         !std::isfinite(values[0]) || !std::isfinite(values[1]) || !std::isfinite(values[2])) {
         g_statOalCall.fetch_add(1u, std::memory_order_relaxed);
@@ -1157,28 +1293,21 @@ PR_HOOK_ALIGN void __cdecl hookAlSourcefv(OalUint source, OalEnum param, const O
             return;
     }
 
-    bool skip = false;
-    AcquireSRWLockExclusive(&g_oalLock);
     OalSourceEntry* e = findOrCreateOalSourceLocked(source);
     if (e) {
         float* field = (param == kAl_Position) ? e->pos
                      : (param == kAl_Velocity) ? e->vel
                      : e->dir;
         if ((e->mask & bit) != 0u && vec3NearEqual(field, values)) {
-            skip = true;
-        } else {
-            field[0] = values[0];
-            field[1] = values[1];
-            field[2] = values[2];
-            e->mask |= bit;
+            g_statOalSkip.fetch_add(1u, std::memory_order_relaxed);
+            return;
         }
+        field[0] = values[0];
+        field[1] = values[1];
+        field[2] = values[2];
+        e->mask |= bit;
     }
-    ReleaseSRWLockExclusive(&g_oalLock);
 
-    if (skip) {
-        g_statOalSkip.fetch_add(1u, std::memory_order_relaxed);
-        return;
-    }
     g_statOalCall.fetch_add(1u, std::memory_order_relaxed);
     fn(source, param, values);
 }
@@ -1186,6 +1315,7 @@ PR_HOOK_ALIGN void __cdecl hookAlSourcefv(OalUint source, OalEnum param, const O
 PR_HOOK_ALIGN void __cdecl hookAlSourcei(OalUint source, OalEnum param, OalInt value) {
     auto fn = reinterpret_cast<FnAlSourcei>(g_origAlSourcei.load(std::memory_order_acquire));
     if (!fn) return;
+    SrwExclusiveGuard guard(g_oalLock);
     if (source == 0u) {
         g_statOalCall.fetch_add(1u, std::memory_order_relaxed);
         fn(source, param, value);
@@ -1194,9 +1324,7 @@ PR_HOOK_ALIGN void __cdecl hookAlSourcei(OalUint source, OalEnum param, OalInt v
 
     // NEVER skip AL_BUFFER — invalidate cached source state when buffer attachment changes.
     if (param == kAl_Buffer) {
-        AcquireSRWLockExclusive(&g_oalLock);
         invalidateOalSourceLocked(source);
-        ReleaseSRWLockExclusive(&g_oalLock);
         g_statOalCall.fetch_add(1u, std::memory_order_relaxed);
         fn(source, param, value);
         return;
@@ -1213,24 +1341,17 @@ PR_HOOK_ALIGN void __cdecl hookAlSourcei(OalUint source, OalEnum param, OalInt v
         return;
     }
 
-    bool skip = false;
-    AcquireSRWLockExclusive(&g_oalLock);
     OalSourceEntry* e = findOrCreateOalSourceLocked(source);
     if (e) {
         OalInt* field = (param == kAl_Looping) ? &e->looping : &e->sourceRelative;
         if ((e->mask & bit) != 0u && *field == value) {
-            skip = true;
-        } else {
-            *field = value;
-            e->mask |= bit;
+            g_statOalSkip.fetch_add(1u, std::memory_order_relaxed);
+            return;
         }
+        *field = value;
+        e->mask |= bit;
     }
-    ReleaseSRWLockExclusive(&g_oalLock);
 
-    if (skip) {
-        g_statOalSkip.fetch_add(1u, std::memory_order_relaxed);
-        return;
-    }
     g_statOalCall.fetch_add(1u, std::memory_order_relaxed);
     fn(source, param, value);
 }
@@ -1238,26 +1359,20 @@ PR_HOOK_ALIGN void __cdecl hookAlSourcei(OalUint source, OalEnum param, OalInt v
 PR_HOOK_ALIGN void __cdecl hookAlListenerf(OalEnum param, OalFloat value) {
     auto fn = reinterpret_cast<FnAlListenerf>(g_origAlListenerf.load(std::memory_order_acquire));
     if (!fn) return;
+    SrwExclusiveGuard guard(g_oalLock);
     if (param != kAl_Gain || !std::isfinite(value)) {
         g_statOalCall.fetch_add(1u, std::memory_order_relaxed);
         fn(param, value);
         return;
     }
 
-    bool skip = false;
-    AcquireSRWLockExclusive(&g_oalLock);
     if (g_oalListener.hasGain && gainOrPitchNearEqual(g_oalListener.gain, value)) {
-        skip = true;
-    } else {
-        g_oalListener.gain = value;
-        g_oalListener.hasGain = true;
-    }
-    ReleaseSRWLockExclusive(&g_oalLock);
-
-    if (skip) {
         g_statOalSkip.fetch_add(1u, std::memory_order_relaxed);
         return;
     }
+    g_oalListener.gain = value;
+    g_oalListener.hasGain = true;
+
     g_statOalCall.fetch_add(1u, std::memory_order_relaxed);
     fn(param, value);
 }
@@ -1265,31 +1380,29 @@ PR_HOOK_ALIGN void __cdecl hookAlListenerf(OalEnum param, OalFloat value) {
 PR_HOOK_ALIGN void __cdecl hookAlListenerfv(OalEnum param, const OalFloat* values) {
     auto fn = reinterpret_cast<FnAlListenerfv>(g_origAlListenerfv.load(std::memory_order_acquire));
     if (!fn) return;
+    SrwExclusiveGuard guard(g_oalLock);
     if (!values) {
         g_statOalCall.fetch_add(1u, std::memory_order_relaxed);
         fn(param, values);
         return;
     }
 
-    bool skip = false;
     if (param == kAl_Position || param == kAl_Velocity) {
         if (!std::isfinite(values[0]) || !std::isfinite(values[1]) || !std::isfinite(values[2])) {
             g_statOalCall.fetch_add(1u, std::memory_order_relaxed);
             fn(param, values);
             return;
         }
-        AcquireSRWLockExclusive(&g_oalLock);
         bool& has = (param == kAl_Position) ? g_oalListener.hasPos : g_oalListener.hasVel;
         float* dst = (param == kAl_Position) ? g_oalListener.pos : g_oalListener.vel;
         if (has && vec3NearEqual(dst, values)) {
-            skip = true;
-        } else {
-            dst[0] = values[0];
-            dst[1] = values[1];
-            dst[2] = values[2];
-            has = true;
+            g_statOalSkip.fetch_add(1u, std::memory_order_relaxed);
+            return;
         }
-        ReleaseSRWLockExclusive(&g_oalLock);
+        dst[0] = values[0];
+        dst[1] = values[1];
+        dst[2] = values[2];
+        has = true;
     } else if (param == kAl_Orientation) {
         for (int i = 0; i < 6; ++i) {
             if (!std::isfinite(values[i])) {
@@ -1298,26 +1411,20 @@ PR_HOOK_ALIGN void __cdecl hookAlListenerfv(OalEnum param, const OalFloat* value
                 return;
             }
         }
-        AcquireSRWLockExclusive(&g_oalLock);
         if (g_oalListener.hasOri &&
             vec3NearEqual(g_oalListener.ori, values, 1e-6f) &&
             vec3NearEqual(g_oalListener.ori + 3, values + 3, 1e-6f)) {
-            skip = true;
-        } else {
-            std::memcpy(g_oalListener.ori, values, sizeof(g_oalListener.ori));
-            g_oalListener.hasOri = true;
+            g_statOalSkip.fetch_add(1u, std::memory_order_relaxed);
+            return;
         }
-        ReleaseSRWLockExclusive(&g_oalLock);
+        std::memcpy(g_oalListener.ori, values, sizeof(g_oalListener.ori));
+        g_oalListener.hasOri = true;
     } else {
         g_statOalCall.fetch_add(1u, std::memory_order_relaxed);
         fn(param, values);
         return;
     }
 
-    if (skip) {
-        g_statOalSkip.fetch_add(1u, std::memory_order_relaxed);
-        return;
-    }
     g_statOalCall.fetch_add(1u, std::memory_order_relaxed);
     fn(param, values);
 }
@@ -1325,6 +1432,7 @@ PR_HOOK_ALIGN void __cdecl hookAlListenerfv(OalEnum param, const OalFloat* value
 PR_HOOK_ALIGN void __cdecl hookAlListener3f(OalEnum param, OalFloat v1, OalFloat v2, OalFloat v3) {
     auto fn = reinterpret_cast<FnAlListener3f>(g_origAlListener3f.load(std::memory_order_acquire));
     if (!fn) return;
+    SrwExclusiveGuard guard(g_oalLock);
     if ((param != kAl_Position && param != kAl_Velocity) ||
         !std::isfinite(v1) || !std::isfinite(v2) || !std::isfinite(v3)) {
         g_statOalCall.fetch_add(1u, std::memory_order_relaxed);
@@ -1333,24 +1441,17 @@ PR_HOOK_ALIGN void __cdecl hookAlListener3f(OalEnum param, OalFloat v1, OalFloat
     }
 
     const float v[3] = { v1, v2, v3 };
-    bool skip = false;
-    AcquireSRWLockExclusive(&g_oalLock);
     bool& has = (param == kAl_Position) ? g_oalListener.hasPos : g_oalListener.hasVel;
     float* dst = (param == kAl_Position) ? g_oalListener.pos : g_oalListener.vel;
     if (has && vec3NearEqual(dst, v)) {
-        skip = true;
-    } else {
-        dst[0] = v1;
-        dst[1] = v2;
-        dst[2] = v3;
-        has = true;
-    }
-    ReleaseSRWLockExclusive(&g_oalLock);
-
-    if (skip) {
         g_statOalSkip.fetch_add(1u, std::memory_order_relaxed);
         return;
     }
+    dst[0] = v1;
+    dst[1] = v2;
+    dst[2] = v3;
+    has = true;
+
     g_statOalCall.fetch_add(1u, std::memory_order_relaxed);
     fn(param, v1, v2, v3);
 }
@@ -1359,41 +1460,44 @@ PR_HOOK_ALIGN OalEnum __cdecl hookEaxSet(
     const void* propSetGuid, OalUint prop, OalUint source, void* value, OalUint size) {
     auto fn = reinterpret_cast<FnEaxSet>(g_origEaxSet.load(std::memory_order_acquire));
     if (!fn) return 0;
-    if (!propSetGuid || !value || size == 0u || size > kOalMaxEaxBytes ||
-        prop == 0u || (prop & 0x80000000u) != 0u) {
+    SrwExclusiveGuard guard(g_oalLock);
+    const bool deferredOrInvalid = (prop == 0u || (prop & 0x80000000u) != 0u);
+    if (!propSetGuid || !value || size == 0u || size > kOalMaxEaxBytes || deferredOrInvalid) {
+        if (deferredOrInvalid || size > kOalMaxEaxBytes) {
+            if (source != 0u) {
+                if (OalSourceEntry* e = findOalSourceLocked(source)) {
+                    e->mask &= ~kOalBit_Eax;
+                }
+            } else {
+                g_oalListener.hasEax = false;
+            }
+        }
         g_statEaxCall.fetch_add(1u, std::memory_order_relaxed);
         return fn(propSetGuid, prop, source, value, size);
     }
 
-    bool skip = false;
-    AcquireSRWLockExclusive(&g_oalLock);
     if (source != 0u) {
         OalSourceEntry* e = findOalSourceLocked(source);
         if (e && (e->mask & kOalBit_Eax) != 0u &&
             e->eaxProp == prop && e->eaxSize == size &&
             std::memcmp(e->eaxGuid, propSetGuid, 16u) == 0 &&
             std::memcmp(e->eaxData, value, size) == 0) {
-            skip = true;
+            g_statEaxSkip.fetch_add(1u, std::memory_order_relaxed);
+            return 0; // AL_NO_ERROR
         }
     } else {
         if (g_oalListener.hasEax &&
             g_oalListener.eaxProp == prop && g_oalListener.eaxSize == size &&
             std::memcmp(g_oalListener.eaxGuid, propSetGuid, 16u) == 0 &&
             std::memcmp(g_oalListener.eaxData, value, size) == 0) {
-            skip = true;
+            g_statEaxSkip.fetch_add(1u, std::memory_order_relaxed);
+            return 0; // AL_NO_ERROR
         }
-    }
-    ReleaseSRWLockExclusive(&g_oalLock);
-
-    if (skip) {
-        g_statEaxSkip.fetch_add(1u, std::memory_order_relaxed);
-        return 0; // AL_NO_ERROR
     }
 
     g_statEaxCall.fetch_add(1u, std::memory_order_relaxed);
     const OalEnum res = fn(propSetGuid, prop, source, value, size);
     if (res == 0) {
-        AcquireSRWLockExclusive(&g_oalLock);
         if (source != 0u) {
             OalSourceEntry* e = findOrCreateOalSourceLocked(source);
             if (e) {
@@ -1410,7 +1514,6 @@ PR_HOOK_ALIGN OalEnum __cdecl hookEaxSet(
             std::memcpy(g_oalListener.eaxData, value, size);
             g_oalListener.hasEax = true;
         }
-        ReleaseSRWLockExclusive(&g_oalLock);
     }
     return res;
 }
@@ -1418,61 +1521,59 @@ PR_HOOK_ALIGN OalEnum __cdecl hookEaxSet(
 PR_HOOK_ALIGN void __cdecl hookAlGenSources(OalSizei n, OalUint* sources) {
     auto fn = reinterpret_cast<FnAlGenSources>(g_origAlGenSources.load(std::memory_order_acquire));
     if (!fn) return;
+    SrwExclusiveGuard guard(g_oalLock);
     fn(n, sources);
     if (n > 0 && sources) {
-        AcquireSRWLockExclusive(&g_oalLock);
         for (OalSizei i = 0; i < n; ++i) {
             invalidateOalSourceLocked(sources[i]);
         }
-        ReleaseSRWLockExclusive(&g_oalLock);
     }
 }
 
 PR_HOOK_ALIGN void __cdecl hookAlDeleteSources(OalSizei n, const OalUint* sources) {
     auto fn = reinterpret_cast<FnAlDeleteSources>(g_origAlDeleteSources.load(std::memory_order_acquire));
+    SrwExclusiveGuard guard(g_oalLock);
     if (n > 0 && sources) {
-        AcquireSRWLockExclusive(&g_oalLock);
         for (OalSizei i = 0; i < n; ++i) {
             invalidateOalSourceLocked(sources[i]);
         }
-        ReleaseSRWLockExclusive(&g_oalLock);
     }
     if (fn) fn(n, sources);
 }
 
 PR_HOOK_ALIGN void __cdecl hookAlSourceStop(OalUint source) {
     auto fn = reinterpret_cast<FnAlSourceOp>(g_origAlSourceStop.load(std::memory_order_acquire));
+    SrwExclusiveGuard guard(g_oalLock);
     if (source != 0u) {
-        AcquireSRWLockExclusive(&g_oalLock);
         invalidateOalSourceLocked(source);
-        ReleaseSRWLockExclusive(&g_oalLock);
     }
     if (fn) fn(source);
 }
 
 PR_HOOK_ALIGN void __cdecl hookAlSourceRewind(OalUint source) {
     auto fn = reinterpret_cast<FnAlSourceOp>(g_origAlSourceRewind.load(std::memory_order_acquire));
+    SrwExclusiveGuard guard(g_oalLock);
     if (source != 0u) {
-        AcquireSRWLockExclusive(&g_oalLock);
         invalidateOalSourceLocked(source);
-        ReleaseSRWLockExclusive(&g_oalLock);
     }
     if (fn) fn(source);
 }
 
 PR_HOOK_ALIGN OalBoolean __cdecl hookAlcMakeCtxCur(void* ctx) {
     auto fn = reinterpret_cast<FnAlcMakeCtxCur>(g_origAlcMakeCtxCur.load(std::memory_order_acquire));
-    clearOalDedupCache();
+    SrwExclusiveGuard guard(g_oalLock);
+    clearOalCacheLocked();
     const OalBoolean res = fn ? fn(ctx) : 0;
-    clearOalDedupCache();
+    clearOalCacheLocked();
     return res;
 }
 
 PR_HOOK_ALIGN void __cdecl hookAlcDestroyCtx(void* ctx) {
     auto fn = reinterpret_cast<FnAlcDestroyCtx>(g_origAlcDestroyCtx.load(std::memory_order_acquire));
-    clearOalDedupCache();
+    SrwExclusiveGuard guard(g_oalLock);
+    clearOalCacheLocked();
     if (fn) fn(ctx);
-    clearOalDedupCache();
+    clearOalCacheLocked();
 }
 
 bool validateBfAudioModule(HMODULE mod) noexcept {
@@ -1626,6 +1727,15 @@ PR_HOOK_ALIGN int __attribute__((thiscall)) hookBfSoundOpen(
     const int ret = reinterpret_cast<Fn>(g_origSoundGuards[7])(self, a0, a1, a2);
     ensureOpenALDedupHooked();
     return ret;
+}
+
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookBfSoundHandleEvent(
+    void* self, uint32_t cat, uint32_t ev, void* node, void* data) {
+    joinSoundIfNeeded();
+    if (cat == 5u && ev == 3u) {
+        g_pendingSound.valid = false;
+    }
+    g_origSoundHandleEvent(self, cat, ev, node, data);
 }
 
 PR_HOOK_ALIGN void __attribute__((thiscall)) hookSoundUpdateDemo(void* self, int steps, const Mat4* listener,
@@ -1793,6 +1903,9 @@ bool installOverlapHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Log
     }
 
     int psmReclassOk = 0;
+    int rvFarOk = 0;
+    int type1ResolveOk = 0;
+    int renderSceneOk = 0;
     if (patchPsmGuards && psmOk == 8) {
         g_origPsmQueueReclass = reinterpret_cast<FnPsmQueueReclass>(g_rendBase + kFn_PSM_QueueReclassification);
         const uintptr_t reclassSites[5] = {
@@ -1808,13 +1921,40 @@ bool installOverlapHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Log
                 ++psmReclassOk;
             }
         }
-        if (psmReclassOk == 5) {
+        // P0-3: Intercept RenderView::setFarPlane/getFarPlane on g_psmLane.
+        auto* rvVt = reinterpret_cast<void**>(g_rendBase + kVtable_RenderView);
+        if (patchVtableSlotRva(rvVt, static_cast<size_t>(kSlot_RenderView_SetFarPlane),
+                               g_rendBase, kFn_RenderView_SetFarPlane,
+                               reinterpret_cast<const void*>(&hookRenderViewSetFarPlane),
+                               &orig, logFn, "RenderView::setFarPlane")) {
+            g_origRenderViewSetFarPlane = reinterpret_cast<FnRenderViewSetFar>(orig);
+            ++rvFarOk;
+        }
+        if (patchVtableSlotRva(rvVt, static_cast<size_t>(kSlot_RenderView_GetFarPlane),
+                               g_rendBase, kFn_RenderView_GetFarPlane,
+                               reinterpret_cast<const void*>(&hookRenderViewGetFarPlane),
+                               &orig, logFn, "RenderView::getFarPlane")) {
+            g_origRenderViewGetFarPlane = reinterpret_cast<FnRenderViewGetFar>(orig);
+            ++rvFarOk;
+        }
+        // P0-4: Defer off-main-thread Type1 particle resolveGeometry calls.
+        void* origType1 = nullptr;
+        if (patchRel32Call(g_rendBase + kCallSite_PSM_Type1ResolveGeom,
+                           reinterpret_cast<uintptr_t>(g_rendBase + kFn_PSM_Type1ResolveGeom),
+                           reinterpret_cast<const void*>(&hookType1ResolveGeometry),
+                           &origType1, logFn, "PSM::type1ResolveGeom")) {
+            g_origType1ResolveGeom = reinterpret_cast<FnType1ResolveGeom>(origType1);
+            type1ResolveOk = 1;
+        }
+        if (psmReclassOk == 5 && rvFarOk == 2 && type1ResolveOk == 1) {
             g_psmLane.start(THREAD_PRIORITY_NORMAL, 150u);
         }
     }
 
     int soundOk = 0;
     int soundGuardsOk = 0;
+    int soundEventOk = 0;
+    int hudPaintOk = 0;
     if (exeBase) {
         using namespace proffsets::exe;
         auto* sndVt = reinterpret_cast<void**>(exeBase + kVtable_BF2Sound);
@@ -1827,28 +1967,41 @@ bool installOverlapHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Log
             g_origSoundUpdateDemo = reinterpret_cast<FnSoundUpdateDemo>(orig);
             ++soundOk;
         }
-        // Guard BfSound mutator vtable slots so HUD/UI playSound, createSound, tinnitus/mandown,
-        // wind, mute/volume, loadMusic, open, or ~BfSound always join g_soundLane first.
+        // Guard BfSound mutator/raycast vtable slots so HUD/UI playSound, createSound, add/tweak,
+        // triggers, properties, reverb, isOutdoors, tinnitus/mandown, wind, mute/volume, loadMusic,
+        // open, or ~BfSound always join g_soundLane first.
         static const SoundGuardDesc kSoundGuards[kNumSoundGuards] = {
-            {  4u, 0x3E1520u,         reinterpret_cast<const void*>(&soundGuardThunk< 0, true,  void*,   uint32_t>),              "BfSound::dtor" },
-            {  7u, 0x3DE130u,         reinterpret_cast<const void*>(&soundGuardThunk< 1, false, void*,   void*, void*>),          "BfSound::createSound" },
-            {  8u, 0x3DE1B0u,         reinterpret_cast<const void*>(&soundGuardThunk< 2, false, void>),                           "BfSound::loadFiles" },
-            { 10u, 0x3DE210u,         reinterpret_cast<const void*>(&soundGuardThunk< 3, false, void,    int>),                   "BfSound::playInt" },
-            { 11u, 0x3DE250u,         reinterpret_cast<const void*>(&soundGuardThunk< 4, false, void,    const void*>),           "BfSound::playStr" },
-            { 12u, 0x3DE230u,         reinterpret_cast<const void*>(&soundGuardThunk< 5, false, void,    int>),                   "BfSound::stopInt" },
-            { 13u, 0x3DE270u,         reinterpret_cast<const void*>(&soundGuardThunk< 6, false, void,    const void*>),           "BfSound::stopStr" },
-            { 19u, kFn_BF2Sound_Open, reinterpret_cast<const void*>(&hookBfSoundOpen),                                             "BfSound::open" },
-            { 29u, 0x3DE490u,         reinterpret_cast<const void*>(&soundGuardThunk< 8, false, void>),                           "BfSound::startTinnitus" },
-            { 30u, 0x3DE4E0u,         reinterpret_cast<const void*>(&soundGuardThunk< 9, false, void>),                           "BfSound::stopTinnitus" },
-            { 31u, 0x3DE520u,         reinterpret_cast<const void*>(&soundGuardThunk<10, false, void>),                           "BfSound::startManDown" },
-            { 32u, 0x3DE570u,         reinterpret_cast<const void*>(&soundGuardThunk<11, false, void>),                           "BfSound::stopManDown" },
-            { 34u, 0x3DE670u,         reinterpret_cast<const void*>(&soundGuardThunk<12, false, void>),                           "BfSound::startWind" },
-            { 35u, 0x3DE690u,         reinterpret_cast<const void*>(&soundGuardThunk<13, false, void>),                           "BfSound::stopWind" },
-            { 41u, 0x3DE7B0u,         reinterpret_cast<const void*>(&soundGuardThunk<14, false, void>),                           "BfSound::mute" },
-            { 42u, 0x3DE7F0u,         reinterpret_cast<const void*>(&soundGuardThunk<15, false, void>),                           "BfSound::unmute" },
-            { 43u, 0x3DE820u,         reinterpret_cast<const void*>(&soundGuardThunk<16, false, void,    int, float>),            "BfSound::setVolGroup" },
-            { 45u, 0x3DE890u,         reinterpret_cast<const void*>(&soundGuardThunk<17, false, void,    int, uint8_t>),          "BfSound::setMuteState" },
-            { 48u, 0x3DE8F0u,         reinterpret_cast<const void*>(&soundGuardThunk<18, false, uint8_t, const void*>),           "BfSound::loadMusic" },
+            {  4u, 0x3E1520u,         reinterpret_cast<const void*>(&soundGuardThunk< 0, true,  void*,   uint32_t>),                                     "BfSound::dtor" },
+            {  7u, 0x3DE130u,         reinterpret_cast<const void*>(&soundGuardThunk< 1, false, void*,   void*, void*>),                                 "BfSound::createSound" },
+            {  8u, 0x3DE1B0u,         reinterpret_cast<const void*>(&soundGuardThunk< 2, false, void>),                                                  "BfSound::loadFiles" },
+            { 10u, 0x3DE210u,         reinterpret_cast<const void*>(&soundGuardThunk< 3, false, void,    int>),                                          "BfSound::playInt" },
+            { 11u, 0x3DE250u,         reinterpret_cast<const void*>(&soundGuardThunk< 4, false, void,    const void*>),                                  "BfSound::playStr" },
+            { 12u, 0x3DE230u,         reinterpret_cast<const void*>(&soundGuardThunk< 5, false, void,    int>),                                          "BfSound::stopInt" },
+            { 13u, 0x3DE270u,         reinterpret_cast<const void*>(&soundGuardThunk< 6, false, void,    const void*>),                                  "BfSound::stopStr" },
+            { 19u, kFn_BF2Sound_Open, reinterpret_cast<const void*>(&hookBfSoundOpen),                                                                    "BfSound::open" },
+            { 29u, 0x3DE490u,         reinterpret_cast<const void*>(&soundGuardThunk< 8, false, void>),                                                  "BfSound::startTinnitus" },
+            { 30u, 0x3DE4E0u,         reinterpret_cast<const void*>(&soundGuardThunk< 9, false, void>),                                                  "BfSound::stopTinnitus" },
+            { 31u, 0x3DE520u,         reinterpret_cast<const void*>(&soundGuardThunk<10, false, void>),                                                  "BfSound::startManDown" },
+            { 32u, 0x3DE570u,         reinterpret_cast<const void*>(&soundGuardThunk<11, false, void>),                                                  "BfSound::stopManDown" },
+            { 34u, 0x3DE670u,         reinterpret_cast<const void*>(&soundGuardThunk<12, false, void>),                                                  "BfSound::startWind" },
+            { 35u, 0x3DE690u,         reinterpret_cast<const void*>(&soundGuardThunk<13, false, void>),                                                  "BfSound::stopWind" },
+            { 41u, 0x3DE7B0u,         reinterpret_cast<const void*>(&soundGuardThunk<14, false, void>),                                                  "BfSound::mute" },
+            { 42u, 0x3DE7F0u,         reinterpret_cast<const void*>(&soundGuardThunk<15, false, void>),                                                  "BfSound::unmute" },
+            { 43u, 0x3DE820u,         reinterpret_cast<const void*>(&soundGuardThunk<16, false, void,    int, float>),                                   "BfSound::setVolGroup" },
+            { 45u, 0x3DE890u,         reinterpret_cast<const void*>(&soundGuardThunk<17, false, void,    int, uint8_t>),                                 "BfSound::setMuteState" },
+            { 48u, 0x3DE8F0u,         reinterpret_cast<const void*>(&soundGuardThunk<18, false, uint8_t, const void*>),                                  "BfSound::loadMusic" },
+            // Wave 2 (P1-2): remaining 11 BfSound mutator/raycast slots
+            { 17u, 0x3DF980u,         reinterpret_cast<const void*>(&soundGuardThunk<19, false, void,    const void*>),                                  "BfSound::addSound" },
+            { 18u, 0x3DFE40u,         reinterpret_cast<const void*>(&soundGuardThunk<20, false, void,    const void*, const void*, float, uint8_t>),     "BfSound::addMenuSound" },
+            { 21u, 0x3DE310u,         reinterpret_cast<const void*>(&soundGuardThunk<21, false, void,    const void*>),                                  "BfSound::addTrigger" },
+            { 22u, 0x3DE380u,         reinterpret_cast<const void*>(&soundGuardThunk<22, false, void,    void*>),                                        "BfSound::removeTrigger" },
+            { 24u, 0x3DE3B0u,         reinterpret_cast<const void*>(&soundGuardThunk<23, false, void,    const void*, float>),                           "BfSound::setProperty" },
+            { 26u, 0x3DE450u,         reinterpret_cast<const void*>(&soundGuardThunk<24, false, void,    const void*>),                                  "BfSound::setReverb" },
+            { 27u, 0x3DF8D0u,         reinterpret_cast<const void*>(&soundGuardThunk<25, false, void,    const void*, float, float, float, float>),      "BfSound::tinnitusSetup" },
+            { 33u, 0x3DE5B0u,         reinterpret_cast<const void*>(&soundGuardThunk<26, false, void,    const void*, float>),                           "BfSound::windSetup" },
+            { 36u, 0x3DF060u,         reinterpret_cast<const void*>(&soundGuardThunk<27, false, uint8_t, const void*>),                                  "BfSound::isOutdoors" },
+            { 47u, 0x3DE8B0u,         reinterpret_cast<const void*>(&soundGuardThunk<28, false, void,    const void*, float, float, float, float, float, float>), "BfSound::tweakTemplate" },
+            { 49u, 0x3DE960u,         reinterpret_cast<const void*>(&soundGuardThunk<29, false, void>),                                                  "BfSound::setForceUpdate" },
         };
         for (size_t i = 0u; i < kNumSoundGuards; ++i) {
             const SoundGuardDesc& g = kSoundGuards[i];
@@ -1856,6 +2009,23 @@ bool installOverlapHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Log
                 g_origSoundGuards[i] = orig;
                 ++soundGuardsOk;
             }
+        }
+        // P1-2: Guard BfSound::handleEvent (IEventListener slot 0).
+        if (patchVtableSlotRva(reinterpret_cast<void**>(exeBase + kVtable_BF2Sound_Event), 0u,
+                               exeBase, kFn_BF2Sound_HandleEvent,
+                               reinterpret_cast<const void*>(&hookBfSoundHandleEvent),
+                               &orig, logFn, "BfSound::handleEvent")) {
+            g_origSoundHandleEvent = reinterpret_cast<FnSoundHandleEvent>(orig);
+            soundEventOk = 1;
+        }
+        // P0-2: Join g_soundLane before BF2HudManager::paint().
+        if (patchVtableSlotRva(reinterpret_cast<void**>(exeBase + kVtable_BF2HudManager),
+                               static_cast<size_t>(kSlot_HudMgr_Paint),
+                               exeBase, kFn_HudMgr_Paint,
+                               reinterpret_cast<const void*>(&hookHudMgrPaint),
+                               &orig, logFn, "HudMgr::paint")) {
+            g_origHudMgrPaint = reinterpret_cast<FnHudMgrPaint>(orig);
+            hudPaintOk = 1;
         }
 
         if (soundOk == 1) {
@@ -1867,9 +2037,21 @@ bool installOverlapHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Log
                 g_origCalcRoomRatio = reinterpret_cast<FnCalcRoomRatio>(origRoom);
                 g_roomRatioHooked = true;
             }
-            if (soundGuardsOk == static_cast<int>(kNumSoundGuards)) {
+            if (soundGuardsOk == static_cast<int>(kNumSoundGuards) && soundEventOk == 1 && hudPaintOk == 1) {
                 g_soundLane.start(THREAD_PRIORITY_NORMAL, 150u);
             }
+        }
+    }
+
+    // P2-1: Guard secondary Renderer::renderScene passes so neither lane stays unjoined across them.
+    if (g_psmLane.active() || g_soundLane.active()) {
+        auto* rendVt = reinterpret_cast<void**>(g_rendBase + kVtable_Renderer_Primary);
+        if (patchVtableSlotRva(rendVt, static_cast<size_t>(kSlot_Renderer_RenderScene),
+                               g_rendBase, kFn_Renderer_RenderScene,
+                               reinterpret_cast<const void*>(&hookRendererRenderScene),
+                               &orig, logFn, "Renderer::renderScene")) {
+            g_origRendererRenderScene = reinterpret_cast<FnRendererRenderScene>(orig);
+            renderSceneOk = 1;
         }
     }
 
@@ -1877,35 +2059,41 @@ bool installOverlapHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Log
     if (exeBase && (g_psmLane.active() || g_soundLane.active())) {
         using namespace proffsets::exe;
         auto* omVtbl = reinterpret_cast<void**>(exeBase + kVtable_ObjectManager);
-        if (patchVtableSlotRva(omVtbl, static_cast<size_t>(kSlot_ObjMgr_Query3C), exeBase, kFn_ObjMgr_Query3C,
-                               reinterpret_cast<const void*>(&hookObjMgrQuery3C), &orig, logFn, "ObjMgr::q3C")) {
-            g_origObjMgrQuery3C = reinterpret_cast<FnObjMgrQuery7>(orig);
-            ++objMgrOk;
-        }
-        if (patchVtableSlotRva(omVtbl, static_cast<size_t>(kSlot_ObjMgr_Query64), exeBase, kFn_ObjMgr_Query64,
-                               reinterpret_cast<const void*>(&hookObjMgrQuery64), &orig, logFn, "ObjMgr::q64")) {
-            g_origObjMgrQuery64 = reinterpret_cast<FnObjMgrQuery4>(orig);
-            ++objMgrOk;
-        }
-        if (patchVtableSlotRva(omVtbl, static_cast<size_t>(kSlot_ObjMgr_TestRay), exeBase, kFn_ObjMgr_TestRay,
-                               reinterpret_cast<const void*>(&hookObjMgrTestRay), &orig, logFn, "ObjMgr::testRay")) {
-            g_origObjMgrTestRay = reinterpret_cast<FnObjMgrQuery12>(orig);
-            ++objMgrOk;
-        }
-        if (patchVtableSlotRva(omVtbl, static_cast<size_t>(kSlot_ObjMgr_Query6C), exeBase, kFn_ObjMgr_Query6C,
-                               reinterpret_cast<const void*>(&hookObjMgrQuery6C), &orig, logFn, "ObjMgr::q6C")) {
-            g_origObjMgrQuery6C = reinterpret_cast<FnObjMgrQuery7>(orig);
-            ++objMgrOk;
-        }
-        if (patchVtableSlotRva(omVtbl, static_cast<size_t>(kSlot_ObjMgr_Query70), exeBase, kFn_ObjMgr_Query70,
-                               reinterpret_cast<const void*>(&hookObjMgrQuery70), &orig, logFn, "ObjMgr::q70")) {
-            g_origObjMgrQuery70 = reinterpret_cast<FnObjMgrQuery9>(orig);
-            ++objMgrOk;
-        }
-        if (patchVtableSlotRva(omVtbl, static_cast<size_t>(kSlot_ObjMgr_Query74), exeBase, kFn_ObjMgr_Query74,
-                               reinterpret_cast<const void*>(&hookObjMgrQuery74), &orig, logFn, "ObjMgr::q74")) {
-            g_origObjMgrQuery74 = reinterpret_cast<FnObjMgrQuery5>(orig);
-            ++objMgrOk;
+        using U = uint32_t;
+        static const ObjMgrGuardDesc kObjMgrGuards[kNumObjMgrGuards] = {
+            { static_cast<size_t>(kSlot_ObjMgr_Query3C),  kFn_ObjMgr_Query3C,  false, reinterpret_cast<const void*>(&objMgrGuardThunk< 0, void, U, U, U, U, U, U, U>),                "ObjMgr::q3C" },
+            { static_cast<size_t>(kSlot_ObjMgr_GetFromGrid), kFn_ObjMgr_GetFromGrid, true, reinterpret_cast<const void*>(&objMgrGuardThunk< 1, void, U, U, U, U, U, U>),               "ObjMgr::q40" },
+            { static_cast<size_t>(kSlot_ObjMgr_Query44),  kFn_ObjMgr_Query44,  false, reinterpret_cast<const void*>(&objMgrGuardThunk< 2, void, U, U, U, U>),                         "ObjMgr::q44" },
+            { static_cast<size_t>(kSlot_ObjMgr_Query48),  kFn_ObjMgr_Query48,  false, reinterpret_cast<const void*>(&objMgrGuardThunk< 3, void, U, U>),                               "ObjMgr::q48" },
+            { static_cast<size_t>(kSlot_ObjMgr_GetNoCollFromGrid), kFn_ObjMgr_GetNoCollFromGrid, true, reinterpret_cast<const void*>(&objMgrGuardThunk< 4, void, U, U, U, U, U, U>),   "ObjMgr::q4C" },
+            { static_cast<size_t>(kSlot_ObjMgr_Query50),  kFn_ObjMgr_Query50,  false, reinterpret_cast<const void*>(&objMgrGuardThunk< 5, void, U, U, U, U>),                         "ObjMgr::q50" },
+            { static_cast<size_t>(kSlot_ObjMgr_Query54),  kFn_ObjMgr_Query54,  false, reinterpret_cast<const void*>(&objMgrGuardThunk< 6, void, U, U, U, U>),                         "ObjMgr::q54" },
+            { static_cast<size_t>(kSlot_ObjMgr_ClearGet), kFn_ObjMgr_ClearGet, false, reinterpret_cast<const void*>(&objMgrGuardThunk< 7, void>),                                     "ObjMgr::clearGet" },
+            { static_cast<size_t>(kSlot_ObjMgr_Query5C),  kFn_ObjMgr_Query5C,  false, reinterpret_cast<const void*>(&objMgrGuardThunk< 8, void, U, U, U, U, U, U>),                   "ObjMgr::q5C" },
+            { static_cast<size_t>(kSlot_ObjMgr_Query60),  kFn_ObjMgr_Query60,  false, reinterpret_cast<const void*>(&objMgrGuardThunk< 9, void, U, U, U, U>),                         "ObjMgr::q60" },
+            { static_cast<size_t>(kSlot_ObjMgr_Query64),  kFn_ObjMgr_Query64,  false, reinterpret_cast<const void*>(&objMgrGuardThunk<10, void, U, U, U, U>),                         "ObjMgr::q64" },
+            { static_cast<size_t>(kSlot_ObjMgr_TestRay),  kFn_ObjMgr_TestRay,  false, reinterpret_cast<const void*>(&objMgrGuardThunk<11, U, U, U, U, U, U, U, U, U, U, U, U, U>),     "ObjMgr::testRay" },
+            { static_cast<size_t>(kSlot_ObjMgr_Query6C),  kFn_ObjMgr_Query6C,  false, reinterpret_cast<const void*>(&objMgrGuardThunk<12, U, U, U, U, U, U, U, U>),                   "ObjMgr::q6C" },
+            { static_cast<size_t>(kSlot_ObjMgr_Query70),  kFn_ObjMgr_Query70,  false, reinterpret_cast<const void*>(&objMgrGuardThunk<13, U, U, U, U, U, U, U, U, U, U>),             "ObjMgr::q70" },
+            { static_cast<size_t>(kSlot_ObjMgr_Query74),  kFn_ObjMgr_Query74,  false, reinterpret_cast<const void*>(&objMgrGuardThunk<14, U, U, U, U, U, U>),                         "ObjMgr::q74" },
+            { static_cast<size_t>(kSlot_ObjMgr_Query78),  kFn_ObjMgr_Query78,  false, reinterpret_cast<const void*>(&objMgrGuardThunk<15, void, U, U, U, U, U, U, U>),                "ObjMgr::q78" },
+            { static_cast<size_t>(kSlot_ObjMgr_Query7C),  kFn_ObjMgr_Query7C,  false, reinterpret_cast<const void*>(&objMgrGuardThunk<16, void, U, U, U, U, U, U>),                   "ObjMgr::q7C" },
+            { static_cast<size_t>(kSlot_ObjMgr_Query80),  kFn_ObjMgr_Query80,  false, reinterpret_cast<const void*>(&objMgrGuardThunk<17, void, U, U, U, U, U, U, U>),                "ObjMgr::q80" },
+            { static_cast<size_t>(kSlot_ObjMgr_Query84),  kFn_ObjMgr_Query84,  false, reinterpret_cast<const void*>(&objMgrGuardThunk<18, void, U, U, U, U, U, U>),                   "ObjMgr::q84" },
+            { static_cast<size_t>(kSlot_ObjMgr_QueryAC),  kFn_ObjMgr_QueryAC,  false, reinterpret_cast<const void*>(&objMgrGuardThunk<19, void, U, U, U, U>),                         "ObjMgr::qAC" },
+        };
+        for (size_t i = 0u; i < kNumObjMgrGuards; ++i) {
+            const ObjMgrGuardDesc& g = kObjMgrGuards[i];
+            if (g.allowChain) {
+                if (!isReadable(&omVtbl[g.slot], sizeof(void*)) || omVtbl[g.slot] == nullptr) {
+                    continue;
+                }
+            }
+            const uintptr_t expectedRva = g.allowChain ? 0u : g.rva;
+            if (patchVtableSlotRva(omVtbl, g.slot, exeBase, expectedRva, g.thunk, &orig, logFn, g.name)) {
+                g_origObjMgrGuards[i] = orig;
+                ++objMgrOk;
+            }
         }
     }
 
@@ -1927,18 +2115,21 @@ bool installOverlapHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Log
             g_origWindMgrRemAffector = reinterpret_cast<FnWindMgrMutateAff>(orig);
             ++windMgrOk;
         }
-        if (windMgrOk == 3 && objMgrOk == 6) {
+        if (windMgrOk == 3 && objMgrOk == static_cast<int>(kNumObjMgrGuards)) {
             g_psmDeferredJoinActive = true;
         }
     }
 
     const int psmTarget = patchPsmGuards ? 8 : 2;
     g_enabled = (psmOk == psmTarget) || (soundOk == 1);
-    logFn("overlap hooks installed: psm=%d/%d reclass=%d/5 (lane=%d defer=%d wind=%d/3) sound=%d/1 guards=%d/19 (lane=%d) objMgr=%d/6 occEval=%d/1 oalDedup=%d",
-          psmOk, psmTarget, psmReclassOk, g_psmLane.active() ? 1 : 0,
-          g_psmDeferredJoinActive ? 1 : 0, windMgrOk, soundOk, soundGuardsOk,
-          g_soundLane.active() ? 1 : 0, objMgrOk, g_occEvalHooked ? 1 : 0,
-          g_oalDedupHooked ? 1 : 0);
+    logFn("overlap hooks installed: psm=%d/%d reclass=%d/5 rvFar=%d/2 t1Res=%d/1 rScene=%d/1 (lane=%d defer=%d wind=%d/3) "
+          "sound=%d/1 guards=%d/%u evt=%d/1 hudPaint=%d/1 (lane=%d) objMgr=%d/%u occEval=%d/1 oalDedup=%d",
+          psmOk, psmTarget, psmReclassOk, rvFarOk, type1ResolveOk, renderSceneOk,
+          g_psmLane.active() ? 1 : 0, g_psmDeferredJoinActive ? 1 : 0, windMgrOk,
+          soundOk, soundGuardsOk, static_cast<unsigned>(kNumSoundGuards),
+          soundEventOk, hudPaintOk, g_soundLane.active() ? 1 : 0,
+          objMgrOk, static_cast<unsigned>(kNumObjMgrGuards),
+          g_occEvalHooked ? 1 : 0, g_oalDedupHooked ? 1 : 0);
     return g_enabled || g_occEvalHooked || g_oalDedupHooked;
 }
 
@@ -1980,6 +2171,7 @@ bool onRenderFrameEndOverlapHook() {
     // Always join PSM here too: if beginScene() failed (Alt-Tab / D3DERR_DEVICELOST),
     // ObjectDrawer::enqueue and ParticleMgr::onPathDraw were skipped for this frame.
     const int64_t psmWait = joinPsmIfNeeded();
+    drainDeferredType1Descs();
     if (g_pendingSound.valid) {
         flushPendingSoundSync();
     }
@@ -2000,6 +2192,8 @@ void joinOverlapSound() {
 
 void resetOverlapCaches() {
     joinPsmIfNeeded();
+    std::memset(g_deferredType1Descs, 0, sizeof(g_deferredType1Descs));
+    g_deferredType1Count = 0u;
     g_pendingSound.valid = false;
     joinSoundIfNeeded();
     g_roomRatioCache = RoomRatioCache{};
@@ -2016,6 +2210,12 @@ void shutdownOverlapHooks() {
     g_enabled = false;
     g_psmLane.stop();
     g_soundLane.stop();
+    g_psmSubmitted.store(false, std::memory_order_release);
+    g_soundSubmitted.store(false, std::memory_order_release);
+    g_asyncOverlapActive.store(0u, std::memory_order_release);
+    g_psmWorkerTid.store(0u, std::memory_order_release);
+    g_psmFarOverrideView = nullptr;
+    g_deferredType1Count = 0u;
     g_pendingSound = SoundJobCtx{};
     shutdownOpenALDedupHooks();
 }
