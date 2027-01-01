@@ -1,4 +1,6 @@
 #include "od_internal.h"
+#include "frame_opt.h"
+#include "light_mgr_opt.h"
 
 #include <algorithm>
 #include <cmath>
@@ -51,6 +53,8 @@ constexpr uintptr_t kRva_Rend_VtableDecalObject = 0x221860; // 0x10221860 DecalO
 constexpr uintptr_t kRva_Rend_DecalSetVisible   = 0x1ACB60; // 0x101ACB60 DecalObject::setVisible (slot +0x0C)
 constexpr uintptr_t kOff_Soldier_Kit            = 0x1F0;    // Soldier::m_kit (verified PRBF2.exe 0x0061F542)
 constexpr uintptr_t kOff_Soldier_VehWeak2       = 0x20C;    // Soldier::m_refBlock1D8 (verified PRBF2.exe 0x0061F758)
+constexpr uintptr_t kOff_Object_Id              = 0x10;     // Object::m_objectId (OpenBF2 LayoutAccess::objectId)
+constexpr uintptr_t kRva_Rend_EnsurePartIdentity = 0x079980; // RendDX9 zero-arg local-static Mat4 init (0x10247B60)
 
 using FnODFloat = void (__attribute__((thiscall)) *)(ObjectDrawerRaw*, float);
 using FnObjVoid = void (__attribute__((thiscall)) *)(void*);
@@ -106,6 +110,7 @@ void visDistSoldierWorkerSlice(uint32_t begin, uint32_t end, uint32_t /*workerId
 
 struct SoldierAnimCacheSlot {
     void* ptr = nullptr;
+    uint32_t objId = 0u;
     uint32_t lastFrame = 0;
     uint32_t seenFrame = 0;
     float accumDt = 0.0f;
@@ -446,6 +451,7 @@ inline void runDrawObjectLoop(VC71Vector<void*>& set, GridCullMeta& meta) {
 }
 
 PR_HOOK_ALIGN void __attribute__((thiscall)) hookObjectDrawerUpdateVisible(ObjectDrawerRaw* self, float time) {
+    if (__builtin_expect(!g_lightMgrAttached, 0)) tryAttachLightManagerHook();
     ++g_visFrameCounter;
     const int64_t t0 = g_logEnabled ? qpcNow() : 0;
     g_origUpdateVisible(self, time);
@@ -786,7 +792,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookVisualDistanceUpdate(ObjectDraw
         const bool useCandidates = prevCandValid &&
                                    set->first == g_visDistCandFirst &&
                                    set->size() == g_visDistCandSize;
-        const bool canParallel = g_mtCullPrep && g_addToGridHooked && g_pool && g_pool->active();
+        const bool canParallel = g_mtCullPrep && g_addToGridHooked && isSkelExecAnimsHooked() && g_pool && g_pool->active();
         g_parSoldiers.clear();
 
         auto dispatchOrRunSoldier = [&](void* obj, const uint8_t* sb, int rej, float effDt, float dist) {
@@ -867,11 +873,13 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookVisualDistanceUpdate(ObjectDraw
                         : ((distSq >= (150.0f * 150.0f)) ? 4u
                          : (distSq >= (110.0f * 110.0f)) ? 3u
                                                          : 2u));
+                const uint32_t objId = *reinterpret_cast<const uint32_t*>(sb + kOff_Object_Id);
                 SoldierAnimCacheSlot& slot = lookupSoldierAnimSlot(obj, frame);
                 const uint32_t prevSeen = slot.seenFrame;
                 slot.seenFrame = frame;
-                if (slot.ptr != obj || frame < slot.lastFrame) {
+                if (slot.ptr != obj || slot.objId != objId || frame < slot.lastFrame) {
                     slot.ptr = obj;
+                    slot.objId = objId;
                     slot.lastFrame = frame;
                     slot.accumDt = 0.0f;
                     ++g_statVisSoldiersRun;
@@ -963,7 +971,9 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookVisualDistanceUpdate(ObjectDraw
                 if (cur + 4 < end && cur[4]) {
                     _mm_prefetch(static_cast<const char*>(cur[4]), _MM_HINT_T0);
                 }
-                processObj(*cur);
+                void* obj = *cur;
+                if (!obj) continue;
+                processObj(obj);
             }
         } else {
             void** cur = set->first;
@@ -973,6 +983,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookVisualDistanceUpdate(ObjectDraw
                     _mm_prefetch(static_cast<const char*>(cur[4]), _MM_HINT_T0);
                 }
                 void* obj = *cur;
+                if (!obj) continue;
                 if ((objectFlags(obj) & 0x00001000u) == 0) continue;
                 processObj(obj);
             }
@@ -1036,6 +1047,17 @@ bool installObjectDrawerHooksImpl(HMODULE exeMod, HMODULE rendMod, const Config&
     }
     g_meshBoundsFinalize = reinterpret_cast<FnMeshBoundsFinalize>(
         base + proffsets::renddx9::kFn_MeshBoundsFinalize);
+    // Pre-warm unsynchronized VC7.1 local-static Mat4 initializer (RendDX9+0x079980 -> 0x10247B60)
+    // on the main thread before any parallel 3P soldier worker invokes BundledMesh part transforms.
+    static const uint8_t kEnsurePartIdPrologue[11] = {
+        0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x40, 0xB8, 0x01, 0x00, 0x00, 0x00
+    };
+    uint8_t* ensurePartIdFn = base + kRva_Rend_EnsurePartIdentity;
+    if (isReadable(ensurePartIdFn, sizeof(kEnsurePartIdPrologue)) &&
+        std::memcmp(ensurePartIdFn, kEnsurePartIdPrologue, sizeof(kEnsurePartIdPrologue)) == 0) {
+        using FnEnsurePartId = void* (__cdecl *)();
+        (void)reinterpret_cast<FnEnsurePartId>(ensurePartIdFn)();
+    }
     g_pool = pool;
     g_mtCullPrep = cfg.mtCullPrep;
 

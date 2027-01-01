@@ -1,5 +1,6 @@
 #include "console_opt.h"
 
+#include <atomic>
 #include <cctype>
 #include <cstdint>
 #include <cstring>
@@ -36,8 +37,13 @@ using FnStrAppendStr = VC71String*(__thiscall*)(VC71String* s, const VC71String*
 
 using FnCoGetInt = int(__thiscall*)(void* co);
 using FnCoGetBool = bool(__thiscall*)(void* co);
+using FnCoGetPtr = void*(__thiscall*)(void* co);
 using FnCoExecute = VC71String*(__thiscall*)(void* co, VC71String* retBuf, VC71String* args, int argCount);
-using FnCmdHook = bool(__fastcall*)(const char* line, size_t len);
+using FnCoRegUnreg = bool(__thiscall*)(void* self, void* list);
+
+// Verified retail PRBF2.exe v1.9.0.1 ConsoleObjects mutation RVAs (both __thiscall bool(list&), ret 0x4).
+constexpr uintptr_t kFn_ConsoleObjects_Register   = 0x0C4030; // 0x004C4030
+constexpr uintptr_t kFn_ConsoleObjects_Unregister = 0x0C4290; // 0x004C4290
 
 struct ScratchFrame {
     bool inited = false;
@@ -110,6 +116,13 @@ struct FlatCoIndex {
 
 bool g_installed = false;
 bool g_profileEnabled = false;
+DWORD g_mainThreadId = 0u;
+FnCoRegUnreg g_origCoRegister = nullptr;
+FnCoRegUnreg g_origCoUnregister = nullptr;
+uint8_t* g_coStubPage = nullptr;
+size_t g_coStubUsed = 0u;
+std::atomic<uint32_t> g_coMapGen{0u};
+uint32_t g_indexedCoMapGen = 0xFFFFFFFFu;
 void* g_indexedMgr = nullptr;
 void* g_indexedMapHead = nullptr;
 void* g_indexedMapRoot = nullptr;
@@ -118,6 +131,18 @@ void* g_indexedMapRight = nullptr;
 uint32_t g_indexedMapSize = 0xFFFFFFFFu;
 uint32_t g_indexRebuilds = 0;
 FlatCoIndex g_coIndex;
+
+PR_HOOK_ALIGN bool __fastcall hookCoRegister(void* self, void* /*edx*/, void* list) {
+    const bool ret = g_origCoRegister ? g_origCoRegister(self, list) : false;
+    g_coMapGen.fetch_add(1u, std::memory_order_acq_rel);
+    return ret;
+}
+
+PR_HOOK_ALIGN bool __fastcall hookCoUnregister(void* self, void* /*edx*/, void* list) {
+    const bool ret = g_origCoUnregister ? g_origCoUnregister(self, list) : false;
+    g_coMapGen.fetch_add(1u, std::memory_order_acq_rel);
+    return ret;
+}
 
 inline uint64_t hashLowerConcat(const char* a, size_t na, const char* b, size_t nb) {
     uint64_t h = kFnv1a64Offset;
@@ -229,7 +254,9 @@ bool ensureConsoleObjIndex() {
     auto* mb = reinterpret_cast<uint8_t*>(mgr);
     void* head = *reinterpret_cast<void**>(mb + proffsets::exe::kConsoleObjects_MapHeadOff);
     uint32_t mapSize = *reinterpret_cast<uint32_t*>(mb + proffsets::exe::kConsoleObjects_MapSizeOff);
-    if (mgr == g_indexedMgr && head == g_indexedMapHead && mapSize == g_indexedMapSize) {
+    const uint32_t curGen = g_coMapGen.load(std::memory_order_acquire);
+    if (curGen == g_indexedCoMapGen &&
+        mgr == g_indexedMgr && head == g_indexedMapHead && mapSize == g_indexedMapSize) {
         if (!head) return false;
         auto* hLinks = reinterpret_cast<void* const*>(head);
         if (hLinks[0] == g_indexedMapLeft && hLinks[1] == g_indexedMapRoot &&
@@ -253,6 +280,7 @@ bool ensureConsoleObjIndex() {
 
     g_coIndex.clear();
     if (mapSize == 0) {
+        g_indexedCoMapGen = curGen;
         g_indexedMgr = mgr;
         g_indexedMapHead = head;
         g_indexedMapLeft = curLeft;
@@ -343,6 +371,7 @@ bool ensureConsoleObjIndex() {
         g_coIndex.objs[e.objStart + e.objCount++] = te.co;
     }
 
+    g_indexedCoMapGen = curGen;
     g_indexedMgr = mgr;
     g_indexedMapHead = head;
     g_indexedMapLeft = curLeft;
@@ -579,7 +608,7 @@ CtrlResult tryHandleControlFlow(
         switch (kwLen) {
             case 2:
                 if (c0 == 'i' && toLowerAscii(line[1]) == 'f') {
-                    if (g_fnPushLevel) {
+                    if (levelDepth > 0 && g_fnPushLevel) {
                         bool condVal = false;
                         if (tryEvalCondTokens(self, line, len, kwLen, frame, condVal) && g_fnPushLevel(self)) {
                             auto* newLvl = reinterpret_cast<uint8_t*>(
@@ -635,11 +664,34 @@ CtrlResult tryHandleControlFlow(
 
     if (*noExec > 0) {
         switch (kwLen) {
+            case 2:
+                if (c0 == 'i' && toLowerAscii(line[1]) == 'f') return CtrlResult::NotHandled;
+                break;
+            case 3:
+                if (c0 == 'v' && ieqLit(line, 3, "var", 3)) return CtrlResult::NotHandled;
+                break;
+            case 4:
+                if ((c0 == 'e' && (ieqLit(line, 4, "else", 4) || ieqLit(line, 4, "exit", 4))) ||
+                    (c0 == 'q' && ieqLit(line, 4, "quit", 4))) {
+                    return CtrlResult::NotHandled;
+                }
+                break;
+            case 5:
+                if ((c0 == 'e' && ieqLit(line, 5, "endif", 5)) ||
+                    (c0 == 'w' && ieqLit(line, 5, "while", 5)) ||
+                    (c0 == 'c' && ieqLit(line, 5, "const", 5))) {
+                    return CtrlResult::NotHandled;
+                }
+                break;
             case 6:
-                if (c0 == 'e' && ieqLit(line, 6, "endrem", 6)) return CtrlResult::NotHandled;
+                if ((c0 == 'e' && (ieqLit(line, 6, "elseif", 6) || ieqLit(line, 6, "endrem", 6))) ||
+                    (c0 == 'r' && ieqLit(line, 6, "return", 6))) {
+                    return CtrlResult::NotHandled;
+                }
                 break;
             case 8:
                 if (c0 == 'b' && ieqLit(line, 8, "beginrem", 8)) return tryBeginRem();
+                if (c0 == 'e' && ieqLit(line, 8, "endwhile", 8)) return CtrlResult::NotHandled;
                 break;
             case 14:
                 if (c0 == 'e' && ieqLit(line, 14, "endnoexecution", 14)) {
@@ -653,7 +705,17 @@ CtrlResult tryHandleControlFlow(
             default:
                 break;
         }
-        return doneSkip();
+        if (kwLen >= 2 && c0 == 'v' && line[1] == '_') {
+            return CtrlResult::NotHandled;
+        }
+        if (lvl[proffsets::exe::kConsoleLevel_WhileRecOff] != 0) {
+            return CtrlResult::NotHandled;
+        }
+        if (lvl[proffsets::exe::kConsoleLevel_IfOpenOff] == 0 ||
+            lvl[proffsets::exe::kConsoleLevel_ExecutingOff] != 0) {
+            return doneSkip();
+        }
+        // Otherwise both *noExec > 0 and ifSkipping are active: fall through to ifSkipping below.
     }
 
     // ifSkipping (IfOpenOff != 0 && ExecutingOff == 0)
@@ -911,9 +973,19 @@ bool tryFastDispatchLine(
         return false;
     }
 
+    // Property object guard (PRBF2.exe 0x0069FE71: getObject() at vtable slot 1, +0x04)
+    auto fnGetObj = reinterpret_cast<FnCoGetPtr>(coVt[0x04 / 4]);
+    if (fnGetObj(co) != nullptr) { ++g_fbOther; return false; }
+
     // Type & arg-count validation
     auto fnGetType = reinterpret_cast<FnCoGetInt>(coVt[0x10 / 4]);
-    if (fnGetType(co) == 2 && argCount > 0) { ++g_fbOther; return false; }
+    const int objType = fnGetType(co);
+    if ((objType == 2 && argCount > 0) ||
+        (objType == 3 && argCount == 0) ||
+        ((objType == 1 || objType == 3) && argCount > 1)) {
+        ++g_fbOther;
+        return false;
+    }
     auto fnMinArgs = reinterpret_cast<FnCoGetInt>(coVt[0x24 / 4]);
     auto fnMaxArgs = reinterpret_cast<FnCoGetInt>(coVt[0x28 / 4]);
     if (argCount < fnMinArgs(co) || argCount > fnMaxArgs(co)) { ++g_fbOther; return false; }
@@ -977,7 +1049,8 @@ PR_HOOK_ALIGN void __fastcall hookExecuteLine(
     void* self, void* /*edx*/, const VC71String* cmd, VC71String* out,
     bool outputToConsole, bool outputError, bool addToHistory,
     bool suppressEcho, bool fullAccess) {
-    if (!cmd || outputToConsole || addToHistory || g_recDepth >= kMaxRecDepth) {
+    if (!cmd || cmd == out || outputToConsole || addToHistory || g_recDepth >= kMaxRecDepth ||
+        (g_mainThreadId != 0u && GetCurrentThreadId() != g_mainThreadId)) {
         ++g_fbFlag;
         ++g_fallbacks;
         const int64_t t0 = g_profileEnabled ? qpcNow() : 0;
@@ -995,8 +1068,14 @@ PR_HOOK_ALIGN void __fastcall hookExecuteLine(
         if (g_profileEnabled) g_fbTicks += qpcNow() - t0;
         return;
     }
-    auto cmdHook = reinterpret_cast<FnCmdHook>(
-        *reinterpret_cast<void**>(selfBytes + proffsets::exe::kOldConsole_CmdHookOff));
+    if (*reinterpret_cast<void* const*>(selfBytes + proffsets::exe::kOldConsole_CmdHookOff) != nullptr) {
+        ++g_fbHook;
+        ++g_fallbacks;
+        const int64_t t0 = g_profileEnabled ? qpcNow() : 0;
+        g_origExecLine(self, cmd, out, outputToConsole, outputError, addToHistory, suppressEcho, fullAccess);
+        if (g_profileEnabled) g_fbTicks += qpcNow() - t0;
+        return;
+    }
 
     const size_t totalLen = cmd->size;
     if (totalLen == 0u) return;
@@ -1036,18 +1115,33 @@ PR_HOOK_ALIGN void __fastcall hookExecuteLine(
             continue;
         }
 
-        const char* lp = data + lineStart;
-
-        // Retail handleCommand invokes m_handleCommandHook(rawLine, rawLen) first (e.g. rhooks.dll)
-        if (cmdHook && len < 1020u) {
-            char hookBuf[1024];
-            std::memcpy(hookBuf, lp, len);
-            hookBuf[len] = '\0';
-            if (cmdHook(hookBuf, len)) {
-                ++g_fbHook;
-                continue;
+        // Re-read m_handleCommandHook per line so a mid-script hook registration never double-calls.
+        if (*reinterpret_cast<void* const*>(selfBytes + proffsets::exe::kOldConsole_CmdHookOff) != nullptr) {
+            ++g_fbHook;
+            ++g_fallbacks;
+            const int64_t t0 = g_profileEnabled ? qpcNow() : 0;
+            const size_t remLen = totalLen - lineStart;
+            if (remLen > 0u && data[totalLen - 1u] != '\n') {
+                if (remLen + 1u < 1024u) {
+                    char remBuf[1024];
+                    std::memcpy(remBuf, data + lineStart, remLen);
+                    remBuf[remLen] = '\n';
+                    remBuf[remLen + 1u] = '\0';
+                    assignVc71(frame.singleLine, remBuf, remLen + 1u);
+                } else {
+                    std::string remStr(data + lineStart, remLen);
+                    remStr.push_back('\n');
+                    assignVc71(frame.singleLine, remStr.c_str(), remStr.size());
+                }
+            } else {
+                assignVc71(frame.singleLine, data + lineStart, remLen);
             }
+            g_origExecLine(self, &frame.singleLine, out, outputToConsole, outputError, addToHistory, suppressEcho, fullAccess);
+            if (g_profileEnabled) g_fbTicks += qpcNow() - t0;
+            return;
         }
+
+        const char* lp = data + lineStart;
 
         // Retail handleCommand (0x69EE91) ALWAYS skips `rem ...` first, regardless of level state!
         if (ieqRem(lp, len)) {
@@ -1148,6 +1242,7 @@ PR_HOOK_ALIGN void __fastcall hookExecuteLine(
 
 void invalidateConsoleCache() {
     g_coIndex.clear();
+    g_indexedCoMapGen = 0xFFFFFFFFu;
     g_indexedMgr = nullptr;
     g_indexedMapHead = nullptr;
     g_indexedMapLeft = nullptr;
@@ -1197,6 +1292,26 @@ void installConsoleOptHooks(HMODULE exeMod, const Config& cfg, ConsoleOptLogFn l
         return;
     }
 
+    g_mainThreadId = GetCurrentThreadId();
+
+    static constexpr uint8_t kRegPrologue[9] = { 0x55, 0x8B, 0xEC, 0x81, 0xEC, 0xA8, 0x00, 0x00, 0x00 };
+    static constexpr uint8_t kUnregPrologue[6] = { 0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x7C };
+    const bool regOk = patchDetourWithTrampoline(
+        reinterpret_cast<uint8_t*>(g_exeBase + kFn_ConsoleObjects_Register),
+        kRegPrologue, sizeof(kRegPrologue),
+        reinterpret_cast<const void*>(&hookCoRegister),
+        reinterpret_cast<void**>(&g_origCoRegister), g_coStubPage, g_coStubUsed,
+        logFn, "ConsoleObjects::registerConsoleObjects");
+    const bool unregOk = patchDetourWithTrampoline(
+        reinterpret_cast<uint8_t*>(g_exeBase + kFn_ConsoleObjects_Unregister),
+        kUnregPrologue, sizeof(kUnregPrologue),
+        reinterpret_cast<const void*>(&hookCoUnregister),
+        reinterpret_cast<void**>(&g_origCoUnregister), g_coStubPage, g_coStubUsed,
+        logFn, "ConsoleObjects::unregisterConsoleObjects");
+    if (g_coStubPage) {
+        protectExecStubReadOnly(g_coStubPage, 4096u);
+    }
+
     const int slot = proffsets::exe::kSlot_OldConsole_ExecLine;
     const uintptr_t expectedFn = g_exeBase + proffsets::exe::kFn_OldConsole_ExecuteLine;
     void* origExec = nullptr;
@@ -1213,8 +1328,9 @@ void installConsoleOptHooks(HMODULE exeMod, const Config& cfg, ConsoleOptLogFn l
     g_coIndex.objs.reserve(4096);
     g_installed = true;
     if (logFn) {
-        logFn("L6v2 fast_console installed on OldConsole::executeLine (orig=%p, handleCmd=%p)",
-              reinterpret_cast<void*>(g_origExecLine), reinterpret_cast<void*>(g_fnHandleCmd));
+        logFn("L6v2 fast_console installed on OldConsole::executeLine (orig=%p, handleCmd=%p, coGen=%d/%d)",
+              reinterpret_cast<void*>(g_origExecLine), reinterpret_cast<void*>(g_fnHandleCmd),
+              regOk ? 1 : 0, unregOk ? 1 : 0);
     }
 }
 

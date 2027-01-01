@@ -14,6 +14,7 @@
 //       5 direct call sites: 0x019001, 0x01965B, 0x01999B, 0x0199C8, 0x0199ED
 //   - loadTextureFromFile -> create2DOrVolumeTexture (2D only):      0x018A96 -> 0x018230
 //   - textureLock -> createStagingSurface (ret 0x10):                0x014E06 -> 0x014BB0
+//   - textureUnlock (ret 0x04):                                      0x014F00
 //   - textureAttach (ret 0x08):                                      0x014A10
 //   - IID_IDirect3DBaseTexture9:                                     0x208590
 
@@ -25,6 +26,7 @@
 #include <cstring>
 #include <string_view>
 
+#include "memory_opt.h"
 #include "overlap_opt.h"
 #include "pr_offsets.h"
 #include "pr_patch.h"
@@ -42,6 +44,8 @@ constexpr uintptr_t kCallSite_TexMgr_Load5        = 0x0199ED; // refreshFileSuff
 constexpr uintptr_t kCallSite_LoadFile_Create2D   = 0x018A96; // resourceType == 3 (2D only)
 constexpr uintptr_t kCallSite_TexLock_CreateStage = 0x014E06; // textureLock -> createStagingSurface
 constexpr uintptr_t kFn_CreateStagingSurface      = 0x014BB0;
+constexpr uintptr_t kFn_TextureUnlock             = 0x014F00; // bool __thiscall(EngineTexture*, TextureLockRecord*), ret 0x04
+constexpr uintptr_t kLockRec_StagingOff           = 0x1C;     // IDirect3DSurface9* staging (when tex->pool == 0)
 constexpr uintptr_t kGlobal_RendBasePtr           = 0x23B970; // RendererBase*
 constexpr uintptr_t kGuid_IDirect3DBaseTexture9   = 0x208590;
 
@@ -113,12 +117,14 @@ struct StagingSlot {
     uint32_t format = 0u;
     uint32_t bytes = 0u;
     uint64_t lastUse = 0u;
+    bool inUse = false;
 };
 
 using FnPsmVoid = void (__attribute__((thiscall)) *)(void*);
 using FnLoadTexFromFile = void* (__attribute__((thiscall)) *)(void*, const VC71String*, void*, uint8_t, uint8_t);
 using FnCreate2DOrVol = void* (__attribute__((thiscall)) *)(void*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, void*);
 using FnCreateStagingSurf = void* (__attribute__((thiscall)) *)(void*, void*, uint32_t, uint32_t, uint32_t);
+using FnTextureUnlock = bool (__attribute__((thiscall)) *)(void*, void*);
 using FnTextureAttach = void (__attribute__((thiscall)) *)(void*, void*, const TexDesc*);
 using FnVc71StrCtorCStr = VC71String* (__attribute__((thiscall)) *)(VC71String*, const char*);
 using FnVc71StrDtor = void (__attribute__((thiscall)) *)(VC71String*);
@@ -170,6 +176,9 @@ int g_va2Mode = 0; // 0=off, 1=auto (borderless/windowed/Wine), 2=force
 bool g_psmHooked = false;
 bool g_va2Hooked = false;
 bool g_stagingHooked = false;
+bool g_unlockHooked = false;
+uint8_t* g_texVaStubPage = nullptr;
+size_t g_texVaStubUsed = 0u;
 bool g_wineChecked = false;
 bool g_isWine = false;
 void* g_poolSafetyDev = nullptr;
@@ -181,6 +190,7 @@ FnPsmVoid g_fnPsmUnloadLevel = nullptr;
 FnLoadTexFromFile g_origLoadTexFromFile = nullptr;
 FnCreate2DOrVol g_origCreate2DOrVol = nullptr;
 FnCreateStagingSurf g_origCreateStagingSurf = nullptr;
+FnTextureUnlock g_origTextureUnlock = nullptr;
 FnTextureAttach g_fnTextureAttach = nullptr;
 FnVc71StrCtorCStr g_fnStrCtorCStr = nullptr;
 FnVc71StrDtor g_fnStrDtor = nullptr;
@@ -327,6 +337,24 @@ inline bool isAllowedDefaultPoolFormat(uint32_t fmt) noexcept {
     }
 }
 
+inline bool isDxtFormat(uint32_t fmt) noexcept {
+    return fmt == kFourCC_DXT1 || fmt == kFourCC_DXT2 || fmt == kFourCC_DXT3 ||
+           fmt == kFourCC_DXT4 || fmt == kFourCC_DXT5;
+}
+
+inline bool isDxtDimsValidForDefaultPool(uint32_t w, uint32_t h, uint32_t mips) noexcept {
+    if (w < 4u || h < 4u) return false;
+    const uint32_t count = (mips == 0u) ? 32u : mips;
+    for (uint32_t m = 0u; m < count; ++m) {
+        const uint32_t mw = (w >> m) ? (w >> m) : 1u;
+        const uint32_t mh = (h >> m) ? (h >> m) : 1u;
+        if (mw < 4u || mh < 4u) break;
+        if ((mw & 3u) != 0u || (mh & 3u) != 0u) return false;
+        if (mw == 4u && mh == 4u) break;
+    }
+    return true;
+}
+
 inline uint64_t calcMipChainBytes(uint32_t w, uint32_t h, uint32_t levels, uint32_t fmt) noexcept {
     uint64_t total = 0u;
     const uint32_t count = (levels == 0u) ? 1u : levels;
@@ -465,7 +493,23 @@ PR_HOOK_ALIGN void* __attribute__((thiscall)) hookLoadTexFromFile(
     if (!g_origLoadTexFromFile) return nullptr;
 
     void* dev = getD3DDevice();
-    if (!isDeviceSafeForDefaultPool(dev) || !isTextureEligibleForDefaultPool(fileName, existingTex)) {
+    const bool safeForDefault = isDeviceSafeForDefaultPool(dev);
+    if (!safeForDefault && g_va2Mode > 0 && existingTex && isReadable(existingTex, 0x78u)) {
+        // Windowed -> Exclusive Fullscreen switch: demote previously VA2-promoted textures
+        // back to D3DPOOL_MANAGED so retail loadTextureFromFile recreates them in MANAGED.
+        auto* texBytes = static_cast<uint8_t*>(existingTex);
+        const uint32_t pool = *reinterpret_cast<const uint32_t*>(texBytes + kTex_PoolOff);
+        const uint32_t fmt = *reinterpret_cast<const uint32_t*>(texBytes + kTex_FormatOff);
+        const uint32_t depth = *reinterpret_cast<const uint32_t*>(texBytes + kTex_DepthOff);
+        const uint32_t mipClassIdx = *reinterpret_cast<const uint32_t*>(texBytes + kTex_MipClassIdxOff);
+        if (pool == kD3DPoolDefault && mipClassIdx != 1u && depth == 1u &&
+            isAllowedDefaultPoolFormat(fmt) &&
+            isPathEligibleForDefaultPool(fileName, true, false) &&
+            isPathEligibleForDefaultPool(reinterpret_cast<const VC71String*>(texBytes + kTex_NameOff), false, true)) {
+            *reinterpret_cast<uint32_t*>(texBytes + kTex_PoolOff) = kD3DPoolManaged;
+        }
+    }
+    if (!safeForDefault || !isTextureEligibleForDefaultPool(fileName, existingTex)) {
         if (existingTex) {
             g_statDefaultPoolSkipped.fetch_add(1u, std::memory_order_relaxed);
         }
@@ -617,7 +661,8 @@ PR_HOOK_ALIGN void* __attribute__((thiscall)) hookCreate2DFromFile(
     const uint32_t useFmt = hasExisting ? *reinterpret_cast<const uint32_t*>(texBytes + kTex_FormatOff) : format;
     const uint32_t useDepth = hasExisting ? *reinterpret_cast<const uint32_t*>(texBytes + kTex_DepthOff) : depth;
 
-    if (useDepth != 1u || useW == 0u || useH == 0u || !isAllowedDefaultPoolFormat(useFmt)) {
+    if (useDepth != 1u || useW == 0u || useH == 0u || !isAllowedDefaultPoolFormat(useFmt) ||
+        (isDxtFormat(useFmt) && !isDxtDimsValidForDefaultPool(useW, useH, useMips))) {
         g_statDefaultPoolSkipped.fetch_add(1u, std::memory_order_relaxed);
         return g_origCreate2DOrVol(texMgr, width, height, depth, format, mipLevels, usage, existingTex);
     }
@@ -652,7 +697,56 @@ PR_HOOK_ALIGN void* __attribute__((thiscall)) hookCreate2DFromFile(
         }
     }
 
+    // Double-OOM recovery: flush cached staging surfaces and reclaim empty memory slabs
+    // before retrying D3DPOOL_MANAGED once more.
+    resetTexVaOptCaches();
+    reclaimEmptyMemorySlabs(true);
+    d3dTex = nullptr;
+    hr = comDeviceCreateTexture(dev, useW, useH, useMips, usage, useFmt, kD3DPoolManaged, &d3dTex);
+    if (hr == kS_OK && d3dTex) {
+        *reinterpret_cast<uint32_t*>(texBytes + kTex_PoolOff) = kD3DPoolManaged;
+        TexDesc desc{useW, useH, 1u, useMips, useFmt, kD3DResourceType2D, 0x7FFFFFFFu};
+        if (attachCreatedTexture(existingTex, d3dTex, desc, kD3DPoolManaged)) {
+            return existingTex;
+        }
+    }
+
     return nullptr;
+}
+
+inline bool isSlotUnlockedLocked(const StagingSlot& s) noexcept {
+    if (!s.surf) return false;
+    if (g_unlockHooked) {
+        return !s.inUse;
+    }
+    // Fallback only if textureUnlock detour could not be installed.
+    const uint32_t rc = comAddRef(s.surf) - 1u;
+    comRelease(s.surf);
+    return rc == 1u;
+}
+
+PR_HOOK_ALIGN bool __attribute__((thiscall)) hookTextureUnlock(void* tex, void* rec) {
+    void* stagingSurf = nullptr;
+    if (tex && rec &&
+        *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(tex) + kTex_PoolOff) == kD3DPoolDefault) {
+        stagingSurf = *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(rec) + kLockRec_StagingOff);
+    }
+
+    const bool ret = g_origTextureUnlock ? g_origTextureUnlock(tex, rec) : false;
+
+    if (stagingSurf) {
+        AcquireSRWLockExclusive(&g_stagingLock);
+        for (uint32_t i = 0u; i < kMaxStagingSlots; ++i) {
+            StagingSlot& s = g_stagingSlots[i];
+            if (s.surf == stagingSurf) {
+                s.inUse = false;
+                s.lastUse = ++g_stagingClock;
+                break;
+            }
+        }
+        ReleaseSRWLockExclusive(&g_stagingLock);
+    }
+    return ret;
 }
 
 uint32_t evictUnlockedStagingLocked(uint32_t neededBytes) noexcept {
@@ -663,10 +757,7 @@ uint32_t evictUnlockedStagingLocked(uint32_t neededBytes) noexcept {
         for (uint32_t i = 0u; i < kMaxStagingSlots; ++i) {
             StagingSlot& s = g_stagingSlots[i];
             if (!s.surf) continue;
-            // Cache owns 1 ref; only evict surfaces not currently locked by a caller.
-            const uint32_t rc = comAddRef(s.surf) - 1u;
-            comRelease(s.surf);
-            if (rc == 1u && s.lastUse < oldest) {
+            if (isSlotUnlockedLocked(s) && s.lastUse < oldest) {
                 oldest = s.lastUse;
                 victim = static_cast<int>(i);
             }
@@ -706,10 +797,8 @@ PR_HOOK_ALIGN void* __attribute__((thiscall)) hookCreateStagingSurface(
     for (uint32_t i = 0u; i < kMaxStagingSlots; ++i) {
         StagingSlot& s = g_stagingSlots[i];
         if (!s.surf || s.width != w || s.height != h || s.format != fmt) continue;
-        // Cache owns 1 ref; only reuse surfaces not currently locked by a caller.
-        const uint32_t rc = comAddRef(s.surf) - 1u;
-        comRelease(s.surf);
-        if (rc == 1u) {
+        if (isSlotUnlockedLocked(s)) {
+            s.inUse = true;
             s.lastUse = ++g_stagingClock;
             comAddRef(s.surf);
             void* out = s.surf;
@@ -767,9 +856,7 @@ PR_HOOK_ALIGN void* __attribute__((thiscall)) hookCreateStagingSurface(
         for (uint32_t i = 0u; i < kMaxStagingSlots; ++i) {
             StagingSlot& s = g_stagingSlots[i];
             if (!s.surf) continue;
-            const uint32_t rc = comAddRef(s.surf) - 1u;
-            comRelease(s.surf);
-            if (rc == 1u && s.lastUse < lruTime) {
+            if (isSlotUnlockedLocked(s) && s.lastUse < lruTime) {
                 lruTime = s.lastUse;
                 lruUnlockedIdx = static_cast<int>(i);
             }
@@ -788,7 +875,7 @@ PR_HOOK_ALIGN void* __attribute__((thiscall)) hookCreateStagingSurface(
     }
     if (dstIdx >= 0 && bytes <= kMaxStagingCacheBytes - g_stagingTotalBytes) {
         comAddRef(surf); // cache holds 1 ref; caller receives 1 ref (total == 2)
-        g_stagingSlots[dstIdx] = StagingSlot{surf, w, h, fmt, bytes, ++g_stagingClock};
+        g_stagingSlots[dstIdx] = StagingSlot{surf, w, h, fmt, bytes, ++g_stagingClock, true};
         g_stagingTotalBytes += bytes;
     }
     ReleaseSRWLockExclusive(&g_stagingLock);
@@ -863,6 +950,21 @@ void installTexVaOptHooks(HMODULE /*exeMod*/, HMODULE rendMod, const Config& cfg
             g_fnStrDtor = *dtorSlot;
         }
 
+        // Detour textureUnlock (RendDX9.dll 0x10014F00) BEFORE enabling staging cache so
+        // StagingSlot::inUse tracks exact lock/unlock lifetime without AddRef/Release probing.
+        static constexpr uint8_t kUnlockPrologue[8] = { 0x55, 0x8B, 0xEC, 0x56, 0x8B, 0x75, 0x08, 0x57 };
+        if (patchDetourWithTrampoline(g_rendBase + kFn_TextureUnlock,
+                                      kUnlockPrologue, sizeof(kUnlockPrologue),
+                                      reinterpret_cast<const void*>(&hookTextureUnlock),
+                                      reinterpret_cast<void**>(&g_origTextureUnlock),
+                                      g_texVaStubPage, g_texVaStubUsed,
+                                      logFn, "textureUnlock")) {
+            g_unlockHooked = true;
+            if (g_texVaStubPage) {
+                protectExecStubReadOnly(g_texVaStubPage, 4096u);
+            }
+        }
+
         // Install staging cache & create2D hook before enabling loadTextureFromFile eligibility.
         const bool stageOk = patchRel32CallRva(g_rendBase, kCallSite_TexLock_CreateStage, kFn_CreateStagingSurface,
                                                reinterpret_cast<const void*>(&hookCreateStagingSurface),
@@ -900,8 +1002,8 @@ void installTexVaOptHooks(HMODULE /*exeMod*/, HMODULE rendMod, const Config& cfg
             if (loadFailed == 0) {
                 g_va2Hooked = true;
                 if (logFn) {
-                    logFn("tex_va_opt: installed VA2 selective D3DPOOL_DEFAULT 2D DDS (mode=%d, cap=12MB, slots=32, suffix_fix=%d)",
-                          g_va2Mode, (g_fnStrCtorCStr && g_fnStrDtor) ? 1 : 0);
+                    logFn("tex_va_opt: installed VA2 selective D3DPOOL_DEFAULT 2D DDS (mode=%d, cap=12MB, slots=32, suffix_fix=%d, unlock_track=%d)",
+                          g_va2Mode, (g_fnStrCtorCStr && g_fnStrDtor) ? 1 : 0, g_unlockHooked ? 1 : 0);
                 }
             } else if (logFn) {
                 logFn("WARN tex_va_opt: VA2 partial hook install (%d/5 loadTextureFromFile sites patched, %d failed)",

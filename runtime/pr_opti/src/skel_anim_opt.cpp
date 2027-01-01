@@ -704,7 +704,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookSkeletonExecuteAnimations(Skele
         return;
     }
 
-    if (pendingCount > kSkelMaxPreppedStages) {
+    if (pendingCount > kSkelMaxPreppedStages || boneCount > kSkelMaxBones) {
         if (g_origSkelExecAnims) {
             SrwExclusiveGuard lk(g_origSkelFallbackLock);
             g_origSkelExecAnims(skel);
@@ -722,7 +722,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookSkeletonExecuteAnimations(Skele
     }
     BoneStagingSlot* const stagingBase = scratch->boneStaging;
     PreppedStage* const preppedStages = scratch->preppedStages;
-    const int clampedBones = (boneCount < kSkelMaxBones) ? boneCount : kSkelMaxBones;
+    const int clampedBones = boneCount;
 
     // Precompute decoded frame indices once per ApplyStage (instead of 75x per bone).
     // All BoneStagingSlot::count entries are guaranteed 0 on entry (calloc + per-bone clear below).

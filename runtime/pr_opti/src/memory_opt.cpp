@@ -327,26 +327,23 @@ bool installRuntimeMemoryAllocator(HMODULE memMod, HMODULE selfMod, LogFn logFn)
         return false;
     }
     if (!patchAtomic8Jump(fnGetSize, kGetSizePrologue, getSizePatch, logFn, "Memory.dll!getSizeOfAllocation")) {
-        if (patchAtomic8Jump(fnFree, freePatch, kFreePrologue, logFn, "Memory.dll!bf_free rollback")) {
-            g_origBfFree = nullptr;
-            g_origGetSize = nullptr;
-            VirtualFree(stubPage, 0, MEM_RELEASE);
-        }
+        patchAtomic8Jump(fnFree, freePatch, kFreePrologue, logFn, "Memory.dll!bf_free rollback");
+        // Keep g_orig* and the 4 KiB stubPage intact: sibling threads that already entered
+        // hookBfFree may still be executing the trampoline after rollback.
+        if (logFn) logFn("memory_opt: partial rollback retained trampoline page for in-flight threads");
         return false;
     }
     // Enable DLL_THREAD_DETACH cleanup right before publishing bf_malloc.
     g_hooksActive.store(true, std::memory_order_release);
     if (!patchAtomic8Jump(fnMalloc, kMallocPrologue, mallocPatch, logFn, "Memory.dll!bf_malloc")) {
         g_hooksActive.store(false, std::memory_order_release);
-        const bool rbGetSize = patchAtomic8Jump(fnGetSize, getSizePatch, kGetSizePrologue,
-                                                logFn, "Memory.dll!getSizeOfAllocation rollback");
-        const bool rbFree = patchAtomic8Jump(fnFree, freePatch, kFreePrologue,
-                                             logFn, "Memory.dll!bf_free rollback");
-        if (rbGetSize && rbFree) {
-            g_origBfFree = nullptr;
-            g_origGetSize = nullptr;
-            VirtualFree(stubPage, 0, MEM_RELEASE);
-        }
+        patchAtomic8Jump(fnGetSize, getSizePatch, kGetSizePrologue,
+                         logFn, "Memory.dll!getSizeOfAllocation rollback");
+        patchAtomic8Jump(fnFree, freePatch, kFreePrologue,
+                         logFn, "Memory.dll!bf_free rollback");
+        // Keep g_orig* and the 4 KiB stubPage intact: sibling threads that already entered
+        // hookBfFree/hookGetSizeOfAllocation may still be executing the trampolines.
+        if (logFn) logFn("memory_opt: partial rollback retained trampoline page for in-flight threads");
         return false;
     }
     if (logFn) {

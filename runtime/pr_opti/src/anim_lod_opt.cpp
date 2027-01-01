@@ -192,14 +192,17 @@ void** g_exePlayerMgrPtr = nullptr;
 
 struct SoldierFrameAnimSlot {
     void* soldier = nullptr;
+    uint32_t objId = 0u;
     uint32_t lastFrame = 0;
     uint32_t seenFrame = 0;
     float accumDt = 0.0f;
+    uint8_t prevVis = 0u;
 };
 OpenAddrCache<SoldierFrameAnimSlot, void*, &SoldierFrameAnimSlot::soldier, 512u, 16u> g_soldierFrameAnimCache;
 
 uint32_t g_soldFrameAnimCachedVisFrame = 0xFFFFFFFFu;
 void* g_soldFrameAnimLocalSoldier = nullptr;
+void* g_soldFrameAnimLocalDefaultVehicle = nullptr;
 float g_soldFrameAnimCamX = 0.0f;
 float g_soldFrameAnimCamY = 0.0f;
 float g_soldFrameAnimCamZ = 0.0f;
@@ -467,19 +470,23 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookSoldierUpdateAnimSystems(void* 
         g_soldFrameAnimCamY = camY;
         g_soldFrameAnimCamZ = camZ;
         void* localObj = nullptr;
+        void* localDefaultObj = nullptr;
         void* pm = g_exePlayerMgrPtr ? *g_exePlayerMgrPtr : nullptr;
         if (pm) {
             using FnGetPtr = void* (__attribute__((thiscall)) *)(void*);
             void* lp = reinterpret_cast<FnGetPtr>(vtblOf(pm)[0x30 / 4])(pm);
             if (lp) {
-                localObj = reinterpret_cast<FnGetPtr>(vtblOf(lp)[0x44 / 4])(lp);
+                void** lpVt = vtblOf(lp);
+                localObj = reinterpret_cast<FnGetPtr>(lpVt[0x44 / 4])(lp);        // getVehicle()
+                localDefaultObj = reinterpret_cast<FnGetPtr>(lpVt[0xA0 / 4])(lp); // getDefaultVehicle()
             }
         }
         g_soldFrameAnimLocalSoldier = localObj;
+        g_soldFrameAnimLocalDefaultVehicle = localDefaultObj;
     }
 
-    // Never throttle the local player's own soldier.
-    if (soldier == g_soldFrameAnimLocalSoldier) {
+    // Never throttle the local player's own soldier (including while inside a vehicle).
+    if (soldier == g_soldFrameAnimLocalSoldier || soldier == g_soldFrameAnimLocalDefaultVehicle) {
         ++g_statSoldAnimRun;
         g_origSoldierUpdAnim(soldier, dt);
         return;
@@ -524,15 +531,18 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookSoldierUpdateAnimSystems(void* 
         stride = (distSq < (25.0f * 25.0f)) ? 2u : 6u;
     }
 
+    const uint32_t objId = *reinterpret_cast<const uint32_t*>(sb + 0x10);
     if (stride <= 1u) {
         float effDt = dt;
         if (SoldierFrameAnimSlot* slot = g_soldierFrameAnimCache.find(soldier)) {
-            if (slot->accumDt > 0.0f) {
+            if (slot->objId == objId && slot->accumDt > 0.0f) {
                 effDt += slot->accumDt;
-                slot->accumDt = 0.0f;
             }
+            slot->objId = objId;
+            slot->accumDt = 0.0f;
             slot->lastFrame = visFrame;
             slot->seenFrame = visFrame;
+            slot->prevVis = vis ? 1u : 0u;
         }
         if (effDt < 0.0f) effDt = 0.0f;
         if (effDt > 0.5f) effDt = 0.5f;
@@ -543,24 +553,24 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookSoldierUpdateAnimSystems(void* 
 
     auto res = g_soldierFrameAnimCache.lookup(soldier, visFrame);
     SoldierFrameAnimSlot& slot = *res.slot;
+    const bool coldMiss = (!res.hit || slot.objId != objId || visFrame < slot.lastFrame);
+    const bool becameVisible = (!coldMiss && slot.prevVis == 0u && vis);
+    slot.objId = objId;
     slot.seenFrame = visFrame;
-    const uint32_t phase = static_cast<uint32_t>((reinterpret_cast<uintptr_t>(soldier) >> 6) % stride);
-    if (!res.hit || visFrame < slot.lastFrame) {
-        // Stagger cache misses across [0..stride-1] instead of unconditionally forcing
-        // updateAnimationSystems (eliminates Belady thrashing spikes during L4 fast-forward ticks).
-        const uint32_t rem = (visFrame % stride + stride - phase) % stride;
-        slot.lastFrame = (visFrame > rem) ? (visFrame - rem) : visFrame;
-        if (rem != 0u && visFrame > rem) {
-            slot.accumDt = dt;
-            ++g_statSoldAnimSkip;
-            return;
-        }
+    slot.prevVis = vis ? 1u : 0u;
+    if (coldMiss || becameVisible) {
+        // Force an immediate update on cold miss (including slab ABA reuse) and on hidden->visible transition.
+        float effDt = (!coldMiss && slot.accumDt > 0.0f) ? (slot.accumDt + dt) : dt;
+        if (effDt < 0.0f) effDt = 0.0f;
+        if (effDt > 0.5f) effDt = 0.5f;
+        slot.lastFrame = visFrame;
         slot.accumDt = 0.0f;
         ++g_statSoldAnimRun;
-        g_origSoldierUpdAnim(soldier, dt);
+        g_origSoldierUpdAnim(soldier, effDt);
         return;
     }
 
+    const uint32_t phase = static_cast<uint32_t>((reinterpret_cast<uintptr_t>(soldier) >> 6) % stride);
     const uint32_t age = visFrame - slot.lastFrame;
     if (age >= stride || (age >= stride - 1u && (visFrame % stride) == phase)) {
         float effDt = slot.accumDt + dt;
@@ -684,17 +694,22 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookRagDollUpdateInstances(
             const uint32_t phase = static_cast<uint32_t>((reinterpret_cast<uintptr_t>(rag) >> 6) % stride);
             if (!wasSameRag || frame < slot.lastFrame) {
                 slot.accumDt = 0.0f;
-                const uint32_t rem = (frame % stride + stride - phase) % stride;
-                if (rem != 0u) {
-                    // Seed corpses staggered across [0..stride-1] on first sight
-                    // so existing herds never phase-lock. Safe: frame >= 1025 > stride (<= 30).
-                    slot.lastFrame = frame - rem;
-                    slot.accumDt = dt;
-                    if (awake) ++g_statRagSkipAwake;
-                    else ++g_statRagSkipSleep;
-                    continue;
+                if (awake && !wasSameRag) {
+                    // Run newly seen awake ragdolls immediately on first sight before applying stagger skips.
+                    slot.lastFrame = frame;
+                } else {
+                    const uint32_t rem = (frame % stride + stride - phase) % stride;
+                    if (rem != 0u) {
+                        // Seed corpses staggered across [0..stride-1] on first sight
+                        // so existing herds never phase-lock. Safe: frame >= 1025 > stride (<= 30).
+                        slot.lastFrame = frame - rem;
+                        slot.accumDt = dt;
+                        if (awake) ++g_statRagSkipAwake;
+                        else ++g_statRagSkipSleep;
+                        continue;
+                    }
+                    slot.lastFrame = frame;
                 }
-                slot.lastFrame = frame;
             } else {
                 const uint32_t age = frame - slot.lastFrame;
                 if (age >= stride) {
@@ -736,6 +751,10 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookRagDollUpdateInstances(
             }
             mode = 2; // Force fast collision LOD (skips capsule-vs-mesh) past deadline
         }
+        // Match retail PRBF2.exe 0x007EB745: keep mode 0 until [rag+0x61] != 0.
+        if (rag[0x61] == 0u) {
+            mode = 0;
+        }
 
         if (awake) {
             if (effDt > 0.05f) effDt = 0.05f;
@@ -768,6 +787,7 @@ void resetAnimLodCaches() {
     g_ragFrameCounter = 1024u;
     g_soldFrameAnimCachedVisFrame = 0xFFFFFFFFu;
     g_soldFrameAnimLocalSoldier = nullptr;
+    g_soldFrameAnimLocalDefaultVehicle = nullptr;
 }
 
 int installAnimLodExtraHooks(uint8_t* exeBase, LogFn logFn) {

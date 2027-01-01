@@ -1,5 +1,7 @@
 #include "od_internal.h"
 
+#include <atomic>
+
 namespace propti::od {
 
 SRWLOCK g_quadMirrorLock = SRWLOCK_INIT;
@@ -23,8 +25,8 @@ FlatBinCache g_flatBinCaches[kMaxFlatBinCaches];
 QuadMirror g_quadMirrors[kMaxQuadMirrors];
 FlatPtrMap g_sortTemplateIds;
 uint32_t g_nextSortTemplateId = 1u;
-bool g_flatCacheOverflow = false;
-bool g_quadMirrorOverflow = false;
+std::atomic<bool> g_flatCacheOverflow{false};
+std::atomic<bool> g_quadMirrorOverflow{false};
 
 inline bool geomHasOccluders(void* geom) {
     if (!geom) return false;
@@ -102,7 +104,7 @@ inline QuadMirror* findOrAllocQuadMirrorLocked(void* culler) {
         if (emptySlot->objToIdx.capacity() < 256) emptySlot->objToIdx.reserve(256);
         return emptySlot;
     }
-    g_quadMirrorOverflow = true;
+    g_quadMirrorOverflow.store(true, std::memory_order_release);
     return nullptr;
 }
 
@@ -133,7 +135,7 @@ inline FlatBinCache* findOrAllocFlatCache(void* culler) {
         emptySlot->occluderLeafCount = 0;
         return emptySlot;
     }
-    g_flatCacheOverflow = true;
+    g_flatCacheOverflow.store(true, std::memory_order_release);
     return nullptr;
 }
 
@@ -582,13 +584,13 @@ uint16_t assignSortTemplateId(uint32_t rawKey) {
 }
 
 void markFlatBinCachesDirty() {
-    g_flatCacheOverflow = false;
-    g_quadMirrorOverflow = false;
     g_collGridCullerPtr = nullptr;
     g_sortTemplateIds.clear();
     g_nextSortTemplateId = 1u;
+    bool anyFlatCuller = false;
     for (uint32_t i = 0; i < kMaxFlatBinCaches; ++i) {
         if (g_flatBinCaches[i].culler) {
+            anyFlatCuller = true;
             g_flatBinCaches[i].dirty = true;
             g_flatBinCaches[i].cachedRoot = nullptr;
             g_flatBinCaches[i].buildFailedRoot = nullptr;
@@ -598,6 +600,22 @@ void markFlatBinCachesDirty() {
             g_flatBinCaches[i].occluderLeafCount = 0;
         }
     }
+    if (!anyFlatCuller) {
+        g_flatCacheOverflow.store(false, std::memory_order_release);
+    }
+    {
+        SharedSRWGuard lockGuard(&g_quadMirrorLock);
+        bool anyQuadMirror = false;
+        for (uint32_t i = 0; i < kMaxQuadMirrors; ++i) {
+            if (g_quadMirrors[i].culler) {
+                anyQuadMirror = true;
+                break;
+            }
+        }
+        if (!anyQuadMirror) {
+            g_quadMirrorOverflow.store(false, std::memory_order_release);
+        }
+    }
 }
 
 bool anyActiveOccluderLeaves() {
@@ -605,7 +623,8 @@ bool anyActiveOccluderLeaves() {
     // StaticMesh vtable is known, no cache slot overflowed, and the collision
     // BinTreeCuller (g_collGridCullerPtr) has been built cleanly with zero occluders.
     if (!g_binTreeHooksInstalled || !g_quadTreeHooksInstalled || !g_vtableStaticMesh ||
-        g_flatCacheOverflow || g_quadMirrorOverflow || !g_collGridCullerPtr) {
+        g_flatCacheOverflow.load(std::memory_order_acquire) ||
+        g_quadMirrorOverflow.load(std::memory_order_acquire) || !g_collGridCullerPtr) {
         return true;
     }
     bool sawCollGridBuilt = false;
@@ -768,7 +787,23 @@ void traverseFlatBinRootOnly(const FlatBinCache& cache, const FrustumSSE& frustu
         if (ei + 4u < extraCount && extraLeaves[ei + 4u].obj) {
             _mm_prefetch(static_cast<const char*>(extraLeaves[ei + 4u].obj), _MM_HINT_T0);
         }
-        emitLeaf(extraLeaves[ei], false);
+        const FlatBinLeaf& leaf = extraLeaves[ei];
+        void* obj = leaf.obj;
+        if (!obj) continue;
+        const uint32_t flags = objectFlags(obj);
+        if (!evalPredicateObj(obj, flags, predicator, predIsFlag, predMask)) continue;
+        Vec3 pos{};
+        float visRad = 0.0f;
+        bool hasPos = false, hasRad = false;
+        resolveLeafBounds(leaf, flags, true, true, pos, visRad, hasPos, hasRad);
+        const float testRad = !(leaf.cullerRadius <= visRad) ? leaf.cullerRadius : visRad;
+        if (!frustumTestSphereSSE<true>(frustumSse, pos.x, pos.y, pos.z, testRad)) continue;
+        ++partialCount;
+        if (frustumTestEachObject && testRad != visRad &&
+            !frustumTestSphereSSE<true>(frustumSse, pos.x, pos.y, pos.z, visRad)) {
+            continue;
+        }
+        out.push_back(obj);
     }
 }
 

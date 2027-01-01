@@ -415,6 +415,13 @@ FnD3DXCreateEffect g_origD3DXCreateEffect = nullptr;
 FnD3DXCreateEffectCompiler g_origD3DXCreateEffectCompiler = nullptr;
 FnD3DXCreateBuffer g_fnD3DXCreateBuffer = nullptr;
 
+inline void releaseD3dxBuffer(void** ppBuf) noexcept {
+    if (ppBuf && *ppBuf) {
+        reinterpret_cast<ID3DXBufferMin*>(*ppBuf)->lpVtbl->Release(*ppBuf);
+        *ppBuf = nullptr;
+    }
+}
+
 std::atomic<uint32_t> g_l10DiceHits{0};
 std::atomic<uint32_t> g_l10DiceMisses{0};
 std::atomic<uint32_t> g_l10MgrHits{0};
@@ -722,6 +729,7 @@ struct DeferredEffectCompilerShim {
             if (p.hasInt) fnSetInt(realComp, h, p.intVal);
         }
 
+        releaseD3dxBuffer(ppErrorMsgs);
         hr = fnCompile(realComp, compileFlags, ppEffect, ppErrorMsgs);
         fnRelease(realComp);
 
@@ -875,6 +883,8 @@ PR_HOOK_ALIGN HRESULT __stdcall hookShaderMgrCreateEffect(
         }
     }
 
+    if (ppCompilationErrors) *ppCompilationErrors = nullptr;
+
     const int64_t t0 = qpcNow();
     StreamHash128 sh;
     sh.updateU32(0x534D4752u); // 'SMGR'
@@ -951,6 +961,7 @@ PR_HOOK_ALIGN HRESULT __stdcall hookShaderMgrCreateEffect(
                 void* ptr = b->lpVtbl->GetBufferPointer(b);
                 DWORD sz = b->lpVtbl->GetBufferSize(b);
                 if (ptr && sz >= 8u && sz <= 16u * 1024u * 1024u) {
+                    releaseD3dxBuffer(ppCompilationErrors);
                     HRESULT hrE = g_origD3DXCreateEffect(
                         pDevice, ptr, sz, nullptr, nullptr, Flags, pPool, ppEffect, ppCompilationErrors);
                     if (FAILED(hrE) && g_loadLogFn && g_l10DiagLogs.fetch_add(1) < 5) {
@@ -972,6 +983,7 @@ PR_HOOK_ALIGN HRESULT __stdcall hookShaderMgrCreateEffect(
 
     // Fallback to unmodified D3DXCreateEffect
     g_l10Fallbacks.fetch_add(1, std::memory_order_relaxed);
+    releaseD3dxBuffer(ppCompilationErrors);
     HRESULT hr = g_origD3DXCreateEffect(
         pDevice, pSrcData, SrcDataLen, pDefines, pInclude, Flags, pPool, ppEffect, ppCompilationErrors);
     g_l10MissTicks.fetch_add(qpcNow() - t0, std::memory_order_relaxed);

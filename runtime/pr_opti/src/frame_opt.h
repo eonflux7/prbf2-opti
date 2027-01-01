@@ -45,6 +45,7 @@ inline const TmplRotCacheEntry& lookupTmplRotCached(TmplRotCacheEntry (&cache)[2
 //     (every 60 ms or immediately on camera move >4m / turn >10 deg, well within the 10-frame
 //     hysteresis window and 25m expanded frustum margin).
 bool installFrameOptHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, LogFn logFn);
+bool isSkelExecAnimsHooked() noexcept;
 void shutdownFrameOpt();
 void setFrameOptInterpGuards(bool enabled);
 void resetFrameCaches();

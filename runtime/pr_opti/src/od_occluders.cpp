@@ -63,11 +63,11 @@ std::vector<void*> g_hiddenCandsScratch;
 inline bool normalizeNormal(float& nx, float& ny, float& nz) {
     const float lenSq = nx * nx + ny * ny + nz * nz;
     constexpr float kEps = 1.1920928955078125e-7f;
-    if (std::fabs(lenSq - 1.0f) < kEps) return true;
-    if (lenSq < kEps) {
+    if (!std::isfinite(lenSq) || lenSq < kEps) {
         nx = ny = nz = 0.0f;
         return false;
     }
+    if (std::fabs(lenSq - 1.0f) < kEps) return true;
     const float invLen = 1.0f / std::sqrt(lenSq);
     nx *= invLen;
     ny *= invLen;
@@ -448,6 +448,11 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookBuildOccluders(ObjectDrawerRaw*
             StaticMeshOccluderEdgeRaw* edges = rec->edges->first;
             const StaticMeshOccluderFaceRaw* faces = rec->faces.first;
 
+            for (size_t eIdx = 0; eIdx < edgeCount; ++eIdx) {
+                edges[eIdx].marks[0] = 0u;
+                edges[eIdx].marks[1] = 0u;
+            }
+
             g_buildPlanesScratch.clear();
 
             for (size_t fIdx = 0; fIdx < faceCount; ++fIdx) {
@@ -523,6 +528,10 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookBuildOccluders(ObjectDrawerRaw*
                 sil.d = static_cast<float>(-(static_cast<double>(sil.nx) * b.x +
                                              static_cast<double>(sil.ny) * b.y +
                                              static_cast<double>(sil.nz) * b.z));
+                if (!std::isfinite(sil.d)) {
+                    occluderValid = false;
+                    break;
+                }
                 g_buildPlanesScratch.push_back(sil);
             }
             if (!occluderValid) continue;
@@ -634,6 +643,7 @@ PR_HOOK_ALIGN bool __attribute__((thiscall)) hookIsGeometryOccluded(ObjectDrawer
     if (!self || !self->byte60 || !geometry || g_flatRanges.empty()) return false;
 
     const Mat4* transform = geomTransformation(geometry);
+    if (!transform) return false;
     const float radius = geomBoundingRadius(geometry);
     const bool precise = (self->byte68 != 0);
 

@@ -33,6 +33,13 @@ struct FlatGridTask {
     bool isLeafSlice;
 };
 std::vector<FlatGridTask> g_flatTasks;
+bool g_gridFastInUse = false;
+
+struct ScopedBoolGuard {
+    bool& flag;
+    explicit ScopedBoolGuard(bool& f) noexcept : flag(f) { flag = true; }
+    ~ScopedBoolGuard() { flag = false; }
+};
 
 constexpr float kPreCullDistMargin = 1.0001f;
 
@@ -565,11 +572,18 @@ void fusedGridWorkerSlice(uint32_t begin, uint32_t end, uint32_t workerIdx, void
 void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const void* frustum,
                                VC71Vector<void*>* out, void* predicator,
                                uint32_t frustumTestEachObject, float unused, float fadeStep) {
+    if (g_gridFastInUse) {
+        ++g_statGridFallbackCalls;
+        if (collision) g_origGetFromGrid(self, frustum, out, predicator, frustumTestEachObject, unused, fadeStep);
+        else g_origGetNoCollFromGrid(self, frustum, out, predicator, frustumTestEachObject, unused, fadeStep);
+        return;
+    }
+    ScopedBoolGuard reentrancyGuard(g_gridFastInUse);
+
     GridCullMeta& meta = g_gridMeta[collision ? 0u : 1u];
     if (!self || !frustum || !out || !g_mtCullPrep ||
         !g_ptrVecResize || !g_exeRendererPtr || !*g_exeRendererPtr) {
         meta.valid = false;
-        markFlatBinCachesDirty();
         ++g_statGridFallbackCalls;
         if (collision) g_origGetFromGrid(self, frustum, out, predicator, frustumTestEachObject, unused, fadeStep);
         else g_origGetNoCollFromGrid(self, frustum, out, predicator, frustumTestEachObject, unused, fadeStep);
@@ -589,7 +603,6 @@ void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const voi
 
     if (cullerA && (!g_binTreeHooksInstalled || !g_vtableBinTreeCuller || *reinterpret_cast<void**>(cullerA) != g_vtableBinTreeCuller)) {
         meta.valid = false;
-        markFlatBinCachesDirty();
         ++g_statGridFallbackCalls;
         if (collision) g_origGetFromGrid(self, frustum, out, predicator, frustumTestEachObject, unused, fadeStep);
         else g_origGetNoCollFromGrid(self, frustum, out, predicator, frustumTestEachObject, unused, fadeStep);
@@ -734,7 +747,6 @@ void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const voi
     FlatBinCache* flatCache = cullerA ? ensureFlatBinTree(cullerA) : nullptr;
     if (cullerA && !flatCache) {
         meta.valid = false;
-        markFlatBinCachesDirty();
         ++g_statGridFallbackCalls;
         if (collision) g_origGetFromGrid(self, frustum, out, predicator, frustumTestEachObject, unused, fadeStep);
         else g_origGetNoCollFromGrid(self, frustum, out, predicator, frustumTestEachObject, unused, fadeStep);
@@ -809,7 +821,6 @@ void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const voi
     void* view = reinterpret_cast<FnGetView>(vtblOf(renderer)[0x48 / 4])(renderer);
     if (!view) {
         meta.valid = false;
-        markFlatBinCachesDirty();
         ++g_statGridFallbackCalls;
         if (collision) g_origGetFromGrid(self, frustum, out, predicator, frustumTestEachObject, unused, fadeStep);
         else g_origGetNoCollFromGrid(self, frustum, out, predicator, frustumTestEachObject, unused, fadeStep);
@@ -941,7 +952,19 @@ void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const voi
             if (i + 4u < extraCount && extraLeaves[i + 4u].obj) {
                 _mm_prefetch(static_cast<const char*>(extraLeaves[i + 4u].obj), _MM_HINT_T0);
             }
-            fastCullFlatLeaf(extraLeaves[i], false, &ctx, out0, draw0, vis0, nullptr, nullptr);
+            FlatBinLeaf& leaf = extraLeaves[i];
+            void* obj = leaf.obj;
+            if (!obj) continue;
+            const uint32_t flags = objectFlags(obj);
+            if ((flags & 1u) != 0) continue;
+            Vec3 pos{};
+            float visRad = 0.0f;
+            bool hasPos = false, hasRad = false;
+            resolveLeafBounds(leaf, flags, true, true, pos, visRad, hasPos, hasRad);
+            const float testRad = !(leaf.cullerRadius <= visRad) ? leaf.cullerRadius : visRad;
+            if (!frustumTestSphereSSE<true>(ctx.frustumSse, pos.x, pos.y, pos.z, testRad)) continue;
+            const bool alreadyTestedObj = (testRad == visRad);
+            fastCullFlatLeaf(leaf, alreadyTestedObj, &ctx, out0, draw0, vis0, nullptr, nullptr);
         }
     }
 

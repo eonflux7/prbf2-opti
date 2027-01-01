@@ -17,6 +17,7 @@ namespace frame {
 bool g_logEnabled = false;
 double g_qpcFreqMs = 1000.0;
 void** g_psmGlobalPtr = nullptr;
+bool g_skelExecAnimsHooked = false;
 
 // Cross-TU Wave B4 hooks implemented in anim_lod_opt.cpp and frame_interp_opt.cpp
 int installAnimLodExtraHooks(uint8_t* exeBase, LogFn logFn);
@@ -459,6 +460,7 @@ bool installFrameOptHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Lo
                 nullptr,
                 logFn,
                 "Skeleton::executeAnimations") ? 1 : 0;
+            frame::g_skelExecAnimsHooked = (okSkel != 0);
         }
         if (logFn) {
             logFn("frame_opt minimal hooks installed: geomStreamTick=%d/1 skelExec=%d/1 (cull=0 mt_enqueue=%d skip_geom_preload=%d)",
@@ -513,6 +515,7 @@ bool installFrameOptHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Lo
         nullptr,
         logFn,
         "Skeleton::executeAnimations") ? 1 : 0;
+    frame::g_skelExecAnimsHooked = (okSkel != 0);
 
     // Wave 3B: SpriteParticleRenderer::prepare + flat LSD radix sort
     frame::initSpriteOpt(rendBase);
@@ -587,6 +590,10 @@ bool installFrameOptHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Lo
 
 void shutdownFrameOpt() {
     frame::shutdownInterpSkel();
+}
+
+bool isSkelExecAnimsHooked() noexcept {
+    return frame::g_skelExecAnimsHooked;
 }
 
 void setFrameOptInterpGuards(bool enabled) {

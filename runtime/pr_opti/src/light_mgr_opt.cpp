@@ -337,15 +337,21 @@ PR_HOOK_ALIGN float __attribute__((thiscall)) hookSampleSimpleShadowMap(void* se
     const uint32_t rowOrg = *reinterpret_cast<const uint32_t*>(lm + kLightMgr_ShadowRowOrgOff);
     const SimpleShadowGridSample g = computeSimpleShadowGrid(x, z, limit, stride, colOrg, rowOrg);
 
+    const uint32_t rowCount = *reinterpret_cast<const uint32_t*>(lm + 0x1A0u);
+    const uint64_t byteCount = static_cast<uint64_t>(rowCount) * static_cast<uint64_t>(stride);
     const int bx0 = g.ix0 >> 2;
     const int bx1 = g.ix1 >> 2;
-    // Guard against signed underflow before indexing map[].
+    // Guard against signed underflow and upper-bound overflow before indexing map[].
     const int32_t idxA = static_cast<int32_t>(g.row0) + bx0;
     const int32_t idxB = static_cast<int32_t>(g.row0) + bx1;
     const int32_t idxC = static_cast<int32_t>(g.row1) + bx0;
     const int32_t idxD = static_cast<int32_t>(g.row1) + bx1;
-    if ((idxA | idxB | idxC | idxD) < 0) {
-        return g_origSampleShadow ? g_origSampleShadow(self, x, z) : 1.0f;
+    if ((idxA | idxB | idxC | idxD) < 0 ||
+        static_cast<uint64_t>(idxA) >= byteCount ||
+        static_cast<uint64_t>(idxB) >= byteCount ||
+        static_cast<uint64_t>(idxC) >= byteCount ||
+        static_cast<uint64_t>(idxD) >= byteCount) {
+        return 1.0f;
     }
 
     const unsigned sh0 = static_cast<unsigned>((g.ix0 & 3) << 1);
@@ -367,6 +373,8 @@ PR_HOOK_ALIGN float __attribute__((thiscall)) hookSampleSimpleShadowMapIO(void* 
     using namespace proffsets::renddx9;
     const uint32_t* words = *reinterpret_cast<const uint32_t* const*>(lm + kLightMgr_ShadowIoWordsOff);
     if (!words) return g_origSampleShadowIO ? g_origSampleShadowIO(self, x, z) : 1.0f;
+    const uint32_t* wordsLast = *reinterpret_cast<const uint32_t* const*>(lm + kLightMgr_ShadowIoWordsOff + 4u);
+    const size_t wordCount = (wordsLast > words) ? static_cast<size_t>(wordsLast - words) : 0u;
 
     const float limit = *reinterpret_cast<const float*>(lm + kLightMgr_ShadowLimitOff);
     if (!(limit > 0.0f) || !std::isfinite(x) || !std::isfinite(z)) {
@@ -377,19 +385,23 @@ PR_HOOK_ALIGN float __attribute__((thiscall)) hookSampleSimpleShadowMapIO(void* 
     const uint32_t rowOrg = *reinterpret_cast<const uint32_t*>(lm + kLightMgr_ShadowIoRowOrgOff);
     const SimpleShadowGridSample g = computeSimpleShadowGrid(x, z, limit, stride, colOrg, rowOrg);
 
-    // Guard against signed underflow before shifting bit indices into words[].
+    // Guard against signed underflow and upper-bound overflow before shifting bit indices into words[].
     const int32_t bitA = static_cast<int32_t>(g.row0) + g.ix0;
     const int32_t bitB = static_cast<int32_t>(g.row0) + g.ix1;
     const int32_t bitC = static_cast<int32_t>(g.row1) + g.ix0;
     const int32_t bitD = static_cast<int32_t>(g.row1) + g.ix1;
     if ((bitA | bitB | bitC | bitD) < 0) {
-        return g_origSampleShadowIO ? g_origSampleShadowIO(self, x, z) : 1.0f;
+        return 1.0f;
     }
 
     const uint32_t uA = static_cast<uint32_t>(bitA);
     const uint32_t uB = static_cast<uint32_t>(bitB);
     const uint32_t uC = static_cast<uint32_t>(bitC);
     const uint32_t uD = static_cast<uint32_t>(bitD);
+    if ((uA >> 5) >= wordCount || (uB >> 5) >= wordCount ||
+        (uC >> 5) >= wordCount || (uD >> 5) >= wordCount) {
+        return 1.0f;
+    }
 
     const float a = ((words[uA >> 5] >> (uA & 31u)) & 1u) ? 1.0f : 0.0f;
     const float b = ((words[uB >> 5] >> (uB & 31u)) & 1u) ? 1.0f : 0.0f;

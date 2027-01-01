@@ -683,7 +683,7 @@ void flushFxCacheToDiskUnderFlushLock() {
                 } else {
                     rec.hasDiskLoc = false;
                     rec.diskBlobOff = 0u;
-                    rec.diskBlobSize = 0u;
+                    rec.diskBlobSize = static_cast<uint32_t>(rec.mem->blob.size());
                     rec.diskGen = 0u;
                     ++it;
                 }

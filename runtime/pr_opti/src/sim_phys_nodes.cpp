@@ -181,6 +181,7 @@ std::vector<uint32_t> g_nonEbIndices;
 std::vector<PendingMidAdd> g_pendingMidAdds;
 uint32_t g_pendingMidAddSeq = 0;
 uint32_t g_sweepPhase = 0u;
+uint32_t g_simResetGen = 0u;
 bool g_flatDirty = true;
 bool g_nonEbDirty = false;
 uint32_t g_flatLiveCount = 0;
@@ -371,6 +372,24 @@ inline void tombstoneById(uint32_t id) {
     }
 }
 
+inline bool ebCacheIdRequiresRetailTick(void* obj, const uint8_t* eb) {
+    // Retail 0x00643483..0x006434DE: getObjectCacheID() ([eb+0x24]) > 0 with m_numEmittersPlaying == 0
+    // sets m_timeToLive = -1.0f (already verified by caller) and only calls updateFlags(1, 0) when
+    // findOwningPCO(root) != nullptr && !pco->isOccupied() && root->m_physicsNode->getIsSleeping().
+    if (*reinterpret_cast<const uint32_t*>(eb + 0x24) == 0u ||
+        *reinterpret_cast<const int32_t*>(eb + 0x160) != 0) {
+        return false;
+    }
+    if (!g_fnFindOwningPCO) return true;
+    void* root = getRootParentInline(obj);
+    void* pco = g_fnFindOwningPCO(root);
+    if (!pco) return false;
+    using FnGetBool = uint8_t (__attribute__((thiscall)) *)(void*);
+    if (reinterpret_cast<FnGetBool>(vtblOf(pco)[0x18 / 4])(pco) != 0u) return false;
+    void* node = *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(root) + 0x44);
+    return (!node || reinterpret_cast<FnGetBool>(vtblOf(node)[0x118 / 4])(node) != 0u);
+}
+
 inline bool isEffectBundleDormant(void* obj, EbMeta& e, uint32_t objFlags) {
     if (!e.ebCanBeDormant) {
         if (g_logEnabled) ++g_statUpdEbActWater;
@@ -403,6 +422,10 @@ inline bool isEffectBundleDormant(void* obj, EbMeta& e, uint32_t objFlags) {
     if (*reinterpret_cast<void* const*>(eb + 0x174) != *reinterpret_cast<void* const*>(eb + 0x178)) { if (g_logEnabled) ++g_statUpdEbActInst; return false; }
     // m_startSound (+0x168): stopEffects() stops sound & clears m_effectsPlaying; only active when m_effectsPlaying != 0
     if (*reinterpret_cast<void* const*>(eb + 0x168) != nullptr && eb[0x15E] != 0) { if (g_logEnabled) ++g_statUpdEbActPlay; return false; }
+    // Match retail EffectBundle::handleUpdate sleep-disable check when getObjectCacheID() > 0.
+    if (ebCacheIdRequiresRetailTick(obj, eb)) {
+        return false;
+    }
     // Water-trigger enabled bundles (ebCanBeDormant == 2): dormant if !m_effectsPlaying AND outside water depth range
     if (e.ebCanBeDormant == 2u) {
         if (eb[0x15E] != 0) { if (g_logEnabled) ++g_statUpdEbActWater; return false; } // currently playing water effects
@@ -473,21 +496,9 @@ inline bool trySkipConstantEffectBundle(void* obj, EbMeta& e, uint32_t flags, ui
     // Retail 0x00643483..0x006434DE: getObjectCacheID() ([eb+0x24]) > 0 with m_numEmittersPlaying == 0
     // sets m_timeToLive = -1.0f (already verified) and only calls updateFlags(1, 0) when
     // findOwningPCO(root) != nullptr && !pco->isOccupied() && root->m_physicsNode->getIsSleeping().
-    if (*reinterpret_cast<const uint32_t*>(eb + 0x24) != 0u &&
-        *reinterpret_cast<const int32_t*>(eb + 0x160) == 0) {
-        if (!g_fnFindOwningPCO) return false;
-        void* root = getRootParentInline(obj);
-        void* pco = g_fnFindOwningPCO(root);
-        if (pco) {
-            using FnGetBool = uint8_t (__attribute__((thiscall)) *)(void*);
-            if (reinterpret_cast<FnGetBool>(vtblOf(pco)[0x18 / 4])(pco) == 0u) {
-                void* node = *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(root) + 0x44);
-                if (!node || reinterpret_cast<FnGetBool>(vtblOf(node)[0x118 / 4])(node) != 0u) {
-                    if (g_logEnabled) ++g_statUpdEbConstRejCache;
-                    return false;
-                }
-            }
-        }
+    if (ebCacheIdRequiresRetailTick(obj, eb)) {
+        if (g_logEnabled) ++g_statUpdEbConstRejCache;
+        return false;
     }
 
     if (e.ebConstState == 0u || e.ebConstTmpl != tmpl) {
@@ -763,11 +774,12 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookUpdateObjects(void* objMgr, flo
     // Index loop tolerates O(1) push_back reallocation if handleUpdate spawns a new object.
     // For type != 0, iterate only g_nonEbIndices (~17% non-EB objects) since EffectBundles only transition 0 <-> 10
     // (ObjectManager::updateObjects is only called for type 0/1/2; occupied vehicles run via performHandleUpdate).
+    const uint32_t resetGen = g_simResetGen;
     if (type == 0u) {
         const size_t n = g_flatUpdate.size();
-        for (size_t i = 0; i < n; ++i) {
-            if (i + 4 < n) {
-                const HotUpdateEntry& pe = g_flatUpdate[i + 4];
+        for (size_t i = 0; i < n && g_simResetGen == resetGen && i < g_flatUpdate.size(); ++i) {
+            if (i + 4u < n && i + 4u < g_flatUpdate.size()) {
+                const HotUpdateEntry& pe = g_flatUpdate[i + 4u];
                 if (pe.obj) {
                     __builtin_prefetch(pe.obj, 0, 1);
                     if (pe.ebCanBeDormant) {
@@ -822,9 +834,9 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookUpdateObjects(void* objMgr, flo
             g_nonEbDirty = false;
         }
         const size_t nNonEb = g_nonEbIndices.size();
-        for (size_t k = 0; k < nNonEb; ++k) {
-            if (k + 4 < nNonEb) {
-                const uint32_t pIdx = g_nonEbIndices[k + 4];
+        for (size_t k = 0; k < nNonEb && g_simResetGen == resetGen && k < g_nonEbIndices.size(); ++k) {
+            if (k + 4u < nNonEb && k + 4u < g_nonEbIndices.size()) {
+                const uint32_t pIdx = g_nonEbIndices[k + 4u];
                 if (pIdx < g_flatUpdate.size()) {
                     void* prefObj = g_flatUpdate[pIdx].obj;
                     if (prefObj) __builtin_prefetch(prefObj, 0, 1);
@@ -1124,8 +1136,9 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookFrameUpdates(void* objMgr, floa
     using FnHandleFrameUpd = void (__attribute__((thiscall)) *)(void*, float);
 
     if (!g_flatFrameDirty) {
+        const uint32_t resetGen = g_simResetGen;
         const size_t n = g_flatFrameUpdate.size();
-        for (size_t i = 0; i < n && i < g_flatFrameUpdate.size(); ++i) {
+        for (size_t i = 0; i < n && g_simResetGen == resetGen && i < g_flatFrameUpdate.size(); ++i) {
             if (i + 4u < n && i + 4u < g_flatFrameUpdate.size()) {
                 void* pObj = g_flatFrameUpdate[i + 4u].obj;
                 if (pObj) __builtin_prefetch(pObj, 0, 1);
@@ -1349,7 +1362,9 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookPhysUpdate(void* mgr, float dt,
     uint64_t skipped = 0;
     uint64_t localDevirt = 0;
     uint64_t localVcall = 0;
+    const uint32_t resetGen = g_simResetGen;
     for (size_t i = g_flatPhysNodes.size(); i-- > 0; ) {
+        if (g_simResetGen != resetGen || i >= g_flatPhysNodes.size()) break;
         if (i >= 4u) {
             void* pNode = g_flatPhysNodes[i - 4u];
             if (pNode) __builtin_prefetch(pNode, 0, 1);
@@ -1442,8 +1457,10 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookPhysPostFrameUpdate(void* mgr) 
     using FnGetObj = void* (__attribute__((thiscall)) *)(void*);
     using FnVoid   = void (__attribute__((thiscall)) *)(void*);
 
+    const uint32_t resetGen = g_simResetGen;
     const size_t n = g_flatPhysNodes.size();
     for (size_t i = n; i-- > 0; ) {
+        if (g_simResetGen != resetGen || i >= g_flatPhysNodes.size()) break;
         if (i >= 4u) {
             void* pNode = g_flatPhysNodes[i - 4u];
             if (pNode) __builtin_prefetch(pNode, 0, 1);
@@ -1993,6 +2010,7 @@ int installPhysNodeMgrHooks(uint8_t* exeBase, SimOptLogFn logFn) {
 }
 
 void resetSimPhysNodeCaches() {
+    ++g_simResetGen;
     g_flatUpdate.clear();
     g_ebMeta.clear();
     g_ebTmplPropsCache.clear();

@@ -106,6 +106,62 @@ bool  g_installedD1 = false;
 bool  g_installedD2 = false;
 LogFn g_logFn       = nullptr;
 
+std::atomic<bool> g_inDeleteAll{false};
+
+struct UniquePtrList {
+    std::vector<void*> items;
+    std::vector<void*> table;
+    size_t mask = 0u;
+
+    void reserve(size_t n) {
+        items.reserve(n);
+        size_t cap = 16u;
+        while (cap < n * 2u && cap < (size_t{1} << 24)) {
+            cap <<= 1u;
+        }
+        table.assign(cap, nullptr);
+        mask = cap - 1u;
+    }
+
+    bool pushUnique(void* p) {
+        if (!p) return false;
+        if (table.empty() || (items.size() + 1u) * 2u > table.size()) {
+            rehash(table.empty() ? 64u : table.size() * 2u);
+        }
+        size_t idx = hashPtr(p) & mask;
+        while (table[idx] != nullptr) {
+            if (table[idx] == p) return false;
+            idx = (idx + 1u) & mask;
+        }
+        table[idx] = p;
+        items.push_back(p);
+        return true;
+    }
+
+private:
+    static size_t hashPtr(void* p) noexcept {
+        uint32_t x = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p) >> 3);
+        x = (x ^ (x >> 16)) * 0x45D9F3Bu;
+        x = (x ^ (x >> 16)) * 0x45D9F3Bu;
+        return x ^ (x >> 16);
+    }
+
+    void rehash(size_t newCap) {
+        table.assign(newCap, nullptr);
+        mask = newCap - 1u;
+        for (void* p : items) {
+            size_t idx = hashPtr(p) & mask;
+            while (table[idx] != nullptr) idx = (idx + 1u) & mask;
+            table[idx] = p;
+        }
+    }
+};
+
+struct DeleteAllGuard {
+    std::atomic<bool>& flag;
+    ~DeleteAllGuard() { flag.store(false, std::memory_order_release); }
+};
+
 std::atomic<uint64_t> g_statDeleteAllCalls{0};
 std::atomic<uint64_t> g_statBulkClears{0};
 std::atomic<uint64_t> g_statSelectiveClears{0};
@@ -141,6 +197,11 @@ PR_HOOK_ALIGN void __fastcall hookObjTmplDeleteAll(void* self, void* /*edx*/,
         g_origDeleteAll(self, onlyRuntimeCreated);
         return;
     }
+    if (g_inDeleteAll.exchange(true, std::memory_order_acq_rel)) {
+        g_origDeleteAll(self, onlyRuntimeCreated);
+        return;
+    }
+    DeleteAllGuard reentrancyGuard{g_inDeleteAll};
 
     auto* base = static_cast<uint8_t*>(self);
     auto* listHead = *reinterpret_cast<ObjListNode**>(base + kOffListHead);
@@ -216,7 +277,7 @@ PR_HOOK_ALIGN void __fastcall hookObjTmplDeleteAll(void* self, void* /*edx*/,
         cur = cur->next;
     }
 
-    std::vector<void*> toRelease;
+    UniquePtrList toRelease;
     uint32_t deletedCount = 0u;
     const char* mode = "selective";
 
@@ -228,7 +289,7 @@ PR_HOOK_ALIGN void __fastcall hookObjTmplDeleteAll(void* self, void* /*edx*/,
         cur = listHead->next;
         while (cur != listHead) {
             ObjListNode* next = cur->next;
-            if (cur->val) toRelease.push_back(cur->val);
+            if (cur->val) toRelease.pushUnique(cur->val);
             g_fnOpDelete(cur);
             cur = next;
         }
@@ -243,12 +304,12 @@ PR_HOOK_ALIGN void __fastcall hookObjTmplDeleteAll(void* self, void* /*edx*/,
         *activeTmplPtr = nullptr;
         *idCounterPtr = 0u;
 
-        for (void* tmpl : toRelease) {
+        for (void* tmpl : toRelease.items) {
             void** vt = vtblOf(tmpl);
             auto release = reinterpret_cast<FnTmplRelease>(vt[kTmplSlotRelease]);
             release(tmpl);
         }
-        deletedCount = static_cast<uint32_t>(toRelease.size());
+        deletedCount = static_cast<uint32_t>(toRelease.items.size());
         g_statBulkClears.fetch_add(1u, std::memory_order_relaxed);
     } else {
         // Selective O(N) path: unlink in O(1) instead of retail's O(N^2) std::list::remove.
@@ -271,19 +332,19 @@ PR_HOOK_ALIGN void __fastcall hookObjTmplDeleteAll(void* self, void* /*edx*/,
                 if (*listSizePtr > 0u) --(*listSizePtr);
                 g_fnOpDelete(cur);
 
-                void** vt = vtblOf(tmpl);
-                auto getName = reinterpret_cast<FnTmplGetName>(vt[kTmplSlotGetName]);
-                auto getId   = reinterpret_cast<FnTmplGetId>(vt[kTmplSlotGetId]);
+                if (toRelease.pushUnique(tmpl)) {
+                    void** vt = vtblOf(tmpl);
+                    auto getName = reinterpret_cast<FnTmplGetName>(vt[kTmplSlotGetName]);
+                    auto getId   = reinterpret_cast<FnTmplGetId>(vt[kTmplSlotGetId]);
 
-                const VC71String* name = getName(tmpl);
-                if (name) {
-                    g_fnHashRemove(base + kOffNameHashes, name);
+                    const VC71String* name = getName(tmpl);
+                    if (name) {
+                        g_fnHashRemove(base + kOffNameHashes, name);
+                    }
+                    const uint32_t id = getId(tmpl);
+                    g_fnTreeErase(base + kOffTree, &id);
+                    g_fnFolderErase(base + kOffFolders, &id);
                 }
-                const uint32_t id = getId(tmpl);
-                g_fnTreeErase(base + kOffTree, &id);
-                g_fnFolderErase(base + kOffFolders, &id);
-
-                toRelease.push_back(tmpl);
             }
             cur = next;
         }
@@ -291,12 +352,12 @@ PR_HOOK_ALIGN void __fastcall hookObjTmplDeleteAll(void* self, void* /*edx*/,
         *activeTmplPtr = nullptr;
         *idCounterPtr = 0u;
 
-        for (void* tmpl : toRelease) {
+        for (void* tmpl : toRelease.items) {
             void** vt = vtblOf(tmpl);
             auto release = reinterpret_cast<FnTmplRelease>(vt[kTmplSlotRelease]);
             release(tmpl);
         }
-        deletedCount = static_cast<uint32_t>(toRelease.size());
+        deletedCount = static_cast<uint32_t>(toRelease.items.size());
         g_statSelectiveClears.fetch_add(1u, std::memory_order_relaxed);
     }
 
@@ -311,10 +372,23 @@ PR_HOOK_ALIGN void __fastcall hookObjTmplDeleteAll(void* self, void* /*edx*/,
     }
 }
 
+void sleepInterruptibleFallback(const volatile uint8_t* stopFlag, uint32_t maxMs) {
+    uint32_t slept = 0u;
+    while (slept < maxMs) {
+        if (stopFlag && *stopFlag != 0u) {
+            g_statEarlyWakes.fetch_add(1u, std::memory_order_relaxed);
+            return;
+        }
+        Sleep(1u);
+        ++slept;
+    }
+}
+
 void interruptibleSelectSleep(const VC71Vector<void*>* sockVec,
                               const volatile uint8_t* stopFlag,
                               uint32_t maxTotalMs) {
     if (!g_fnSelect || !sockVec || !stopFlag || !isReadable(sockVec, sizeof(VC71Vector<void*>))) {
+        sleepInterruptibleFallback(stopFlag, 5u);
         return;
     }
     if (*stopFlag != 0u) {
@@ -325,10 +399,12 @@ void interruptibleSelectSleep(const VC71Vector<void*>* sockVec,
     void* const* first = sockVec->first;
     void* const* last  = sockVec->last;
     if (!first || !last || last <= first) {
+        sleepInterruptibleFallback(stopFlag, 5u);
         return;
     }
     const size_t nPtrs = static_cast<size_t>(last - first);
     if (nPtrs > 4096u || !isReadable(first, nPtrs * sizeof(void*))) {
+        sleepInterruptibleFallback(stopFlag, 5u);
         return;
     }
 
@@ -349,6 +425,7 @@ void interruptibleSelectSleep(const VC71Vector<void*>* sockVec,
         if (!dup) sockets[sockCount++] = s;
     }
     if (sockCount == 0u) {
+        sleepInterruptibleFallback(stopFlag, 5u);
         return;
     }
 
@@ -381,7 +458,11 @@ void interruptibleSelectSleep(const VC71Vector<void*>* sockVec,
 
         WinTimeVal tv{0, sliceUs};
         const int rc = g_fnSelect(0, &readfds, nullptr, nullptr, &tv);
-        if (rc != 0) {
+        if (rc < 0) {
+            sleepInterruptibleFallback(stopFlag, 5u);
+            return;
+        }
+        if (rc > 0) {
             return;
         }
         if (*stopFlag != 0u) {
