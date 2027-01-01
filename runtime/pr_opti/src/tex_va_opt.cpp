@@ -149,9 +149,9 @@ inline int32_t comDeviceGetSwapChain(void* dev, uint32_t idx, void** outSwapChai
     return reinterpret_cast<Fn>(vtblOf(dev)[14])(dev, idx, outSwapChain);
 }
 inline int32_t comSwapChainGetPresentParams(void* sc, D3dPresentParamsRaw* outPP) noexcept {
-    // IDirect3DSwapChain9::GetPresentParameters at vtable offset +0x20 (slot 8)
+    // IDirect3DSwapChain9::GetPresentParameters at vtable offset +0x24 (slot 9; slot 8 is GetDevice)
     using Fn = int32_t (__stdcall *)(void*, D3dPresentParamsRaw*);
-    return reinterpret_cast<Fn>(vtblOf(sc)[8])(sc, outPP);
+    return reinterpret_cast<Fn>(vtblOf(sc)[9])(sc, outPP);
 }
 inline void comSetPriority(void* baseTex, uint32_t priority) noexcept {
     using Fn = uint32_t (__stdcall *)(void*, uint32_t);
