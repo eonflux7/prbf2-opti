@@ -32,7 +32,6 @@ using FnTerrainWorldBegin = void (__attribute__((thiscall)) *)(void*);
 
 using FnSoundUpdateDemo     = void (__attribute__((thiscall)) *)(void*, int, const Mat4*, const Vec3*, bool);
 using FnSoundHandleEvent    = void (__attribute__((thiscall)) *)(void*, uint32_t, uint32_t, void*, void*);
-using FnHudMgrPaint         = void (__attribute__((thiscall)) *)(void*);
 using FnCalcRoomRatio       = float (__attribute__((thiscall)) *)(void*, const Vec3*);
 using FnBfSoundEvaluate     = float (__attribute__((thiscall)) *)(void*, void*, const Vec3*);
 using FnRenderViewSetFar    = void (__attribute__((thiscall)) *)(void*, float);
@@ -117,7 +116,6 @@ bool g_terrainHooked = false;
 
 FnSoundUpdateDemo     g_origSoundUpdateDemo = nullptr;
 FnSoundHandleEvent    g_origSoundHandleEvent = nullptr;
-FnHudMgrPaint         g_origHudMgrPaint = nullptr;
 constexpr size_t      kNumSoundGuards = 30u;
 void*                 g_origSoundGuards[kNumSoundGuards] = {};
 FnCalcRoomRatio       g_origCalcRoomRatio = nullptr;
@@ -622,13 +620,6 @@ struct ObjMgrGuardDesc {
     const void* thunk;
     const char* name;
 };
-
-// P0-2: Join g_soundLane before BF2HudManager::paint() so all 3D audio work is complete
-// before minimap/HUD reads or Present() WndProc events dispatch into BfSound::handleEvent.
-PR_HOOK_ALIGN void __attribute__((thiscall)) hookHudMgrPaint(void* self) {
-    joinSoundIfNeeded();
-    g_origHudMgrPaint(self);
-}
 
 // ---------------------------------------------------------------------------
 // WindManager read-only getWind hook + affector mutator barriers (Wave A1)
@@ -1954,7 +1945,6 @@ bool installOverlapHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Log
     int soundOk = 0;
     int soundGuardsOk = 0;
     int soundEventOk = 0;
-    int hudPaintOk = 0;
     if (exeBase) {
         using namespace proffsets::exe;
         auto* sndVt = reinterpret_cast<void**>(exeBase + kVtable_BF2Sound);
@@ -2011,23 +2001,18 @@ bool installOverlapHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Log
             }
         }
         // P1-2: Guard BfSound::handleEvent (IEventListener slot 0).
-        if (patchVtableSlotRva(reinterpret_cast<void**>(exeBase + kVtable_BF2Sound_Event), 0u,
-                               exeBase, kFn_BF2Sound_HandleEvent,
-                               reinterpret_cast<const void*>(&hookBfSoundHandleEvent),
-                               &orig, logFn, "BfSound::handleEvent")) {
-            g_origSoundHandleEvent = reinterpret_cast<FnSoundHandleEvent>(orig);
-            soundEventOk = 1;
+        // Chain over existing non-null hooks (tex_prefetch_opt hooks this slot earlier during init).
+        {
+            void** evtSlot = reinterpret_cast<void**>(exeBase + kVtable_BF2Sound_Event);
+            if (isReadable(evtSlot, sizeof(void*)) && *evtSlot != nullptr &&
+                *evtSlot != reinterpret_cast<void*>(&hookBfSoundHandleEvent) &&
+                patchVtableSlotAt(evtSlot, 0u,
+                                  reinterpret_cast<const void*>(&hookBfSoundHandleEvent),
+                                  &orig, logFn, "BfSound::handleEvent")) {
+                g_origSoundHandleEvent = reinterpret_cast<FnSoundHandleEvent>(orig);
+                soundEventOk = 1;
+            }
         }
-        // P0-2: Join g_soundLane before BF2HudManager::paint().
-        if (patchVtableSlotRva(reinterpret_cast<void**>(exeBase + kVtable_BF2HudManager),
-                               static_cast<size_t>(kSlot_HudMgr_Paint),
-                               exeBase, kFn_HudMgr_Paint,
-                               reinterpret_cast<const void*>(&hookHudMgrPaint),
-                               &orig, logFn, "HudMgr::paint")) {
-            g_origHudMgrPaint = reinterpret_cast<FnHudMgrPaint>(orig);
-            hudPaintOk = 1;
-        }
-
         if (soundOk == 1) {
             void* origRoom = nullptr;
             if (patchRel32Call(exeBase + kCallSite_BF2Sound_CalcRoomRatio,
@@ -2037,7 +2022,11 @@ bool installOverlapHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Log
                 g_origCalcRoomRatio = reinterpret_cast<FnCalcRoomRatio>(origRoom);
                 g_roomRatioHooked = true;
             }
-            if (soundGuardsOk == static_cast<int>(kNumSoundGuards) && soundEventOk == 1 && hudPaintOk == 1) {
+            // Note: do NOT join g_soundLane inside BF2HudManager::paint() (which sits inside
+            // BeginScene..EndScene and adds +0.37ms to CPU Submit). All 20 ObjectManager query
+            // slots (including minimap +0x44) are serialized by ObjMgrScratchGuard, and all 30
+            // BfSound slots + BfSound::handleEvent join g_soundLane on demand if WndProc fires.
+            if (soundGuardsOk == static_cast<int>(kNumSoundGuards) && soundEventOk == 1) {
                 g_soundLane.start(THREAD_PRIORITY_NORMAL, 150u);
             }
         }
@@ -2123,11 +2112,11 @@ bool installOverlapHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Log
     const int psmTarget = patchPsmGuards ? 8 : 2;
     g_enabled = (psmOk == psmTarget) || (soundOk == 1);
     logFn("overlap hooks installed: psm=%d/%d reclass=%d/5 rvFar=%d/2 t1Res=%d/1 rScene=%d/1 (lane=%d defer=%d wind=%d/3) "
-          "sound=%d/1 guards=%d/%u evt=%d/1 hudPaint=%d/1 (lane=%d) objMgr=%d/%u occEval=%d/1 oalDedup=%d",
+          "sound=%d/1 guards=%d/%u evt=%d/1 (lane=%d) objMgr=%d/%u occEval=%d/1 oalDedup=%d",
           psmOk, psmTarget, psmReclassOk, rvFarOk, type1ResolveOk, renderSceneOk,
           g_psmLane.active() ? 1 : 0, g_psmDeferredJoinActive ? 1 : 0, windMgrOk,
           soundOk, soundGuardsOk, static_cast<unsigned>(kNumSoundGuards),
-          soundEventOk, hudPaintOk, g_soundLane.active() ? 1 : 0,
+          soundEventOk, g_soundLane.active() ? 1 : 0,
           objMgrOk, static_cast<unsigned>(kNumObjMgrGuards),
           g_occEvalHooked ? 1 : 0, g_oalDedupHooked ? 1 : 0);
     return g_enabled || g_occEvalHooked || g_oalDedupHooked;

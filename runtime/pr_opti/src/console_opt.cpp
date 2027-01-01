@@ -40,6 +40,19 @@ using FnCoGetBool = bool(__thiscall*)(void* co);
 using FnCoGetPtr = void*(__thiscall*)(void* co);
 using FnCoExecute = VC71String*(__thiscall*)(void* co, VC71String* retBuf, VC71String* args, int argCount);
 using FnCoRegUnreg = bool(__thiscall*)(void* self, void* list);
+using FnCmdHook = bool(__fastcall*)(const char* line, size_t len);
+
+inline bool invokeCmdHook(FnCmdHook cmdHook, const char* lp, size_t len) {
+    if (!cmdHook) return false;
+    if (len < 1020u) {
+        char hookBuf[1024];
+        std::memcpy(hookBuf, lp, len);
+        hookBuf[len] = '\0';
+        return cmdHook(hookBuf, len);
+    }
+    std::string hookStr(lp, len);
+    return cmdHook(hookStr.c_str(), len);
+}
 
 // Verified retail PRBF2.exe v1.9.0.1 ConsoleObjects mutation RVAs (both __thiscall bool(list&), ret 0x4).
 constexpr uintptr_t kFn_ConsoleObjects_Register   = 0x0C4030; // 0x004C4030
@@ -534,23 +547,32 @@ enum class CtrlResult {
 CtrlResult tryHandleControlFlow(
     void* self, uint8_t* selfBytes, uint8_t* lvl,
     const char* line, size_t len, size_t kwLen,
-    bool inNormalState, bool fullAccess, ScratchFrame& frame) {
+    bool inNormalState, bool fullAccess, FnCmdHook cmdHook, ScratchFrame& frame) {
     const int32_t levelDepth = *reinterpret_cast<int32_t*>(selfBytes + proffsets::exe::kOldConsole_LevelDepthOff);
     auto* remDepth = reinterpret_cast<int32_t*>(lvl + proffsets::exe::kConsoleLevel_RemDepthOff);
     auto* noExec   = reinterpret_cast<int32_t*>(lvl + proffsets::exe::kConsoleLevel_NoExecOff);
 
+    auto hookConsumed = [&]() {
+        if (invokeCmdHook(cmdHook, line, len)) {
+            ++g_fbHook;
+            return true;
+        }
+        return false;
+    };
     auto doneCtrl = [&]() {
         if (fullAccess) ++(*reinterpret_cast<uint32_t*>(selfBytes + proffsets::exe::kOldConsole_LineCountOff));
         ++g_fastCtrl;
         return CtrlResult::Ctrl;
     };
     auto doneSkip = [&]() {
+        if (hookConsumed()) return CtrlResult::Skip;
         if (fullAccess) ++(*reinterpret_cast<uint32_t*>(selfBytes + proffsets::exe::kOldConsole_LineCountOff));
         ++g_fastBlankRem;
         return CtrlResult::Skip;
     };
     auto tryBeginRem = [&]() {
         if (levelDepth > 0 && *remDepth < 10) {
+            if (hookConsumed()) return CtrlResult::Skip;
             ++(*remDepth);
             return doneCtrl();
         }
@@ -558,6 +580,7 @@ CtrlResult tryHandleControlFlow(
     };
     auto tryBeginNoExec = [&]() {
         if (levelDepth > 0 && *noExec < 10) {
+            if (hookConsumed()) return CtrlResult::Skip;
             ++(*noExec);
             return doneCtrl();
         }
@@ -565,6 +588,7 @@ CtrlResult tryHandleControlFlow(
     };
     auto tryEndIfPop = [&]() {
         if (lvl[proffsets::exe::kConsoleLevel_IfOpenOff] != 0 && countSimpleArgs(line, len, kwLen) == 0) {
+            if (hookConsumed()) return CtrlResult::Skip;
             g_fnPopLevel(self);
             return doneCtrl();
         }
@@ -574,6 +598,7 @@ CtrlResult tryHandleControlFlow(
         if (lvl[proffsets::exe::kConsoleLevel_IfOpenOff] != 0 &&
             lvl[proffsets::exe::kConsoleLevel_HadElseOff] == 0 &&
             countSimpleArgs(line, len, kwLen) == 0) {
+            if (hookConsumed()) return CtrlResult::Skip;
             lvl[proffsets::exe::kConsoleLevel_ExecutingOff] =
                 (lvl[proffsets::exe::kConsoleLevel_HadTrueOff] == 0) ? 1 : 0;
             lvl[proffsets::exe::kConsoleLevel_HadElseOff] = 1;
@@ -587,12 +612,14 @@ CtrlResult tryHandleControlFlow(
             if (lvl[proffsets::exe::kConsoleLevel_HadTrueOff] != 0) {
                 int argc = countSimpleArgs(line, len, kwLen);
                 if (argc >= 1 && argc <= 3) {
+                    if (hookConsumed()) return CtrlResult::Skip;
                     lvl[proffsets::exe::kConsoleLevel_ExecutingOff] = 0;
                     return doneCtrl();
                 }
             } else {
                 bool condVal = false;
                 if (tryEvalCondTokens(self, line, len, kwLen, frame, condVal)) {
+                    if (hookConsumed()) return CtrlResult::Skip;
                     lvl[proffsets::exe::kConsoleLevel_ExecutingOff] = condVal ? 1 : 0;
                     lvl[proffsets::exe::kConsoleLevel_HadTrueOff] = condVal ? 1 : 0;
                     return doneCtrl();
@@ -610,13 +637,16 @@ CtrlResult tryHandleControlFlow(
                 if (c0 == 'i' && toLowerAscii(line[1]) == 'f') {
                     if (levelDepth > 0 && g_fnPushLevel) {
                         bool condVal = false;
-                        if (tryEvalCondTokens(self, line, len, kwLen, frame, condVal) && g_fnPushLevel(self)) {
-                            auto* newLvl = reinterpret_cast<uint8_t*>(
-                                *reinterpret_cast<void**>(selfBytes + proffsets::exe::kOldConsole_CurLevelOff));
-                            newLvl[proffsets::exe::kConsoleLevel_ExecutingOff] = condVal ? 1 : 0;
-                            newLvl[proffsets::exe::kConsoleLevel_IfOpenOff] = 1;
-                            newLvl[proffsets::exe::kConsoleLevel_HadTrueOff] = condVal ? 1 : 0;
-                            return doneCtrl();
+                        if (tryEvalCondTokens(self, line, len, kwLen, frame, condVal)) {
+                            if (hookConsumed()) return CtrlResult::Skip;
+                            if (g_fnPushLevel(self)) {
+                                auto* newLvl = reinterpret_cast<uint8_t*>(
+                                    *reinterpret_cast<void**>(selfBytes + proffsets::exe::kOldConsole_CurLevelOff));
+                                newLvl[proffsets::exe::kConsoleLevel_ExecutingOff] = condVal ? 1 : 0;
+                                newLvl[proffsets::exe::kConsoleLevel_IfOpenOff] = 1;
+                                newLvl[proffsets::exe::kConsoleLevel_HadTrueOff] = condVal ? 1 : 0;
+                                return doneCtrl();
+                            }
                         }
                     }
                     return CtrlResult::NotHandled;
@@ -631,6 +661,7 @@ CtrlResult tryHandleControlFlow(
             case 6:
                 if (c0 == 'r' && ieqLit(line, 6, "return", 6)) {
                     if (levelDepth > 0) {
+                        if (hookConsumed()) return CtrlResult::Skip;
                         lvl[proffsets::exe::kConsoleLevel_ReturningOff] = 1;
                         return doneCtrl();
                     }
@@ -653,6 +684,7 @@ CtrlResult tryHandleControlFlow(
     // Non-normal level state: handle block boundaries directly in C++
     if (*remDepth > 0) {
         if (kwLen == 6 && c0 == 'e' && ieqLit(line, 6, "endrem", 6)) {
+            if (hookConsumed()) return CtrlResult::Skip;
             --(*remDepth);
             return doneCtrl();
         }
@@ -695,6 +727,7 @@ CtrlResult tryHandleControlFlow(
                 break;
             case 14:
                 if (c0 == 'e' && ieqLit(line, 14, "endnoexecution", 14)) {
+                    if (hookConsumed()) return CtrlResult::Skip;
                     --(*noExec);
                     return doneCtrl();
                 }
@@ -723,6 +756,7 @@ CtrlResult tryHandleControlFlow(
     switch (kwLen) {
         case 2:
             if (c0 == 'i' && toLowerAscii(line[1]) == 'f') {
+                if (hookConsumed()) return CtrlResult::Skip;
                 ++(*nestedIf);
                 return doneCtrl();
             }
@@ -739,6 +773,7 @@ CtrlResult tryHandleControlFlow(
         case 5:
             if (c0 == 'e' && ieqLit(line, 5, "endif", 5)) {
                 if (*nestedIf > 0) {
+                    if (hookConsumed()) return CtrlResult::Skip;
                     --(*nestedIf);
                     return doneCtrl();
                 }
@@ -855,7 +890,7 @@ inline bool isAbsoluteVirtualSoundPath(const char* ap, size_t an,
 // Returns true if handled completely; false means caller must fall back to handleCommand/executeLine.
 bool tryFastDispatchLine(
     void* self, const char* line, size_t len,
-    VC71String* out, bool outputError, bool fullAccess, ScratchFrame& frame,
+    VC71String* out, bool outputError, bool fullAccess, FnCmdHook cmdHook, ScratchFrame& frame,
     bool& outRedirectChecked, bool& outHasRedirect) {
     outRedirectChecked = false;
     outHasRedirect = false;
@@ -871,7 +906,7 @@ bool tryFastDispatchLine(
 
     const char* dot = static_cast<const char*>(std::memchr(line, '.', tokLen));
     if (!dot || dot == line || dot == line + tokLen - 1) {
-        if (tryHandleControlFlow(self, selfBytes, lvl, line, len, tokLen, true, fullAccess, frame) !=
+        if (tryHandleControlFlow(self, selfBytes, lvl, line, len, tokLen, true, fullAccess, cmdHook, frame) !=
             CtrlResult::NotHandled) {
             return true;
         }
@@ -951,6 +986,10 @@ bool tryFastDispatchLine(
         // rc=2 (error). In executeLine (0x6A1005..0x6A1025), rc=2 ONLY echoes when outputError!=0
         // (it does NOT check m_echo). OldConsole::run always passes outputError=false and discards `out`.
         if (!outputError) {
+            if (invokeCmdHook(cmdHook, line, len)) {
+                ++g_fbHook;
+                return true;
+            }
             if (fullAccess) ++(*reinterpret_cast<uint32_t*>(selfBytes + proffsets::exe::kOldConsole_LineCountOff));
             ++g_fastUnknownCo;
             return true;
@@ -989,6 +1028,13 @@ bool tryFastDispatchLine(
     auto fnMinArgs = reinterpret_cast<FnCoGetInt>(coVt[0x24 / 4]);
     auto fnMaxArgs = reinterpret_cast<FnCoGetInt>(coVt[0x28 / 4]);
     if (argCount < fnMinArgs(co) || argCount > fnMaxArgs(co)) { ++g_fbOther; return false; }
+
+    // Invoke m_handleCommandHook (e.g. rhooks.dll) ONLY once committed to the C++ fast path,
+    // so fallback lines to g_fnHandleCmd/g_origExecLine invoke the hook exactly once.
+    if (invokeCmdHook(cmdHook, line, len)) {
+        ++g_fbHook;
+        return true;
+    }
 
     // Populate reusable VC7.1 argument strings & capture .wav/.ogg hints for L7v2 sound prefetch
     for (int a = 0; a < argCount; ++a) {
@@ -1068,14 +1114,6 @@ PR_HOOK_ALIGN void __fastcall hookExecuteLine(
         if (g_profileEnabled) g_fbTicks += qpcNow() - t0;
         return;
     }
-    if (*reinterpret_cast<void* const*>(selfBytes + proffsets::exe::kOldConsole_CmdHookOff) != nullptr) {
-        ++g_fbHook;
-        ++g_fallbacks;
-        const int64_t t0 = g_profileEnabled ? qpcNow() : 0;
-        g_origExecLine(self, cmd, out, outputToConsole, outputError, addToHistory, suppressEcho, fullAccess);
-        if (g_profileEnabled) g_fbTicks += qpcNow() - t0;
-        return;
-    }
 
     const size_t totalLen = cmd->size;
     if (totalLen == 0u) return;
@@ -1115,36 +1153,17 @@ PR_HOOK_ALIGN void __fastcall hookExecuteLine(
             continue;
         }
 
-        // Re-read m_handleCommandHook per line so a mid-script hook registration never double-calls.
-        if (*reinterpret_cast<void* const*>(selfBytes + proffsets::exe::kOldConsole_CmdHookOff) != nullptr) {
-            ++g_fbHook;
-            ++g_fallbacks;
-            const int64_t t0 = g_profileEnabled ? qpcNow() : 0;
-            const size_t remLen = totalLen - lineStart;
-            if (remLen > 0u && data[totalLen - 1u] != '\n') {
-                if (remLen + 1u < 1024u) {
-                    char remBuf[1024];
-                    std::memcpy(remBuf, data + lineStart, remLen);
-                    remBuf[remLen] = '\n';
-                    remBuf[remLen + 1u] = '\0';
-                    assignVc71(frame.singleLine, remBuf, remLen + 1u);
-                } else {
-                    std::string remStr(data + lineStart, remLen);
-                    remStr.push_back('\n');
-                    assignVc71(frame.singleLine, remStr.c_str(), remStr.size());
-                }
-            } else {
-                assignVc71(frame.singleLine, data + lineStart, remLen);
-            }
-            g_origExecLine(self, &frame.singleLine, out, outputToConsole, outputError, addToHistory, suppressEcho, fullAccess);
-            if (g_profileEnabled) g_fbTicks += qpcNow() - t0;
-            return;
-        }
-
         const char* lp = data + lineStart;
+        // Re-read m_handleCommandHook per line so mid-script hook changes are never stale.
+        const auto cmdHook = *reinterpret_cast<FnCmdHook const*>(
+            selfBytes + proffsets::exe::kOldConsole_CmdHookOff);
 
         // Retail handleCommand (0x69EE91) ALWAYS skips `rem ...` first, regardless of level state!
         if (ieqRem(lp, len)) {
+            if (invokeCmdHook(cmdHook, lp, len)) {
+                ++g_fbHook;
+                continue;
+            }
             if (fullAccess) ++(*reinterpret_cast<uint32_t*>(selfBytes + proffsets::exe::kOldConsole_LineCountOff));
             ++g_fastBlankRem;
             continue;
@@ -1156,6 +1175,10 @@ PR_HOOK_ALIGN void __fastcall hookExecuteLine(
         if (lvl) {
             auto* lb = reinterpret_cast<uint8_t*>(lvl);
             if (lb[proffsets::exe::kConsoleLevel_ReturningOff] != 0) {
+                if (invokeCmdHook(cmdHook, lp, len)) {
+                    ++g_fbHook;
+                    continue;
+                }
                 if (fullAccess) ++(*reinterpret_cast<uint32_t*>(selfBytes + proffsets::exe::kOldConsole_LineCountOff));
                 ++g_fastBlankRem;
                 continue;
@@ -1169,7 +1192,7 @@ PR_HOOK_ALIGN void __fastcall hookExecuteLine(
 
             if (*remDepth == 0 && *noExec == 0 && !whileRec && !ifSkipping) {
                 const int64_t t0 = g_profileEnabled ? qpcNow() : 0;
-                if (tryFastDispatchLine(self, lp, len, out, outputError, fullAccess, frame,
+                if (tryFastDispatchLine(self, lp, len, out, outputError, fullAccess, cmdHook, frame,
                                         redirectChecked, hasRedirect)) {
                     if (g_profileEnabled) g_fastTicks += qpcNow() - t0;
                     continue;
@@ -1179,7 +1202,7 @@ PR_HOOK_ALIGN void __fastcall hookExecuteLine(
                 while (kwLen < len && !isSpace(lp[kwLen])) ++kwLen;
 
                 if (*remDepth > 0 || *noExec > 0 || ifSkipping) {
-                    if (tryHandleControlFlow(self, selfBytes, lb, lp, len, kwLen, false, fullAccess, frame) !=
+                    if (tryHandleControlFlow(self, selfBytes, lb, lp, len, kwLen, false, fullAccess, cmdHook, frame) !=
                         CtrlResult::NotHandled) {
                         continue;
                     }
