@@ -716,9 +716,13 @@ constexpr uintptr_t kFn_StateManagerPreDraw     = 0x026CB0;
 
 // RendDX9 internal struct offsets used by ra_shader_opt / ra_instancing
 constexpr uintptr_t kEffMgr_ActiveEffectOff        = 0xA0;
+constexpr uintptr_t kStateMgr_RenderStatesOff      = 0x0010; // RenderStateBlock (+4 + state*16: f0Device, f1Base, f2Wanted, flags)
 constexpr uintptr_t kStateMgr_TexSlotsBaseOff      = 0x1204;
 constexpr uintptr_t kStateMgr_TexSlotStride        = 16;
 constexpr uintptr_t kStateMgr_TexSlotPtrOff        = 0x04;
+constexpr uintptr_t kStateMgr_SamplersBaseOff      = 0x132C; // SamplerBlock[8], stride 0x12C (+4 + samp*16)
+constexpr uintptr_t kStateMgr_SamplerBlockStride   = 0x012C;
+constexpr uintptr_t kStateMgr_TtfBaseOff           = 0x1C8C; // TtfBlock[8], stride 0x1C (+4: f0Device)
 constexpr uintptr_t kStateMgr_StreamVBBaseOff      = 0x1D70; // void* streamVB[16] (OpenBF2 StateManager)
 constexpr uintptr_t kStateMgr_StreamOffsetBaseOff  = 0x1DB0; // uint32_t streamOffset[16]
 constexpr uintptr_t kStateMgr_StreamStrideBaseOff  = 0x1DF0; // uint32_t streamStride[16]
@@ -821,6 +825,7 @@ constexpr uintptr_t kFn_OverGrowth_AcquireGeometry    = 0x15F240;
 constexpr uintptr_t kFn_OverGrowth_SetDistanceFade    = 0x0C9080;
 constexpr uintptr_t kFn_LightMgr_AttachShadowReceiver = 0x161800;
 constexpr uintptr_t kFn_RendBase_IsMultisampleActive  = 0x00A580;
+constexpr uintptr_t kFn_RendBase_ProbeMultisample     = 0x00A5D0; // 0x1000A5D0 (__thiscall void(RendDX9Base*))
 constexpr uintptr_t kGlobal_OverGrowthDrawObjectInsts = 0x2390C0;
 constexpr uintptr_t kGlobal_OgFrustumCull             = 0x23A040;
 constexpr uintptr_t kGlobal_OgDistanceCull            = 0x23A041;
@@ -881,6 +886,10 @@ constexpr uintptr_t kGlobal_AtocEnableVal          = 0x23D090; // 0x1023D090 ('A
 constexpr uintptr_t kGlobal_AtocDisableVal         = 0x23D094; // 0x1023D094 (0 or 'A2M0')
 constexpr uintptr_t kRendBase_ModeWidthOff         = 0x0A4;    // uint16_t modeWidth  (RendDX9Base::buildPresentParameters 0x1000A45A)
 constexpr uintptr_t kRendBase_ModeHeightOff        = 0x0A6;    // uint16_t modeHeight (RendDX9Base::buildPresentParameters 0x1000A46B)
+constexpr uintptr_t kRendBase_MultiSamplesFirstOff = 0x0C0;    // MultiSample8* begin ({uint32_t type; uint32_t quality;})
+constexpr uintptr_t kRendBase_MultiSamplesLastOff  = 0x0C4;    // MultiSample8* end
+constexpr uintptr_t kRendBase_ForceMultisampleOff  = 0x514;    // uint8_t forceMultisample (set by probeMultisample 0x1000A638)
+constexpr uintptr_t kRendBase_DisableMultisampleOff = 0x515;   // uint8_t disableMultisample (set by probeMultisample 0x1000A645)
 constexpr uintptr_t kRendBase_SupportsAtocOff      = 0x516;    // uint8_t m_supportsATOC (set by checkAlphaToCoverage 0x1000A2B0)
 constexpr uintptr_t kRendBase_AppActiveOff         = 0x517;    // uint8_t m_appActive (CEActivateApp byte; 0 = waitWhileAppInactive)
 constexpr uintptr_t kPatch_Renderer_RenderAheadDef = 0x02DD4C; // 0x1002DD4C (c7 86 b8 05 00 00 02 00 00 00)

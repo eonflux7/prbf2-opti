@@ -47,6 +47,7 @@ HMODULE g_selfModule = nullptr;
 HMODULE g_realD3D9 = nullptr;
 std::atomic<bool> g_realD3D9IsDxvk{false};
 std::atomic<bool> g_dxvkFallbackSucceeded{false};
+std::atomic<bool> g_fsoDisabledLogged{false};
 HMODULE g_chainAddonDll = nullptr;
 HMODULE g_optDll = nullptr;
 HMODULE g_qolDll = nullptr;
@@ -645,6 +646,31 @@ void updateWineDxvkBackendTag() {
         GetModuleHandleA("winevulkan.dll") != nullptr) {
         reportBackendInternal("DXVK (Wine)");
     }
+}
+
+bool shouldSuppressWindowsFsoShim() {
+    if (!isTargetGameProcess() || isWineHost() || g_realD3D9IsDxvk.load(std::memory_order_acquire)) {
+        return false;
+    }
+    wchar_t keepEnv[16] = {};
+    if (getEnvW(L"PR_OPTI_KEEP_FSO", keepEnv, 16) && keepEnv[0] == L'1' && keepEnv[1] == L'\0') {
+        return false;
+    }
+    return true;
+}
+
+// Windows 10/11 Fullscreen Optimizations (Maximized Windowed Mode shim) intercepts native
+// D3D9 exclusive fullscreen swapchains into DXGI Flip-Model, breaking BF2/PR's hardware MSAA
+// backbuffer resolve and StretchRect probe. Calling Direct3D9EnableMaximizedWindowedModeShim(0)
+// on System32\d3d9.dll restores true D3D9 exclusive fullscreen when borderless=0, while having
+// zero effect on borderless/windowed mode (Windowed=TRUE).
+void disableWindowsD3D9FsoShimOnce() {
+    if (!shouldSuppressWindowsFsoShim()) return;
+    auto fn = pEnableMaxWinShim.load(std::memory_order_acquire);
+    if (!fn) return;
+    if (g_fsoDisabledLogged.exchange(true, std::memory_order_acq_rel)) return;
+    const int rc = fn(0);
+    loaderLog("d3d9: disabled Windows MaximizedWindowedMode shim (FSO) for native D3D9 MSAA (rc=%d)", rc);
 }
 
 bool fallbackFromDxvkToSystemD3D9(const char* reason) {
@@ -1782,6 +1808,7 @@ IDirect3D9* WINAPI Direct3DCreate9(UINT SDKVersion) {
     ensureOptDllLoaded();
     ensureQolDllLoaded();
     ensureUpdateCheckStarted();
+    disableWindowsD3D9FsoShimOnce();
     auto fn = pDirect3DCreate9.load(std::memory_order_acquire);
     if (!fn) return nullptr;
     IDirect3D9* d3d = fn(SDKVersion);
@@ -1795,6 +1822,7 @@ IDirect3D9* WINAPI Direct3DCreate9(UINT SDKVersion) {
                 d3d = nullptr;
             }
             if (fallbackFromDxvkToSystemD3D9(reason)) {
+                disableWindowsD3D9FsoShimOnce();
                 if (auto fallbackFn = pDirect3DCreate9.load(std::memory_order_acquire)) {
                     d3d = fallbackFn(SDKVersion);
                 }
@@ -1818,6 +1846,7 @@ HRESULT WINAPI Direct3DCreate9Ex(UINT SDKVersion, IDirect3D9Ex** ppD3D) {
     ensureOptDllLoaded();
     ensureQolDllLoaded();
     ensureUpdateCheckStarted();
+    disableWindowsD3D9FsoShimOnce();
     HRESULT hr = fnEx(SDKVersion, ppD3D);
     if (ppD3D && g_realD3D9IsDxvk.load(std::memory_order_acquire)) {
         const bool created = (SUCCEEDED(hr) && *ppD3D);
@@ -1831,6 +1860,7 @@ HRESULT WINAPI Direct3DCreate9Ex(UINT SDKVersion, IDirect3D9Ex** ppD3D) {
                 hr = D3DERR_NOTAVAILABLE;
             }
             if (fallbackFromDxvkToSystemD3D9(reason)) {
+                disableWindowsD3D9FsoShimOnce();
                 if (auto fallbackFnEx = pDirect3DCreate9Ex.load(std::memory_order_acquire)) {
                     hr = fallbackFnEx(SDKVersion, ppD3D);
                 } else {
@@ -1904,6 +1934,9 @@ void WINAPI DebugSetMute() {
 
 int WINAPI Direct3D9EnableMaximizedWindowedModeShim(UINT a) {
     if (ensureRealD3D9()) {
+        if (a != 0 && shouldSuppressWindowsFsoShim()) {
+            a = 0;
+        }
         if (auto fn = pEnableMaxWinShim.load(std::memory_order_acquire)) return fn(a);
     }
     return 0;

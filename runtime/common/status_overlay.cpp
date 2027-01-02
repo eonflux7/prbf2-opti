@@ -730,6 +730,13 @@ bool ensureBitmapAtlas(IDirect3DDevice9* dev) {
 
 // Saves and restores the exact subset of D3D9 pipeline state touched by our single
 // DrawPrimitiveUP call (avoiding D3DPOOL_DEFAULT IDirect3DStateBlock9 allocations).
+//
+// Retail PRBF2 creates its D3D9 device with D3DCREATE_PUREDEVICE (GSDeviceBehavior = 0x50).
+// On native Windows System32\d3d9.dll, IDirect3DDevice9::Get* methods return D3DERR_INVALIDCALL
+// on a pure device; blindly restoring zero-initialized outputs would clobber D3DRS_COLORWRITEENABLE,
+// D3DRS_FILLMODE, D3DRS_CULLMODE, D3DRS_CLIPPING, shaders, VB0, and texture 0 behind StateManager's
+// back. When Get* fails, fall back to RendDX9's live StateManager f0Device mirror (and standard
+// D3D9 defaults for fixed-function states not tracked by StateManager).
 struct D3D9OverlayStateGuard {
     static constexpr D3DRENDERSTATETYPE kRsKeys[] = {
         D3DRS_ZENABLE,
@@ -749,6 +756,27 @@ struct D3D9OverlayStateGuard {
         D3DRS_COLORWRITEENABLE,
         D3DRS_CLIPPING,
     };
+    static constexpr DWORD kRsDefaults[] = {
+        D3DZB_TRUE,     // D3DRS_ZENABLE
+        TRUE,           // D3DRS_ZWRITEENABLE
+        FALSE,          // D3DRS_ALPHABLENDENABLE
+        D3DBLEND_ONE,   // D3DRS_SRCBLEND
+        D3DBLEND_ZERO,  // D3DRS_DESTBLEND
+        FALSE,          // D3DRS_SEPARATEALPHABLENDENABLE
+        FALSE,          // D3DRS_ALPHATESTENABLE
+        D3DCULL_CCW,    // D3DRS_CULLMODE
+        D3DFILL_SOLID,  // D3DRS_FILLMODE
+        TRUE,           // D3DRS_LIGHTING
+        FALSE,          // D3DRS_FOGENABLE
+        FALSE,          // D3DRS_SCISSORTESTENABLE
+        FALSE,          // D3DRS_STENCILENABLE
+        FALSE,          // D3DRS_SRGBWRITEENABLE
+        0x0Fu,          // D3DRS_COLORWRITEENABLE
+        TRUE,           // D3DRS_CLIPPING
+    };
+    static_assert(sizeof(kRsKeys) / sizeof(kRsKeys[0]) == sizeof(kRsDefaults) / sizeof(kRsDefaults[0]),
+                  "kRsKeys/kRsDefaults length mismatch");
+
     static constexpr D3DTEXTURESTAGESTATETYPE kTss0Keys[] = {
         D3DTSS_COLOROP,
         D3DTSS_COLORARG1,
@@ -759,6 +787,19 @@ struct D3D9OverlayStateGuard {
         D3DTSS_TEXCOORDINDEX,
         D3DTSS_TEXTURETRANSFORMFLAGS,
     };
+    static constexpr DWORD kTss0Defaults[] = {
+        D3DTOP_MODULATE,    // D3DTSS_COLOROP
+        D3DTA_TEXTURE,      // D3DTSS_COLORARG1
+        D3DTA_CURRENT,      // D3DTSS_COLORARG2
+        D3DTOP_SELECTARG1,  // D3DTSS_ALPHAOP
+        D3DTA_TEXTURE,      // D3DTSS_ALPHAARG1
+        D3DTA_CURRENT,      // D3DTSS_ALPHAARG2
+        0u,                 // D3DTSS_TEXCOORDINDEX
+        D3DTTFF_DISABLE,    // D3DTSS_TEXTURETRANSFORMFLAGS
+    };
+    static_assert(sizeof(kTss0Keys) / sizeof(kTss0Keys[0]) == sizeof(kTss0Defaults) / sizeof(kTss0Defaults[0]),
+                  "kTss0Keys/kTss0Defaults length mismatch");
+
     static constexpr D3DSAMPLERSTATETYPE kSamp0Keys[] = {
         D3DSAMP_MINFILTER,
         D3DSAMP_MAGFILTER,
@@ -767,16 +808,48 @@ struct D3D9OverlayStateGuard {
         D3DSAMP_ADDRESSV,
         D3DSAMP_SRGBTEXTURE,
     };
+    static constexpr DWORD kSamp0Defaults[] = {
+        D3DTEXF_POINT,    // D3DSAMP_MINFILTER
+        D3DTEXF_POINT,    // D3DSAMP_MAGFILTER
+        D3DTEXF_NONE,     // D3DSAMP_MIPFILTER
+        D3DTADDRESS_WRAP, // D3DSAMP_ADDRESSU
+        D3DTADDRESS_WRAP, // D3DSAMP_ADDRESSV
+        FALSE,            // D3DSAMP_SRGBTEXTURE
+    };
+    static_assert(sizeof(kSamp0Keys) / sizeof(kSamp0Keys[0]) == sizeof(kSamp0Defaults) / sizeof(kSamp0Defaults[0]),
+                  "kSamp0Keys/kSamp0Defaults length mismatch");
+
+    static const uint8_t* getStateManagerBytes() {
+        if (!g_rendBase) return nullptr;
+        return *reinterpret_cast<const uint8_t* volatile*>(
+            g_rendBase + proffsets::renddx9::kGlobal_StateManager);
+    }
+
+    static bool readSmCell(const uint8_t* sm, uintptr_t blockOff, uint32_t index, uint32_t maxIndex, uint32_t& outVal) {
+        if (!sm || index >= maxIndex) return false;
+        const uint8_t* cell = sm + blockOff + 4u + static_cast<uintptr_t>(index) * 16u;
+        const uint8_t flags = cell[12];
+        if ((flags & 4u) == 0u) return false;
+        outVal = *reinterpret_cast<const uint32_t*>(cell);
+        return true;
+    }
 
     IDirect3DDevice9* dev = nullptr;
+    bool pureDevice = false;
     IDirect3DVertexShader9* prevVs = nullptr;
+    bool ownVs = false;
     IDirect3DPixelShader9* prevPs = nullptr;
+    bool ownPs = false;
     IDirect3DVertexDeclaration9* prevDecl = nullptr;
+    bool ownDecl = false;
     DWORD prevFvf = 0;
+    bool haveFvf = false;
     IDirect3DVertexBuffer9* prevVb0 = nullptr;
+    bool ownVb0 = false;
     UINT prevVb0Off = 0;
     UINT prevVb0Stride = 0;
     IDirect3DBaseTexture9* prevTex0 = nullptr;
+    bool ownTex0 = false;
     DWORD prevRs[sizeof(kRsKeys) / sizeof(kRsKeys[0])] = {};
     DWORD prevTss0[sizeof(kTss0Keys) / sizeof(kTss0Keys[0])] = {};
     DWORD prevTss1ColorOp = D3DTOP_DISABLE;
@@ -784,23 +857,104 @@ struct D3D9OverlayStateGuard {
     DWORD prevSamp0[sizeof(kSamp0Keys) / sizeof(kSamp0Keys[0])] = {};
 
     explicit D3D9OverlayStateGuard(IDirect3DDevice9* d, IDirect3DTexture9* atlasTex) : dev(d) {
-        dev->GetVertexShader(&prevVs);
-        dev->GetPixelShader(&prevPs);
-        dev->GetVertexDeclaration(&prevDecl);
-        dev->GetFVF(&prevFvf);
-        dev->GetStreamSource(0, &prevVb0, &prevVb0Off, &prevVb0Stride);
-        dev->GetTexture(0, &prevTex0);
+        D3DDEVICE_CREATION_PARAMETERS cp{};
+        if (SUCCEEDED(dev->GetCreationParameters(&cp))) {
+            pureDevice = (cp.BehaviorFlags & D3DCREATE_PUREDEVICE) != 0u;
+        }
+        const uint8_t* sm = getStateManagerBytes();
+
+        if (!pureDevice && SUCCEEDED(dev->GetVertexShader(&prevVs))) {
+            ownVs = (prevVs != nullptr);
+        } else if (sm) {
+            prevVs = *reinterpret_cast<IDirect3DVertexShader9* const*>(sm + proffsets::renddx9::kStateMgr_CurVsOff);
+        }
+
+        if (!pureDevice && SUCCEEDED(dev->GetPixelShader(&prevPs))) {
+            ownPs = (prevPs != nullptr);
+        } else if (sm) {
+            prevPs = *reinterpret_cast<IDirect3DPixelShader9* const*>(sm + proffsets::renddx9::kStateMgr_CurPsOff);
+        }
+
+        if (!pureDevice && SUCCEEDED(dev->GetVertexDeclaration(&prevDecl))) {
+            ownDecl = (prevDecl != nullptr);
+        } else if (sm) {
+            prevDecl = *reinterpret_cast<IDirect3DVertexDeclaration9* const*>(sm + proffsets::renddx9::kStateMgr_CurVDeclOff);
+        }
+
+        if (!pureDevice && SUCCEEDED(dev->GetFVF(&prevFvf))) {
+            haveFvf = true;
+        }
+
+        if (!pureDevice && SUCCEEDED(dev->GetStreamSource(0, &prevVb0, &prevVb0Off, &prevVb0Stride))) {
+            ownVb0 = (prevVb0 != nullptr);
+        } else if (sm) {
+            auto* vb = *reinterpret_cast<IDirect3DVertexBuffer9* const*>(sm + proffsets::renddx9::kStateMgr_StreamVBBaseOff);
+            const uint32_t off = *reinterpret_cast<const uint32_t*>(sm + proffsets::renddx9::kStateMgr_StreamOffsetBaseOff);
+            const uint32_t stride = *reinterpret_cast<const uint32_t*>(sm + proffsets::renddx9::kStateMgr_StreamStrideBaseOff);
+            if (vb && off != 0xFFFFFFFFu && stride != 0xFFFFFFFFu) {
+                prevVb0 = vb;
+                prevVb0Off = off;
+                prevVb0Stride = stride;
+            }
+        }
+
+        if (!pureDevice && SUCCEEDED(dev->GetTexture(0, &prevTex0))) {
+            ownTex0 = (prevTex0 != nullptr);
+        } else if (sm) {
+            uint32_t rawTex = 0;
+            if (readSmCell(sm, proffsets::renddx9::kStateMgr_TexSlotsBaseOff, 0u, 16u, rawTex)) {
+                prevTex0 = reinterpret_cast<IDirect3DBaseTexture9*>(static_cast<uintptr_t>(rawTex));
+            }
+        }
 
         for (size_t i = 0; i < sizeof(kRsKeys) / sizeof(kRsKeys[0]); ++i) {
-            dev->GetRenderState(kRsKeys[i], &prevRs[i]);
+            DWORD val = kRsDefaults[i];
+            if (!pureDevice && SUCCEEDED(dev->GetRenderState(kRsKeys[i], &val))) {
+                prevRs[i] = val;
+            } else {
+                uint32_t smVal = 0;
+                if (readSmCell(sm, proffsets::renddx9::kStateMgr_RenderStatesOff,
+                               static_cast<uint32_t>(kRsKeys[i]), 255u, smVal)) {
+                    prevRs[i] = smVal;
+                } else {
+                    prevRs[i] = kRsDefaults[i];
+                }
+            }
         }
         for (size_t i = 0; i < sizeof(kTss0Keys) / sizeof(kTss0Keys[0]); ++i) {
-            dev->GetTextureStageState(0, kTss0Keys[i], &prevTss0[i]);
+            DWORD val = kTss0Defaults[i];
+            if (!pureDevice && SUCCEEDED(dev->GetTextureStageState(0, kTss0Keys[i], &val))) {
+                prevTss0[i] = val;
+            } else if (kTss0Keys[i] == D3DTSS_TEXTURETRANSFORMFLAGS) {
+                uint32_t smVal = 0;
+                if (readSmCell(sm, proffsets::renddx9::kStateMgr_TtfBaseOff, 0u, 1u, smVal)) {
+                    prevTss0[i] = smVal;
+                } else {
+                    prevTss0[i] = kTss0Defaults[i];
+                }
+            } else {
+                prevTss0[i] = kTss0Defaults[i];
+            }
         }
-        dev->GetTextureStageState(1, D3DTSS_COLOROP, &prevTss1ColorOp);
-        dev->GetTextureStageState(1, D3DTSS_ALPHAOP, &prevTss1AlphaOp);
+        if (pureDevice || FAILED(dev->GetTextureStageState(1, D3DTSS_COLOROP, &prevTss1ColorOp))) {
+            prevTss1ColorOp = D3DTOP_DISABLE;
+        }
+        if (pureDevice || FAILED(dev->GetTextureStageState(1, D3DTSS_ALPHAOP, &prevTss1AlphaOp))) {
+            prevTss1AlphaOp = D3DTOP_DISABLE;
+        }
         for (size_t i = 0; i < sizeof(kSamp0Keys) / sizeof(kSamp0Keys[0]); ++i) {
-            dev->GetSamplerState(0, kSamp0Keys[i], &prevSamp0[i]);
+            DWORD val = kSamp0Defaults[i];
+            if (!pureDevice && SUCCEEDED(dev->GetSamplerState(0, kSamp0Keys[i], &val))) {
+                prevSamp0[i] = val;
+            } else {
+                uint32_t smVal = 0;
+                if (readSmCell(sm, proffsets::renddx9::kStateMgr_SamplersBaseOff,
+                               static_cast<uint32_t>(kSamp0Keys[i]), 16u, smVal)) {
+                    prevSamp0[i] = smVal;
+                } else {
+                    prevSamp0[i] = kSamp0Defaults[i];
+                }
+            }
         }
 
         dev->SetVertexShader(nullptr);
@@ -859,23 +1013,23 @@ struct D3D9OverlayStateGuard {
         }
 
         dev->SetTexture(0, prevTex0);
-        if (prevTex0) prevTex0->Release();
+        if (ownTex0 && prevTex0) prevTex0->Release();
 
         dev->SetStreamSource(0, prevVb0, prevVb0Off, prevVb0Stride);
-        if (prevVb0) prevVb0->Release();
+        if (ownVb0 && prevVb0) prevVb0->Release();
 
         if (prevDecl) {
             dev->SetVertexDeclaration(prevDecl);
-            prevDecl->Release();
-        } else {
+            if (ownDecl) prevDecl->Release();
+        } else if (haveFvf) {
             dev->SetFVF(prevFvf);
         }
 
         dev->SetVertexShader(prevVs);
-        if (prevVs) prevVs->Release();
+        if (ownVs && prevVs) prevVs->Release();
 
         dev->SetPixelShader(prevPs);
-        if (prevPs) prevPs->Release();
+        if (ownPs && prevPs) prevPs->Release();
     }
 };
 
@@ -957,16 +1111,18 @@ bool drawWithBitmapFont(float vpW, float vpH, bool inGameNow) {
 
     if (quadCount == 0) return true;
 
+    bool usedPureDevice = false;
     {
         D3D9OverlayStateGuard guard(dev, g_atlasTex);
+        usedPureDevice = guard.pureDevice;
         dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, static_cast<UINT>(quadCount * 2u),
                              g_verts, sizeof(OverlayVert));
     }
 
     if (!g_firstDrawLogged && g_logFn) {
         g_firstDrawLogged = true;
-        g_logFn("status_overlay: first draw (backend=bitmap5x7 vp=%.0fx%.0f scale=%dx lines=%u in_game=%d)",
-                vpW, vpH, scale, static_cast<unsigned>(g_lineCount), inGameNow ? 1 : 0);
+        g_logFn("status_overlay: first draw (backend=bitmap5x7 vp=%.0fx%.0f scale=%dx lines=%u in_game=%d pure_dev=%d)",
+                vpW, vpH, scale, static_cast<unsigned>(g_lineCount), inGameNow ? 1 : 0, usedPureDevice ? 1 : 0);
     }
     return true;
 }

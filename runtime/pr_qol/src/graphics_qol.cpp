@@ -59,11 +59,13 @@ using OnResetDeviceFn = void(__thiscall*)(void* self);
 using RenderStateIssueFn = void(__thiscall*)(void* rsBlock, uint32_t state, uint32_t value);
 using IsNvidiaFn = bool(__thiscall*)(void* gpuInfo);
 using IsMsaaActiveFn = bool(__thiscall*)(void* rendBase);
+using ProbeMultisampleFn = void(__thiscall*)(void* rendBase);
 
 OnResetDeviceFn g_origOnResetDevice = nullptr;
 RenderStateIssueFn g_origRenderStateIssue = nullptr;
 IsNvidiaFn g_origIsNvidia = nullptr;
 IsMsaaActiveFn g_isMsaaActiveFn = nullptr;
+ProbeMultisampleFn g_origProbeMultisample = nullptr;
 
 uint64_t g_anisoClampsLifted = 0;
 uint64_t g_trilinearUpgrades = 0;
@@ -116,6 +118,8 @@ std::atomic<uint64_t> g_borderlessCreateCalls{0};
 std::atomic<uint64_t> g_borderlessForcedWindowed{0};
 std::atomic<uint64_t> g_borderlessResetCalls{0};
 std::atomic<uint32_t> g_borderlessLostResetLogs{0};
+std::atomic<uint64_t> g_alphaBbUpgrades{0};
+std::atomic<uint64_t> g_msaaProbeOverrides{0};
 std::atomic<UINT> g_borderlessWindowedW{0};
 std::atomic<UINT> g_borderlessWindowedH{0};
 
@@ -143,17 +147,18 @@ bool isTransientDeviceResetError(HRESULT hr) {
            hr == D3DERR_OUTOFVIDEOMEMORY;
 }
 
-bool checkWindowedMsaaSupported(
+bool checkMsaaSupported(
     IDirect3D9* d3d,
     UINT adapter,
     D3DDEVTYPE devType,
+    BOOL windowed,
     const D3DPRESENT_PARAMETERS& modPP,
     D3DMULTISAMPLE_TYPE candidate,
     DWORD& outMaxQual)
 {
     DWORD colorQual = 0;
     if (FAILED(d3d->CheckDeviceMultiSampleType(
-            adapter, devType, modPP.BackBufferFormat, TRUE, candidate, &colorQual)) ||
+            adapter, devType, modPP.BackBufferFormat, windowed, candidate, &colorQual)) ||
         colorQual == 0) {
         return false;
     }
@@ -161,7 +166,7 @@ bool checkWindowedMsaaSupported(
     if (modPP.EnableAutoDepthStencil) {
         DWORD depthQual = 0;
         if (FAILED(d3d->CheckDeviceMultiSampleType(
-                adapter, devType, modPP.AutoDepthStencilFormat, TRUE, candidate, &depthQual)) ||
+                adapter, devType, modPP.AutoDepthStencilFormat, windowed, candidate, &depthQual)) ||
             depthQual == 0) {
             return false;
         }
@@ -171,43 +176,134 @@ bool checkWindowedMsaaSupported(
     return true;
 }
 
-void sanitizeWindowedMultiSample(IDirect3D9* d3d, UINT adapter, D3DDEVTYPE devType, D3DPRESENT_PARAMETERS& modPP) {
-    if (!d3d || modPP.MultiSampleType == D3DMULTISAMPLE_NONE) return;
+bool sanitizeMultiSample(
+    IDirect3D9* d3d,
+    UINT adapter,
+    D3DDEVTYPE devType,
+    D3DPRESENT_PARAMETERS& modPP,
+    const char* tag)
+{
+    if (!d3d || modPP.MultiSampleType == D3DMULTISAMPLE_NONE) return false;
+    const BOOL windowed = modPP.Windowed;
+    const D3DMULTISAMPLE_TYPE origType = modPP.MultiSampleType;
+    const DWORD origQual = modPP.MultiSampleQuality;
+
     DWORD maxQual = 0;
-    if (checkWindowedMsaaSupported(d3d, adapter, devType, modPP, modPP.MultiSampleType, maxQual)) {
+    if (checkMsaaSupported(d3d, adapter, devType, windowed, modPP, modPP.MultiSampleType, maxQual)) {
         if (modPP.MultiSampleQuality >= maxQual) {
             modPP.MultiSampleQuality = maxQual - 1;
+            if (g_logFn) {
+                g_logFn("%s: clamped MSAA %d quality %lu -> %lu for fmt=0x%X/ds=0x%X (win=%d)",
+                        tag, static_cast<int>(origType),
+                        static_cast<unsigned long>(origQual),
+                        static_cast<unsigned long>(modPP.MultiSampleQuality),
+                        static_cast<unsigned>(modPP.BackBufferFormat),
+                        static_cast<unsigned>(modPP.AutoDepthStencilFormat),
+                        windowed ? 1 : 0);
+            }
+            return true;
         }
-        return;
+        return false;
     }
 
-    const D3DMULTISAMPLE_TYPE origType = modPP.MultiSampleType;
     const int startMs = std::min(static_cast<int>(origType) - 1,
                                  static_cast<int>(D3DMULTISAMPLE_16_SAMPLES));
     for (int ms = startMs; ms >= static_cast<int>(D3DMULTISAMPLE_2_SAMPLES); --ms) {
         auto candidate = static_cast<D3DMULTISAMPLE_TYPE>(ms);
         DWORD qual = 0;
-        if (checkWindowedMsaaSupported(d3d, adapter, devType, modPP, candidate, qual)) {
+        if (checkMsaaSupported(d3d, adapter, devType, windowed, modPP, candidate, qual)) {
             modPP.MultiSampleType = candidate;
             if (modPP.MultiSampleQuality >= qual) {
                 modPP.MultiSampleQuality = qual - 1;
             }
             if (g_logFn) {
-                g_logFn("borderless: windowed MSAA %d unsupported for fmt=0x%X/ds=0x%X; stepped down to %d (qual=%lu)",
-                        static_cast<int>(origType), static_cast<unsigned>(modPP.BackBufferFormat),
+                g_logFn("%s: MSAA %d unsupported for fmt=0x%X/ds=0x%X (win=%d); stepped down to %d (qual=%lu)",
+                        tag, static_cast<int>(origType),
+                        static_cast<unsigned>(modPP.BackBufferFormat),
                         static_cast<unsigned>(modPP.AutoDepthStencilFormat),
-                        ms, static_cast<unsigned long>(modPP.MultiSampleQuality));
+                        windowed ? 1 : 0, ms,
+                        static_cast<unsigned long>(modPP.MultiSampleQuality));
             }
-            return;
+            return true;
         }
     }
 
     modPP.MultiSampleType = D3DMULTISAMPLE_NONE;
     modPP.MultiSampleQuality = 0;
     if (g_logFn) {
-        g_logFn("borderless: windowed MSAA %d unsupported for fmt=0x%X/ds=0x%X; falling back to NONE",
-                static_cast<int>(origType), static_cast<unsigned>(modPP.BackBufferFormat),
-                static_cast<unsigned>(modPP.AutoDepthStencilFormat));
+        g_logFn("%s: MSAA %d unsupported for fmt=0x%X/ds=0x%X (win=%d); falling back to NONE",
+                tag, static_cast<int>(origType),
+                static_cast<unsigned>(modPP.BackBufferFormat),
+                static_cast<unsigned>(modPP.AutoDepthStencilFormat),
+                windowed ? 1 : 0);
+    }
+    return true;
+}
+
+// Retail PR's Terrain::drawMain() renders ZFillLightMap (RGB=GI+point, Alpha=LightMap.g
+// sun/baked terrain shadows) to the backbuffer and StretchRects it into m_hemiScratchTexture
+// whenever MSAA is active. Windowed/borderless mode must therefore request D3DFMT_A8R8G8B8
+// (not alpha-less D3DFMT_X8R8G8B8 from GetAdapterDisplayMode), otherwise DXVK and strict
+// D3D9 drivers resolve backbuffer alpha as 1.0 and erase the entire terrain lightmap layer.
+D3DFORMAT chooseWindowedBackBufferFormat(
+    IDirect3D9* d3d,
+    UINT adapter,
+    D3DDEVTYPE devType,
+    D3DFORMAT adapterFmt,
+    D3DFORMAT fallbackFmt)
+{
+    const bool is32bpp = (adapterFmt == D3DFMT_X8R8G8B8 || adapterFmt == D3DFMT_A8R8G8B8);
+    if (d3d && is32bpp &&
+        SUCCEEDED(d3d->CheckDeviceType(adapter, devType, adapterFmt, D3DFMT_A8R8G8B8, TRUE))) {
+        return D3DFMT_A8R8G8B8;
+    }
+    return fallbackFmt;
+}
+
+void logPresentParams(const char* phase, const D3DPRESENT_PARAMETERS& pp, DWORD behaviorFlags, bool haveBehavior) {
+    if (!g_logFn) return;
+    if (!haveBehavior) {
+        static D3DPRESENT_PARAMETERS s_lastResetPP{};
+        static bool s_hasLastReset = false;
+        if (s_hasLastReset &&
+            s_lastResetPP.BackBufferWidth == pp.BackBufferWidth &&
+            s_lastResetPP.BackBufferHeight == pp.BackBufferHeight &&
+            s_lastResetPP.BackBufferFormat == pp.BackBufferFormat &&
+            s_lastResetPP.AutoDepthStencilFormat == pp.AutoDepthStencilFormat &&
+            s_lastResetPP.Windowed == pp.Windowed &&
+            s_lastResetPP.MultiSampleType == pp.MultiSampleType &&
+            s_lastResetPP.MultiSampleQuality == pp.MultiSampleQuality &&
+            s_lastResetPP.SwapEffect == pp.SwapEffect &&
+            s_lastResetPP.FullScreen_RefreshRateInHz == pp.FullScreen_RefreshRateInHz &&
+            s_lastResetPP.PresentationInterval == pp.PresentationInterval) {
+            return;
+        }
+        s_lastResetPP = pp;
+        s_hasLastReset = true;
+    }
+    if (haveBehavior) {
+        g_logFn("d3d9: %s %ux%u fmt=0x%X ds=0x%X win=%d msaa=%d qual=%lu swap=%u hz=%u interval=0x%08lX flags=0x%02lX",
+                phase, pp.BackBufferWidth, pp.BackBufferHeight,
+                static_cast<unsigned>(pp.BackBufferFormat),
+                static_cast<unsigned>(pp.AutoDepthStencilFormat),
+                pp.Windowed ? 1 : 0,
+                static_cast<int>(pp.MultiSampleType),
+                static_cast<unsigned long>(pp.MultiSampleQuality),
+                static_cast<unsigned>(pp.SwapEffect),
+                pp.FullScreen_RefreshRateInHz,
+                static_cast<unsigned long>(pp.PresentationInterval),
+                static_cast<unsigned long>(behaviorFlags));
+    } else {
+        g_logFn("d3d9: %s %ux%u fmt=0x%X ds=0x%X win=%d msaa=%d qual=%lu swap=%u hz=%u interval=0x%08lX",
+                phase, pp.BackBufferWidth, pp.BackBufferHeight,
+                static_cast<unsigned>(pp.BackBufferFormat),
+                static_cast<unsigned>(pp.AutoDepthStencilFormat),
+                pp.Windowed ? 1 : 0,
+                static_cast<int>(pp.MultiSampleType),
+                static_cast<unsigned long>(pp.MultiSampleQuality),
+                static_cast<unsigned>(pp.SwapEffect),
+                pp.FullScreen_RefreshRateInHz,
+                static_cast<unsigned long>(pp.PresentationInterval));
     }
 }
 
@@ -296,31 +392,49 @@ HRESULT WINAPI hookD3D9DeviceReset(IDirect3DDevice9* self, D3DPRESENT_PARAMETERS
 
     HRESULT hr = D3DERR_INVALIDCALL;
     bool usedWindowed = (pPP == nullptr || pPP->Windowed != FALSE);
+    D3DPRESENT_PARAMETERS usedPP{};
+    bool haveUsedPP = false;
+
+    IDirect3D9* d3d = nullptr;
+    D3DDISPLAYMODE dm{};
+    bool gotMode = false;
+    if (self && SUCCEEDED(self->GetDirect3D(&d3d)) && d3d) {
+        if (SUCCEEDED(d3d->GetAdapterDisplayMode(adapter, &dm))) {
+            gotMode = true;
+        }
+    }
+    if (!gotMode && self && SUCCEEDED(self->GetDisplayMode(0, &dm))) {
+        gotMode = true;
+    }
+
     if (borderlessOn && pPP && !pPP->Windowed) {
         D3DPRESENT_PARAMETERS modPP = *pPP;
         modPP.Windowed = TRUE;
         modPP.FullScreen_RefreshRateInHz = 0;
-
-        D3DDISPLAYMODE dm{};
-        bool gotMode = false;
-        IDirect3D9* d3d = nullptr;
-        if (self && SUCCEEDED(self->GetDirect3D(&d3d)) && d3d) {
-            if (SUCCEEDED(d3d->GetAdapterDisplayMode(adapter, &dm))) {
-                gotMode = true;
-            }
-        }
-        if (!gotMode && self && SUCCEEDED(self->GetDisplayMode(0, &dm))) {
-            gotMode = true;
-        }
-        if (gotMode) {
-            modPP.BackBufferFormat = dm.Format;
-        }
+        const D3DFORMAT desktopFmt = gotMode ? dm.Format : modPP.BackBufferFormat;
+        const D3DFORMAT preferredFmt =
+            chooseWindowedBackBufferFormat(d3d, adapter, devType, desktopFmt, desktopFmt);
+        modPP.BackBufferFormat = preferredFmt;
         if (d3d) {
-            sanitizeWindowedMultiSample(d3d, adapter, devType, modPP);
-            d3d->Release();
+            sanitizeMultiSample(d3d, adapter, devType, modPP, "borderless");
         }
 
         hr = origFn(self, &modPP);
+        if (FAILED(hr) && !isTransientDeviceResetError(hr) && modPP.BackBufferFormat != desktopFmt) {
+            if (g_logFn) {
+                g_logFn("borderless: Reset A8R8G8B8 failed (hr=0x%08lX); retrying desktop fmt=0x%X",
+                        static_cast<unsigned long>(hr), static_cast<unsigned>(desktopFmt));
+            }
+            modPP = *pPP;
+            modPP.Windowed = TRUE;
+            modPP.FullScreen_RefreshRateInHz = 0;
+            modPP.BackBufferFormat = desktopFmt;
+            if (d3d) {
+                sanitizeMultiSample(d3d, adapter, devType, modPP, "borderless");
+            }
+            hr = origFn(self, &modPP);
+        }
+
         if (FAILED(hr)) {
             if (isTransientDeviceResetError(hr)) {
                 const uint32_t n = g_borderlessLostResetLogs.fetch_add(1, std::memory_order_relaxed);
@@ -328,6 +442,7 @@ HRESULT WINAPI hookD3D9DeviceReset(IDirect3DDevice9* self, D3DPRESENT_PARAMETERS
                     g_logFn("borderless: Reset returned transient hr=0x%08lX; keeping borderless (count=%u)",
                             static_cast<unsigned long>(hr), n + 1u);
                 }
+                if (d3d) d3d->Release();
                 return hr;
             }
             if (g_logFn) {
@@ -337,49 +452,123 @@ HRESULT WINAPI hookD3D9DeviceReset(IDirect3DDevice9* self, D3DPRESENT_PARAMETERS
             hr = origFn(self, pPP);
             usedWindowed = false;
             if (SUCCEEDED(hr)) {
+                usedPP = *pPP;
+                haveUsedPP = true;
                 g_borderlessEnabled.store(false, std::memory_order_release);
                 setBorderlessMode(false);
             }
         } else {
+            if (modPP.BackBufferFormat == D3DFMT_A8R8G8B8 && desktopFmt != D3DFMT_A8R8G8B8) {
+                g_alphaBbUpgrades.fetch_add(1, std::memory_order_relaxed);
+            }
             writeBackResolvedPresentDims(pPP, modPP);
+            usedPP = modPP;
+            haveUsedPP = true;
             usedWindowed = true;
             g_borderlessForcedWindowed.fetch_add(1, std::memory_order_relaxed);
         }
-    } else if (borderlessOn && pPP && pPP->Windowed &&
-               pPP->BackBufferWidth == 0 && pPP->BackBufferHeight == 0) {
-        // Read BF2's exact requested mode dimensions from RendDX9Base (+0xA4/+0xA6) so
-        // non-native windowed resolutions stay sharp/aligned even when WM_WINDOWPOSCHANGING
-        // already stretched the window to the monitor rect or after in-game Video Options edits.
-        UINT useW = 0;
-        UINT useH = 0;
-        if (!readEngineRequestedModeSize(useW, useH)) {
-            useW = g_borderlessWindowedW.load(std::memory_order_acquire);
-            useH = g_borderlessWindowedH.load(std::memory_order_acquire);
-            if ((useW == 0 || useH == 0) && haveOrigClient) {
-                useW = static_cast<UINT>(origClient.right - origClient.left);
-                useH = static_cast<UINT>(origClient.bottom - origClient.top);
+    } else if (pPP && pPP->Windowed) {
+        D3DPRESENT_PARAMETERS modPP = *pPP;
+        bool modified = false;
+
+        if (borderlessOn && modPP.BackBufferWidth == 0 && modPP.BackBufferHeight == 0) {
+            // Read BF2's exact requested mode dimensions from RendDX9Base (+0xA4/+0xA6) so
+            // non-native windowed resolutions stay sharp/aligned even when WM_WINDOWPOSCHANGING
+            // already stretched the window to the monitor rect or after in-game Video Options edits.
+            UINT useW = 0;
+            UINT useH = 0;
+            if (!readEngineRequestedModeSize(useW, useH)) {
+                useW = g_borderlessWindowedW.load(std::memory_order_acquire);
+                useH = g_borderlessWindowedH.load(std::memory_order_acquire);
+                if ((useW == 0 || useH == 0) && haveOrigClient) {
+                    useW = static_cast<UINT>(origClient.right - origClient.left);
+                    useH = static_cast<UINT>(origClient.bottom - origClient.top);
+                }
+            }
+            if (useW > 0 && useH > 0) {
+                modPP.BackBufferWidth = useW;
+                modPP.BackBufferHeight = useH;
+                modified = true;
             }
         }
-        if (useW > 0 && useH > 0) {
-            D3DPRESENT_PARAMETERS modPP = *pPP;
-            modPP.BackBufferWidth = useW;
-            modPP.BackBufferHeight = useH;
+
+        const D3DFORMAT desktopFmt = gotMode ? dm.Format : modPP.BackBufferFormat;
+        if (modPP.BackBufferFormat == D3DFMT_X8R8G8B8 || modPP.BackBufferFormat == D3DFMT_UNKNOWN) {
+            const D3DFORMAT preferredFmt =
+                chooseWindowedBackBufferFormat(d3d, adapter, devType, desktopFmt, modPP.BackBufferFormat);
+            if (preferredFmt != modPP.BackBufferFormat) {
+                modPP.BackBufferFormat = preferredFmt;
+                modified = true;
+            }
+        }
+        if (modified && d3d) {
+            sanitizeMultiSample(d3d, adapter, devType, modPP, "windowed");
+        }
+
+        if (modified) {
             hr = origFn(self, &modPP);
-            if (FAILED(hr)) {
+            if (FAILED(hr) && !isTransientDeviceResetError(hr)) {
                 hr = origFn(self, pPP);
-            } else {
+                if (SUCCEEDED(hr)) {
+                    usedPP = *pPP;
+                    haveUsedPP = true;
+                }
+            } else if (SUCCEEDED(hr)) {
+                if (modPP.BackBufferFormat == D3DFMT_A8R8G8B8 && pPP->BackBufferFormat != D3DFMT_A8R8G8B8) {
+                    g_alphaBbUpgrades.fetch_add(1, std::memory_order_relaxed);
+                }
                 writeBackResolvedPresentDims(pPP, modPP);
-                g_borderlessWindowedW.store(useW, std::memory_order_release);
-                g_borderlessWindowedH.store(useH, std::memory_order_release);
+                if (borderlessOn && modPP.BackBufferWidth > 0 && modPP.BackBufferHeight > 0) {
+                    g_borderlessWindowedW.store(modPP.BackBufferWidth, std::memory_order_release);
+                    g_borderlessWindowedH.store(modPP.BackBufferHeight, std::memory_order_release);
+                }
+                usedPP = modPP;
+                haveUsedPP = true;
             }
         } else {
             hr = origFn(self, pPP);
+            if (SUCCEEDED(hr)) {
+                usedPP = *pPP;
+                haveUsedPP = true;
+            }
+        }
+    } else if (pPP && !pPP->Windowed) {
+        // Exclusive fullscreen: ensure MultiSampleType/Quality is valid for BOTH color and
+        // AutoDepthStencilFormat (retail fillMultiSample only checks color format and picks quality-1).
+        D3DPRESENT_PARAMETERS modPP = *pPP;
+        const bool msaaChanged = d3d && sanitizeMultiSample(d3d, adapter, devType, modPP, "fullscreen");
+        if (msaaChanged) {
+            hr = origFn(self, &modPP);
+            if (FAILED(hr) && !isTransientDeviceResetError(hr)) {
+                hr = origFn(self, pPP);
+                if (SUCCEEDED(hr)) {
+                    usedPP = *pPP;
+                    haveUsedPP = true;
+                }
+            } else if (SUCCEEDED(hr)) {
+                writeBackResolvedPresentDims(pPP, modPP);
+                usedPP = modPP;
+                haveUsedPP = true;
+            }
+        } else {
+            hr = origFn(self, pPP);
+            if (SUCCEEDED(hr)) {
+                usedPP = *pPP;
+                haveUsedPP = true;
+            }
         }
     } else {
         hr = origFn(self, pPP);
     }
 
+    if (d3d) {
+        d3d->Release();
+    }
+
     if (SUCCEEDED(hr)) {
+        if (haveUsedPP) {
+            logPresentParams("Reset", usedPP, 0, false);
+        }
         if (g_borderlessEnabled.load(std::memory_order_acquire) && usedWindowed && targetWnd && IsWindow(targetWnd)) {
             applyBorderlessWindow(targetWnd, true);
             reportLoaderDisplayMode("Borderless");
@@ -414,7 +603,7 @@ void hookDeviceResetVtbl(IDirect3DDevice9* dev) {
                 DWORD dummy = 0;
                 VirtualProtect(slot, sizeof(void*), oldProt, &dummy);
                 if (g_logFn) {
-                    g_logFn("borderless: hooked IDirect3DDevice9::Reset vtbl=%p orig=%p (slot=%zu)",
+                    g_logFn("d3d9: hooked IDirect3DDevice9::Reset vtbl=%p orig=%p (slot=%zu)",
                             vtbl, cur, g_devVtblHookCount - 1);
                 }
             }
@@ -449,16 +638,33 @@ HRESULT WINAPI hookD3D9CreateDevice(
 
     HRESULT hr = D3DERR_INVALIDCALL;
     bool usedWindowed = (pPP == nullptr || pPP->Windowed != FALSE);
+    D3DPRESENT_PARAMETERS usedPP{};
+    bool haveUsedPP = false;
+
+    D3DDISPLAYMODE dm{};
+    const bool gotMode = (self && SUCCEEDED(self->GetAdapterDisplayMode(adapter, &dm)));
+
     if (borderlessOn && pPP && !pPP->Windowed) {
         D3DPRESENT_PARAMETERS modPP = *pPP;
         modPP.Windowed = TRUE;
         modPP.FullScreen_RefreshRateInHz = 0;
-        D3DDISPLAYMODE dm{};
-        if (self && SUCCEEDED(self->GetAdapterDisplayMode(adapter, &dm))) {
-            modPP.BackBufferFormat = dm.Format;
-        }
-        sanitizeWindowedMultiSample(self, adapter, devType, modPP);
+        const D3DFORMAT desktopFmt = gotMode ? dm.Format : modPP.BackBufferFormat;
+        modPP.BackBufferFormat =
+            chooseWindowedBackBufferFormat(self, adapter, devType, desktopFmt, desktopFmt);
+        sanitizeMultiSample(self, adapter, devType, modPP, "borderless");
         hr = origFn(self, adapter, devType, hFocusWnd, behaviorFlags, &modPP, ppDevice);
+        if (FAILED(hr) && modPP.BackBufferFormat != desktopFmt) {
+            if (g_logFn) {
+                g_logFn("borderless: CreateDevice A8R8G8B8 failed (hr=0x%08lX); retrying desktop fmt=0x%X",
+                        static_cast<unsigned long>(hr), static_cast<unsigned>(desktopFmt));
+            }
+            modPP = *pPP;
+            modPP.Windowed = TRUE;
+            modPP.FullScreen_RefreshRateInHz = 0;
+            modPP.BackBufferFormat = desktopFmt;
+            sanitizeMultiSample(self, adapter, devType, modPP, "borderless");
+            hr = origFn(self, adapter, devType, hFocusWnd, behaviorFlags, &modPP, ppDevice);
+        }
         if (FAILED(hr)) {
             if (g_logFn) {
                 g_logFn("borderless: CreateDevice windowed rewrite failed (hr=0x%08lX); retrying verbatim",
@@ -467,44 +673,109 @@ HRESULT WINAPI hookD3D9CreateDevice(
             hr = origFn(self, adapter, devType, hFocusWnd, behaviorFlags, pPP, ppDevice);
             usedWindowed = false;
             if (SUCCEEDED(hr)) {
+                usedPP = *pPP;
+                haveUsedPP = true;
                 g_borderlessEnabled.store(false, std::memory_order_release);
                 setBorderlessMode(false);
             }
         } else {
+            if (modPP.BackBufferFormat == D3DFMT_A8R8G8B8 && desktopFmt != D3DFMT_A8R8G8B8) {
+                g_alphaBbUpgrades.fetch_add(1, std::memory_order_relaxed);
+            }
             writeBackResolvedPresentDims(pPP, modPP);
+            usedPP = modPP;
+            haveUsedPP = true;
             usedWindowed = true;
             g_borderlessForcedWindowed.fetch_add(1, std::memory_order_relaxed);
         }
-    } else if (borderlessOn && pPP && pPP->Windowed &&
-               pPP->BackBufferWidth == 0 && pPP->BackBufferHeight == 0) {
-        // Prefer RendDX9Base::modeWidth/modeHeight (+0xA4/+0xA6) over GetClientRect because
-        // hookWndProc may have already resized the window to the full monitor before CreateDevice.
-        UINT reqW = 0;
-        UINT reqH = 0;
-        if (!readEngineRequestedModeSize(reqW, reqH) && haveOrigClient) {
-            reqW = static_cast<UINT>(origClient.right - origClient.left);
-            reqH = static_cast<UINT>(origClient.bottom - origClient.top);
+    } else if (pPP && pPP->Windowed) {
+        D3DPRESENT_PARAMETERS modPP = *pPP;
+        bool modified = false;
+
+        if (borderlessOn && modPP.BackBufferWidth == 0 && modPP.BackBufferHeight == 0) {
+            // Prefer RendDX9Base::modeWidth/modeHeight (+0xA4/+0xA6) over GetClientRect because
+            // hookWndProc may have already resized the window to the full monitor before CreateDevice.
+            UINT reqW = 0;
+            UINT reqH = 0;
+            if (!readEngineRequestedModeSize(reqW, reqH) && haveOrigClient) {
+                reqW = static_cast<UINT>(origClient.right - origClient.left);
+                reqH = static_cast<UINT>(origClient.bottom - origClient.top);
+            }
+            if (reqW > 0 && reqH > 0) {
+                modPP.BackBufferWidth = reqW;
+                modPP.BackBufferHeight = reqH;
+                modified = true;
+            }
         }
-        if (reqW > 0 && reqH > 0) {
-            D3DPRESENT_PARAMETERS modPP = *pPP;
-            modPP.BackBufferWidth = reqW;
-            modPP.BackBufferHeight = reqH;
+
+        const D3DFORMAT desktopFmt = gotMode ? dm.Format : modPP.BackBufferFormat;
+        if (modPP.BackBufferFormat == D3DFMT_X8R8G8B8 || modPP.BackBufferFormat == D3DFMT_UNKNOWN) {
+            const D3DFORMAT preferredFmt =
+                chooseWindowedBackBufferFormat(self, adapter, devType, desktopFmt, modPP.BackBufferFormat);
+            if (preferredFmt != modPP.BackBufferFormat) {
+                modPP.BackBufferFormat = preferredFmt;
+                modified = true;
+            }
+        }
+        if (modified) {
+            sanitizeMultiSample(self, adapter, devType, modPP, "windowed");
             hr = origFn(self, adapter, devType, hFocusWnd, behaviorFlags, &modPP, ppDevice);
             if (FAILED(hr)) {
                 hr = origFn(self, adapter, devType, hFocusWnd, behaviorFlags, pPP, ppDevice);
+                if (SUCCEEDED(hr)) {
+                    usedPP = *pPP;
+                    haveUsedPP = true;
+                }
             } else {
+                if (modPP.BackBufferFormat == D3DFMT_A8R8G8B8 && pPP->BackBufferFormat != D3DFMT_A8R8G8B8) {
+                    g_alphaBbUpgrades.fetch_add(1, std::memory_order_relaxed);
+                }
                 writeBackResolvedPresentDims(pPP, modPP);
-                g_borderlessWindowedW.store(reqW, std::memory_order_release);
-                g_borderlessWindowedH.store(reqH, std::memory_order_release);
+                if (borderlessOn && modPP.BackBufferWidth > 0 && modPP.BackBufferHeight > 0) {
+                    g_borderlessWindowedW.store(modPP.BackBufferWidth, std::memory_order_release);
+                    g_borderlessWindowedH.store(modPP.BackBufferHeight, std::memory_order_release);
+                }
+                usedPP = modPP;
+                haveUsedPP = true;
             }
         } else {
             hr = origFn(self, adapter, devType, hFocusWnd, behaviorFlags, pPP, ppDevice);
+            if (SUCCEEDED(hr)) {
+                usedPP = *pPP;
+                haveUsedPP = true;
+            }
+        }
+    } else if (pPP && !pPP->Windowed) {
+        D3DPRESENT_PARAMETERS modPP = *pPP;
+        const bool msaaChanged = sanitizeMultiSample(self, adapter, devType, modPP, "fullscreen");
+        if (msaaChanged) {
+            hr = origFn(self, adapter, devType, hFocusWnd, behaviorFlags, &modPP, ppDevice);
+            if (FAILED(hr)) {
+                hr = origFn(self, adapter, devType, hFocusWnd, behaviorFlags, pPP, ppDevice);
+                if (SUCCEEDED(hr)) {
+                    usedPP = *pPP;
+                    haveUsedPP = true;
+                }
+            } else {
+                writeBackResolvedPresentDims(pPP, modPP);
+                usedPP = modPP;
+                haveUsedPP = true;
+            }
+        } else {
+            hr = origFn(self, adapter, devType, hFocusWnd, behaviorFlags, pPP, ppDevice);
+            if (SUCCEEDED(hr)) {
+                usedPP = *pPP;
+                haveUsedPP = true;
+            }
         }
     } else {
         hr = origFn(self, adapter, devType, hFocusWnd, behaviorFlags, pPP, ppDevice);
     }
 
     if (SUCCEEDED(hr)) {
+        if (haveUsedPP) {
+            logPresentParams("CreateDevice", usedPP, behaviorFlags, true);
+        }
         const bool stillBorderless = g_borderlessEnabled.load(std::memory_order_acquire);
         if (stillBorderless && usedWindowed && targetWnd && IsWindow(targetWnd)) {
             applyBorderlessWindow(targetWnd, true);
@@ -512,7 +783,7 @@ HRESULT WINAPI hookD3D9CreateDevice(
         } else {
             reportLoaderDisplayMode(usedWindowed ? "Windowed" : "Fullscreen");
         }
-        if (stillBorderless && usedWindowed && ppDevice && *ppDevice) {
+        if (ppDevice && *ppDevice) {
             hookDeviceResetVtbl(*ppDevice);
         }
     }
@@ -584,6 +855,77 @@ void __fastcall hookStateMgrOnResetDevice(void* self, void* /*edx*/) {
     ++g_deviceResets;
     if (g_origOnResetDevice) {
         g_origOnResetDevice(self);
+    }
+}
+
+// RendDX9Base::probeMultisample (0x1000A5D0):
+// 1. Retail never resets forceMultisample (+0x514) or disableMultisample (+0x515) on live AA
+//    switches (OpenBF2 Issue #60), so a single failed probe permanently disables MSAA for the
+//    entire session. Clear both before re-probing.
+// 2. Retail's 2005 readback probe (StretchRect backbuffer -> hemiScratch -> GetRenderTargetData)
+//    does not check HRESULTs; if it falsely sets disableMultisample=1 despite the actual D3D9
+//    backbuffer having hardware MSAA (desc.MultiSampleType >= 2), PostProductionPrepare redirects
+//    the entire 3D scene to non-MSAA m_sceneTexture and kills AA. Trust the live backbuffer desc.
+void __fastcall hookProbeMultisample(void* rendBaseObj, void* /*edx*/) {
+    if (!g_origProbeMultisample) return;
+    if (!rendBaseObj) {
+        g_origProbeMultisample(rendBaseObj);
+        return;
+    }
+
+    auto* rb = static_cast<uint8_t*>(rendBaseObj);
+    rb[proffsets::renddx9::kRendBase_ForceMultisampleOff] = 0;
+    rb[proffsets::renddx9::kRendBase_DisableMultisampleOff] = 0;
+
+    g_origProbeMultisample(rendBaseObj);
+
+    const uint8_t forceBefore = rb[proffsets::renddx9::kRendBase_ForceMultisampleOff];
+    const uint8_t disableBefore = rb[proffsets::renddx9::kRendBase_DisableMultisampleOff];
+
+    uint32_t reqType = 0;
+    uint32_t reqQual = 0;
+    const auto* msFirst = *reinterpret_cast<const uint32_t* const*>(
+        rb + proffsets::renddx9::kRendBase_MultiSamplesFirstOff);
+    const auto* msLast = *reinterpret_cast<const uint32_t* const*>(
+        rb + proffsets::renddx9::kRendBase_MultiSamplesLastOff);
+    if (msFirst && msLast > msFirst) {
+        reqType = msFirst[0];
+        reqQual = msFirst[1];
+    }
+
+    D3DSURFACE_DESC bbDesc{};
+    bool haveBb = false;
+    auto* dev = *reinterpret_cast<IDirect3DDevice9**>(rb + 0x0C);
+    if (dev) {
+        IDirect3DSurface9* bb = nullptr;
+        if (SUCCEEDED(dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb)) && bb) {
+            if (SUCCEEDED(bb->GetDesc(&bbDesc))) {
+                haveBb = true;
+            }
+            bb->Release();
+        }
+    }
+
+    bool overrode = false;
+    if (haveBb && bbDesc.MultiSampleType >= D3DMULTISAMPLE_2_SAMPLES && disableBefore != 0) {
+        rb[proffsets::renddx9::kRendBase_DisableMultisampleOff] = 0;
+        overrode = true;
+        g_msaaProbeOverrides.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    const bool activeAfter = g_isMsaaActiveFn ? g_isMsaaActiveFn(rendBaseObj) : false;
+    if (g_logFn) {
+        g_logFn("msaa_probe: req=%ux(q=%u) bb=%ux%u fmt=0x%X bb_msaa=%d(q=%lu) force=%u disable=%u->%u active=%d%s",
+                reqType, reqQual,
+                haveBb ? bbDesc.Width : 0u,
+                haveBb ? bbDesc.Height : 0u,
+                haveBb ? static_cast<unsigned>(bbDesc.Format) : 0u,
+                haveBb ? static_cast<int>(bbDesc.MultiSampleType) : -1,
+                haveBb ? static_cast<unsigned long>(bbDesc.MultiSampleQuality) : 0ul,
+                forceBefore, disableBefore,
+                rb[proffsets::renddx9::kRendBase_DisableMultisampleOff],
+                activeAfter ? 1 : 0,
+                overrode ? " [FIXED false disableMultisample]" : "");
     }
 }
 
@@ -1178,11 +1520,26 @@ void installGraphicsQol(uintptr_t rendBase, const QolConfig& cfg, LogFn logFn) {
         }
     }
 
+    // Detour RendDX9Base::probeMultisample (0x1000A5D0): 56 8b f1 83 be fc 00 00 00 00 (10 bytes)
+    {
+        static const uint8_t kProbePrologue[10] = {
+            0x56, 0x8B, 0xF1, 0x83, 0xBE, 0xFC, 0x00, 0x00, 0x00, 0x00
+        };
+        void* probeTarget = reinterpret_cast<void*>(rendBase + proffsets::renddx9::kFn_RendBase_ProbeMultisample);
+        void* tramp = installDetour(probeTarget,
+                                    reinterpret_cast<const void*>(&hookProbeMultisample),
+                                    kProbePrologue, sizeof(kProbePrologue),
+                                    reinterpret_cast<void**>(&g_origProbeMultisample));
+        if (!tramp && logFn) {
+            logFn("graphics: RendDX9Base::probeMultisample prologue mismatch at %p", probeTarget);
+        }
+    }
+
     installShadowQol(rendBase, cfg, logFn);
 }
 
 void onDirect3DCreate9(void* d3d9Ptr) {
-    if (!g_borderlessEnabled.load(std::memory_order_acquire) || !d3d9Ptr) return;
+    if (!d3d9Ptr) return;
     void** vtbl = *reinterpret_cast<void***>(d3d9Ptr);
     if (!vtbl) return;
 
@@ -1205,8 +1562,9 @@ void onDirect3DCreate9(void* d3d9Ptr) {
                 DWORD dummy = 0;
                 VirtualProtect(slot, sizeof(void*), oldProt, &dummy);
                 if (g_logFn) {
-                    g_logFn("borderless: hooked IDirect3D9::CreateDevice vtbl=%p orig=%p (slot=%zu)",
-                            vtbl, cur, g_d3d9VtblHookCount - 1);
+                    g_logFn("d3d9: hooked IDirect3D9::CreateDevice vtbl=%p orig=%p (borderless=%d slot=%zu)",
+                            vtbl, cur, g_borderlessEnabled.load(std::memory_order_acquire) ? 1 : 0,
+                            g_d3d9VtblHookCount - 1);
                 }
             }
         }
@@ -1218,11 +1576,13 @@ void logGraphicsQolStats(LogFn logFn) {
     if (!logFn) return;
     if (g_borderlessEnabled.load(std::memory_order_acquire) ||
         g_borderlessCreateCalls.load(std::memory_order_relaxed) > 0) {
-        logFn("borderless(on=%d create=%llu forcedWin=%llu resets=%llu)",
+        logFn("borderless(on=%d create=%llu forcedWin=%llu resets=%llu alphaBbUpgrades=%llu msaaProbeOverrides=%llu)",
               g_borderlessEnabled.load(std::memory_order_acquire) ? 1 : 0,
               static_cast<unsigned long long>(g_borderlessCreateCalls.load(std::memory_order_relaxed)),
               static_cast<unsigned long long>(g_borderlessForcedWindowed.load(std::memory_order_relaxed)),
-              static_cast<unsigned long long>(g_borderlessResetCalls.load(std::memory_order_relaxed)));
+              static_cast<unsigned long long>(g_borderlessResetCalls.load(std::memory_order_relaxed)),
+              static_cast<unsigned long long>(g_alphaBbUpgrades.load(std::memory_order_relaxed)),
+              static_cast<unsigned long long>(g_msaaProbeOverrides.load(std::memory_order_relaxed)));
     }
     if (g_requestedAniso >= 2 || g_msaaAtocRequested) {
         logFn("graphics_stats: aniso_effective=%ux aniso_writes=%llu aniso_clamps_lifted=%llu trilinear_upgrades=%llu lod_bias_writes=%llu device_resets=%llu atoc_vendor_fixes=%llu atoc_cutout_enables=%llu",
