@@ -4456,8 +4456,8 @@ impl ManagerApp {
                                 }
                                 let mv_label = match self.qol_cfg.audio_max_voices {
                                     0 => s.combo_voices_stock.to_string(),
-                                    64 => s.combo_voices_64.to_string(),
-                                    128 => s.combo_voices_128_rec.to_string(),
+                                    64 => s.combo_voices_64_rec.to_string(),
+                                    128 => s.combo_voices_128.to_string(),
                                     v => format!("{} {}", v, s.voices_unit),
                                 };
                                 setting_row_with_control(
@@ -4473,8 +4473,8 @@ impl ManagerApp {
                                             .show_ui(ui, |ui| {
                                                 for (val, label) in [
                                                     (0, s.combo_voices_stock),
-                                                    (64, s.combo_voices_64),
-                                                    (128, s.combo_voices_128_rec),
+                                                    (64, s.combo_voices_64_rec),
+                                                    (128, s.combo_voices_128),
                                                 ] {
                                                     changed |= ui
                                                         .selectable_value(

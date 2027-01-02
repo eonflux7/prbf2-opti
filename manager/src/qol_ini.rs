@@ -162,7 +162,7 @@ impl PrQolConfig {
             fix_audio_doppler: true,
             audio_hotplug: true,
             audio_render_listener: true,
-            audio_max_voices: 128,
+            audio_max_voices: 64,
             audio_hrtf: 0,
             audio_hrtf_id: -1,
             audio_eax: false,

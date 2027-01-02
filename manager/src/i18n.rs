@@ -270,8 +270,8 @@ pub struct Strings {
     pub combo_hrtf_on_rec: &'static str,
     pub combo_hrtf_off: &'static str,
     pub combo_voices_stock: &'static str,
-    pub combo_voices_64: &'static str,
-    pub combo_voices_128_rec: &'static str,
+    pub combo_voices_64_rec: &'static str,
+    pub combo_voices_128: &'static str,
     pub voices_unit: &'static str,
 
     pub qol_sec_volume: &'static str,
@@ -735,7 +735,7 @@ pub const EN: Strings = Strings {
     combo_ra_strict: "Strict 0-Queue (Lowest Latency)",
 
     qol_sec_audio: "Audio & OpenAL Soft 3D Engine",
-    qol_sec_audio_sub: "Binaural HRTF, 128 voices, listener smoothing & hot-plug",
+    qol_sec_audio_sub: "Binaural HRTF, 64 voices, listener smoothing & hot-plug",
     oal_detected_banner: "OpenAL Soft BF2OpenAL.dll detected — HRTF, peak limiter, hot-plug & optional balanced EAX 3.0 are ready.",
     oal_stock_banner: "Stock Creative 2005 BF2OpenAL.dll detected — install OpenAL Soft on the Install tab to reduce audio frametime spikes and enable HRTF & peak limiter.",
     btn_open_install: "Open Install",
@@ -755,8 +755,8 @@ pub const EN: Strings = Strings {
     combo_hrtf_on_rec: "On — Headphones (Recommended)",
     combo_hrtf_off: "Off — Speakers",
     combo_voices_stock: "Stock (16/32/32/128)",
-    combo_voices_64: "64 voices",
-    combo_voices_128_rec: "128 voices (Recommended)",
+    combo_voices_64_rec: "64 voices (Recommended)",
+    combo_voices_128: "128 voices",
     voices_unit: "voices",
 
     qol_sec_volume: "Volume Ergonomics & Earplugs",
@@ -1154,7 +1154,7 @@ pub const PT: Strings = Strings {
     combo_ra_strict: "Estrito 0-Fila (Menor Latência)",
 
     qol_sec_audio: "Áudio e Motor 3D OpenAL Soft",
-    qol_sec_audio_sub: "HRTF binaural, 128 vozes, suavização do ouvinte e hot-plug",
+    qol_sec_audio_sub: "HRTF binaural, 64 vozes, suavização do ouvinte e hot-plug",
     oal_detected_banner: "OpenAL Soft BF2OpenAL.dll detectada — HRTF, limitador de pico, hot-plug e EAX 3.0 balanceado opcional estão prontos.",
     oal_stock_banner: "BF2OpenAL.dll Creative 2005 original detectada — instale o OpenAL Soft na aba Instalar para reduzir travamentos de áudio e habilitar HRTF.",
     btn_open_install: "Ir p/ Instalar",
@@ -1174,8 +1174,8 @@ pub const PT: Strings = Strings {
     combo_hrtf_on_rec: "Ligado — Fones (Recomendado)",
     combo_hrtf_off: "Desligado — Caixas",
     combo_voices_stock: "Original (16/32/32/128)",
-    combo_voices_64: "64 vozes",
-    combo_voices_128_rec: "128 vozes (Recomendado)",
+    combo_voices_64_rec: "64 vozes (Recomendado)",
+    combo_voices_128: "128 vozes",
     voices_unit: "vozes",
 
     qol_sec_volume: "Ergonomia de Volume e Protetores Auriculares",
@@ -1573,7 +1573,7 @@ pub const RU: Strings = Strings {
     combo_ra_strict: "Строгий 0 (мин. задержка)",
 
     qol_sec_audio: "Звук и 3D-движок OpenAL Soft",
-    qol_sec_audio_sub: "Бинауральный HRTF, 128 каналов, сглаживание слушателя и hot-plug",
+    qol_sec_audio_sub: "Бинауральный HRTF, 64 канала, сглаживание слушателя и hot-plug",
     oal_detected_banner: "Обнаружен OpenAL Soft BF2OpenAL.dll — HRTF, пиковый лимитер, hot-plug и опциональный сбалансированный EAX 3.0 готовы.",
     oal_stock_banner: "Обнаружен оригинальный Creative 2005 BF2OpenAL.dll — установите OpenAL Soft на вкладке «Установка» для HRTF и устранения фризов звука.",
     btn_open_install: "К установке",
@@ -1593,8 +1593,8 @@ pub const RU: Strings = Strings {
     combo_hrtf_on_rec: "Вкл — Наушники (Реком.)",
     combo_hrtf_off: "Выкл — Колонки",
     combo_voices_stock: "Штатно (16/32/32/128)",
-    combo_voices_64: "64 голоса",
-    combo_voices_128_rec: "128 голосов (Реком.)",
+    combo_voices_64_rec: "64 голоса (Реком.)",
+    combo_voices_128: "128 голосов",
     voices_unit: "гол.",
 
     qol_sec_volume: "Эргономика громкости и беруши",

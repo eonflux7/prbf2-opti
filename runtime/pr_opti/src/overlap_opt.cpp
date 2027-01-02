@@ -182,7 +182,7 @@ const float* const* g_occOffsetSlot  = nullptr;
 
 constexpr uint32_t kOccCacheSets = 256u; // 2-way set-associative => 512 entries
 constexpr uint32_t kOccCacheWays = 2u;
-constexpr uint32_t kMaxFreshEvalsPerTick = 4u;
+constexpr uint32_t kMaxFreshEvalsPerTick = 24u;
 
 struct OccCacheEntry {
     uint64_t key;
@@ -348,12 +348,12 @@ PR_HOOK_ALIGN float __attribute__((thiscall)) hookBfSoundEvaluate(
 
     g_statOccMiss.fetch_add(1u, std::memory_order_relaxed);
     if (g_sndEvalBudgetUsed >= kMaxFreshEvalsPerTick) {
-        if (retailCacheOn) {
+        // Only defer when a real prior obstruction measurement exists (ud != 0u or stale cache hit).
+        // Never fabricate 0.0f (unobstructed) for a brand-new/unmeasured sound behind terrain or buildings.
+        if (retailCacheOn && ud != 0u) {
             g_statOccBudgetDefer.fetch_add(1u, std::memory_order_relaxed);
             return static_cast<float>(ud & 0xFFFFu) * (1.0f / 65535.0f);
         }
-        // retailCacheOn is false so `ud` was not read; preserve a stale cached value for this key
-        // if available, otherwise fall back to retail rather than returning 0.0f (unobstructed).
         for (uint32_t w = 0u; w < kOccCacheWays; ++w) {
             if (set[w].qpc != 0 && set[w].key == key) {
                 g_statOccBudgetDefer.fetch_add(1u, std::memory_order_relaxed);
@@ -971,7 +971,6 @@ constexpr OalEnum kAl_Pitch             = 0x1003;
 constexpr OalEnum kAl_Position          = 0x1004;
 constexpr OalEnum kAl_Direction         = 0x1005;
 constexpr OalEnum kAl_Velocity          = 0x1006;
-constexpr OalEnum kAl_Looping           = 0x1007;
 constexpr OalEnum kAl_Buffer            = 0x1009;
 constexpr OalEnum kAl_Gain              = 0x100A;
 constexpr OalEnum kAl_MinGain           = 0x100D;
@@ -1013,7 +1012,6 @@ enum OalFieldBit : uint32_t {
     kOalBit_Pos            = 1u << 10,
     kOalBit_Vel            = 1u << 11,
     kOalBit_Dir            = 1u << 12,
-    kOalBit_Looping        = 1u << 13,
     kOalBit_SourceRelative = 1u << 14,
     kOalBit_Eax            = 1u << 15,
 };
@@ -1034,7 +1032,6 @@ struct OalSourceEntry {
     float    pos[3];
     float    vel[3];
     float    dir[3];
-    OalInt   looping;
     OalInt   sourceRelative;
     uint8_t  eaxGuid[16];
     OalUint  eaxProp;
@@ -1321,12 +1318,9 @@ PR_HOOK_ALIGN void __cdecl hookAlSourcei(OalUint source, OalEnum param, OalInt v
         return;
     }
 
-    uint32_t bit = 0u;
-    if (param == kAl_Looping) {
-        bit = kOalBit_Looping;
-    } else if (param == kAl_SourceRelative) {
-        bit = kOalBit_SourceRelative;
-    } else {
+    // Pass AL_LOOPING straight through (only called on voice start/intro->loop/endLoop;
+    // zero per-frame cost and avoids any cache-coherence risk on pooled StaticSample loops).
+    if (param != kAl_SourceRelative) {
         g_statOalCall.fetch_add(1u, std::memory_order_relaxed);
         fn(source, param, value);
         return;
@@ -1334,13 +1328,12 @@ PR_HOOK_ALIGN void __cdecl hookAlSourcei(OalUint source, OalEnum param, OalInt v
 
     OalSourceEntry* e = findOrCreateOalSourceLocked(source);
     if (e) {
-        OalInt* field = (param == kAl_Looping) ? &e->looping : &e->sourceRelative;
-        if ((e->mask & bit) != 0u && *field == value) {
+        if ((e->mask & kOalBit_SourceRelative) != 0u && e->sourceRelative == value) {
             g_statOalSkip.fetch_add(1u, std::memory_order_relaxed);
             return;
         }
-        *field = value;
-        e->mask |= bit;
+        e->sourceRelative = value;
+        e->mask |= kOalBit_SourceRelative;
     }
 
     g_statOalCall.fetch_add(1u, std::memory_order_relaxed);

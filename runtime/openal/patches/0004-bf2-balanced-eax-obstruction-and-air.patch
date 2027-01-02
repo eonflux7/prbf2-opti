@@ -1,6 +1,6 @@
-PR-Opti balanced EAX obstruction & air-absorption change to OpenAL Soft 1.25.2.
+PR-Opti balanced EAX obstruction, air-absorption & far-field attenuation change to OpenAL Soft 1.25.2.
 
-Two retail BF2Audio.dll + PR:BF2 EAX DSP defects are corrected here without
+Four retail BF2Audio.dll + PR:BF2 acoustic defects are corrected here without
 hooking BF2Audio.dll (preserving full rhooks.dll coexistence):
 
 1. Enclosed vehicle obstruction cliff (listenerObstruction = 0.995):
@@ -17,12 +17,31 @@ hooking BF2Audio.dll (preserving full rhooks.dll coexistence):
    incoming hits and HRTF directionality remain clear and strictly fair vs
    vanilla Software Audio.
 
-2. Over-aggressive 5x distant air absorption (30-300 m):
+2. Over-aggressive 5x distant EAX air absorption (30-300 m):
    Retail BF2Audio.dll multiplies flAirAbsorptionFactor by 5.0, reaching
    -30 dB at 200 m and -60 dB at 300 m over PR's engagement ranges. Scaling
    the EAX air absorption factor by 0.30 (max 1.5) preserves natural distance
-   softening (-9 dB at 200 m, -22 dB at 300 m) without turning distant gunfire
-   and armor into underwater thumps.
+   softening without turning distant gunfire and armor into underwater thumps.
+
+3. Missing atmospheric HF air absorption when EAX is off (audio_eax = 0):
+   Retail BF2Audio.dll only writes flAirAbsorptionFactor when g_eaxAvailable
+   is true (PR ships Audio.con with setEnableEAX 1 and sound.con 30-300 m air
+   absorption). With audio_eax = 0, distant rotor blade-slap, turbine whine,
+   and mortar whistling wind had 0 dB HF rolloff even at 1,500 m. Applying the
+   exact same 30-300 m (0..1.5) HF ramp when AirAbsorptionFactor == 0 on 3D
+   sources restores natural distance softening while leaving 0-30 m CQB and
+   low-rolloff distant gunfire/explosions untouched.
+
+4. Cross-map far-field tail bleed (max-distance-cutoff = 0 + lifted voice cap):
+   PR's sound.con disables max-distance-cutoff (m_maxDistance = +INF), so
+   InverseClamped 1/d tails on looping helicopter rotors, vehicle engines, and
+   mortar flight wind remain at -29 to -35 dB across 800-1,600 m (audible from
+   Muttrah City to USS Essex once Software Audio's 32-voice cap is lifted).
+   For 3D InverseClamped sources strictly beyond 400 m whose base attenuation
+   is already deep in the far tail (< 0.075 / -22.5 dB), apply a C1 smoothstep
+   taper to 0 at 0.030 (-30.5 dB). Leaves all < 400 m audio (footsteps, CQB,
+   incoming mortars, nearby vehicles) and all long-range gunfire/explosions/
+   jets (atten >= 0.075) bit-exact untouched while eliminating cross-map bleed.
 
 This change is licensed under the same terms as OpenAL Soft (GNU Library
 General Public License, version 2 or any later version).
@@ -60,3 +79,54 @@ General Public License, version 2 or any later version).
  }
  
  void al::Source::eax_set_efx_dry_gain_hf_auto()
+--- a/alc/alu.cpp
++++ b/alc/alu.cpp
+@@ -1792,21 +1792,30 @@
+     case DistanceModel::InverseClamped:
+         if(props.RefDistance > 0.0f)
+         {
++            auto farScale = 1.0f;
+             if(auto const dist = lerpf(props.RefDistance, attenDistance, props.RolloffFactor);
+                 dist > 0.0f)
+             {
+                 dryAttnBase = props.RefDistance / dist;
++                if(!props.HeadRelative && distance > 400.0f && dryAttnBase < 0.075f)
++                {
++                    const auto distFade = std::clamp((distance - 400.0f) * (1.0f / 400.0f), 0.0f, 1.0f);
++                    const auto t = std::clamp((dryAttnBase - 0.030f) * (1.0f / 0.045f), 0.0f, 1.0f);
++                    const auto tailScale = t * t * (3.0f - 2.0f * t);
++                    farScale = 1.0f - distFade * (1.0f - tailScale);
++                    dryAttnBase *= farScale;
++                }
+                 drygain.Base *= dryAttnBase;
+             }
+ 
+             auto const wetbase = wetgain | std::views::transform(&GainTriplet::Base);
+             std::ranges::transform(wetbase | std::views::take(numsends), roomrolloff,
+-                wetbase.begin(), [&props,attenDistance](float const gain, float const rolloff)
++                wetbase.begin(), [&props,attenDistance,farScale](float const gain, float const rolloff)
+             {
+                 if(auto const dist = lerpf(props.RefDistance, attenDistance, rolloff);
+                     dist > 0.0f)
+-                    return gain * (props.RefDistance / dist);
+-                return gain;
++                    return gain * (props.RefDistance / dist) * farScale;
++                return gain * farScale;
+             });
+         }
+         break;
+@@ -1915,7 +1924,13 @@
+          */
+         auto const distance_units = (distance-props.RefDistance) * props.RolloffFactor;
+         auto const distance_meters = distance_units * context->mParams.MetersPerUnit;
+-        auto const absorb = distance_meters * props.AirAbsorptionFactor;
++        auto airFactor = props.AirAbsorptionFactor;
++        if(airFactor <= 0.0f && !props.HeadRelative && distance > 30.0f)
++        {
++            const auto airRamp = std::clamp((distance - 30.0f) * (1.0f / 270.0f), 0.0f, 1.0f);
++            airFactor = airRamp * 1.5f;
++        }
++        auto const absorb = distance_meters * airFactor;
+         if(absorb > std::numeric_limits<float>::epsilon())
+             drygain.HF *= std::pow(context->mParams.AirAbsorptionGainHF, absorb);
+ 

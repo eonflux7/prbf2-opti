@@ -107,7 +107,7 @@ LogFn            g_logFn              = nullptr;
 bool g_fixAudioDoppler     = true;
 bool g_audioHotplug        = true;
 bool g_audioRenderListener = true;
-int  g_audioMaxVoices      = 128;
+int  g_audioMaxVoices      = 64;
 int  g_audioHrtf           = 0;      // 0 = auto/alsoft.ini, 1 = on, 2 = off
 int  g_audioHrtfId         = -1;     // -1 = default/alsoft.ini, >= 0 = ALC_HRTF_ID_SOFT index
 bool g_audioEax            = false;  // 0 = off (vanilla parity + HRTF), 1 = on (EAX 3.0)
@@ -339,7 +339,9 @@ void maybeLiftBootVoiceCap(void* bfSound) {
 
     const int before = *reinterpret_cast<const int*>(reinterpret_cast<const uint8_t*>(se) + 0x154);
     g_lastEffectiveVoices.store(before, std::memory_order_relaxed);
-    if (before <= 0 || before >= g_audioMaxVoices - 1) return;
+    // BF2Audio.dll SoundEngine::setMaxVoices computes min(requested + minFreeSources(4), maxVoices - 1).
+    const int expectedEff = std::min(g_audioMaxVoices + 4, 127);
+    if (before <= 0 || before == expectedEff || before == g_audioMaxVoices - 1) return;
 
     static const uint8_t kExpectedSetMaxV[8] = {0x55, 0x8B, 0xEC, 0x51, 0x56, 0x8B, 0x75, 0x08};
     void* fnAddr = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(audioMod) + 0x004C60);
@@ -350,10 +352,10 @@ void maybeLiftBootVoiceCap(void* bfSound) {
 
     const int after = *reinterpret_cast<const int*>(reinterpret_cast<const uint8_t*>(se) + 0x154);
     g_lastEffectiveVoices.store(after, std::memory_order_relaxed);
-    if (after > before) {
+    if (after != before) {
         g_voiceCapLifts.fetch_add(1, std::memory_order_relaxed);
         if (g_logFn) {
-            g_logFn("audio_voices: lifted boot SoundEngine voices %d -> %d (req=%d)",
+            g_logFn("audio_voices: updated boot SoundEngine voices %d -> %d (req=%d)",
                     before, after, g_audioMaxVoices);
         }
     }
@@ -837,7 +839,7 @@ int __fastcall hookBfSoundOpen(void* thisPtr, void* /*edx*/,
     g_bfSoundOpenCalls.fetch_add(1, std::memory_order_relaxed);
 
     int useVoices = maxVoices;
-    if (g_audioMaxVoices > 0 && useVoices < g_audioMaxVoices) {
+    if (g_audioMaxVoices > 0 && useVoices != g_audioMaxVoices) {
         useVoices = g_audioMaxVoices;
         g_voiceCapLifts.fetch_add(1, std::memory_order_relaxed);
     }
@@ -922,10 +924,7 @@ void maybeSyncBootEaxProvider(void* bfSound) {
     int quality = *reinterpret_cast<const int*>(reinterpret_cast<const uint8_t*>(se) + 0x08);
     quality = std::clamp(quality, 0, 2);
     int curVoices = readEffectiveSoundEngineVoices(bfSound);
-    int reqVoices = (curVoices > 0) ? curVoices : 32;
-    if (g_audioMaxVoices > 0 && reqVoices < g_audioMaxVoices) {
-        reqVoices = g_audioMaxVoices;
-    }
+    int reqVoices = (g_audioMaxVoices > 0) ? g_audioMaxVoices : ((curVoices > 0) ? curVoices : 32);
 
     if (g_logFn) {
         g_logFn("audio_eax: boot provider \"%s\" (eax_ver=%d) disagrees with audio_eax=%d; switching to \"%s\"",
